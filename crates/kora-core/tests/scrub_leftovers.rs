@@ -292,29 +292,22 @@ fn sixteen_kib_of_backslashes() {
     twenty_times(r#"\\\\\\" \\; -u \"a:b\\\" "#);
 }
 
-/// A line over the password rules' cap is cut where no value is half shown.
+/// A stray quote in front of a long line: the password rules read all of it.
 #[test]
-fn a_very_long_line_is_cut_without_showing_half_a_value() {
-    let secret = ["Sup3r", "S3cret"].concat();
-    // each form starts just before the cap and ends after it
-    for form in [
-        format!("password=\"correct {secret} horse\""),
-        format!("password='{secret} {secret}'"),
-        format!("{{\\\"password\\\":\\\"two {secret} words\\\"}}"),
-        format!("https://user:{secret}{secret}@host.example/"),
+fn a_stray_quote_in_a_long_line_shows_nothing() {
+    let tail = "word ".repeat(4 * 1024);
+    let words = ["correct", "horse"].join(" ");
+    let password = ["Sup3r", "horse"].join(" ");
+    for front in [
+        format!("it's --password '{words}' "),
+        format!("5\" disk --password \"{words}\" "),
+        format!("5\" disk curl -u \"admin:{password}\" https://host.example "),
+        format!("it's curl -u \"admin:{password}\" https://host.example "),
     ] {
-        for before in [8, 14, 20, 26, 32] {
-            let pad = "word ".repeat((16 * 1024 - before) / 5);
-            let line = format!("{pad}{form} {}", "tail ".repeat(50_000));
-            for out in [cut_password_values(&line), cut_secret_values(&line)] {
-                assert!(
-                    !out.contains("Sup3rS3"),
-                    "{form} {before}: {}",
-                    &out[out.len() - 80..]
-                );
-                assert!(out.len() < 17 * 1024, "{}", out.len());
-                assert!(out.ends_with("<secret>"), "{form}");
-            }
+        let line = format!("{front}{tail}");
+        for out in [cut_password_values(&line), cut_secret_values(&line)] {
+            assert!(!out.contains("horse"), "{front}: {}", &out[..80]);
+            assert!(out.ends_with("word word "), "{front}");
         }
     }
 }

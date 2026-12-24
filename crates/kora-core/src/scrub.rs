@@ -2278,61 +2278,8 @@ const PUNCT: [char; 12] = [',', ';', '.', ':', ')', ']', '}', '&', '|', '"', '\'
 /// every key it takes for a secret (`auth`, `credentials`, `session_id`,
 /// `accessToken`, ...), for a server log line (FT-1806).
 pub fn cut_secret_values(line: &str) -> String {
-    cut_bounded(line, cut_secret_values_here)
-}
-
-/// Most bytes of one line the password rules read: a longer one is cut.
-const MAX_CUT_LINE: usize = 16 * 1024;
-
-/// Run `rules` over `line`, or over as much of its front as can be judged by
-/// itself; what is left off is `<secret>`.
-fn cut_bounded(line: &str, rules: fn(&str) -> String) -> String {
-    let front = bounded_front(line, MAX_CUT_LINE);
-    let cut = front.len() < line.len();
-    let front = front.to_string();
-    let mut out = seated(front.len(), move || rules(&front));
-    if cut {
-        out.push_str(" <secret>");
-    }
-    out
-}
-
-/// The front of `line` within `max` bytes that no value is cut in: it ends
-/// before a blank, and outside quotes (plain and escaped ones each pair up).
-fn bounded_front(line: &str, max: usize) -> &str {
-    if line.len() <= max {
-        return line;
-    }
-    let mut end = max;
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut end = line[..end].rfind(char::is_whitespace).unwrap_or(0);
-    loop {
-        // per kind of quote, plain and escaped: the one left open
-        let mut open: [Option<usize>; 6] = [None; 6];
-        let mut slashes = 0usize;
-        for (at, c) in line[..end].char_indices() {
-            let kind = match c {
-                '"' => Some(0),
-                '\'' => Some(1),
-                '`' => Some(2),
-                _ => None,
-            };
-            if let Some(kind) = kind {
-                let slot = &mut open[kind + 3 * (slashes % 2)];
-                *slot = match slot {
-                    Some(_) => None,
-                    None => Some(at - slashes % 2),
-                };
-            }
-            slashes = if c == '\\' { slashes + 1 } else { 0 };
-        }
-        match open.iter().flatten().min() {
-            Some(&at) => end = at,
-            None => return &line[..end],
-        }
-    }
+    let line = line.to_string();
+    seated(line.len(), move || cut_secret_values_here(&line))
 }
 
 fn cut_secret_values_here(line: &str) -> String {
@@ -2351,7 +2298,8 @@ fn cut_secret_values_here(line: &str) -> String {
 /// `<secret>` already there takes along what is glued to it. No address,
 /// e-mail or random-token rule runs.
 pub fn cut_password_values(line: &str) -> String {
-    cut_bounded(line, cut_password_values_here)
+    let line = line.to_string();
+    seated(line.len(), move || cut_password_values_here(&line))
 }
 
 fn cut_password_values_here(line: &str) -> String {
@@ -2965,6 +2913,8 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
     // Where the command part in front of a match starts, and how far that
     // has been looked for: matches only move on, so the line is read once.
     let (mut part, mut read) = (0, 0);
+    // what [`container_command`] said of the part, once that cannot change
+    let mut command_of_part: Option<(usize, bool)> = None;
     scan(&p.flag_value, s, |c| {
         let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
             (c.get(0), c.get(1), c.get(2), c.get(3), c.get(4))
@@ -2979,7 +2929,14 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
             part = read + i + 1;
         }
         read = read.max(m.start());
-        let box_cmd = container_command(&s[part..m.start()]);
+        let box_cmd = match command_of_part {
+            Some((of, is)) if of == part => is,
+            _ => {
+                let (is, settled) = container_command(&s[part..m.start()]);
+                command_of_part = settled.then_some((part, is));
+                is
+            }
+        };
         if let Some(user) = user_pair(dash.as_str(), name.as_str(), val.as_str(), box_cmd) {
             *n += 1;
             remember(seen, &user.1);
@@ -3032,19 +2989,28 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
 /// leading `sudo` does not matter), not any earlier word on the line. Not a
 /// registry login (`docker login`) and not a command that runs `curl` or
 /// `wget` (`kubectl exec x -- curl`): there `-u` names a login (FT-1389).
-fn container_command(part: &str) -> bool {
+/// Also: is that the answer however much longer the part gets?
+fn container_command(part: &str) -> (bool, bool) {
+    work::add(part.len());
     let mut words = part.split_whitespace();
     let mut first = words.next().unwrap_or("");
-    if first == "sudo"
-        && let Some(next) = words.next()
-        && !next.starts_with('-')
-    {
-        first = next;
+    // may more text behind `part` still change the words read?
+    let mut settled = part.trim_start().contains(char::is_whitespace);
+    if first == "sudo" {
+        let after = part.trim_start()["sudo".len()..].trim_start();
+        match words.next() {
+            Some(next) if !next.starts_with('-') => {
+                first = next;
+                settled = after.contains(char::is_whitespace);
+            }
+            next => settled = next.is_some(),
+        }
     }
     let name = first.rsplit('/').next().unwrap_or("");
-    ["docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps"]
+    let is = ["docker", "podman", "nerdctl", "kubectl", "sudo", "su", "ps"]
         .iter()
-        .any(|k| name.eq_ignore_ascii_case(k))
+        .any(|k| name.eq_ignore_ascii_case(k));
+    (is, settled)
 }
 
 /// Commands whose `-u` and `--user` name a user and a group, or no login at
@@ -5626,6 +5592,26 @@ mod work {
 #[cfg(test)]
 mod work_tests {
     use super::*;
+
+    /// Many flags behind one long run: the run is read once, not once a flag.
+    #[test]
+    fn flags_behind_a_long_run_cost_work_in_step_with_the_line() {
+        let blanks = " ".repeat(32 * 1024);
+        let word = "x".repeat(32 * 1024);
+        for front in [
+            format!("|{blanks}"),
+            format!("{blanks}docker "),
+            format!("{word} "),
+            format!("sudo {word} "),
+            format!("sudo{blanks}"),
+        ] {
+            let line = format!("{front}{}", "-a x ".repeat(8 * 1024));
+            work::STEPS.with(|s| s.set(0));
+            cut_secret_values_here(&line);
+            let steps = work::STEPS.with(std::cell::Cell::get);
+            assert!(steps <= 8 * line.len(), "{}: {steps}", line.len());
+        }
+    }
 
     #[test]
     fn repeated_matches_cost_work_in_step_with_the_line() {

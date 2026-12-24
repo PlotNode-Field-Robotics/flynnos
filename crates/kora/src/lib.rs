@@ -1051,9 +1051,9 @@ impl Kora {
             t.1 = t.1.saturating_add(e.count);
         }
 
+        g.real.set_tickets_live(self.act_mode());
         // said once Kora's lock is let go: logging scrubs too
         let mut notes: Vec<(Level, String)> = Vec::new();
-        g.real.set_tickets_live(self.act_mode());
         for (h, renamed) in b.heartbeats.iter().zip(&lists) {
             g.real.note_boot(&b.device, h.uptime_s, h.seq, now_ms);
             let failing = h
@@ -1090,10 +1090,10 @@ impl Kora {
             // revoke drop the heartbeat state, and a restore may predate the
             // flag, yet the incident stays open on disk (FT-1422)
             if let Some(id) = g.real.close_silence(&b.device, now_ms) {
-                self.log(
+                notes.push((
                     Level::Info,
-                    &format!("kora: {} sends heartbeats again ({id} closed)", b.device),
-                );
+                    format!("kora: {} sends heartbeats again ({id} closed)", b.device),
+                ));
             }
         }
         let mut touched: Vec<String> = Vec::new();
@@ -1128,9 +1128,8 @@ impl Kora {
             }
         }
         g.real.set_sent(None);
-        for line in g.real.take_late_notes() {
-            self.log(Level::Info, &line);
-        }
+        let late = g.real.take_late_notes();
+        notes.extend(late.into_iter().map(|line| (Level::Info, line)));
         for w in &b.would_haves {
             g.real.take_tentacle_plan(w.clone(), now_ms);
         }
