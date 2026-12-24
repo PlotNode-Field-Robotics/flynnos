@@ -3237,3 +3237,62 @@ fn a_device_clock_set_back_is_still_heard() {
     disk_said(&kora, &k, "cleared", at(31), at(33), at(63));
     assert_eq!(open_disks(&kora, at(63)), 1);
 }
+
+#[test]
+fn a_clock_far_fast_is_still_told_late_from_new() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-fast");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    // what is said at real minute `at` by a clock an hour fast
+    let fast = |m: i64| T0 + (m + 60) * MIN;
+    let at = |m: i64| T0 + m * MIN;
+    disk_said(&kora, &k, "over", fast(0), fast(0), at(0));
+    // the "cleared" of minute 10 is held back; over again at 20
+    disk_said(&kora, &k, "over", fast(20), fast(20), at(20));
+    disk_said(&kora, &k, "cleared", fast(10), fast(30), at(30));
+    assert_eq!(open_disks(&kora, at(30)), 1);
+    assert_eq!(kora.store_health(at(30))["late_messages_dropped"], 1);
+    // the other way: over at 40 held back, cleared at 50 gets through
+    disk_said(&kora, &k, "cleared", fast(50), fast(50), at(50));
+    disk_said(&kora, &k, "over", fast(40), fast(60), at(60));
+    assert_eq!(open_disks(&kora, at(60)), 0);
+    // the clock is put right: what it says now is heard
+    disk_said(&kora, &k, "over", at(65), at(65), at(65));
+    assert_eq!(open_disks(&kora, at(65)), 1);
+    disk_said(&kora, &k, "cleared", at(66), at(66), at(66));
+    assert_eq!(open_disks(&kora, at(66)), 0);
+}
+
+/// As [`disk_said`], with the Tentacle's number for the message.
+fn disk_numbered(kora: &Kora, k: &Ed25519KeyPair, state: &str, order: &str, made: i64, now: i64) {
+    let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made)
+        .with_field("state", state)
+        .with_field(kora_core::wire::FIELD_ORDER, order);
+    let id = format!("b-{order}-{now}");
+    let b = batch_of("DV-13", &id, vec![e], vec![], now);
+    assert_eq!(post(kora, k, &b, now).status, 200);
+}
+
+#[test]
+fn numbered_messages_go_by_their_number_whatever_the_clock_did() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-numbered");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_numbered(&kora, &k, "over", "a:5", at(60), at(60));
+    // the clock stepped back while offline, and the new one has passed the
+    // old mark by the time this is sent: it is said once, and taken
+    disk_numbered(&kora, &k, "cleared", "a:6", at(50), at(90));
+    assert_eq!(open_disks(&kora, at(90)), 0);
+    // an older number is late, however new its time looks
+    disk_numbered(&kora, &k, "over", "a:4", at(91), at(91));
+    assert_eq!(open_disks(&kora, at(91)), 0);
+    // another epoch: the device lost its count, so it is taken
+    disk_numbered(&kora, &k, "over", "b:0", at(40), at(92));
+    assert_eq!(open_disks(&kora, at(92)), 1);
+    // and a message with no number goes by time, and leaves the number
+    disk_said(&kora, &k, "cleared", at(30), at(93), at(93));
+    assert_eq!(open_disks(&kora, at(93)), 1);
+}

@@ -13,16 +13,25 @@
 //!
 //! **Late messages (FT-1785).** A message Kora refused is kept by the device
 //! and sent again, maybe after newer ones about the same thing. Kora
-//! remembers the device time of the last one she took for each condition and
-//! drops an older one, so a late `cleared` closes nothing that started again
-//! and a late `over` opens nothing that is over. A clock that was set back
-//! is told apart by the batch's send time: when what was last heard is later
-//! than the time this batch was sent, on the same clock, the clock went
-//! back, and the message is taken and becomes the new mark.
+//! remembers the last one she took for each condition and drops an older
+//! one, so a late `cleared` closes nothing that started again and a late
+//! `over` opens nothing that is over.
+//!
+//! **Which is older.** A Tentacle numbers what it says ([`FIELD_ORDER`]), and
+//! the number is all that counts: clocks do not matter, and another epoch
+//! (the device lost its state) is taken. Without a number (an older
+//! Tentacle, or the summary of folded lines) the device's own time decides,
+//! as sent, never pulled back to Kora's clock: older than the last one and
+//! the last one not later than the batch's send time. When what was last
+//! heard is later than that, the clock was set back and the message is
+//! taken. One case is still dropped without numbers: a clock set back while
+//! the device was offline, with the message sent after the new clock passed
+//! the last one heard.
 
 use super::*;
 use crate::model::Unheard;
 use kora_core::planner::plan_key;
+use kora_core::wire::FIELD_ORDER;
 
 /// The fingerprint prefix of a condition incident.
 pub(super) const PREFIX: &str = "cond:";
@@ -30,12 +39,42 @@ pub(super) const PREFIX: &str = "cond:";
 /// ago goes first.
 const MAX_HEARD: usize = 4096;
 
+/// Most devices and conditions whose late drops are logged apart.
+const MAX_LATE_LINES: usize = 256;
+/// One line per device and condition about late drops, this often at most.
+const LATE_LINE_MS: i64 = 3600 * 1000;
+
 /// The last message taken about one condition: its time on the device's
-/// clock, and when Kora took it.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// clock, when Kora took it, and the device's number for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Heard {
     said_ms: i64,
     at_ms: i64,
+    #[serde(default)]
+    order: Option<(String, u64)>,
+}
+
+/// What the event being processed says of when it was made, on the device's
+/// own terms.
+#[derive(Debug, Clone)]
+pub(super) struct Made {
+    /// Its time as sent.
+    time_ms: i64,
+    order: Option<(String, u64)>,
+}
+
+impl Made {
+    pub(super) fn of(e: &Event) -> Made {
+        let order = e
+            .field(FIELD_ORDER)
+            .and_then(|v| v.split_once(':'))
+            .filter(|(epoch, _)| epoch.len() <= 16)
+            .and_then(|(epoch, n)| Some((epoch.to_string(), n.parse().ok()?)));
+        Made {
+            time_ms: e.time_ms,
+            order,
+        }
+    }
 }
 
 /// A condition not said for this much reporting time is over: the reminder
@@ -168,26 +207,75 @@ impl Engine {
         self.sent_ms = sent_ms;
     }
 
+    /// The lines to log about late drops since last asked: no content, one
+    /// per device and condition an hour at most.
+    pub fn take_late_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.late_notes)
+    }
+
+    /// Count a dropped late message about `fingerprint`
+    /// (`cond:device:condition:subject`).
+    fn note_late(&mut self, fingerprint: &str, now_ms: i64) {
+        self.late_dropped = self.late_dropped.saturating_add(1);
+        let mut parts = fingerprint.splitn(4, ':').skip(1);
+        let mut name = || -> String {
+            parts
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(32)
+                .collect()
+        };
+        let (device, condition) = (name(), name());
+        let key = format!("{device}:{condition}");
+        if self.late_lines.len() >= MAX_LATE_LINES && !self.late_lines.contains_key(&key) {
+            return;
+        }
+        let (said_ms, since) = self.late_lines.entry(key).or_insert((0, 0));
+        *since += 1;
+        if *said_ms == 0 || !(0..LATE_LINE_MS).contains(&now_ms.saturating_sub(*said_ms)) {
+            self.late_notes.push(format!(
+                "kora: {device}: dropped {since} late {condition} message(s), older than one already taken"
+            ));
+            (*said_ms, *since) = (now_ms, 0);
+        }
+    }
+
     /// Is this message about `fingerprint` older than the last one taken
     /// (see the module)? When it is not, it is remembered as the last.
     fn came_late(&mut self, fingerprint: &str, time_ms: i64, now_ms: i64) -> bool {
-        let last = self.heard.get(fingerprint).map(|h| h.said_ms).or_else(|| {
-            // an incident from before this was remembered
-            self.incidents
-                .values()
-                .filter(|r| r.fingerprint == fingerprint)
-                .map(|r| r.last_ms)
-                .max()
+        let (said_ms, order) = match &self.made {
+            Some(m) => (m.time_ms, m.order.clone()),
+            None => (time_ms, None),
+        };
+        let heard = self.heard.get(fingerprint);
+        let by_order = match (&order, heard.and_then(|h| h.order.as_ref())) {
+            (Some((epoch, n)), Some((last_epoch, last))) => Some(epoch == last_epoch && n < last),
+            _ => None,
+        };
+        let late = by_order.unwrap_or_else(|| {
+            let last = heard.map(|h| h.said_ms).or_else(|| {
+                // an incident from before this was remembered
+                self.incidents
+                    .values()
+                    .filter(|r| r.fingerprint == fingerprint)
+                    .map(|r| r.last_ms)
+                    .max()
+            });
+            matches!((last, self.sent_ms), (Some(last), Some(sent))
+                if said_ms < last && last <= sent)
         });
-        if let (Some(last), Some(sent)) = (last, self.sent_ms)
-            && time_ms < last
-            && last <= sent
-        {
+        if late {
+            self.note_late(fingerprint, now_ms);
             return true;
         }
+        // a message without a number leaves the one before it
+        let order = order.or_else(|| heard.and_then(|h| h.order.clone()));
         let heard = Heard {
-            said_ms: time_ms,
+            said_ms,
             at_ms: now_ms,
+            order,
         };
         self.heard.insert(fingerprint.to_string(), heard);
         if self.heard.len() > MAX_HEARD
@@ -524,5 +612,68 @@ impl Engine {
                     .resolved(&playbook, device, &format!("subject={key}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{DeviceDirectory, DeviceInfo, Kora, KoraConfig, Level};
+
+    const T0: i64 = 1_800_000_000_000;
+    const MIN: i64 = 60_000;
+
+    struct Dir;
+
+    impl DeviceDirectory for Dir {
+        fn device(&self, _: &str) -> Option<DeviceInfo> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_late_drop_is_counted_and_logged_once_an_hour_without_content() {
+        let dir = std::env::temp_dir().join(format!("kora-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = KoraConfig {
+            enabled: true,
+            ..KoraConfig::default()
+        };
+        let log: crate::Log = Arc::new(|_: Level, _: &str| {});
+        let day = Arc::new(crate::store::utc_day);
+        let kora = Kora::open(cfg, &dir, Arc::new(Dir), day, log, T0).unwrap();
+        kora.with_real_mut(|e| {
+            let say = |e: &mut Engine, state: &str, made: i64, now: i64| {
+                let line = Event::new(
+                    "DV-13",
+                    Source::Metrics,
+                    made,
+                    Severity::Warning,
+                    "disk /private is 91% full",
+                )
+                .with_field("condition", "disk_full")
+                .with_field("subject", "/private")
+                .with_field("state", state);
+                e.set_sent(Some(now));
+                e.process(&line, now);
+            };
+            say(e, "over", T0 + 10 * MIN, T0 + 10 * MIN);
+            say(e, "cleared", T0, T0 + 11 * MIN);
+            say(e, "cleared", T0, T0 + 12 * MIN);
+            let lines = e.take_late_notes();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains("DV-13") && lines[0].contains("disk_full"),
+                "{lines:?}"
+            );
+            assert!(!lines[0].contains("private"), "{lines:?}");
+            say(e, "cleared", T0, T0 + 80 * MIN);
+            let lines = e.take_late_notes();
+            assert!(lines[0].contains("dropped 2 late"), "{lines:?}");
+            assert_eq!(e.late_dropped, 3);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

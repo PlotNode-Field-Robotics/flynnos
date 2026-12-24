@@ -1044,6 +1044,9 @@ impl Kora {
             }
         }
         g.real.set_sent(None);
+        for line in g.real.take_late_notes() {
+            self.log(Level::Info, &line);
+        }
         for w in &b.would_haves {
             g.real.take_tentacle_plan(w.clone(), now_ms);
         }
@@ -1693,6 +1696,7 @@ impl Kora {
             "raw_dropped_today": if g.raw_dropped.day == today { g.raw_dropped.n } else { 0 },
             "raw_mb_per_day": self.cfg.raw_mb_per_day,
             "would_haves_unwritten": g.real.unwritten_would_haves.saturating_add(g.lab.unwritten_would_haves),
+            "late_messages_dropped": g.real.late_dropped,
             "damaged_lines_skipped": files::skipped_lines(),
             "tickets_this_hour": if g.ticket_hour.hour == now_ms.div_euclid(HOUR_MS) { g.ticket_hour.created } else { 0 },
             "tickets_rolled_up_this_hour": if g.ticket_hour.hour == now_ms.div_euclid(HOUR_MS) { g.ticket_hour.rolled_total() } else { 0 },

@@ -598,4 +598,68 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_row_taken_over_by_an_escalation_counts_no_return_twice() {
+        let dir = std::env::temp_dir().join(format!("kora-rows-esc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = KoraConfig {
+            enabled: true,
+            ..KoraConfig::default()
+        };
+        let log: crate::Log = Arc::new(|_: Level, _: &str| {});
+        let day = Arc::new(crate::store::utc_day);
+        let kora = Kora::open(cfg, &dir, Arc::new(Dir), day, log, T0).unwrap();
+        kora.with_real_mut(|e| {
+            let line = Event::new(
+                "DV-4",
+                Source::Systemd,
+                T0,
+                Severity::Error,
+                "nightly-report.service: Failed with result 'exit-code'.",
+            )
+            .with_unit("nightly-report.service");
+            e.process(&line, T0);
+            let (key, row) = e
+                .rows
+                .iter()
+                .next()
+                .map(|(k, r)| (k.clone(), r.wh.clone()))
+                .expect("a row");
+            if let Some(r) = e.rows.get_mut(&key) {
+                r.incidents.push("cinc-other".into());
+            }
+            // the device's copy of the ask is here first and asks too, so
+            // Kora's ask is a would-have of its own that takes the row over
+            let mut ask = e.would_have(&row).cloned().expect("its would-have");
+            ask.plan.id = "wh-ask".into();
+            ask.plan.escalated = true;
+            ask.plan.trigger.time_ms = T0 + DAY;
+            ask.received_ms = T0 + DAY;
+            let mut copy = ask.clone();
+            copy.plan.id = "wh-copy".into();
+            copy.origin = Origin::Tentacle;
+            e.keep_would_have(copy);
+            assert_eq!(e.keep_plan(ask, None), "wh-ask");
+            assert_eq!(e.rows[&key].wh, "wh-ask");
+            let folded = e.counted_incidents();
+            for wh in [row.as_str(), "wh-ask"] {
+                assert!(folded[wh].contains(&"cinc-other"), "{folded:?}");
+            }
+            drop(folded);
+            // one return before the ask, one after: each on one row only
+            e.returns
+                .insert("cinc-other".into(), vec![T0 + 1000, T0 + 2 * DAY]);
+            let (groups, _) = crate::score::groups(e);
+            let occ = crate::score::occurrences(e, &groups);
+            assert_eq!(occ[row.as_str()].since(), Some(T0 + 1000));
+            assert_eq!(occ["wh-ask"].since(), Some(T0 + 2 * DAY));
+            let listed: Vec<_> = groups
+                .iter()
+                .filter(|g| g.ids.contains(&"wh-ask"))
+                .collect();
+            assert_eq!(listed.len(), 1);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
