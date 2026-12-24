@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kora_core::expect::{FIELD_EXPECTED, PLAYBOOK as EXPECTED_PLAYBOOK};
 use kora_core::hash;
-use kora_core::incident::{DependencyMap, IncidentGrouper};
+use kora_core::incident::{DependencyMap, IncidentGrouper, ItemKind};
 use kora_core::planned::Window;
 use kora_core::planner::{FLEET_EXIT_BAD_FILES, Suppressed, own_updater_failure};
 use kora_core::planner::{PlanContext, Planner, PlannerState, SuppressReason, Units, plan_key};
@@ -235,6 +235,8 @@ pub struct Engine {
     grouper: IncidentGrouper,
     maps: BTreeMap<String, DependencyMap>,
     empty: DependencyMap,
+    /// Per device, the items of its map a Tentacle would not send.
+    unsent: BTreeMap<String, Vec<(ItemKind, String)>>,
     /// The units loaded on each device, when Kora has been told (FT-1354,
     /// FT-1367). A device with no fresh list is `Units::Unknown`: Kora
     /// makes no unit step for it.
@@ -533,6 +535,7 @@ impl Engine {
             planner,
             maps: BTreeMap::new(),
             empty: DependencyMap::default(),
+            unsent: BTreeMap::new(),
             units,
             installed,
             watch,
@@ -593,6 +596,18 @@ impl Engine {
     /// device's own heartbeat may be passed here.
     pub fn take_unit_report(&mut self, device: &str, report: &UnitReport, now_ms: i64) {
         self.units.apply(device, report, now_ms);
+    }
+
+    /// FT-1378: private names in the lists a device sent, held by their
+    /// tagged form (the unit list and the installed unit files).
+    pub fn rename_units(
+        &mut self,
+        device: &str,
+        units: &[(String, String)],
+        installed: &[(String, String)],
+    ) {
+        self.units.rename(device, units);
+        self.installed.rename(device, installed);
     }
 
     /// A device's heartbeat had no unit report (an old Tentacle, a device
@@ -695,6 +710,9 @@ impl Engine {
 
     /// Set a device's dependency map.
     pub fn set_map(&mut self, device: &str, map: DependencyMap) {
+        // judged here, once, and not while reports are taken under Kora's lock
+        self.unsent
+            .insert(device.to_string(), expected::unsent(map.expected()));
         self.maps.insert(device.to_string(), map);
     }
 

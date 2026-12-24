@@ -1518,11 +1518,22 @@ impl Kora {
         };
         let by = crate::enrol_safe(&caller.agent, MAX_BY);
         let door = crate::enrol_safe(&caller.door, 16);
+        // the notes are scrubbed before Kora's lock is taken
+        let notes: Vec<Result<String, Refusal>> = list
+            .iter()
+            .map(|op| match op.as_object() {
+                Some(o) if o.get("op").and_then(Value::as_str) == Some("kora_miss") => {
+                    note_of(o, "what")
+                }
+                Some(o) => note_of(o, "note"),
+                None => Err(bad("an op is an object")),
+            })
+            .collect();
         let g = lock(&self.inner);
         let mut planned: Vec<Planned> = Vec::new();
         let mut preview: Vec<Value> = Vec::new();
         let mut total_rows = 0usize;
-        for (i, op) in list.iter().enumerate() {
+        for (i, (op, note)) in list.iter().zip(notes).enumerate() {
             let at = |r: Refusal| Refusal {
                 message: format!("ops[{i}]: {}", r.message),
                 ..r
@@ -1531,8 +1542,10 @@ impl Kora {
                 return Err(at(bad("an op is an object")));
             };
             let (p, v) = match o.get("op").and_then(Value::as_str) {
-                Some("kora_score") => self.plan_score(&g, o, caller, now_ms).map_err(at)?,
-                Some("kora_miss") => Self::plan_miss(&g, o, caller, &door, now_ms).map_err(at)?,
+                Some("kora_score") => self.plan_score(&g, o, note, caller, now_ms).map_err(at)?,
+                Some("kora_miss") => {
+                    Self::plan_miss(&g, o, note, caller, &door, now_ms).map_err(at)?
+                }
                 _ => return Err(at(bad("op is kora_score or kora_miss"))),
             };
             total_rows += v["rows"].as_u64().unwrap_or(0) as usize;
@@ -1610,6 +1623,7 @@ impl Kora {
         &self,
         g: &Inner,
         o: &serde_json::Map<String, Value>,
+        note: Result<String, Refusal>,
         caller: &Caller,
         now_ms: i64,
     ) -> Result<(Planned, Value), Refusal> {
@@ -1633,7 +1647,7 @@ impl Kora {
                 .ok_or_else(|| bad("verdict is right (agreed), wrong, noise or missed"))?,
             None => return Err(bad("verdict is required: right, wrong, noise or missed")),
         };
-        let note = note_of(o, "note")?;
+        let note = note?;
         let eng = if ns == crate::model::LAB {
             &g.lab
         } else {
@@ -1944,6 +1958,7 @@ impl Kora {
     fn plan_miss(
         g: &Inner,
         o: &serde_json::Map<String, Value>,
+        what: Result<String, Refusal>,
         caller: &Caller,
         door: &str,
         now_ms: i64,
@@ -1961,7 +1976,7 @@ impl Kora {
         } else {
             &g.real
         };
-        let what = note_of(o, "what")?;
+        let what = what?;
         let old = match o.get("id") {
             None => None,
             Some(v) => {

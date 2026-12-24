@@ -230,6 +230,22 @@ fn template_of(unit: &str) -> Option<String> {
     Some(format!("{prefix}@.{suffix}"))
 }
 
+/// The expected items a Tentacle would not send by their names.
+pub(super) fn unsent(expected: Vec<Expected>) -> Vec<(ItemKind, String)> {
+    kora_core::scrub::on_short_seat(move || {
+        let mut scrubber = kora_core::Scrubber::default();
+        expected
+            .into_iter()
+            .filter(|x| match x.kind {
+                ItemKind::Unit => !unit_sent(&mut scrubber, &x.name),
+                ItemKind::Container => !container_sent(&mut scrubber, &x.name),
+                ItemKind::Mount => !mount_sent(&mut scrubber, &x.name),
+            })
+            .map(|x| (x.kind, x.name))
+            .collect()
+    })
+}
+
 impl Engine {
     /// Take the state report of `device`'s own heartbeat. A report that is
     /// not `live` (it waited before it was sent) judges nothing.
@@ -405,7 +421,11 @@ impl Engine {
         if x.expect == Expect::Off {
             return Status::Off;
         }
-        let mut scrubber = kora_core::Scrubber::default();
+        // a name the Tentacle would not send is never called missing
+        let unsent = self
+            .unsent
+            .get(device)
+            .is_some_and(|u| u.iter().any(|(k, n)| *k == x.kind && *n == x.name));
         let has = |found: bool| {
             if found {
                 Status::Running
@@ -415,8 +435,7 @@ impl Engine {
         };
         match x.kind {
             ItemKind::Unit => {
-                // a name the Tentacle would not send is never called missing
-                if !unit_sent(&mut scrubber, &x.name) {
+                if unsent {
                     return Status::Unknown;
                 }
                 if report.oneshot.contains(&x.name) {
@@ -452,7 +471,7 @@ impl Engine {
                     .as_ref()
                     .and_then(|s| s.read(MAX_CONTAINERS));
                 match list {
-                    Some(list) if container_sent(&mut scrubber, &x.name) => has(list
+                    Some(list) if !unsent => has(list
                         .iter()
                         .any(|c| c.name == x.name && c.state == "running")),
                     _ => Status::Unknown,
@@ -461,7 +480,7 @@ impl Engine {
             ItemKind::Mount => {
                 let list = report.mounts.as_ref().and_then(|s| s.read(MAX_MOUNTS));
                 match list {
-                    Some(list) if mount_sent(&mut scrubber, &x.name) => has(list.contains(&x.name)),
+                    Some(list) if !unsent => has(list.contains(&x.name)),
                     _ => Status::Unknown,
                 }
             }

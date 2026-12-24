@@ -57,6 +57,7 @@ pub mod hash;
 pub mod incident;
 pub mod logprefix;
 pub mod maintenance;
+pub mod names;
 pub mod pack;
 pub mod planned;
 pub mod planner;

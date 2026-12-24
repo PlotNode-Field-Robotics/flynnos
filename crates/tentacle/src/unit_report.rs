@@ -19,6 +19,7 @@
 use std::collections::BTreeSet;
 
 use kora_core::Scrubber;
+use kora_core::names::clean_name;
 use kora_core::planner::Units;
 use kora_core::reality::{MAX_UNITS, UnitReport, unit_name_ok, units_digest};
 
@@ -64,7 +65,12 @@ impl UnitReporter {
             if clean.len() >= MAX_UNITS {
                 break;
             }
-            if unit_name_ok(n) && self.scrubber.scrub(n).text == *n {
+            // and none whose decoded form hides something (FT-1378): Kora
+            // would refuse the whole list
+            if unit_name_ok(n)
+                && self.scrubber.scrub(n).text == *n
+                && clean_name(n, |_| String::new()).is_none()
+            {
                 clean.insert(n.clone());
             }
         }

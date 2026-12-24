@@ -827,3 +827,369 @@ fn old_stored_incidents_are_sent_for_explanation_only_when_a_problem_has_a_playb
     // the note and the old closed noise are skipped; the other three go
     assert_eq!(kora.explain_pending(T0), 3);
 }
+
+/// FT-1378: wherever the explanation shows, it carries its label: the
+/// Portal API's two lists and `get @kora`. The brief does not show it.
+#[test]
+fn every_place_an_explanation_shows_says_ai_written_and_unverified() {
+    let t = Tmp::new("labels");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let (mut m, _) = mock(Ok(GOOD.into()));
+    assert_eq!(kora.explain_pass(&mut m, T0), 1);
+    let id = ids(&kora)[0].clone();
+    let labelled = |e: &serde_json::Value| {
+        assert_eq!(e["label"], "AI-written and unverified", "{e}");
+        assert_eq!(e["verified"], false, "{e}");
+        assert!(e["text"].is_string(), "{e}");
+    };
+    let get = |path: &str| kora.mcp_view(path, T0).unwrap();
+    labelled(&kora.incidents_view(true, REAL, 10, T0)["incidents"][0]["explain"]);
+    labelled(&get("incidents")["incidents"][0]["explain"]);
+    labelled(&get(&id)["explain"]);
+    let portal = kora.would_haves_view(&kora::views::WouldHaveQuery {
+        ns: Some(REAL.into()),
+        ..Default::default()
+    });
+    for view in [portal, get("would-haves"), get("open-ticket-would-haves")] {
+        for r in view["would_haves"].as_array().unwrap() {
+            if r["incident"].is_string() {
+                labelled(&r["explain"]);
+            }
+        }
+    }
+    // the brief and the summary carry titles only, none of the model's words
+    for v in [kora.brief_block(T0), get("")] {
+        assert!(!v.to_string().contains("lost a USB drive"), "{v}");
+    }
+}
+
+/// FT-1378: what arrives is scrubbed again, names too: ordinary names stay,
+/// two private ones stay two, and nothing private is stored.
+#[test]
+fn what_arrives_is_scrubbed_before_it_is_stored() {
+    let t = Tmp::new("arrival");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    post(&kora, &k, "DV-13", "b-hello", vec![], T0);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let key = ["AKIA", "ABCDEFGHIJKLMNOP"].concat();
+    let events: Vec<Event> = [
+        "sync@bob@example.com.service",
+        "sync@amy@example.com.service",
+        "user@1000.service",
+    ]
+    .iter()
+    .map(|unit| {
+        Event::new(
+            "DV-13",
+            Source::Systemd,
+            T0,
+            Severity::Error,
+            format!("{unit} failed with result 'exit-code' key {key} after getty@tty1.service"),
+        )
+        .with_unit(*unit)
+    })
+    .collect();
+    let mut events = events;
+    events[0]
+        .fields
+        .insert("note".into(), format!("sync@bob@example.com.service {key}"));
+    post(&kora, &k, "DV-13", "b-1", events, T0);
+    // a would-have and a heartbeat from an older Tentacle
+    let private = "sync@cal@example.com.service";
+    let would_have = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "wh-1", "device": "DV-13", "playbook": "unit_failed",
+        "mode": "warn", "at_ms": T0, "key": format!("unit_failed:{private}"),
+        "urgency": "normal", "explain": format!("{private} failed, key {key}"),
+        "trigger": {
+            "fingerprint": "f-1", "source": "systemd", "time_ms": T0, "count": 1,
+            "message": format!("{private} failed, then getty@tty1.service"),
+            "unit": private,
+        },
+        "preconditions": [{"check": format!("unit_failed:{private}"), "outcome": "passed"}],
+        "actions": [{"verb": "restart_unit", "args": [private]}],
+        "expected": format!("{private} is active"), "attempt": 1, "escalated": false,
+    }))
+    .unwrap();
+    let heartbeat = serde_json::from_value(serde_json::json!({
+        "v": 1, "device": "DV-13", "time_ms": T0, "seq": 1,
+        "tentacle_version": "0.3.0", "interval_ms": 60_000, "uptime_s": 100,
+        "spool_depth": 0, "spool_dropped": 0,
+        "collectors": {"journal": {"ok": false, "error": format!("bad key {key}")}},
+        "units": {
+            "digest": digest(&[private, "nginx.service"]),
+            "names": [private, "nginx.service"],
+        },
+        "state": {"installed": {
+            "digest": digest(&["sync@dee@example.com.service", "ssh.service"]),
+            "names": ["ssh.service", "sync@dee@example.com.service"],
+        }},
+    }))
+    .unwrap();
+    let body = serde_json::to_vec(&Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: "b-2".into(),
+        sent_ms: T0,
+        events: Vec::new(),
+        heartbeats: vec![heartbeat],
+        would_haves: vec![would_have],
+    })
+    .unwrap();
+    let r = kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(&k, &body),
+        &body,
+        T0,
+    );
+    assert_eq!(r.status, 200, "{r:?}");
+    let shown = kora.incidents_view(true, REAL, 10, T0).to_string();
+    let mut stored = String::new();
+    let mut folders = vec![t.path().to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                stored.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    for text in [&shown, &stored] {
+        assert!(!text.contains("bob@") && !text.contains("amy@"), "{text}");
+        assert!(!text.contains("cal@"), "{text}");
+        assert!(!text.contains("dee@"), "{text}");
+        assert!(!text.contains(&key), "{text}");
+        assert!(text.contains("user@1000.service"), "{text}");
+    }
+    let tagged: std::collections::BTreeSet<&str> = stored
+        .split("sync@<email>~")
+        .skip(1)
+        .map(|rest| &rest[..8])
+        .collect();
+    // bob, amy, cal, and dee of the installed list
+    assert_eq!(tagged.len(), 4, "{stored}");
+    // the lists keep their other names
+    assert!(stored.contains("nginx.service"), "{stored}");
+    assert!(stored.contains("ssh.service"), "{stored}");
+    assert!(stored.contains("getty@tty1.service"), "{stored}");
+}
+
+fn digest(names: &[&str]) -> String {
+    kora_core::reality::units_digest(&names.iter().map(|n| n.to_string()).collect())
+}
+
+fn send(kora: &Kora, k: &Ed25519KeyPair, id: &str, message: &str) -> kora::Reply {
+    let b = Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: id.into(),
+        sent_ms: T0,
+        events: vec![Event::new(
+            "DV-13",
+            Source::Journal,
+            T0,
+            Severity::Info,
+            message,
+        )],
+        heartbeats: Vec::new(),
+        would_haves: Vec::new(),
+    };
+    let body = serde_json::to_vec(&b).unwrap();
+    kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(k, &body),
+        &body,
+        T0,
+    )
+}
+
+fn everything_stored(dir: &Path) -> String {
+    let mut stored = String::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                stored.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    stored
+}
+
+/// A sender whose batch is not taken costs no scrubbing, and the same batch
+/// sent twice at once is stored and counted once.
+#[test]
+fn only_a_batch_that_is_taken_is_scrubbed() {
+    let t = Tmp::new("cost");
+    let kora = open(t.path(), |c| c.batches_per_min = 3);
+    let k = tentacle();
+    // a key nobody accepted
+    for _ in 0..3 {
+        assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    }
+    assert_eq!(kora.arrival_scrubs(), 0);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    assert_eq!(send(&kora, &k, "b-1", "one").status, 200);
+    assert_eq!(kora.arrival_scrubs(), 1);
+    // a duplicate
+    assert_eq!(send(&kora, &k, "b-1", "one").status, 200);
+    assert_eq!(kora.arrival_scrubs(), 1);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| assert_eq!(send(&kora, &k, "b-2", "twin-line").status, 200));
+        }
+    });
+    let events = t
+        .path()
+        .join("kora/real/events")
+        .join(format!("{}.jsonl", kora::store::utc_day(T0)));
+    let events = std::fs::read_to_string(events).unwrap();
+    assert_eq!(events.matches("twin-line").count(), 1, "{events}");
+    // the third of three a minute: the twins counted as one
+    let before = kora.arrival_scrubs();
+    assert_eq!(send(&kora, &k, "b-3", "three").status, 200);
+    assert_eq!(kora.arrival_scrubs(), before + 1);
+    // over the rate
+    assert_eq!(send(&kora, &k, "b-4", "four").status, 429);
+    assert_eq!(kora.arrival_scrubs(), before + 1);
+}
+
+/// Text that only looks like a unit name is scrubbed like any other.
+#[test]
+fn an_address_that_ends_like_a_unit_is_scrubbed() {
+    let t = Tmp::new("shield");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let password = ["Sup3r", "S3cret"].concat();
+    let many: String = (0..40).map(|i| format!("job@{i}.service ")).collect();
+    let message = format!(
+        "redis://admin:{password}@cache.example.service and bob@example.com.service \
+         {many}sync@quux\\x40example.com.service getty@tty1.service"
+    );
+    assert_eq!(send(&kora, &k, "b-1", &message).status, 200);
+    let stored = everything_stored(t.path());
+    for part in [password.as_str(), "bob@example", "quux"] {
+        let at = stored.find(part).map(|i| &stored[i.saturating_sub(60)..]);
+        assert!(at.is_none(), "{part}: {at:?}");
+    }
+    assert!(stored.contains("getty@tty1.service"), "{stored}");
+    assert!(stored.contains("job@39.service"), "{stored}");
+}
+
+/// Log lines full of crafted unit names spend only their own share: the
+/// real unit's name and the list are still there.
+#[test]
+fn crafted_words_do_not_hide_real_names() {
+    let t = Tmp::new("crafted");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let event =
+        |message: String| Event::new("DV-13", Source::Journal, T0, Severity::Info, &message);
+    // too many pieces to be names, then many that are judged
+    let mut events: Vec<Event> = [60, 40]
+        .iter()
+        .flat_map(|dashes| {
+            (0..4).map(move |m| {
+                (0..100)
+                    .map(|i| format!("{}{m}x{i}\\x401.service ", "-".repeat(*dashes)))
+                    .collect::<String>()
+            })
+        })
+        .map(event)
+        .collect();
+    let mut real = event("real".into());
+    real.unit = Some("sync@bob@example.com.service".into());
+    events.push(real);
+    let names = ["nginx.service", "sync@amy@example.com.service"];
+    let heartbeat = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "device": "DV-13",
+        "time_ms": T0,
+        "seq": 1,
+        "tentacle_version": "0.3.0",
+        "interval_ms": 60_000,
+        "uptime_s": 100,
+        "spool_depth": 0,
+        "spool_dropped": 0,
+        "units": {"digest": digest(&names), "names": names},
+    }))
+    .unwrap();
+    let b = Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: "b-1".into(),
+        sent_ms: T0,
+        events,
+        heartbeats: vec![heartbeat],
+        would_haves: Vec::new(),
+    };
+    let body = serde_json::to_vec(&b).unwrap();
+    let reply = kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(&k, &body),
+        &body,
+        T0,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let stored = everything_stored(t.path());
+    assert!(stored.contains("nginx.service"), "list dropped");
+    // bob's and amy's units, tagged and not hidden unread
+    assert!(stored.matches("sync@<email>~").count() >= 2, "{stored}");
+}
+
+/// A big unit list is judged in a few hand-overs to the scrubbing thread, not
+/// one for each scrubber run.
+#[test]
+fn a_big_list_is_a_few_trips() {
+    let t = Tmp::new("trips");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let names: Vec<String> = (0..1000).map(|i| format!("job-{i}.service")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    let heartbeat = serde_json::from_value(serde_json::json!({
+        "v": 1, "device": "DV-13", "time_ms": T0, "seq": 1,
+        "tentacle_version": "0.3.0", "interval_ms": 60_000, "uptime_s": 100,
+        "spool_depth": 0, "spool_dropped": 0,
+        "units": {"digest": digest(&sorted), "names": sorted},
+    }))
+    .unwrap();
+    let b = Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: "b-1".into(),
+        sent_ms: T0,
+        events: Vec::new(),
+        heartbeats: vec![heartbeat],
+        would_haves: Vec::new(),
+    };
+    let body = serde_json::to_vec(&b).unwrap();
+    let before = kora_core::scrub::trips();
+    let reply = kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(&k, &body),
+        &body,
+        T0,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let trips = kora_core::scrub::trips() - before;
+    assert!((1..60).contains(&trips), "{trips}");
+}

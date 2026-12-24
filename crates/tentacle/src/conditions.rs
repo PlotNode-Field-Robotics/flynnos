@@ -605,11 +605,6 @@ impl Conditions {
             self.awake_since_ms = t;
         }
         self.looked_ms = t;
-        // the suffix is kept, so a playbook's `*.timer` still matches
-        let mut clean = |name: &str| match name.rsplit_once('.') {
-            Some((stem, kind)) => format!("{}.{kind}", scrub(stem)),
-            None => scrub(name),
-        };
         let of = |e: Event, subject: &str, unit: &str, state: &str| {
             tag(e.with_unit(unit), JOB_SILENT, subject, state)
         };
@@ -626,8 +621,8 @@ impl Conditions {
             let job = self.jobs.entry(name.to_string()).or_default();
             job.missed = 0;
             if job.subject.is_empty() {
-                job.subject = clean(name);
-                job.unit = clean(&timer.report_as());
+                job.subject = scrub(name);
+                job.unit = scrub(&timer.report_as());
             }
             let stopped = if timer.running {
                 ""
