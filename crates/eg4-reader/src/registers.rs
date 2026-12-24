@@ -712,11 +712,17 @@ pub fn perform_write_by<T: Transport>(
         ));
         return Err(WriteError::Refused(e));
     }
-    if let Err(e) = client.write_register(r, raw) {
+    if let Err(e) = client.write_register_by(r, raw, not_after) {
+        // Once a frame may have landed, only the inverter knows the result: it
+        // is read back below, never sent again. A trigger has nothing to read.
+        let landed = client.write_may_have_landed();
+        let what = if landed { "result UNKNOWN" } else { "failed" };
         log(format!(
-            "write failed device={device} reg={r} old={old:?} new={raw} source={source}: {e}"
+            "write {what} device={device} reg={r} old={old:?} new={raw} source={source}: {e}"
         ));
-        return Err(WriteError::Line(e.to_string()));
+        if !landed || !readable {
+            return Err(WriteError::Line(e.to_string()));
+        }
     }
     if !readable {
         log(format!(
@@ -1068,12 +1074,137 @@ mod tests {
         assert!(c.into_transport().written.is_empty());
     }
 
+    /// The reply that refuses a function 06 write.
+    fn refusal() -> Vec<u8> {
+        exception(3)
+    }
+
+    fn exception(code: u8) -> Vec<u8> {
+        let mut f = vec![1, 0x86, code];
+        let crc = crate::crc::crc16(&f);
+        f.extend_from_slice(&crc.to_le_bytes());
+        f
+    }
+
     #[test]
     fn line_failure_is_an_error_not_a_panic() {
+        // The line dies after the old value: the write may have landed, and
+        // the read-back fails too. It is reported, never as written.
         let mock = Mock::new(vec![reply(1, 3, &[300])]);
         let mut c = Client::new(mock, opts());
-        let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |_| {});
+        let mut lines = Vec::new();
+        let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |l| lines.push(l));
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Mismatch {
+                old: Some(300),
+                wrote: 600,
+                read_back: None
+            })
+        );
+        assert!(lines[0].contains("result UNKNOWN"), "{lines:?}");
+        assert!(lines[1].contains("MISMATCH"), "{lines:?}");
+        assert_eq!(c.into_transport().written.len(), 3);
+        // Refused on the first try: it failed, and nothing is read back.
+        let mock = Mock::new(vec![reply(1, 3, &[300]), refusal()]);
+        let mut c = Client::new(mock, opts());
+        let mut lines = Vec::new();
+        let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |l| lines.push(l));
         assert!(matches!(out, Err(WriteError::Line(_))));
+        assert!(lines[0].starts_with("write failed"), "{lines:?}");
+        assert_eq!(c.into_transport().written.len(), 2);
+    }
+
+    #[test]
+    fn only_exceptions_1_to_3_say_that_nothing_was_written() {
+        for code in [1, 2, 3, 4, 5] {
+            let mut replies = vec![reply(1, 3, &[300]), exception(code)];
+            replies.push(reply(1, 3, &[600]));
+            let mut c = Client::new(Mock::new(replies), opts());
+            let mut lines = Vec::new();
+            let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |l| lines.push(l));
+            let sent = c.into_transport().written;
+            assert_eq!(sent.iter().filter(|f| f[1] == 6).count(), 1, "{code}");
+            if code <= 3 {
+                assert!(matches!(out, Err(WriteError::Line(_))), "{code}");
+                assert!(lines[0].starts_with("write failed"), "{lines:?}");
+                assert_eq!(sent.len(), 2, "{code}");
+            } else {
+                assert!(matches!(out, Ok(WriteOutcome::Ok { .. })), "{code}");
+                assert!(lines[0].contains("result UNKNOWN"), "{lines:?}");
+                assert_eq!(sent.len(), 3, "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_whose_replies_were_all_lost_is_read_back() {
+        // All three tries unanswered, or a refusal of a retry: either way the
+        // first frame may have landed.
+        for (replies, writes) in [
+            (vec![vec![], vec![], vec![]], 3),
+            (vec![vec![], refusal()], 2),
+        ] {
+            let mut all = vec![reply(1, 3, &[300])];
+            all.extend(replies);
+            all.push(reply(1, 3, &[600]));
+            let opts = ClientOptions {
+                attempts: 3,
+                ..opts()
+            };
+            let mut c = Client::new(Mock::new(all), opts);
+            let mut lines = Vec::new();
+            let out = perform_write(&mut c, ON, "inv", 335, "600", "mqtt", &mut |l| {
+                lines.push(l)
+            });
+            assert_eq!(
+                out,
+                Ok(WriteOutcome::Ok {
+                    old: Some(300),
+                    new: 600
+                })
+            );
+            assert!(lines[0].contains("result UNKNOWN"), "{lines:?}");
+            let w = c.into_transport().written;
+            assert_eq!(w.iter().filter(|f| f[1] == 6).count(), writes);
+            assert_eq!(w.len(), writes + 2, "old value, writes, one read-back");
+        }
+    }
+
+    #[test]
+    fn a_lost_write_reply_past_the_deadline_is_read_back_not_resent() {
+        // Old value, no reply to the write, then the read-back.
+        let mock = Mock::new(vec![reply(1, 3, &[300]), vec![], reply(1, 3, &[600])]);
+        let mut c = Client::new(
+            mock,
+            ClientOptions {
+                attempts: 3,
+                backoff: Duration::from_millis(300),
+                ..opts()
+            },
+        );
+        let mut lines = Vec::new();
+        let out = perform_write_by(
+            &mut c,
+            ON,
+            "inv",
+            335,
+            "600",
+            "mqtt",
+            Some(Instant::now() + Duration::from_millis(200)),
+            &mut |l| lines.push(l),
+        );
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Ok {
+                old: Some(300),
+                new: 600
+            })
+        );
+        assert!(lines[0].contains("result UNKNOWN"), "{lines:?}");
+        let w = c.into_transport().written;
+        assert_eq!(w.len(), 3, "read, one write, read back");
+        assert_eq!(w.iter().filter(|f| f[1] == 6).count(), 1);
     }
 
     #[test]

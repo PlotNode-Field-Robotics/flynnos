@@ -118,6 +118,13 @@ impl Transport for Serial {
         Ok(())
     }
 
+    fn ready_to_write(&mut self) -> Result<(), Error> {
+        if !self.wait(libc::POLLOUT, Duration::from_millis(500))? {
+            return Err(Error::Timeout);
+        }
+        Ok(())
+    }
+
     fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
         let mut off = 0;
         while off < data.len() {

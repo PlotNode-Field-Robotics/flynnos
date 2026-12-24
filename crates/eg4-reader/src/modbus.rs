@@ -85,6 +85,9 @@ pub enum Error {
     EchoMismatch,
     /// The serial line failed (the message has no device data).
     Io(String),
+    /// A write's deadline passed, so it was not sent (again). With `sent`, a
+    /// frame had already gone out and the result is unknown.
+    Expired { sent: bool },
 }
 
 impl fmt::Display for Error {
@@ -110,6 +113,10 @@ impl fmt::Display for Error {
             Error::WritesDisabled => write!(f, "writes are disabled (allow_writes is false)"),
             Error::EchoMismatch => write!(f, "write reply did not match the request"),
             Error::Io(m) => write!(f, "serial error: {m}"),
+            Error::Expired { sent: false } => write!(f, "too old, not sent"),
+            Error::Expired { sent: true } => {
+                write!(f, "no good reply and too old to send again, result unknown")
+            }
         }
     }
 }
@@ -265,6 +272,11 @@ pub trait Transport {
     /// Drop anything waiting to be read.
     fn discard_input(&mut self) -> Result<(), Error>;
     fn write_all(&mut self, data: &[u8]) -> Result<(), Error>;
+    /// Wait until the line takes bytes, so that a write's deadline can be
+    /// checked after the wait and not before it.
+    fn ready_to_write(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     /// Read up to `buf.len()` bytes, waiting at most `timeout` for the first
     /// byte. `Ok(0)` means nothing arrived in time.
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error>;
@@ -306,11 +318,17 @@ impl Default for ClientOptions {
 pub struct Client<T: Transport> {
     transport: T,
     opts: ClientOptions,
+    /// See [`Client::write_may_have_landed`].
+    maybe_written: bool,
 }
 
 impl<T: Transport> Client<T> {
     pub fn new(transport: T, opts: ClientOptions) -> Self {
-        Client { transport, opts }
+        Client {
+            transport,
+            opts,
+            maybe_written: false,
+        }
     }
 
     pub fn into_transport(self) -> T {
@@ -358,6 +376,24 @@ impl<T: Transport> Client<T> {
     /// Setting the same value twice is harmless, so a retry is safe. The caller
     /// validates the value and reads it back; this only moves the frame.
     pub fn write_register(&mut self, reg: u16, value: u16) -> Result<(), Error> {
+        self.write_register_by(reg, value, None)
+    }
+
+    /// True when the last write sent a frame and the inverter may have taken
+    /// it, whatever the call returned. Only exception 1, 2 or 3 in answer to
+    /// the one frame sent rules that out.
+    pub fn write_may_have_landed(&self) -> bool {
+        self.maybe_written
+    }
+
+    /// [`Client::write_register`], with no frame sent after `not_after`.
+    pub fn write_register_by(
+        &mut self,
+        reg: u16,
+        value: u16,
+        not_after: Option<Instant>,
+    ) -> Result<(), Error> {
+        self.maybe_written = false;
         let req: Vec<u8> = match self.opts.write_fn {
             WriteFn::Single => {
                 build_write_single(self.opts.slave, reg, value, self.opts.allow_writes)?.to_vec()
@@ -373,18 +409,37 @@ impl<T: Transport> Client<T> {
                 std::thread::sleep(wait);
                 wait = wait.saturating_mul(2);
             }
-            match self.write_once(&req) {
+            let earlier = self.maybe_written;
+            match self.write_once(&req, not_after) {
                 Ok(()) => return Ok(()),
-                // A refused write (illegal value or address) is not retried.
-                Err(e @ Error::Exception(_)) => return Err(e),
+                Err(e @ Error::Expired { .. }) => return Err(e),
+                // No exception is retried. 1, 2 and 3 (illegal function,
+                // address, value) say this frame changed nothing, though not
+                // that an earlier one did not. Others (4 failed while doing
+                // it, 5 still working on it) say neither.
+                Err(e @ Error::Exception(code)) => {
+                    if matches!(code, 1..=3) {
+                        self.maybe_written = earlier;
+                    }
+                    return Err(e);
+                }
                 Err(e) => last = e,
             }
         }
         Err(last)
     }
 
-    fn write_once(&mut self, req: &[u8]) -> Result<(), Error> {
+    fn write_once(&mut self, req: &[u8], not_after: Option<Instant>) -> Result<(), Error> {
         self.transport.discard_input()?;
+        self.transport.ready_to_write()?;
+        // Right before the send: nothing that takes time may come in between.
+        if not_after.is_some_and(|t| Instant::now() > t) {
+            return Err(Error::Expired {
+                sent: self.maybe_written,
+            });
+        }
+        // Part of a frame may go out even if this fails.
+        self.maybe_written = true;
         self.transport.write_all(req)?;
         let mut frame = Vec::with_capacity(8);
         let deadline = Instant::now() + self.opts.timeout;
@@ -443,6 +498,8 @@ pub(crate) mod mock {
         pub replies: VecDeque<Vec<u8>>,
         pub pending: VecDeque<u8>,
         pub written: Vec<Vec<u8>>,
+        /// How long the line takes to accept bytes.
+        pub busy: Duration,
     }
 
     impl Mock {
@@ -451,11 +508,16 @@ pub(crate) mod mock {
                 replies: replies.into(),
                 pending: VecDeque::new(),
                 written: Vec::new(),
+                busy: Duration::ZERO,
             }
         }
     }
 
     impl Transport for Mock {
+        fn ready_to_write(&mut self) -> Result<(), Error> {
+            std::thread::sleep(self.busy);
+            Ok(())
+        }
         fn discard_input(&mut self) -> Result<(), Error> {
             self.pending.clear();
             Ok(())
@@ -610,6 +672,45 @@ mod tests {
             1,
             "exceptions are not retried"
         );
+    }
+
+    #[test]
+    fn a_write_is_not_sent_again_after_its_deadline() {
+        let opts = ClientOptions {
+            backoff: Duration::from_millis(300),
+            ..writer()
+        };
+        // No reply: the retry would come 300 ms later, past the deadline.
+        let mut c = Client::new(Mock::new(vec![]), opts);
+        let not_after = Instant::now() + Duration::from_millis(200);
+        assert_eq!(
+            c.write_register_by(335, 600, Some(not_after)),
+            Err(Error::Expired { sent: true })
+        );
+        assert_eq!(c.into_transport().written.len(), 1);
+        // Already too old: not sent at all.
+        let mut c = Client::new(Mock::new(vec![]), writer());
+        let past = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            c.write_register_by(335, 600, Some(past)),
+            Err(Error::Expired { sent: false })
+        );
+        assert!(c.into_transport().written.is_empty());
+    }
+
+    #[test]
+    fn a_deadline_that_passes_while_the_line_is_busy_sends_nothing() {
+        let mut mock = Mock::new(vec![]);
+        mock.busy = Duration::from_millis(100);
+        let mut c = Client::new(mock, writer());
+        let not_after = Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            c.write_register_by(335, 600, Some(not_after)),
+            Err(Error::Expired { sent: false })
+        );
+        assert!(!c.write_may_have_landed());
+        assert!(c.into_transport().written.is_empty());
     }
 
     #[test]
