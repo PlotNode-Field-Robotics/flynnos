@@ -12,7 +12,7 @@ use crate::config::MqttCfg;
 use crate::device::Sink;
 use crate::discovery::{BRIDGE_STATUS, Topics};
 use crate::log;
-use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
+use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS, SubscribeReasonCode};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -157,30 +157,49 @@ impl Sink for MqttSink {
     }
 }
 
-/// rumqttc keeps what it had already read when a connection fails and hands it
-/// out after the reconnect, where a publish would be stamped as just received.
-/// So after an error no command is taken until the broker has acknowledged a
-/// subscription asked for since then.
-#[derive(Default)]
+/// Nothing is a command until the broker has accepted the subscriptions asked
+/// for on this connection. rumqttc keeps what it had already read when a
+/// connection fails and hands it out after the reconnect, where a publish would
+/// be stamped as just received.
 struct ResumeGate {
     closed: bool,
-    /// Ids of the subscriptions sent since the last error.
+    /// Subscriptions that have to be accepted before it opens.
+    need: usize,
+    accepted: usize,
+    /// Ids of the subscriptions sent, and not yet answered, since it closed.
     asked: Vec<u16>,
 }
 
 impl ResumeGate {
+    fn new(need: usize) -> Self {
+        ResumeGate {
+            closed: true,
+            need,
+            accepted: 0,
+            asked: Vec::new(),
+        }
+    }
+
     fn lost(&mut self) {
-        self.closed = true;
-        self.asked.clear();
+        *self = ResumeGate::new(self.need);
     }
 
     fn see(&mut self, ev: &Event) {
         match ev {
             Event::Outgoing(Outgoing::Subscribe(id)) if self.closed => self.asked.push(*id),
-            // A SubAck left over from before the error has an id not in here.
+            // A SubAck left over from before an error has an id not in here.
             Event::Incoming(Packet::SubAck(a)) if self.asked.contains(&a.pkid) => {
-                self.closed = false;
-                self.asked.clear();
+                self.asked.retain(|id| *id != a.pkid);
+                // One filter per subscribe, so one return code.
+                if matches!(a.return_codes[..], [SubscribeReasonCode::Success(_)]) {
+                    self.accepted += 1;
+                    self.closed = self.accepted < self.need;
+                } else {
+                    log::warn(
+                        "mqtt: the broker refused a subscription; no command is accepted \
+                         until it is granted on a new connection (check the broker's access rules)",
+                    );
+                }
             }
             _ => {}
         }
@@ -196,17 +215,18 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// The network thread: act on each event, sending commands to their device.
 /// `subscribe` runs on every (re)connect.
+#[allow(clippy::too_many_arguments)]
 fn listen<E: std::fmt::Display>(
     events: impl Iterator<Item = Result<Event, E>>,
     outbox: &Outbox,
     generation: &AtomicU64,
     routes: &[(Topics, Sender<Command>)],
     ha_status: &str,
+    mut gate: ResumeGate,
     retry: Duration,
     mut subscribe: impl FnMut(),
 ) {
     let mut failing = false;
-    let mut gate = ResumeGate::default();
     for ev in events {
         if let Ok(e) = &ev {
             gate.see(e);
@@ -232,7 +252,9 @@ fn listen<E: std::fmt::Display>(
                     continue;
                 }
                 if gate.closed {
-                    log::info("mqtt: a message read before the reconnect is dropped");
+                    log::info(
+                        "mqtt: a message from before the command subscription was accepted is dropped",
+                    );
                     continue;
                 }
                 for (t, tx) in routes {
@@ -262,6 +284,16 @@ pub fn connect(
     cfg: &MqttCfg,
     routes: Vec<(Topics, Sender<Command>)>,
     subscribe_commands: bool,
+) -> (MqttSink, Arc<AtomicU64>) {
+    connect_with(cfg, routes, subscribe_commands, RETRY_AFTER)
+}
+
+/// [`connect`] with the wait after a connection error chosen by the caller.
+fn connect_with(
+    cfg: &MqttCfg,
+    routes: Vec<(Topics, Sender<Command>)>,
+    subscribe_commands: bool,
+    retry: Duration,
 ) -> (MqttSink, Arc<AtomicU64>) {
     let mut opts = MqttOptions::new("eg4-reader", cfg.host.clone(), cfg.port);
     opts.set_keep_alive(Duration::from_secs(30));
@@ -304,13 +336,16 @@ pub fn connect(
                 }
             }
         };
+        // The Home Assistant status topic, then one command filter per device.
+        let need = 1 + if subscribe_commands { routes.len() } else { 0 };
         listen(
             connection.iter(),
             &ob,
             &gen2,
             &routes,
             &ha_status,
-            RETRY_AFTER,
+            ResumeGate::new(need),
+            retry,
             subscribe,
         );
     });
@@ -320,6 +355,8 @@ pub fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -422,11 +459,11 @@ mod tests {
         let acked = |pkid| {
             Event::Incoming(Packet::SubAck(rumqttc::SubAck {
                 pkid,
-                return_codes: Vec::new(),
+                return_codes: vec![SubscribeReasonCode::Success(QoS::AtLeastOnce)],
             }))
         };
-        let mut g = ResumeGate::default();
-        assert!(!g.closed, "open on the first connection");
+        let mut g = ResumeGate::new(1);
+        assert!(g.closed, "closed until the first ack");
         g.lost();
         // left over from the old connection
         g.see(&acked(1));
@@ -454,6 +491,11 @@ mod tests {
             ))))
         };
         let events = vec![
+            Ok(Event::Outgoing(Outgoing::Subscribe(1))),
+            Ok(Event::Incoming(Packet::SubAck(rumqttc::SubAck {
+                pkid: 1,
+                return_codes: vec![SubscribeReasonCode::Success(QoS::AtLeastOnce)],
+            }))),
             publish("first"),
             Err("connection reset".to_string()),
             publish("left over"),
@@ -461,7 +503,7 @@ mod tests {
             publish("still before the ack"),
             Ok(Event::Incoming(Packet::SubAck(rumqttc::SubAck {
                 pkid: 2,
-                return_codes: Vec::new(),
+                return_codes: vec![SubscribeReasonCode::Success(QoS::AtLeastOnce)],
             }))),
             publish("new"),
         ];
@@ -472,11 +514,134 @@ mod tests {
             &AtomicU64::new(1),
             &[(Topics::new("inv"), tx)],
             "homeassistant/status",
+            ResumeGate::new(1),
             Duration::ZERO,
             || {},
         );
         let got: Vec<String> = rx.try_iter().map(|c| c.1).collect();
         assert_eq!(got, ["first", "new"]);
+    }
+
+    const WAIT: Duration = Duration::from_secs(30);
+    const SET: &str = "eg4_reader/inv/set/eq_time";
+
+    /// A blocking socket of the in-test broker, with a bound on every wait.
+    fn accept(l: &TcpListener) -> TcpStream {
+        let end = Instant::now() + WAIT;
+        loop {
+            match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(WAIT)).unwrap();
+                    return s;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("no connection: {e}"),
+            }
+        }
+    }
+
+    /// One packet: its type and what follows the length.
+    fn read_packet(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let byte = |s: &mut TcpStream| {
+            let mut b = [0u8];
+            s.read_exact(&mut b).unwrap();
+            b[0]
+        };
+        let kind = byte(s) >> 4;
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            let b = byte(s);
+            len |= usize::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        s.read_exact(&mut body).unwrap();
+        (kind, body)
+    }
+
+    /// CONNECT, CONNACK, then the ids of the status and command subscriptions.
+    fn handshake(s: &mut TcpStream) -> Vec<[u8; 2]> {
+        assert_eq!(read_packet(s).0, 1, "CONNECT");
+        s.write_all(&[0x20, 2, 0, 0]).unwrap();
+        let mut ids = Vec::new();
+        while ids.len() < 2 {
+            let (kind, body) = read_packet(s);
+            if kind == 8 {
+                ids.push([body[0], body[1]]);
+            }
+        }
+        ids
+    }
+
+    /// Answer one subscription: 1 accepts it, 0x80 refuses it.
+    fn suback(s: &mut TcpStream, id: [u8; 2], code: u8) {
+        s.write_all(&[0x90, 3, id[0], id[1], code]).unwrap();
+    }
+
+    /// A QoS 0 PUBLISH to the command topic.
+    fn command(body: &str) -> Vec<u8> {
+        let len = (2 + SET.len() + body.len()) as u8;
+        let mut p = vec![0x30, len, 0, SET.len() as u8];
+        p.extend_from_slice(SET.as_bytes());
+        p.extend_from_slice(body.as_bytes());
+        p
+    }
+
+    /// A message, then a packet of no known type, in one write. The client has
+    /// read the message when the connection fails, and hands it out only after
+    /// it has connected again.
+    fn command_then_junk(s: &mut TcpStream, body: &str) {
+        let mut bytes = command(body);
+        bytes.extend_from_slice(&[0xf0, 0]);
+        s.write_all(&bytes).unwrap();
+    }
+
+    #[test]
+    fn the_real_connection_refuses_early_and_left_over_messages() {
+        let broker = TcpListener::bind("127.0.0.1:0").unwrap();
+        broker.set_nonblocking(true).unwrap();
+        let cfg = MqttCfg {
+            host: "127.0.0.1".into(),
+            port: broker.local_addr().unwrap().port(),
+            username: None,
+            password: None,
+            discovery_prefix: "homeassistant".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let routes = vec![(Topics::new("inv"), tx)];
+        let _client = connect_with(&cfg, routes, true, Duration::from_millis(50));
+        // Refused messages are never handed on, so the next one received must
+        // be the one sent after the subscriptions were accepted.
+        let next = || rx.recv_timeout(WAIT).expect("a command").1;
+
+        // The command subscription is refused: the status ack does not open.
+        let mut s = accept(&broker);
+        let ids = handshake(&mut s);
+        suback(&mut s, ids[0], 1);
+        suback(&mut s, ids[1], 0x80);
+        command_then_junk(&mut s, "refused");
+
+        let mut s = accept(&broker);
+        let ids = handshake(&mut s);
+        suback(&mut s, ids[0], 1);
+        s.write_all(&command("early")).unwrap();
+        suback(&mut s, ids[1], 1);
+        s.write_all(&command("one")).unwrap();
+        assert_eq!(next(), "one");
+        command_then_junk(&mut s, "left over");
+
+        let mut s = accept(&broker);
+        let ids = handshake(&mut s);
+        suback(&mut s, ids[0], 1);
+        suback(&mut s, ids[1], 1);
+        s.write_all(&command("two")).unwrap();
+        assert_eq!(next(), "two");
     }
 
     #[test]

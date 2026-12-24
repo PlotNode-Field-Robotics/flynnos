@@ -207,6 +207,10 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             // A setting may be changed on the unit while it is not being read:
             // these show as unknown until they have been read again.
             self.settings.clear();
+            // They are read in the cycle that ends the outage, not during it,
+            // and a failure then is a first one, so it is tried again.
+            self.settings_failures = [0; 2];
+            self.slow_retry = false;
             let n = self.health.consecutive_errors();
             if n == 1 || n.is_multiple_of(12) {
                 log::warn(&format!(
@@ -220,9 +224,12 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         };
         if self.health.consecutive_errors() > 0 {
             log::info(&format!("{}: reading again", self.cfg.name));
-            // Read the settings again, whether or not a settings read fell in
-            // the outage.
-            self.slow_retry = true;
+            // Read the settings before anything is published, whether or not
+            // a settings read fell in the outage.
+            if !slow_due {
+                self.last_slow = Some(now);
+                self.read_slow();
+            }
         }
         self.health.ok(now);
         let faults = self.read_flags(decode::FAULT_START);
@@ -735,27 +742,39 @@ mod tests {
     #[test]
     fn settings_lost_in_an_outage_are_read_again_right_after_it() {
         let mut replies = first_cycle_replies();
-        // The slow read and its retry fall in the outage: nothing answers.
-        replies.extend(vec![vec![]; 8]);
-        // The line is back: live values first, then the settings.
-        replies.extend(live_replies());
-        replies.extend(first_cycle_replies());
+        // The slow read falls in the outage: nothing answers, two polls long.
+        replies.extend(vec![vec![]; 5]);
+        replies.extend(recovery_replies(564));
         let mut p = poller(replies, Policy::default());
         let t0 = Instant::now();
-        for s in [0, 600, 610, 630, 635] {
+        for s in [0, 600, 610, 630] {
             p.cycle(t0 + Duration::from_secs(s), 0);
         }
         let s = states(&p);
-        assert_eq!(s.len(), 3);
-        assert!(s[1].get("cfg_max_charging_voltage").is_none());
-        assert_eq!(s[2]["cfg_max_charging_voltage"], 56.4);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[1]["cfg_max_charging_voltage"], 56.4);
+    }
+
+    /// A cycle that ends an outage: live, then the serial number and settings,
+    /// then faults and warnings.
+    fn recovery_replies(max_charging: u16) -> Vec<Vec<u8>> {
+        let mut r = first_cycle_replies();
+        let mut settings = vec![0u16; 38];
+        settings[24] = max_charging;
+        r[1] = reply(1, 3, &settings);
+        let live = r.remove(3);
+        r.insert(0, live);
+        r
     }
 
     #[test]
-    fn old_settings_are_not_published_on_the_first_poll_after_an_outage() {
+    fn settings_that_fail_to_read_after_an_outage_are_unknown_not_old() {
         let mut replies = first_cycle_replies();
         replies.push(vec![]); // one failed live read, settings not due
-        replies.extend(live_replies());
+        let mut failing = recovery_replies(564);
+        failing[2] = vec![]; // the first settings block
+        replies.extend(failing);
+        // The retry on the next poll: serial number and settings come first.
         replies.extend(first_cycle_replies());
         let mut p = poller(replies, Policy::default());
         let t0 = Instant::now();
@@ -947,20 +966,16 @@ mod tests {
     fn settings_are_read_again_after_an_outage_that_missed_the_slow_read() {
         let mut replies = first_cycle_replies();
         replies.push(vec![]); // one failed live read, settings not due
-        replies.extend(live_replies());
-        let mut changed = first_cycle_replies();
-        let mut settings = vec![0u16; 38];
-        settings[24] = 550;
-        changed[1] = reply(1, 3, &settings);
-        replies.extend(changed);
+        replies.extend(recovery_replies(550));
         let mut p = poller(replies, Policy::default());
         let t0 = Instant::now();
-        for s in [0, 5, 10, 15] {
+        for s in [0, 5, 10] {
             p.cycle(t0 + Duration::from_secs(s), 0);
         }
         let s = states(&p);
-        assert_eq!(s.len(), 3);
-        assert_eq!(s[2]["cfg_max_charging_voltage"], 55.0);
+        assert_eq!(s.len(), 2);
+        // Never the old 56.4, and no spell of unknown either.
+        assert_eq!(s[1]["cfg_max_charging_voltage"], 55.0);
     }
 
     #[test]

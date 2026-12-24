@@ -126,8 +126,9 @@ Every write, from a control, the command line or an MQTT message:
   included), or was read from
   the broker before a reconnect: press the control again once the inverter is
   back;
-- if the reply to a write is lost and the command is then too old to send again,
-  logs that the result is unknown and reads the value back;
+- if no good reply comes to a write that was sent (every try lost, too old to
+  send again, or a retry refused), logs that the result is unknown and reads the
+  value back without sending the write again;
 - reads the old value, writes it (Modbus function 06), reads it back and
   compares; a mismatch or an unreadable read-back is logged as an error;
 - is logged in the add-on log with register, old value, new value and source
@@ -184,8 +185,8 @@ broker is read from `mqtt.host` and friends or from `EG4_MQTT_HOST`,
   warning; the by-id name only appears while the cable is plugged in.
 - **Settings shown as `unknown`**: the settings block could not be read twice in a
   row, so the old values are no longer shown. It is retried every
-  `slow_interval_s`, and right after an outage ends. From a failed poll until
-  that read, settings show as unknown.
+  `slow_interval_s`, and right after an outage ends. They are read in the same poll
+  that ends the outage, and show as unknown only if that read fails.
 - **No new entities, "the serial number could not be read yet" in the log**: the
   inverter answers other reads but not that one. Entities Home Assistant already
   has keep working; check the cable. On a new install a single "status"
