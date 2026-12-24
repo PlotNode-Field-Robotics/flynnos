@@ -122,10 +122,10 @@
     closeDevice();
   }
 
-  type How = { word: string; key: 'up' | 'off' | 'checking' | 'unknown' };
+  type How = { word: string; key: 'up' | 'off' | 'down' | 'checking' | 'unknown' };
   function how(d: ReadyDevice): How {
     if (d.up === true) return { word: 'Up', key: 'up' };
-    if (d.up === false) return { word: 'Off', key: 'off' };
+    if (d.up === false) return d.down ? { word: 'Down', key: 'down' } : { word: 'Off', key: 'off' };
     // looked at, but too long ago to say anything about now
     if (d.checked_ms !== null) return { word: 'Unknown', key: 'unknown' };
     if (!data?.reach || giveUp) return { word: 'Not checked yet', key: 'unknown' };
@@ -196,7 +196,7 @@
   }
 
   // the groups and the filter
-  type Show = 'all' | 'up' | 'off' | 'screens';
+  type Show = 'all' | 'up' | 'off' | 'down' | 'screens';
   let show = $state<Show>('all');
   const ready = $derived((data?.devices ?? []).filter((d): d is ReadyDevice => d.state === 'ready'));
   const waiting = $derived((data?.devices ?? []).filter((d): d is WaitingDevice => d.state === 'waiting'));
@@ -204,11 +204,14 @@
   const screens = $derived(ready.filter((d) => d.reach === 'screen'));
   const upCount = $derived(machines.filter((d) => how(d).key === 'up').length);
   const offCount = $derived(machines.filter((d) => how(d).key === 'off').length);
-  const shownMachines = $derived(show === 'all' ? machines : show === 'up' || show === 'off' ? machines.filter((d) => how(d).key === show) : []);
+  const downCount = $derived(machines.filter((d) => how(d).key === 'down').length);
+  const shownMachines = $derived(show === 'all' ? machines : show === 'up' || show === 'off' || show === 'down' ? machines.filter((d) => how(d).key === show) : []);
   const filters = $derived<{ key: Show; word: string; n: number }[]>([
     { key: 'all', word: 'All', n: data?.devices.length ?? 0 },
     { key: 'up', word: 'Up', n: upCount },
     { key: 'off', word: 'Off', n: offCount },
+    // only when something is down (FT-1798)
+    ...(downCount || show === 'down' ? [{ key: 'down' as const, word: 'Down', n: downCount }] : []),
     { key: 'screens', word: 'Screens', n: screens.length },
   ]);
   const summary = $derived(devicesSummary(data?.devices ?? []));
@@ -260,6 +263,7 @@
             <div><dt>Seen</dt><dd>{d.checked_ms !== null ? short(d.checked_ms) : 'Not yet'}</dd></div>
             <div><dt>Last used</dt><dd>{d.last_used_ms !== null ? short(d.last_used_ms) : 'Nothing run'}</dd></div>
             <div class="reach"><dt>Reach</dt><dd>SSH</dd></div>
+            {#if d.always_on}<div><dt>Always on</dt><dd>Yes</dd></div>{/if}
           {/if}
         </dl>
         <span class="sys"><span>{d.system || 'No system written down'}</span><span class="id">{d.id}</span></span>
@@ -474,9 +478,11 @@
                 <dt>For</dt><dd>{open.job || 'not written down'}</dd>
                 <dt>System</dt><dd>{open.system || 'not written down'}</dd>
                 {#if open.reach !== 'screen'}
+                  <dt>Always on</dt>
+                  <dd data-testid="always-on">{open.always_on ? 'Yes: silence means down' : 'No: silence means off'}</dd>
                   <dt>Seen</dt>
                   <dd>
-                    {#if open.up !== null && open.checked_ms !== null}{open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
+                    {#if open.up !== null && open.checked_ms !== null}{open.login_silent ? 'A watched address answered, the login did not,' : open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
                   </dd>
                 {/if}
                 <dt>Last used</dt>
@@ -952,6 +958,16 @@
 
   .chip.off .mark {
     border: 2px solid var(--text-faint);
+  }
+
+  .chip.down {
+    color: var(--down);
+    border-color: var(--down);
+  }
+
+  .chip.down .mark {
+    border-radius: 1px;
+    background: var(--down);
   }
 
   .chip.checking .mark {

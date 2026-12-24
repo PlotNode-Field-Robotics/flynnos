@@ -6,6 +6,7 @@ use crate::core::{Core, Ident, id_str};
 use crate::job_note;
 use crate::result::{error, read_ok};
 use flynnos_devices::plugin::Scope;
+use flynnos_devices::reach::Verdict;
 use flynnos_devices::reach::{
     Failed, JobReport, JobState, LIMIT_DEFAULT_MIN, LIMIT_MAX_MIN, MAX_COMMAND, Machine,
     OUTPUT_DEFAULT, OUTPUT_MAX, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
@@ -114,6 +115,11 @@ pub(crate) fn is_screen(it: &ItemState) -> bool {
     text(it, "reach") == "screen"
 }
 
+/// Marked as one that should always be on (FT-1798); missing is no.
+fn always_on(it: &ItemState) -> bool {
+    it.fields.get("always_on").and_then(Value::as_bool) == Some(true)
+}
+
 /// On the list: not closed, not voided, not retired.
 fn listed(it: &ItemState) -> bool {
     it.kind == flynnos_records::kinds::DEVICE
@@ -135,6 +141,19 @@ pub fn ready_machines(v: &View) -> Vec<Machine> {
         .map(machine)
         .filter(|m| !m.addresses.is_empty())
         .collect()
+}
+
+/// The ready SSH device that answers at `host`: the one that lists it among
+/// its addresses (FT-1798). None when no record or more than one does, so a
+/// doubtful match is no match.
+pub fn listed_at(v: &View, host: &str) -> Option<Machine> {
+    let mut at = ready_items(v)
+        .map(machine)
+        .filter(|m| m.addresses.iter().any(|a| a.eq_ignore_ascii_case(host)));
+    match (at.next(), at.next()) {
+        (Some(m), None) => Some(m),
+        _ => None,
+    }
 }
 
 /// What device `id` (`DV-6`) runs, in its record's words.
@@ -309,7 +328,8 @@ where
                     let seen = reach.seen(&m.id);
                     json!({"id": m.id, "name": m.name, "reach": "ssh", "job": text(it, "job"),
                         "system": text(it, "system"), "state": text(it, "state"),
-                        "up": seen.as_ref().map(|s| s.up), "addresses": m.addresses,
+                        "up": seen.as_ref().map(|s| s.up), "always_on": always_on(it),
+                        "addresses": m.addresses,
                         "login": m.login, "notes": text(it, "notes"),
                         "v": crate::core::vtok(it.version)})
                 })
@@ -753,6 +773,7 @@ where
             return Some(json!({"total": all.len(),
                 "use": "this connection may not use Flynn's devices yet: he disconnects FlynnOS in Claude's connector settings, connects it again and ticks the device permissions"}));
         }
+        let now = self.tron.reader().now_ms();
         let lines: Vec<String> = all
             .iter()
             .take(BRIEF_ROWS)
@@ -772,8 +793,10 @@ where
                 let id = flynnos_items::ids::display(it.id);
                 let seen = if is_screen(it) { None } else { reach.seen(&id) };
                 let how = match (text(it, "state"), seen) {
-                    ("ready", Some(s)) if s.up => "up",
-                    ("ready", Some(_)) => "off",
+                    ("ready", Some(_)) => match live(Some(reach), &id, now, always_on(it)).0 {
+                        "unknown" => "ready",
+                        state => state,
+                    },
                     ("ready", None) => "ready",
                     _ => "waiting for Flynn's yes",
                 };
@@ -791,7 +814,6 @@ where
         // FT-899: with a session, its own jobs, and only the running ones of
         // the agent's other sessions, each marked with the session that ran it
         if let Some(a) = &who.actor {
-            let now = self.tron.reader().now_ms();
             let mine: Vec<Value> = own_jobs(jobs_by(v, &a.agent, now, MY_JOB_ROWS * 4), sid)
                 .into_iter()
                 .map(|(no, j, other)| {
@@ -825,14 +847,22 @@ fn live(
     reach: Option<&flynnos_devices::reach::Reach>,
     id: &str,
     now: i64,
+    marked: bool,
 ) -> (&'static str, Option<i64>) {
-    match reach.and_then(|r| r.seen(id)) {
-        Some(s) => (
-            if s.up { "up" } else { "off" },
-            Some((now - s.at_ms).max(0) / 1000),
-        ),
-        None => ("unknown", None),
-    }
+    let Some((r, s)) = reach.and_then(|r| r.seen(id).map(|s| (r, s))) else {
+        return ("unknown", None);
+    };
+    let state = if now - s.at_ms > flynnos_devices::reach::STALE_LOOK_MS {
+        "unknown"
+    } else if s.up || r.verdict(id, now) == Verdict::LoginSilent {
+        "up"
+    } else if marked && r.down_since(id, now).is_some() {
+        // FT-1798: only an always-on device is ever down
+        "down"
+    } else {
+        "off"
+    };
+    (state, Some((now - s.at_ms).max(0) / 1000))
 }
 
 impl<S: disc::Store> Core<S>
@@ -857,9 +887,9 @@ where
         let Some(sc) = r.structured_content.as_mut() else {
             return r;
         };
-        let ready: Vec<String> = self.store.read(|v, _| {
+        let ready: Vec<(String, bool)> = self.store.read(|v, _| {
             ready_items(v)
-                .map(|it| flynnos_items::ids::display(it.id))
+                .map(|it| (flynnos_items::ids::display(it.id), always_on(it)))
                 .collect()
         });
         if ready.is_empty() {
@@ -872,10 +902,10 @@ where
                 let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
                     continue;
                 };
-                if !ready.contains(&id) {
+                let Some((_, marked)) = ready.iter().find(|(d, _)| *d == id) else {
                     continue;
-                }
-                let (state, ago) = live(Some(reach), &id, now);
+                };
+                let (state, ago) = live(Some(reach), &id, now, *marked);
                 if let Some(o) = row.as_object_mut() {
                     o.insert("now".into(), json!(state));
                     if let Some(a) = ago {
@@ -894,7 +924,7 @@ where
         }
         if changed {
             sc["device_now_note"] = json!(
-                "a device's state ready means Flynn let it join; now says whether it answered at the service's last look (up, off, unknown)"
+                "a device's state ready means Flynn let it join; now says whether it answered at the service's last look (up, off, down for a silent always-on device, unknown)"
             );
             r.content = vec![ContentBlock::text(sc.to_string())];
         }
@@ -908,10 +938,17 @@ where
         ready_items(v)
             .map(|it| {
                 let id = flynnos_items::ids::display(it.id);
-                let (state, ago) = live(self.reach.as_deref(), &id, now);
+                let (state, ago) = live(self.reach.as_deref(), &id, now, always_on(it));
+                let login_silent = self
+                    .reach
+                    .as_deref()
+                    .is_some_and(|r| r.verdict(&id, now) == Verdict::LoginSilent);
                 let word = match state {
+                    "up" if login_silent => "Up, login not answering",
                     "up" => "Up",
                     "off" => "Off",
+                    "down" => "Down",
+                    _ if ago.is_some() => "Unknown",
                     _ => "Not checked yet",
                 };
                 let mut o =
@@ -938,7 +975,8 @@ where
         let mut o = json!({"id": id, "name": text(it, "name"), "reach": reach,
             "job": text(it, "job"), "system": text(it, "system"), "state": text(it, "state")});
         if !is_screen(it) {
-            let (now_state, ago) = live(self.reach.as_deref(), &id, now);
+            o["always_on"] = json!(always_on(it));
+            let (now_state, ago) = live(self.reach.as_deref(), &id, now, always_on(it));
             o["now"] = json!(now_state);
             if let Some(a) = ago {
                 o["checked_s_ago"] = json!(a);

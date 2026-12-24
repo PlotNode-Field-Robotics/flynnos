@@ -771,6 +771,33 @@ impl TargetStatus {
 pub struct Monitor {
     up: UpConfig,
     targets: Vec<Tracker>,
+    silent_off: Option<SilentOff>,
+}
+
+/// What a target that does not answer is, when the device list is asked
+/// (FT-1798).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Silence {
+    /// Its own failure, or nobody can tell: Down, with its alarm.
+    Alarm,
+    /// Its device may be switched off, not yet long enough to say: Down, and
+    /// the alarm waits.
+    Hold,
+    /// Its listed device is silent too, and has been for a while: Off.
+    Off,
+}
+
+/// Told what every check of a target found, so it follows the device list:
+/// whether the target answered, when its silence began and the time now. The
+/// verdict counts only for a silent target.
+pub type SilentOff = Box<dyn Fn(&TargetConfig, bool, i64, i64) -> Silence + Send>;
+
+/// An always-on device of the list as the last look left it, and the targets
+/// that are at one of its addresses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchedDevice {
+    pub status: TargetStatus,
+    pub targets: Vec<String>,
 }
 
 impl Monitor {
@@ -804,7 +831,16 @@ impl Monitor {
                 })
                 .collect(),
             up,
+            silent_off: None,
         }
+    }
+
+    /// Ask `off` about each target that does not answer (see [`Silence`]).
+    /// The levels above reachable (logged in, doing its job, data fresh) stay
+    /// as they are.
+    pub fn with_silent_off(mut self, off: SilentOff) -> Monitor {
+        self.silent_off = Some(off);
+        self
     }
 
     pub fn up_config(&self) -> &UpConfig {
@@ -852,6 +888,12 @@ impl Monitor {
         }
         let mut fx = Vec::new();
         t.last_check_ms = Some(now_ms);
+        // at once, not after the second look: an answer says its device is on
+        if let Some(ask) = &self.silent_off
+            && (r.seen || r.state != State::Down)
+        {
+            ask(&t.cfg, r.seen, now_ms, now_ms);
+        }
         let was_good = matches!(t.state, State::Up | State::Updating);
         if r.state.is_bad() && was_good && !t.confirming {
             // look again soon before calling it; the shown line keeps its
@@ -864,6 +906,18 @@ impl Monitor {
             return fx;
         }
         t.confirming = false;
+        let mut r = r;
+        let mut hold = false;
+        if r.state == State::Down
+            && r.failed == Some(Level::Reachable)
+            && let Some(ask) = &self.silent_off
+        {
+            match ask(&t.cfg, false, t.bad_since_ms.unwrap_or(now_ms), now_ms) {
+                Silence::Off => r.state = State::Off,
+                Silence::Hold => hold = true,
+                Silence::Alarm => {}
+            }
+        }
         t.latency_ms = r.latency_ms;
         t.failed = r.failed;
         if r.version.is_some() || r.state == State::Up {
@@ -948,9 +1002,14 @@ impl Monitor {
             t.fails = t.fails.saturating_add(1);
             t.bad_since_ms.get_or_insert(now_ms);
             let shift = (t.fails - 1).min(6);
-            t.next_due_ms = now_ms + (base << shift).min(max);
+            // held: keep the rhythm, so it turns Off soon after its device
+            t.next_due_ms = now_ms + if hold { base } else { (base << shift).min(max) };
             let after = (t.cfg.down_alert_s.unwrap_or(alert_default) * 1000) as i64;
-            if t.cfg.important && !t.alerted && now_ms - t.bad_since_ms.unwrap_or(now_ms) >= after {
+            if t.cfg.important
+                && !hold
+                && !t.alerted
+                && now_ms - t.bad_since_ms.unwrap_or(now_ms) >= after
+            {
                 t.alerted = true;
                 fx.push(Effect::Raise {
                     id: t.cfg.id.clone(),
@@ -1032,6 +1091,7 @@ impl Monitor {
 #[derive(Clone, Default)]
 pub struct Board {
     inner: Arc<Mutex<Vec<TargetStatus>>>,
+    devices: Arc<Mutex<Vec<WatchedDevice>>>,
 }
 
 impl Board {
@@ -1045,6 +1105,36 @@ impl Board {
 
     pub fn snapshot(&self) -> Vec<TargetStatus> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The always-on devices of the list, kept apart from the targets
+    /// (FT-1798): Home and Home Assistant add them.
+    pub fn publish_devices(&self, d: Vec<WatchedDevice>) {
+        *self.devices.lock().unwrap_or_else(|e| e.into_inner()) = d;
+    }
+
+    /// As the last look judged them, except that one with a watched address
+    /// answering at its last check is not down.
+    pub fn devices(&self) -> Vec<WatchedDevice> {
+        let targets = self.snapshot();
+        let mut devices = self
+            .devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for d in &mut devices {
+            let answers = targets.iter().any(|t| {
+                d.targets.contains(&t.id)
+                    && t.last_check_ms.is_some()
+                    && t.last_seen_ms == t.last_check_ms
+            });
+            if d.status.state == State::Down && answers {
+                d.status.state = State::Up;
+                d.status.why = None;
+                d.status.failed = None;
+            }
+        }
+        devices
     }
 
     /// `get @health`: the `fields` of the registry item.
@@ -1061,7 +1151,8 @@ impl Board {
                 "targets": list,
                 "worst": worst.map(|s| s.as_str()),
                 "checked": snap.iter().filter(|s| s.state != State::Off).count(),
-                "off": snap.iter().filter(|s| s.state == State::Off).count(),
+                // switched off in the file; a silent one (it has a why) is not
+                "off": snap.iter().filter(|s| s.state == State::Off && s.why.is_none()).count(),
             }));
         }
         let name = id.strip_prefix("@health/")?;
