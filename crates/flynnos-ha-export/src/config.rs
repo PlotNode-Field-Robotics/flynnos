@@ -66,7 +66,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "ha_export.latest_file",
-        "absolute path, default none; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)",
+        "absolute path, default /usr/local/share/flynnos/arcade-latest when install_unit is set; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)",
     ),
 ];
 
@@ -105,6 +105,9 @@ impl Default for HaExport {
         }
     }
 }
+
+/// Where `scripts/arcade-update.sh` writes the newest build.
+pub const DEFAULT_LATEST_FILE: &str = "/usr/local/share/flynnos/arcade-latest";
 
 /// Why the section was refused. Same shape as flynnosd's own config errors.
 #[derive(Debug, PartialEq, Eq)]
@@ -295,6 +298,9 @@ pub fn parse(mut t: toml::Table) -> Result<HaExport, ConfigError> {
             "latest_file",
             "used together with install_unit (the update entity exists only with the Install button)",
         ));
+    }
+    if c.install_unit.is_some() && c.latest_file.is_none() {
+        c.latest_file = Some(DEFAULT_LATEST_FILE.into());
     }
     if c.password_file.is_some() && c.username.is_none() {
         return Err(invalid(
@@ -516,6 +522,8 @@ mod tests {
         .unwrap();
         assert_eq!(c.install_unit.as_deref(), Some("flynnos-update.service"));
         assert_eq!(c.latest_file, Some(PathBuf::from("/var/lib/x/latest")));
+        let c = parse(table("install_unit = \"flynnos-update.service\"")).unwrap();
+        assert_eq!(c.latest_file, Some(PathBuf::from(DEFAULT_LATEST_FILE)));
         for bad in [
             "install_unit = \"\"",
             "install_unit = \".service\"",
