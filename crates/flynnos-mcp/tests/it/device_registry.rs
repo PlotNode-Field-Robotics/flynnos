@@ -276,3 +276,44 @@ fn a_box_without_reach_adds_nothing_to_device_records() {
     assert!(g["items"][0].get("now").is_none(), "{g}");
     assert!(g.get("device_now_note").is_none(), "{g}");
 }
+
+/// FT-1798: `@health` says Down only for a silent always-on device, and
+/// unknown once the last look is old.
+#[test]
+fn health_says_down_for_a_marked_silent_device_only() {
+    let r = rig(true);
+    r.device(1, "lab-a", "a.example");
+    r.device(2, "lab-b", "b.example");
+    let p = r.ok(
+        "plan",
+        json!({"ops": [{"op": "update", "id": "DV-1", "expected_version": "v:2",
+            "set": {"always_on": true}}]}),
+    );
+    r.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-mark-lab-a"}),
+    );
+    let list = r
+        .core
+        .tron
+        .reader()
+        .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+    let now = r.core.tron.reader().now_ms();
+    let reach = r.core.reach.as_ref().unwrap();
+    for ago in [360_000, 240_000, 120_000, 0] {
+        reach.look(&list, now - ago);
+    }
+    let f = r.fields("@health");
+    let row = |f: &Value, n: usize| {
+        let d = &f["devices"][n];
+        (d["state"].clone(), d["word"].clone())
+    };
+    assert_eq!(row(&f, 0), (json!("down"), json!("Down")), "{f}");
+    assert_eq!(row(&f, 1), (json!("off"), json!("Off")), "{f}");
+    assert_eq!(f["worst"], "down", "{f}");
+
+    reach.look(&list, now - 3_600_000);
+    let f = r.fields("@health");
+    assert_eq!(row(&f, 0), (json!("unknown"), json!("Unknown")), "{f}");
+    assert_ne!(f["worst"], "down", "{f}");
+}

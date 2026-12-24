@@ -124,12 +124,19 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     }
     // "Up": the health of every enabled [[target]] (docs/design/plugins.md)
     {
-        let monitor = flynnos_devices::health::Monitor::new(
+        let mut monitor = flynnos_devices::health::Monitor::new(
             rt.config.up.clone(),
             rt.config.targets.clone(),
             crate::up::now_ms(),
-        )
-        .silent_is_off(rt.reach.is_some());
+        );
+        // a silent target that is a listed, silent device is Off (FT-1798)
+        if let Some(reach) = rt.reach.clone() {
+            monitor = monitor.with_silent_off(crate::up::switched_off(
+                Arc::clone(&rt.tron),
+                reach,
+                crate::up::now_ms,
+            ));
+        }
         let sink = crate::up::LedgerSink::new(
             Arc::clone(&rt.tron),
             &format!("up-{}", crate::up::now_ms()),

@@ -185,6 +185,27 @@ pub fn always_on(v: &flynnos_items::model::View) -> Vec<(String, String)> {
     out.into_iter().map(|(id, n)| (display(id), n)).collect()
 }
 
+/// The monitor's question about a silent target (FT-1798): is it a listed
+/// device that does not answer either? Then it is Off, and [`DeviceJudge`]
+/// speaks for it if it is always on. No match, a doubtful one, or a device
+/// that does answer (so the port alone is silent) leaves it Down.
+pub fn switched_off<S>(
+    tron: Arc<Tron<S>>,
+    reach: Arc<flynnos_devices::reach::Reach>,
+    now: impl Fn() -> i64 + Send + 'static,
+) -> flynnos_devices::health::SilentOff
+where
+    S: disc::Store + Send + Sync + 'static,
+    S::Error: std::fmt::Debug,
+{
+    Box::new(move |cfg| {
+        let listed = tron
+            .reader()
+            .read(|v, _| flynnos_mcp::reach::listed_at(v, &cfg.host));
+        listed.is_some_and(|m| reach.find(&m, now()).is_none())
+    })
+}
+
 /// Judges the always-on devices after each look: asks Flynn once when one is
 /// down, drops the question when it answers, and puts the down ones on the
 /// [`Board`] for Home. A device not marked is never asked about.

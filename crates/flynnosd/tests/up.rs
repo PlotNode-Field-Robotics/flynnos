@@ -9,7 +9,7 @@ use flynnos_devices::{Hub, NoCredentials, parse_devices};
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Principal, Tron, TronConfig};
-use flynnosd::up::{DeviceJudge, LedgerSink, close_reason, step};
+use flynnosd::up::{DeviceJudge, LedgerSink, always_on, close_reason, step, switched_off};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -491,19 +491,97 @@ fn an_always_on_device_is_asked_about_once_and_cleared_when_it_answers() {
     assert!(r.board.devices_down().is_empty());
 }
 
-/// FT-1798: with the device list judging silence, a watched address that does
-/// not answer is Off and raises nothing.
-#[test]
-fn a_silent_watched_target_is_off_when_the_device_list_judges() {
+/// Put a ready device at `address` on the list, as Flynn's yes leaves it.
+fn listed(r: &Rig, address: &str, always_on: bool) {
+    let who = Principal::mcp("desk-a", "desk-a-conn");
+    let ops = serde_json::json!([{"op": "create", "kind": "device",
+        "fields": {"name": "bench", "addresses": [address], "always_on": always_on}}]);
+    let p = r.tron.plan(&who, &ops, None).unwrap();
+    r.tron.apply(&who, p.n, "k-dv-make").unwrap();
+    let ops = r
+        .tron
+        .reader()
+        .read(|v, _| flynnos_tron::device_accept::accept_ops(v, "DV-1", None).expect("an accept"));
+    let yes = Principal::mcp_accept("desk-a", "s-accept");
+    let p = r.tron.plan(&yes, &ops.1, None).unwrap();
+    r.tron.apply(&yes, p.n, "k-dv-yes").unwrap();
+}
+
+/// The ha-yellow target goes silent for ten minutes while the service looks at
+/// the device list every two. Afterwards: its state, the open questions and how
+/// many devices are down.
+fn silent_for_ten_minutes(device: Option<(&str, bool)>) -> (State, Vec<String>, usize) {
     let mut r = rig();
+    if let Some((address, always_on)) = device {
+        listed(&r, address, always_on);
+    }
+    let reach = Arc::new(flynnos_devices::reach::Reach::with_carry(
+        std::path::Path::new("/nonexistent"),
+        Arc::new(Flip(Arc::default())),
+    ));
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000_000));
     let (up, raw) = parse_targets(CFG).unwrap();
     let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
-    r.monitor = Monitor::new(up, targets, 0).silent_is_off(true);
+    let at = clock.clone();
+    r.monitor = Monitor::new(up, targets, 0).with_silent_off(switched_off(
+        Arc::clone(&r.tron),
+        reach.clone(),
+        move || at.load(std::sync::atomic::Ordering::SeqCst),
+    ));
     r.step(1_000_000);
     *r.reach.0.lock().unwrap() = Err("timed out".into());
-    for s in [30, 35, 65, 125, 400] {
-        r.step(1_000_000 + s * 1000);
+    let mut judge = DeviceJudge::default();
+    let mut sink = LedgerSink::new(Arc::clone(&r.tron), "dv1");
+    for s in (30..=600).step_by(5) {
+        let now = 1_000_000 + s * 1000;
+        clock.store(now, std::sync::atomic::Ordering::SeqCst);
+        r.step(now);
+        if s % 120 == 0 {
+            let machines = r
+                .tron
+                .reader()
+                .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+            reach.look(&machines, now);
+            let marked = r.tron.reader().read(|v, _| always_on(v));
+            judge.judge(&marked, &reach, &mut sink, &r.board, now);
+        }
     }
-    assert_eq!(r.state(), State::Off);
-    assert!(r.items("question").is_empty());
+    let asked = r
+        .items("question")
+        .into_iter()
+        .filter(|q| !q.2)
+        .map(|q| q.1["subject"].as_str().unwrap().to_owned())
+        .collect();
+    (r.state(), asked, r.board.devices_down().len())
+}
+
+/// FT-1798: a silent target that no device record names alarms as before.
+#[test]
+fn a_silent_target_that_is_no_listed_device_still_alarms() {
+    for device in [None, Some(("192.0.2.10", true))] {
+        let (state, asked, _) = silent_for_ten_minutes(device);
+        assert_eq!(state, State::Down);
+        let ha: Vec<&String> = asked
+            .iter()
+            .filter(|a| a.ends_with("(up:ha-yellow)"))
+            .collect();
+        assert_eq!(ha.len(), 1, "{asked:?}");
+    }
+}
+
+#[test]
+fn a_silent_target_that_is_an_unmarked_device_is_off() {
+    let (state, asked, down) = silent_for_ten_minutes(Some(("HA.example", false)));
+    assert_eq!(state, State::Off);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(down, 0);
+}
+
+#[test]
+fn a_silent_target_that_is_an_always_on_device_is_asked_about_once() {
+    let (state, asked, down) = silent_for_ten_minutes(Some(("ha.example", true)));
+    assert_eq!(state, State::Off);
+    assert_eq!(asked, ["bench is Down (up:DV-1)"]);
+    // counted once: the target is Off (Home leaves it out), the device is down
+    assert_eq!(down, 1);
 }

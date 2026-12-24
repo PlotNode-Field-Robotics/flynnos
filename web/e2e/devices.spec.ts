@@ -127,7 +127,8 @@ test('only a device marked always on is drawn Down, in words, and says it is mar
   await expect(tile.locator('[data-how]')).toHaveText('Down');
   await expect(tile).toContainText('Always on');
   await expect(page.getByTestId('list').locator('[data-device="DV-1"]')).not.toContainText('Always on');
-  await page.getByRole('button', { name: /^Off/ }).click();
+  await expect(page.getByTestId('counts')).toContainText('0 off, 1 down');
+  await page.getByRole('button', { name: /^Down/ }).click();
   await expect(tile).toBeVisible();
   await tile.locator('a').click();
   await expect(page.getByTestId('pane').getByTestId('always-on')).toHaveText('Yes: silence means down');

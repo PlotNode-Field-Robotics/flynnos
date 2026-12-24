@@ -771,8 +771,12 @@ impl TargetStatus {
 pub struct Monitor {
     up: UpConfig,
     targets: Vec<Tracker>,
-    silent_is_off: bool,
+    silent_off: Option<SilentOff>,
 }
+
+/// Says whether a target that does not answer is only a listed device that is
+/// switched off, so not Down (FT-1798). Asked each time, so it follows the list.
+pub type SilentOff = Box<dyn Fn(&TargetConfig) -> bool + Send>;
 
 impl Monitor {
     pub fn new(up: UpConfig, targets: Vec<TargetConfig>, now_ms: i64) -> Monitor {
@@ -805,16 +809,15 @@ impl Monitor {
                 })
                 .collect(),
             up,
-            silent_is_off: false,
+            silent_off: None,
         }
     }
 
-    /// Make a target that does not answer Off, never Down (FT-1798). For a
-    /// service that reaches the device list: whether silence is a fault is
-    /// said there, by each device's always-on mark. The levels above
-    /// reachable (logged in, doing its job, data fresh) stay as they are.
-    pub fn silent_is_off(mut self, on: bool) -> Monitor {
-        self.silent_is_off = on;
+    /// Ask `off` about each target that does not answer: where it says yes the
+    /// target is Off, not Down. The levels above reachable (logged in, doing
+    /// its job, data fresh) stay as they are.
+    pub fn with_silent_off(mut self, off: SilentOff) -> Monitor {
+        self.silent_off = Some(off);
         self
     }
 
@@ -855,7 +858,6 @@ impl Monitor {
         let base = (self.up.interval_s * 1000) as i64;
         let max = (self.up.backoff_max_s * 1000) as i64;
         let alert_default = self.up.down_alert_s;
-        let silent_is_off = self.silent_is_off;
         let Some(t) = self.targets.get_mut(i) else {
             return Vec::new();
         };
@@ -877,7 +879,10 @@ impl Monitor {
         }
         t.confirming = false;
         let mut r = r;
-        if silent_is_off && r.state == State::Down && r.failed == Some(Level::Reachable) {
+        if r.state == State::Down
+            && r.failed == Some(Level::Reachable)
+            && self.silent_off.as_ref().is_some_and(|off| off(&t.cfg))
+        {
             r.state = State::Off;
         }
         t.latency_ms = r.latency_ms;

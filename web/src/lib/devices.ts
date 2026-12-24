@@ -113,13 +113,16 @@ export function devicesSummary(devices: Device[]): string {
   const ready = devices.filter((d): d is ReadyDevice => d.state === 'ready');
   const machines = ready.filter((d) => d.reach !== 'screen');
   const up = machines.filter((d) => d.up === true).length;
-  const off = machines.filter((d) => d.up === false).length;
-  const notKnown = machines.length - up - off;
+  const silent = machines.filter((d) => d.up === false).length;
+  const down = machines.filter((d) => d.up === false && d.down).length;
+  const off = silent - down;
+  const notKnown = machines.length - up - silent;
   const screens = ready.length - machines.length;
   const waiting = devices.length - ready.length;
   return [
     `${up} up`,
     `${off} off`,
+    down ? `${down} down` : '',
     notKnown ? `${notKnown} not known yet` : '',
     `${screens} screen${screens === 1 ? '' : 's'}`,
     waiting ? `${waiting} waiting` : '',

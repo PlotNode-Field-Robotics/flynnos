@@ -196,19 +196,22 @@
   }
 
   // the groups and the filter
-  type Show = 'all' | 'up' | 'off' | 'screens';
+  type Show = 'all' | 'up' | 'off' | 'down' | 'screens';
   let show = $state<Show>('all');
   const ready = $derived((data?.devices ?? []).filter((d): d is ReadyDevice => d.state === 'ready'));
   const waiting = $derived((data?.devices ?? []).filter((d): d is WaitingDevice => d.state === 'waiting'));
   const machines = $derived(ready.filter((d) => d.reach !== 'screen'));
   const screens = $derived(ready.filter((d) => d.reach === 'screen'));
   const upCount = $derived(machines.filter((d) => how(d).key === 'up').length);
-  const offCount = $derived(machines.filter((d) => d.up === false).length);
-  const shownMachines = $derived(show === 'all' ? machines : show === 'up' ? machines.filter((d) => how(d).key === 'up') : show === 'off' ? machines.filter((d) => d.up === false) : []);
+  const offCount = $derived(machines.filter((d) => how(d).key === 'off').length);
+  const downCount = $derived(machines.filter((d) => how(d).key === 'down').length);
+  const shownMachines = $derived(show === 'all' ? machines : show === 'up' || show === 'off' || show === 'down' ? machines.filter((d) => how(d).key === show) : []);
   const filters = $derived<{ key: Show; word: string; n: number }[]>([
     { key: 'all', word: 'All', n: data?.devices.length ?? 0 },
     { key: 'up', word: 'Up', n: upCount },
     { key: 'off', word: 'Off', n: offCount },
+    // only when something is down (FT-1798)
+    ...(downCount || show === 'down' ? [{ key: 'down' as const, word: 'Down', n: downCount }] : []),
     { key: 'screens', word: 'Screens', n: screens.length },
   ]);
   const summary = $derived(devicesSummary(data?.devices ?? []));
