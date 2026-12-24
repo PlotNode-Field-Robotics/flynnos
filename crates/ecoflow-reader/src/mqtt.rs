@@ -9,10 +9,11 @@
 //! reported at WARN in a rate-limited summary, and shown on a diagnostic sensor.
 
 use crate::config::MqttCfg;
+pub use crate::device::Command;
 use crate::device::Sink;
 use crate::discovery::{BRIDGE_STATUS, Topics};
 use crate::log;
-use rumqttc::{Client, Event, LastWill, MqttOptions, Packet, QoS};
+use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS, SubscribeReasonCode};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -26,6 +27,9 @@ const CHANNEL_CAPACITY: usize = 4096;
 const MAX_QUEUED: usize = 4096;
 /// At most one drop summary per this long.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Pause after a connection error, before the client tries again.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
 /// Where the pump sends messages (the real client, or a fake in tests).
 pub trait Transport: Send + 'static {
@@ -157,8 +161,114 @@ impl Sink for MqttSink {
     }
 }
 
-/// A command for one device: the setting key and the payload text.
-pub type Command = (String, String);
+/// Nothing is a command until the broker has acknowledged the subscriptions
+/// asked for on this connection. rumqttc keeps what it had already read when a
+/// connection fails and hands it out after the reconnect, where a publish
+/// would be stamped as just received.
+struct CommandGate {
+    closed: bool,
+    /// Subscriptions that have to be acknowledged before it opens.
+    need: usize,
+    acked: usize,
+    /// Ids of the subscriptions sent, and not yet acknowledged, since it closed.
+    asked: Vec<u16>,
+}
+
+impl CommandGate {
+    fn new(need: usize) -> Self {
+        CommandGate {
+            closed: true,
+            need,
+            acked: 0,
+            asked: Vec::new(),
+        }
+    }
+
+    fn lost(&mut self) {
+        *self = CommandGate::new(self.need);
+    }
+
+    fn see(&mut self, ev: &Event) {
+        match ev {
+            Event::Outgoing(Outgoing::Subscribe(id)) if self.closed => self.asked.push(*id),
+            // A SubAck left over from before an error has an id not in here.
+            Event::Incoming(Packet::SubAck(a)) if self.asked.contains(&a.pkid) => {
+                self.asked.retain(|id| *id != a.pkid);
+                // One filter per subscribe, so one return code.
+                if matches!(a.return_codes[..], [SubscribeReasonCode::Success(_)]) {
+                    self.acked += 1;
+                    self.closed = self.acked < self.need;
+                } else {
+                    log::warn(
+                        "mqtt: the broker refused a subscription; no command is accepted \
+                         until it is granted on a new connection (check the broker's access rules)",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the broker sends, turned into commands. No I/O, so it is tested with
+/// made-up events.
+struct Inbound {
+    routes: Vec<(Topics, Sender<Command>)>,
+    ha_status: String,
+    gate: CommandGate,
+}
+
+impl Inbound {
+    fn new(
+        routes: Vec<(Topics, Sender<Command>)>,
+        ha_status: String,
+        subscribe_commands: bool,
+    ) -> Self {
+        // The Home Assistant status topic, then one command filter per device.
+        let need = 1 + if subscribe_commands { routes.len() } else { 0 };
+        Inbound {
+            routes,
+            ha_status,
+            gate: CommandGate::new(need),
+        }
+    }
+
+    /// Take one event. True when Home Assistant announced it is online.
+    fn event(&mut self, ev: &Event) -> bool {
+        self.gate.see(ev);
+        let Event::Incoming(Packet::Publish(p)) = ev else {
+            return false;
+        };
+        let long = p.payload.len() > 128;
+        if p.topic == self.ha_status {
+            return !long && !p.retain && String::from_utf8_lossy(&p.payload).trim() == "online";
+        }
+        let refused = if p.retain {
+            Some("a retained message is not a command")
+        } else if p.dup {
+            Some("a redelivered (dup) message is not a command")
+        } else if long {
+            Some("the message is too long")
+        } else if self.gate.closed {
+            Some("received before the command subscription was acknowledged")
+        } else {
+            None
+        };
+        for (t, tx) in &self.routes {
+            if let Some(key) = t.command_key(&p.topic) {
+                let payload = if long {
+                    "(too long)".into()
+                } else {
+                    String::from_utf8_lossy(&p.payload)
+                };
+                let mut c = Command::new(key, &payload);
+                c.refused = refused;
+                let _ = tx.send(c);
+            }
+        }
+        false
+    }
+}
 
 /// Connect and start the network thread. The returned counter goes up on every
 /// (re)connect and when Home Assistant announces it is online; devices re-send
@@ -167,6 +277,16 @@ pub fn connect(
     cfg: &MqttCfg,
     routes: Vec<(Topics, Sender<Command>)>,
     subscribe_commands: bool,
+) -> (MqttSink, Arc<AtomicU64>) {
+    connect_with(cfg, routes, subscribe_commands, RETRY_PAUSE)
+}
+
+/// [`connect`] with the pause after a connection error chosen by the caller.
+fn connect_with(
+    cfg: &MqttCfg,
+    routes: Vec<(Topics, Sender<Command>)>,
+    subscribe_commands: bool,
+    retry_pause: Duration,
 ) -> (MqttSink, Arc<AtomicU64>) {
     let mut opts = MqttOptions::new("ecoflow-reader", cfg.host.clone(), cfg.port);
     opts.set_keep_alive(Duration::from_secs(30));
@@ -196,9 +316,15 @@ pub fn connect(
     let generation = Arc::new(AtomicU64::new(1));
     let gen2 = Arc::clone(&generation);
     let c2 = client.clone();
+    let mut inbound = Inbound::new(routes, ha_status.clone(), subscribe_commands);
     std::thread::spawn(move || {
         let mut failing = false;
         for ev in connection.iter() {
+            if let Ok(e) = &ev
+                && inbound.event(e)
+            {
+                gen2.fetch_add(1, Ordering::SeqCst);
+            }
             match ev {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
                     log::info("mqtt connected");
@@ -210,38 +336,22 @@ pub fn connect(
                         log::warn(&format!("mqtt subscribe failed: {e}"));
                     }
                     if subscribe_commands {
-                        for (t, _) in &routes {
+                        for (t, _) in &inbound.routes {
                             if let Err(e) = c2.try_subscribe(t.command_filter(), QoS::AtLeastOnce) {
                                 log::warn(&format!("mqtt command subscribe failed: {e}"));
                             }
                         }
                     }
                 }
-                Ok(Event::Incoming(Packet::Publish(p))) => {
-                    if p.payload.len() > 128 || p.retain {
-                        continue;
-                    }
-                    let body = String::from_utf8_lossy(&p.payload).into_owned();
-                    if p.topic == ha_status {
-                        if body.trim() == "online" {
-                            gen2.fetch_add(1, Ordering::SeqCst);
-                        }
-                        continue;
-                    }
-                    for (t, tx) in &routes {
-                        if let Some(key) = t.command_key(&p.topic) {
-                            let _ = tx.send((key.to_string(), body.clone()));
-                        }
-                    }
-                }
                 Ok(_) => {}
                 Err(e) => {
+                    inbound.gate.lost();
                     ob.set_connected(false);
                     if !failing {
                         log::warn(&format!("mqtt connection problem: {e}; retrying"));
                         failing = true;
                     }
-                    std::thread::sleep(Duration::from_secs(5));
+                    std::thread::sleep(retry_pause);
                 }
             }
         }
@@ -252,6 +362,8 @@ pub fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -346,6 +458,206 @@ mod tests {
         assert_eq!(Sink::dropped(&sink), 7);
         sink.publish("t/0", "newer", true);
         assert_eq!(ob.dropped(), 7);
+    }
+
+    const SET: &str = "ecoflow_reader/ecoflow_delta_pro/set/ac_out";
+
+    fn inbound() -> (Inbound, std::sync::mpsc::Receiver<Command>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let routes = vec![(Topics::new("ecoflow_delta_pro"), tx)];
+        (Inbound::new(routes, "ha/status".into(), true), rx)
+    }
+
+    fn asked(i: &mut Inbound, id: u16) {
+        i.event(&Event::Outgoing(Outgoing::Subscribe(id)));
+    }
+
+    fn answered(i: &mut Inbound, pkid: u16, code: SubscribeReasonCode) {
+        i.event(&Event::Incoming(Packet::SubAck(rumqttc::SubAck {
+            pkid,
+            return_codes: vec![code],
+        })));
+    }
+
+    fn acked(i: &mut Inbound, pkid: u16) {
+        answered(i, pkid, SubscribeReasonCode::Success(QoS::AtLeastOnce));
+    }
+
+    /// Deliver `OFF` to the AC output and return why it was refused, if it was.
+    fn deliver(
+        i: &mut Inbound,
+        rx: &std::sync::mpsc::Receiver<Command>,
+        retain: bool,
+        dup: bool,
+    ) -> Option<&'static str> {
+        let mut p = rumqttc::Publish::new(SET, QoS::AtLeastOnce, "OFF");
+        p.retain = retain;
+        p.dup = dup;
+        i.event(&Event::Incoming(Packet::Publish(p)));
+        let c = rx.try_recv().expect("handed on, to be logged and shown");
+        assert_eq!((c.key.as_str(), c.payload.as_str()), ("ac_out", "OFF"));
+        c.refused
+    }
+
+    #[test]
+    fn nothing_is_a_command_until_the_subscriptions_are_acked() {
+        let (mut i, rx) = inbound();
+        let before = |w: Option<&str>| w.is_some_and(|w| w.contains("before"));
+        assert!(before(deliver(&mut i, &rx, false, false)));
+        asked(&mut i, 1);
+        asked(&mut i, 2);
+        acked(&mut i, 1);
+        assert!(
+            before(deliver(&mut i, &rx, false, false)),
+            "status topic only"
+        );
+        acked(&mut i, 2);
+        assert_eq!(deliver(&mut i, &rx, false, false), None);
+        // after an error: what was acked or left over no longer counts
+        i.gate.lost();
+        assert!(before(deliver(&mut i, &rx, false, false)));
+        acked(&mut i, 2);
+        asked(&mut i, 3);
+        asked(&mut i, 4);
+        acked(&mut i, 3);
+        acked(&mut i, 1);
+        assert!(before(deliver(&mut i, &rx, false, false)));
+        acked(&mut i, 4);
+        assert_eq!(deliver(&mut i, &rx, false, false), None);
+    }
+
+    #[test]
+    fn a_refused_subscription_keeps_commands_refused() {
+        for refused in [1, 2] {
+            let (mut i, rx) = inbound();
+            asked(&mut i, 1);
+            asked(&mut i, 2);
+            answered(&mut i, refused, SubscribeReasonCode::Failure);
+            acked(&mut i, 3 - refused);
+            assert!(
+                deliver(&mut i, &rx, false, false).is_some_and(|w| w.contains("before")),
+                "subscription {refused}"
+            );
+        }
+    }
+
+    /// A blocking socket of the in-test broker, with a bound on every wait.
+    fn accept(l: &TcpListener) -> TcpStream {
+        let end = Instant::now() + WAIT;
+        loop {
+            match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(WAIT)).unwrap();
+                    return s;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("no connection: {e}"),
+            }
+        }
+    }
+
+    /// One packet: its type and what follows the length.
+    fn read_packet(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let byte = |s: &mut TcpStream| {
+            let mut b = [0u8];
+            s.read_exact(&mut b).unwrap();
+            b[0]
+        };
+        let kind = byte(s) >> 4;
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            let b = byte(s);
+            len |= usize::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        s.read_exact(&mut body).unwrap();
+        (kind, body)
+    }
+
+    /// CONNECT, CONNACK, then the ids of the two subscriptions.
+    fn handshake(s: &mut TcpStream) -> Vec<[u8; 2]> {
+        assert_eq!(read_packet(s).0, 1, "CONNECT");
+        s.write_all(&[0x20, 2, 0, 0]).unwrap();
+        let mut ids = Vec::new();
+        while ids.len() < 2 {
+            let (kind, body) = read_packet(s);
+            if kind == 8 {
+                ids.push([body[0], body[1]]);
+            }
+        }
+        ids
+    }
+
+    fn suback(s: &mut TcpStream, ids: &[[u8; 2]]) {
+        for id in ids {
+            s.write_all(&[0x90, 3, id[0], id[1], 1]).unwrap();
+        }
+    }
+
+    /// A QoS 0 PUBLISH of `OFF` to the AC output.
+    fn publish_off() -> Vec<u8> {
+        let mut p = vec![0x30, (2 + SET.len() + 3) as u8, 0, SET.len() as u8];
+        p.extend_from_slice(SET.as_bytes());
+        p.extend_from_slice(b"OFF");
+        p
+    }
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn the_real_connection_refuses_early_and_left_over_messages() {
+        let broker = TcpListener::bind("127.0.0.1:0").unwrap();
+        broker.set_nonblocking(true).unwrap();
+        let cfg = MqttCfg {
+            host: "127.0.0.1".into(),
+            port: broker.local_addr().unwrap().port(),
+            username: None,
+            password: None,
+            discovery_prefix: "homeassistant".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let routes = vec![(Topics::new("ecoflow_delta_pro"), tx)];
+        let _client = connect_with(&cfg, routes, true, Duration::from_millis(50));
+        let next = || rx.recv_timeout(WAIT).expect("a command").refused;
+
+        let mut s = accept(&broker);
+        let ids = handshake(&mut s);
+        s.write_all(&publish_off()).unwrap();
+        assert!(next().is_some_and(|w| w.contains("before")));
+        suback(&mut s, &ids);
+        s.write_all(&publish_off()).unwrap();
+        assert_eq!(next(), None);
+
+        // In one write: a message, then a packet of no known type. The client
+        // has read the message when the connection fails, and hands it out
+        // only after it has connected again.
+        let mut bytes = publish_off();
+        bytes.extend_from_slice(&[0xf0, 0]);
+        s.write_all(&bytes).unwrap();
+        let mut s = accept(&broker);
+        let ids = handshake(&mut s);
+        assert!(next().is_some_and(|w| w.contains("before")));
+        suback(&mut s, &ids);
+        s.write_all(&publish_off()).unwrap();
+        assert_eq!(next(), None);
+    }
+
+    #[test]
+    fn a_retained_or_redelivered_message_is_not_a_command() {
+        let (mut i, rx) = inbound();
+        asked(&mut i, 1);
+        asked(&mut i, 2);
+        acked(&mut i, 1);
+        acked(&mut i, 2);
+        assert!(deliver(&mut i, &rx, true, false).is_some_and(|w| w.contains("retained")));
+        assert!(deliver(&mut i, &rx, false, true).is_some_and(|w| w.contains("dup")));
     }
 
     #[test]

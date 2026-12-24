@@ -4,7 +4,7 @@
 use ecoflow_reader::config::Config;
 use ecoflow_reader::crc::crc16;
 use ecoflow_reader::device::testing::Recorder;
-use ecoflow_reader::device::{Engine, LinkEnd, open, run_link};
+use ecoflow_reader::device::{Command, Engine, LinkEnd, open, run_link};
 use ecoflow_reader::frame::{FrameReader, from_hex};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
@@ -95,7 +95,7 @@ fn reads_then_writes_and_confirms_over_tcp() {
     let stop2 = Arc::clone(&stop);
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(1500));
-        ctx.send(("ac_out".to_string(), "OFF".to_string())).unwrap();
+        ctx.send(Command::new("ac_out", "OFF")).unwrap();
         thread::sleep(Duration::from_millis(2500));
         stop2.store(true, Ordering::Relaxed);
     });

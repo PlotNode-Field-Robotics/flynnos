@@ -30,8 +30,34 @@ pub trait Sink {
     }
 }
 
-/// A command from MQTT: the control key and the payload text.
-pub type Command = (String, String);
+/// Commands are taken off the queue about every 250 ms; one that waited longer
+/// than this was held up, and is refused, not run late.
+pub const MAX_COMMAND_AGE: Duration = Duration::from_secs(5);
+
+/// A command from MQTT.
+#[derive(Clone, Debug)]
+pub struct Command {
+    /// The control key.
+    pub key: String,
+    pub payload: String,
+    /// When it arrived.
+    pub received: Instant,
+    /// Why it must never run (retained, redelivered and so on). It is still
+    /// handed to the engine, so that the refusal is logged and shown.
+    pub refused: Option<&'static str>,
+}
+
+impl Command {
+    /// A command that has just arrived.
+    pub fn new(key: &str, payload: &str) -> Command {
+        Command {
+            key: key.into(),
+            payload: payload.into(),
+            received: Instant::now(),
+            refused: None,
+        }
+    }
+}
 
 struct Pending {
     plan: Plan,
@@ -413,6 +439,36 @@ impl<S: Sink> Engine<S> {
         }
     }
 
+    /// Log a command that is not run, and show it on "Last write".
+    fn refuse(&mut self, key: &str, payload: &str, source: &str, why: &str) {
+        log::warn(&format!(
+            "write refused control={key} value={payload:?} source={source}: {why}"
+        ));
+        self.last_write = format!("{key} {payload}: refused, {why}");
+    }
+
+    /// A command from the queue: [`Engine::command`], unless it was marked as
+    /// not to run or is older than [`MAX_COMMAND_AGE`]. Returns the frame to
+    /// send at once.
+    pub fn handle_queued(&mut self, c: &Command, now: Instant) -> Option<Vec<u8>> {
+        let age = now.saturating_duration_since(c.received);
+        let why = match c.refused {
+            Some(why) => why.to_string(),
+            None if age > MAX_COMMAND_AGE => format!("stale, received {} s ago", age.as_secs()),
+            None => return self.command(&c.key, &c.payload, now, "mqtt"),
+        };
+        self.refuse(&c.key, &c.payload, "mqtt", &why);
+        None
+    }
+
+    /// Empty the queue without running anything: what arrived while there was
+    /// no link to the unit must not reach it later.
+    pub fn drop_queued(&mut self, cmds: &Receiver<Command>, why: &str) {
+        while let Ok(c) = cmds.try_recv() {
+            self.refuse(&c.key, &c.payload, "mqtt", c.refused.unwrap_or(why));
+        }
+    }
+
     /// A control command. Returns the frame to send, or None when refused.
     pub fn command(
         &mut self,
@@ -422,10 +478,7 @@ impl<S: Sink> Engine<S> {
         source: &'static str,
     ) -> Option<Vec<u8>> {
         let refuse = |s: &mut Self, why: &str| {
-            log::warn(&format!(
-                "write refused control={key} value={payload:?} source={source}: {why}"
-            ));
-            s.last_write = format!("{key} {payload}: refused, {why}");
+            s.refuse(key, payload, source, why);
             None
         };
         if !self.cfg.allow_writes {
@@ -490,15 +543,7 @@ pub fn run_link<S: Read + Write, K: Sink>(
     stale: Duration,
 ) -> LinkEnd {
     // Commands that piled up while the link was down are old: drop them.
-    let mut dropped = 0;
-    while cmds.try_recv().is_ok() {
-        dropped += 1;
-    }
-    if dropped > 0 {
-        log::warn(&format!(
-            "dropped {dropped} command(s) queued while the unit was away"
-        ));
-    }
+    engine.drop_queued(cmds, "queued while the unit was away");
     let mut reader = FrameReader::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -522,8 +567,10 @@ pub fn run_link<S: Read + Write, K: Sink>(
             Err(e) => return LinkEnd::Io(e.kind().to_string()),
         }
         let now = Instant::now();
-        while let Ok((key, payload)) = cmds.try_recv() {
-            if let Some(frame) = engine.command(&key, &payload, now, "mqtt") {
+        while let Ok(c) = cmds.try_recv() {
+            // The time is taken again for each: the send before may have
+            // blocked, and the age is checked right before this one's.
+            if let Some(frame) = engine.handle_queued(&c, Instant::now()) {
                 if let Err(e) = stream.write_all(&frame) {
                     return LinkEnd::Io(e.kind().to_string());
                 }
@@ -582,6 +629,9 @@ pub fn serve<K: Sink>(
                     stop,
                     cfg.stale_timeout,
                 );
+                // First, so that the outcome of a write still waiting is what
+                // "Last write" ends up showing.
+                engine.drop_queued(cmds, "the link to the unit was lost");
                 engine.disconnected(&end);
                 log::warn(&format!("link ended: {end:?}; reconnecting"));
                 if end == LinkEnd::Stop {
@@ -606,6 +656,7 @@ pub fn serve<K: Sink>(
             // With the unit away this only answers a new broker connection
             // (offline again); it has nothing to send to the unit.
             engine.tick(Instant::now(), generation.load(Ordering::SeqCst));
+            engine.drop_queued(cmds, "the unit is not connected");
             std::thread::sleep(Duration::from_millis(250));
         }
         backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -991,7 +1042,7 @@ mod tests {
     impl Read for NoSend {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
             if let Some(tx) = self.0.take() {
-                tx.send(("power_off".into(), "PRESS".into())).unwrap();
+                tx.send(Command::new("power_off", "PRESS")).unwrap();
             }
             Err(ErrorKind::WouldBlock.into())
         }
@@ -1053,6 +1104,134 @@ mod tests {
             );
             assert_eq!(e.pending_writes(), 0);
         }
+    }
+
+    /// A quiet link that records what is written. On the first read it queues
+    /// `arrives`, then it asks the link to stop.
+    struct Quiet<'a> {
+        tx: std::sync::mpsc::Sender<Command>,
+        arrives: Vec<Command>,
+        stop: &'a AtomicBool,
+        written: Vec<u8>,
+    }
+    impl Read for Quiet<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            for c in self.arrives.drain(..) {
+                self.tx.send(c).unwrap();
+            }
+            self.stop.store(true, Ordering::Relaxed);
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for Quiet<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run a ready engine's link with `queued` waiting before it starts and
+    /// `arrives` coming in while it runs. Returns the control frames sent.
+    fn link_sends(writes: bool, queued: Vec<Command>, arrives: Vec<Command>) -> (usize, String) {
+        let (mut e, t) = engine(writes);
+        feed_all(&mut e, t);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for c in queued {
+            tx.send(c).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let mut s = Quiet {
+            tx,
+            arrives,
+            stop: &stop,
+            written: Vec::new(),
+        };
+        let end = run_link(
+            &mut e,
+            &mut s,
+            &rx,
+            &AtomicU64::new(0),
+            &stop,
+            Duration::from_secs(20),
+        );
+        assert_eq!(end, LinkEnd::Stop);
+        let frame = encode(4, 32, 66, &[0, 255, 255, 255, 255, 255, 255]);
+        let sent = s
+            .written
+            .windows(frame.len())
+            .filter(|w| *w == frame.as_slice())
+            .count();
+        (sent, e.last_write().to_string())
+    }
+
+    fn ac_off() -> Command {
+        Command::new("ac_out", "OFF")
+    }
+
+    #[test]
+    fn a_fresh_command_is_sent_once_and_never_with_writes_off() {
+        assert_eq!(link_sends(true, vec![], vec![ac_off()]).0, 1);
+        let (sent, last) = link_sends(false, vec![ac_off()], vec![ac_off()]);
+        assert_eq!(sent, 0);
+        assert!(last.contains("writes are off"), "{last}");
+    }
+
+    #[test]
+    fn a_command_kept_across_a_reconnect_is_not_sent() {
+        let (sent, last) = link_sends(true, vec![ac_off()], vec![]);
+        assert_eq!(sent, 0);
+        assert!(last.contains("queued while the unit was away"), "{last}");
+    }
+
+    #[test]
+    fn a_command_past_the_age_limit_or_marked_refused_is_not_sent() {
+        let mut old = ac_off();
+        old.received = old
+            .received
+            .checked_sub(MAX_COMMAND_AGE + Duration::from_secs(1))
+            .unwrap();
+        let (sent, last) = link_sends(true, vec![], vec![old]);
+        assert_eq!(sent, 0);
+        assert!(last.contains("refused, stale"), "{last}");
+        let mut retained = ac_off();
+        retained.refused = Some("retained");
+        let (sent, last) = link_sends(true, vec![], vec![retained]);
+        assert_eq!(sent, 0);
+        assert_eq!(last, "ac_out OFF: refused, retained");
+    }
+
+    #[test]
+    fn a_command_is_taken_and_dropped_while_the_unit_is_away() {
+        // A port nothing listens on: the link never starts.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut c = cfg(true);
+        c.host = "127.0.0.1".into();
+        c.port = port;
+        // No buffer: a send returns only once the command has been taken.
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = std::sync::Arc::clone(&stop);
+        let service = std::thread::spawn(move || {
+            let e = Engine::new(
+                c.clone(),
+                Recorder::default(),
+                "homeassistant",
+                Instant::now(),
+            );
+            serve(e, &c, &rx, &AtomicU64::new(1), &stop2);
+        });
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(tx.send(ac_off()).is_ok()));
+        assert_eq!(done.recv_timeout(Duration::from_secs(30)), Ok(true));
+        stop.store(true, Ordering::Relaxed);
+        service.join().unwrap();
     }
 
     fn state(e: &Engine<Recorder>) -> Value {
