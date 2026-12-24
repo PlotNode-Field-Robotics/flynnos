@@ -1362,7 +1362,7 @@ exit 0
 
     #[test]
     fn the_old_log_job_is_saved_before_an_install_and_put_back_by_the_rollback() {
-        let w = world("logjob");
+        let w = world("logjob-kept");
         let job = w.root.join("daemons/org.flynnos.tentacle-oslog.plist");
         let prev = w.root.join("lx/tentacle-oslog.prev.plist");
         std::fs::write(&job, "old job").unwrap();
