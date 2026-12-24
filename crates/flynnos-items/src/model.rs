@@ -942,6 +942,7 @@ impl View {
 
     /// The stored files that no live link, field or comment uses: not empty
     /// and not forgotten. The one answer to "which files are on nothing".
+    /// [`View::never_used_blobs`] is the part of it that no item ever held.
     pub fn unused_blobs(&self) -> Vec<(&str, &BlobState)> {
         let users = self.blob_users();
         self.blobs
@@ -954,6 +955,42 @@ impl View {
             })
             .map(|(h, b)| (h.as_str(), b))
             .collect()
+    }
+
+    /// The part of [`View::unused_blobs`] that no item ever held: no link,
+    /// live or removed, no version of a field, no comment, voided items
+    /// included. These wait for a page; the others were taken off something.
+    pub fn never_used_blobs(&self) -> Vec<(&str, &BlobState)> {
+        let users = self.blob_users();
+        let mut out: BTreeMap<&str, &BlobState> = self
+            .blobs
+            .iter()
+            .filter(|(h, b)| b.size > 0 && self.forgotten_at(h).is_none())
+            .filter(|(h, _)| !users.contains_key(h.as_str()))
+            .map(|(h, b)| (h.as_str(), b))
+            .collect();
+        // what is left can only have been in an older version of a field
+        for it in self.items.values() {
+            if out.is_empty() {
+                break;
+            }
+            for h in self.blobs_ever_named(it) {
+                out.remove(h);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Each recorded file that `it`'s fields, in any version, or its
+    /// comments name. Links are not looked at.
+    pub fn blobs_ever_held<'a>(&'a self, it: &ItemState) -> BTreeSet<&'a str> {
+        let mut out = self.blobs_ever_named(it);
+        for c in self.comments.get(&it.id).into_iter().flatten() {
+            self.hashes_of(&c.body, &mut |h| {
+                out.insert(h);
+            });
+        }
+        out
     }
 
     /// Each recorded file that any version of `it`'s fields names.

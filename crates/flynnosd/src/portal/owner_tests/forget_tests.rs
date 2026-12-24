@@ -204,15 +204,16 @@ fn blobs_of(list: &Value) -> Vec<String> {
         .collect()
 }
 
-/// FT-1554: the list holds what no live link, field or comment uses, and the
-/// Codex's `waiting` count is that list's.
+/// FT-1554: the list holds what no live link, field or comment uses, split
+/// into never used and taken off something; the Codex's `waiting` is the
+/// first of those.
 #[test]
 fn the_list_holds_the_files_on_no_item_and_codex_counts_the_same() {
     use flynnos_portal_api::{BlobAnswer, BlobSource};
     let (mut t, dir) = rig_with_files("loose");
     let up = |t: &Rig, n: u32| stored(t, &format!("synthetic {n}"), &format!("k-loose-up-{n}"));
-    let [loose, removed, voided, bare, hidden, gone, said] =
-        [1, 2, 3, 4, 5, 6, 7].map(|n| up(&t, n));
+    let [loose, removed, voided, bare, hidden, gone, said, noted] =
+        [1, 2, 3, 4, 5, 6, 7, 8].map(|n| up(&t, n));
     let attach = |t: &Rig, id: &str, hash: &str, key: &str| {
         as_agent(
             t,
@@ -232,6 +233,11 @@ fn the_list_holds_the_files_on_no_item_and_codex_counts_the_same() {
     as_agent(&t, json!([{"op": "detach", "link": link}]), "k-loose-det");
     let dead = written(&t, "note", "k-loose-dead");
     attach(&t, &dead, &voided, "k-loose-att-2");
+    as_agent(
+        &t,
+        json!([{"op": "comment", "id": dead, "body": format!("see blob:sha256:{noted}")}]),
+        "k-loose-dead-comment",
+    );
     as_agent(
         &t,
         json!([{"op": "void", "id": dead, "expected_version": version(&t, &dead),
@@ -269,10 +275,36 @@ fn the_list_holds_the_files_on_no_item_and_codex_counts_the_same() {
     let list = listed(&t);
     let mut got = blobs_of(&list);
     got.sort();
-    let mut want = vec![loose.clone(), removed.clone(), voided.clone()];
+    let mut want = vec![
+        loose.clone(),
+        removed.clone(),
+        voided.clone(),
+        noted.clone(),
+    ];
     want.sort();
     assert_eq!(got, want, "{list}");
-    assert_eq!(list["total"], 3, "{list}");
+    assert_eq!(list["total"], 4, "{list}");
+    assert_eq!(list["never"], 1, "{list}");
+    // the never used one is first, and the others say what they were on
+    assert_eq!(blobs_of(&list)[0], loose, "{list}");
+    let row = |hash: &str| {
+        let blob = format!("blob:sha256:{hash}");
+        let rows = list["files"].as_array().unwrap();
+        rows.iter().find(|f| f["blob"] == blob).unwrap().clone()
+    };
+    assert_eq!(row(&loose)["never_used"], true, "{list}");
+    assert_eq!(row(&loose)["from"], Value::Null, "{list}");
+    assert_eq!(row(&removed)["never_used"], false, "{list}");
+    assert_eq!(
+        row(&removed)["from"],
+        json!({"item": note, "removed_at": null}),
+        "{list}"
+    );
+    for hash in [&voided, &noted] {
+        let from = row(hash)["from"].clone();
+        assert_eq!(from["item"], json!(dead), "{list}");
+        assert!(from["removed_at"].is_i64(), "{list}");
+    }
     assert_eq!(list["hidden"], 1, "{list}");
     // the one-pass finder and the per-file one agree
     t.cmds.core.tron.reader().read(|v, _| {
@@ -281,7 +313,7 @@ fn the_list_holds_the_files_on_no_item_and_codex_counts_the_same() {
             let used = v.blob_uses(hash).iter().any(|u| u.live);
             assert_eq!(!used, open.contains(&hash.as_str()), "{hash}");
         }
-        assert_eq!(flynnos_codex::files::waiting(v).len(), 3);
+        assert_eq!(flynnos_codex::files::waiting(v).len(), 1);
     });
 
     // a download only, and only for a file in the list
@@ -316,6 +348,8 @@ fn the_list_holds_the_files_on_no_item_and_codex_counts_the_same() {
         .clone();
     assert_eq!(row["name_hidden"], true, "{row}");
     assert_eq!(row["names"], json!([]), "{row}");
+    assert_eq!(row["never_used"], false, "{row}");
+    assert_eq!(row["from"], Value::Null, "{row}");
     assert!(matches!(src.unattached(&hidden), BlobAnswer::NotFound));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -363,6 +397,14 @@ fn a_file_an_older_article_version_names_is_said_to_be_used() {
     };
     assert_eq!(older(&was), json!([art]), "{list}");
     assert_eq!(older(&never), json!([]), "{list}");
+    // named only by an older version: taken off, not waiting
+    assert_eq!(list["never"], 1, "{list}");
+    let off = rows.iter().find(|f| f["never_used"] == false).unwrap();
+    assert_eq!(
+        off["from"],
+        json!({"item": art, "removed_at": null}),
+        "{list}"
+    );
     assert_eq!(read(&t, &was)["older"], json!([art]));
     let _ = std::fs::remove_dir_all(&dir);
 }

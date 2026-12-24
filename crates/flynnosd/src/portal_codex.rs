@@ -15,7 +15,8 @@
 //! With words, `search` is the Codex search (`@codex/search`): the hit ids in
 //! rank order, each with its snippet, scrubbed like the page's text. A hit
 //! the page may not show is left out. `waiting_files` is how many uploaded
-//! files wait for an article (`@codex`).
+//! files wait for an article (`@codex`); `removed_files` how many stored files
+//! are on nothing because they were taken off something (FT-1554).
 
 use crate::portal_find::clip;
 use crate::portal_item::{hidden_prefixes, render_card, scrub};
@@ -179,9 +180,11 @@ fn landing(schema: &dyn Schema, v: &View, now: i64, q: Option<&str>) -> Value {
         .registry(v, now, "@codex")
         .and_then(|l| l["needs"]["waiting_count"].as_u64())
         .unwrap_or(0);
+    let removed = v.unused_blobs().len() - v.never_used_blobs().len();
     let mut out = json!({
         "count": cards.len(),
         "waiting_files": waiting,
+        "removed_files": removed,
     });
     if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
         out["search"] = search(schema, v, now, q, &cards);

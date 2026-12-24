@@ -133,7 +133,7 @@ export interface MockState {
   /** Stored files POST /owner/file knows, by hex hash (FT-1554). */
   storedFiles: Record<string, StoredFileMock>;
   /** What GET /owner/files answers; null: it fails. Absent: no such files. */
-  loose?: { files: { blob: string; names: string[]; name_hidden: boolean; older?: string[]; mime: string; size: number; uploaded: { at: number; by: string } }[]; total: number; hidden: number } | null;
+  loose?: { files: { blob: string; names: string[]; name_hidden: boolean; older?: string[]; never_used: boolean; from: { item: string; removed_at: number | null } | null; mime: string; size: number; uploaded: { at: number; by: string } }[]; total: number; never: number; hidden: number } | null;
   /** The next forget is done, but the server could not delete everything. */
   purgeIncomplete?: boolean;
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
@@ -1071,7 +1071,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     ownerPlans: new Map(),
     ownerApplied: [],
     storedFiles: {},
-    loose: { files: [], total: 0, hidden: 0 },
+    loose: { files: [], total: 0, never: 0, hidden: 0 },
     marks: newMarks(),
     notes: [],
     loseAnswer: new Set(),
@@ -1302,6 +1302,7 @@ function forgetStored(state: MockState, hex: string) {
   if (state.loose) {
     state.loose.files = state.loose.files.filter((f) => f.blob !== `blob:sha256:${hex}`);
     state.loose.total = state.loose.files.length;
+    state.loose.never = state.loose.files.filter((f) => f.never_used).length;
   }
   type Version = { blob: string; forgotten?: { at: number } };
   type Detail = { attachments?: { hash: string; inline: boolean; forgotten?: { at: number } }[]; article?: { files: (Version & { older: Version[] })[] } };
@@ -1528,7 +1529,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const words = q.split(/\s+/).filter(Boolean);
       const hits = cards.filter((c) => words.every((w) => String(c.title).toLowerCase().includes(w)));
       return json(route, 200, {
-        count: cards.length, waiting_files: state.loose?.total ?? 0, cards,
+        count: cards.length, waiting_files: state.loose?.never ?? 0, removed_files: state.loose ? state.loose.total - state.loose.never : 0, cards,
         ...(q ? { search: { query: q, count: hits.length, hits: hits.map((c) => ({ id: c.id, snippet: null })), partial: false, ignored: null, searched_as_words: null } } : {}),
       });
     }

@@ -17,7 +17,7 @@ The landing page of the Codex, the store of articles: how much it holds, what is
 - `pinned` and `favorites`: article rows.
 - `recent`: the last 10 changed. `most_used`: the top 10 by `touches`, the count of changes, comments and links into an article. Opens are not recorded.
 - `index`: the areas with counts, sub-areas rolled into their parent. `tags`: the 20 most used, as `[tag, n]`.
-- `needs`: `disputed` (claims marked disputed, up to 20), `waiting_files` (stored files that no live attachment, field or comment of any item uses, so ones taken off count too) and `waiting_count`.
+- `needs`: `disputed` (claims marked disputed, up to 20), `waiting_files` (stored files no item ever held: never attached, and named by no version of a field and no comment; one taken off something or left on a removed item is not waiting and is not offered) and `waiting_count`.
 - `search`, `write` and `update`: ready-made calls for searching, writing a whole article in one `apply`, and changing or rolling one back.
 
 ## Example

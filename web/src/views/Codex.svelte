@@ -238,7 +238,7 @@
   {:else if data === null}
     <p class="dim" role="status">Loading the Codex.</p>
   {:else}
-    {#if unchecked || differN || disputed || data.waiting_files || loose}
+    {#if unchecked || differN || disputed || data.waiting_files || data.removed_files || loose}
       <section class="needs" aria-labelledby="needs-h">
         <h2 id="needs-h" class="group">Needs a look</h2>
         <div class="needrow">
@@ -252,8 +252,14 @@
             <button type="button" class="need amber" onclick={() => (clearAll(), (keep.q = 'claim:disputed'))}><strong>{disputed}</strong> with a disputed fact</button>
           {/if}
           <!-- kept while the list is open, so the last forget leaves a way to close it -->
-          {#if data.waiting_files || loose}
-            <button type="button" class="need" aria-expanded={loose} onclick={() => (loose = !loose)}><strong>{data.waiting_files}</strong> {data.waiting_files === 1 ? 'file waits' : 'files wait'} for a page</button>
+          {#if data.waiting_files || data.removed_files || loose}
+            <button type="button" class="need" aria-expanded={loose} onclick={() => (loose = !loose)}>
+              {#if !data.waiting_files && data.removed_files}
+                <strong>{data.removed_files}</strong> {data.removed_files === 1 ? 'file' : 'files'} from removed things
+              {:else}
+                <strong>{data.waiting_files}</strong> {data.waiting_files === 1 ? 'file waits' : 'files wait'} for a page
+              {/if}
+            </button>
           {/if}
         </div>
       </section>

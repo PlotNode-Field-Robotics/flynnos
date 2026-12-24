@@ -48,6 +48,8 @@ export interface Search {
 export interface Landing {
   count: number;
   waiting_files: number;
+  /** Stored files on nothing because they were taken off something. */
+  removed_files: number;
   cards: Card[];
   search?: Search;
 }
