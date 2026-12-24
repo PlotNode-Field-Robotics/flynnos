@@ -50,6 +50,8 @@
   let listFailed = $state(false);
   /** Bumped to read the list again after a change. */
   let reload = $state(0);
+  /** The search and filters the list on screen was read with. */
+  let listFor = '';
 
   let one = $state<Note | null>(null);
   let oneState = $state<'none' | 'loading' | 'ok' | 'missing' | 'failed'>('none');
@@ -80,15 +82,18 @@
   $effect(() => {
     const q = { who, tag, q: query, archived };
     void reload;
+    const asked = JSON.stringify(q);
     const ctl = new AbortController();
     const t = setTimeout(
       async () => {
         try {
           list = await getNotes(q, ctl.signal);
+          listFor = asked;
           listFailed = false;
         } catch {
           // a 401 already sent the person to sign-in (api.ts); a cancel is not a failure
-          if (!ctl.signal.aborted) listFailed = true;
+          // a failed re-read of what is on screen leaves it there
+          if (!ctl.signal.aborted && asked !== listFor) listFailed = true;
         }
       },
       query ? 250 : 0,
@@ -132,10 +137,15 @@
     return () => ctl.abort();
   });
 
-  // someone else may have changed the open note: read it again on a live change
-  // and when the tab comes back. Only `one` is read anew, never the draft; an
-  // editor whose note moved shows both texts (changedElsewhere).
+  // someone else may have written or changed a note: read the list and the open
+  // note again on a live change and when the tab comes back. Only `list` and
+  // `one` are read anew, never the draft; an editor whose note moved shows both
+  // texts (changedElsewhere).
+  let listSoon: ReturnType<typeof setTimeout> | undefined;
   function reread() {
+    // one read of the list for a burst of changes
+    clearTimeout(listSoon);
+    listSoon = setTimeout(() => (reload += 1), 800);
     // a save on its way reads it again itself
     if (!busy && route.id) oneReload += 1;
   }
@@ -233,7 +243,10 @@
   });
 
   let heading1: HTMLHeadingElement | undefined = $state();
-  onMount(() => heading1?.focus());
+  onMount(() => {
+    heading1?.focus();
+    return () => clearTimeout(listSoon);
+  });
 
   const pinned = $derived(list?.notes.filter((n) => n.pinned) ?? []);
   const recent = $derived(list?.notes.filter((n) => !n.pinned) ?? []);
