@@ -199,6 +199,15 @@ p=$(sudo grep -n "$PROBE" "$FILE" | head -1 | cut -d: -f1)
 [ -n "$m" ] && [ "$m" -lt "$p" ] || fail "the marker was overwritten: the restarted log did not append"
 echo "2. a restarted log appends (marker at line $m, new probe at line $p)"
 
+# A new log writes a line at once, with nothing to log: the updater's check
+# of a quiet Mac rests on this (FT-1863).
+headers() { sudo grep -c '^Filtering the log data' "$FILE" || true; }
+h=$(headers)
+sudo launchctl kickstart -k "system/$OSLOG"
+wait_for 30 "the restarted log's first line" bash -c "[ \"\$(sudo grep -c '^Filtering the log data' $FILE)\" -gt $h ]"
+wait_for 15 "the log job running again" running "$OSLOG"
+echo "2b. a restarted log writes its first line at once ($h before, $(headers) after)"
+
 # ---- 3. how late, and are lines cut ----
 lat=()
 for i in 1 2 3 4 5; do
@@ -230,6 +239,13 @@ wait_for 60 "the Tentacle's cursor on the new file" \
   bash -c "sudo cat /var/db/tentacle/oslog.cursor | grep -q '^v1 $new_ino '"
 echo "- newsyslog rotation: .0 kept, a new root:_tentacle 0640 file, log restarted, the Tentacle followed by inode" >> "$summary"
 echo "4. newsyslog rotated, log restarted into the new file, the Tentacle followed (inode $new_ino)"
+# A second rotation keeps the file before as .1, which the Tentacle reads
+# when two came before it reached the end of one (FT-1863).
+sudo newsyslog -F -f /etc/newsyslog.d/org.flynnos.tentacle-oslog.conf
+wait_for 30 "the older rotated file" sudo test -f "$FILE.1"
+sudo grep -q m6-append-marker "$FILE.1" || fail "the oldest lines are not in $FILE.1"
+wait_for 30 "the log job running after the second rotation" running "$OSLOG"
+echo "4b. a second rotation kept $FILE.1"
 
 # ---- 5. a full file (SIGXFSZ) is rotated by the next start (FT-1852) ----
 # A copy of the job with its own folder: the same start line, a 64 KiB limit

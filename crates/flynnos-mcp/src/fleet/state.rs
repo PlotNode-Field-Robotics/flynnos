@@ -331,6 +331,27 @@ impl State {
         }
     }
 
+    /// Did the Mac's log job work just before the last update started
+    /// (FT-1863)? Only then is one that does not work afterwards the
+    /// update's fault; with no record it is not.
+    pub fn set_log_worked(&self, dev: &str, worked: bool) -> Result<(), String> {
+        let f = self.dev_file("logworked", dev)?;
+        if worked {
+            put(&f, "1").map_err(|e| format!("log job record: {e}"))
+        } else {
+            match std::fs::remove_file(&f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("log job record: {e}"))
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    pub fn log_worked(&self, dev: &str) -> bool {
+        self.dev_file("logworked", dev).is_ok_and(|f| there(&f))
+    }
+
     /// Device ids that have an install started and not finished.
     pub fn pending_devices(&self) -> Vec<String> {
         self.ids("installing-")

@@ -101,7 +101,7 @@ jobs:
       # passwordless sudo; Flynn's Macs are never used). It checks that root
       # writes only in root-owned folders, append across a log restart, line
       # latency, newsyslog's rotation followed by inode, the file size
-      # backstop (SIGXFSZ), an upgrade and uninstall --purge.
+      # limit (SIGXFSZ), an upgrade and uninstall --purge.
       - name: Live install (launchd, install.sh and uninstall.sh)
         timeout-minutes: 15
         run: bash .github/scripts/tentacle-macos-install.sh target/debug/tentacle

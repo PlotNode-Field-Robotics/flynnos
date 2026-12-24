@@ -10,6 +10,7 @@
 //! incidents.jsonl            incident snapshots, newest line per id wins; compacted daily; kept
 //! would_haves.jsonl          every would-have with its evidence; capped, kept 90 days
 //! marks.jsonl                scorecard marks; kept
+//! score_keys.json            (in `<data>/kora/`) the idempotency keys of applied scoring plans
 //! state.json                 planner state, heartbeats, tickets, alert times
 //! ```
 //!

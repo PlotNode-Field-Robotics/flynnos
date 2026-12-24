@@ -264,7 +264,7 @@ impl Kora {
                        "accept": format!("sudo flynnosd owner kora accept {} {}", e.device, e.fingerprint)})
             })
             .collect();
-        json!({
+        let mut view = json!({
             "mode": "warn",
             "now_ms": now_ms,
             "devices": devices,
@@ -275,7 +275,16 @@ impl Kora {
             "config_errors": self.config_errors,
             "kora_key": self.public_key(),
             "provenance": PROVENANCE,
-        })
+        });
+        // the applied scoring keys that could not be read; said while the
+        // file kept aside is there
+        let bad = self.dir.join(crate::score::KEYS_BAD_FILE);
+        if self.score_keys_error.is_some() || bad.exists() {
+            view["score_keys_error"] = json!(self.score_keys_error.clone().unwrap_or_else(|| {
+                format!("kora: {} is kept from a file that could not be read; keys applied before that are forgotten (delete it to clear this)", crate::score::KEYS_BAD_FILE)
+            }));
+        }
+        view
     }
 
     /// Device names from the directory, made safe to show. Never called

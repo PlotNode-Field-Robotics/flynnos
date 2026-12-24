@@ -465,6 +465,51 @@ fn a_restart_of_the_server_makes_no_burst_and_loses_nothing() {
     assert!(b.open_incidents().is_empty());
 }
 
+/// FT-1863: the ten minutes go on across a restart.
+#[test]
+fn a_restart_does_not_start_the_ten_minutes_again() {
+    let b = Box_::new("carry");
+    b.run(T0, T0 + 6 * MIN, &web_down());
+    let b = b.restart(T0 + 7 * MIN);
+    // nothing opens from saved state alone
+    assert!(b.rows().is_empty(), "{:?}", b.rows());
+    b.run(T0 + 8 * MIN, T0 + 12 * MIN, &web_down());
+    assert_eq!(b.rows().len(), 1, "{:?}", b.rows());
+    assert_eq!(b.open_incidents().len(), 1);
+}
+
+#[test]
+fn restarts_every_four_minutes_still_say_it_once() {
+    let mut b = Box_::new("deploys");
+    for n in 0..8 {
+        let from = T0 + n * 4 * MIN;
+        b.run(from, from + 2 * MIN, &web_down());
+        b = b.restart(from + 3 * MIN);
+    }
+    assert_eq!(b.rows().len(), 1, "{:?}", b.rows());
+    assert_eq!(b.open_incidents().len(), 1);
+}
+
+#[test]
+fn what_is_back_after_a_restart_is_not_reported() {
+    let b = Box_::new("back");
+    b.run(T0, T0 + 8 * MIN, &web_down());
+    let b = b.restart(T0 + 9 * MIN);
+    b.run(T0 + 10 * MIN, T0 + 30 * MIN, &good());
+    assert!(b.rows().is_empty(), "{:?}", b.rows());
+}
+
+#[test]
+fn a_long_gap_over_a_restart_starts_the_timer_again() {
+    let b = Box_::new("longgap");
+    b.run(T0, T0 + 6 * MIN, &web_down());
+    let b = b.restart(T0 + 20 * MIN);
+    b.run(T0 + 20 * MIN, T0 + 28 * MIN, &web_down());
+    assert!(b.rows().is_empty(), "{:?}", b.rows());
+    b.run(T0 + 30 * MIN, T0 + 30 * MIN, &web_down());
+    assert_eq!(b.rows().len(), 1, "{:?}", b.rows());
+}
+
 #[test]
 fn planned_work_holds_and_never_closes_or_loses() {
     let b = Box_::new("window");
@@ -762,6 +807,8 @@ fn a_part_unknown_for_six_hours_is_said_in_health() {
     r.containers = Some(Section::default());
     b.run(T0, T0 + 5 * HOUR, &r);
     assert_eq!(b.health(T0 + 5 * HOUR)["notes"], json!([]));
+    // a server restart does not start the six hours again (FT-1863)
+    let b = b.restart(T0 + 5 * HOUR + MIN);
     b.run(T0 + 5 * HOUR + 2 * MIN, T0 + 6 * HOUR + 2 * MIN, &r);
     let notes = b.health(T0 + 6 * HOUR + 2 * MIN)["notes"].to_string();
     assert!(

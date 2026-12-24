@@ -528,6 +528,9 @@ pub const FIELD_LIST_CUT: &str = "tentacle.list_cut";
 /// The field on a pool's sample that must end no report: a read-only dataset
 /// is still nearly full. Taken off by the pipeline, never sent.
 pub const FIELD_DISK_HOLD: &str = "tentacle.disk_hold";
+/// The pipeline's own field on a pool's sample: the dataset whose figure it
+/// is, when that is not the pool's mount. Removed there, never sent.
+pub const FIELD_DISK_FROM: &str = "tentacle.disk_from";
 /// Most datasets listed there.
 const QUIET_MAX: usize = 256;
 
@@ -543,9 +546,10 @@ enum Figures {
         pool: Zpool,
         /// Its datasets that are not sampled.
         quiet: String,
-        /// A read-only dataset left out of `fullest` is still at or over
-        /// the fill that ends a report: this sample ends none (FT-1857).
-        hold: bool,
+        /// Read-only datasets left out of `fullest` that are still at or over
+        /// the fill that ends a report, NUL between the mounts: a report about
+        /// one of them does not end (FT-1857, FT-1863).
+        held: String,
         /// `(fill, free, mount point)` of the fullest of those and of the
         /// mount itself, when that is fuller than the pool.
         fullest: Option<(f64, u64, String)>,
@@ -662,15 +666,23 @@ impl Metrics {
             };
             // what a reader of the pool's report must still be told of
             let mut fullest: Option<(f64, u64, String)> = None;
-            let mut hold = false;
+            let mut held: Vec<String> = Vec::new();
             let close_below = self.disk_limit - DISK_CLEAR_MARGIN_PCT;
             let mut see = |i: usize, m: &Mount| {
                 let Some((fill, avail)) = own[i] else {
                     return;
                 };
                 if m.read_only {
-                    // not reported, but not emptied either
-                    hold |= fill >= close_below && fill > pool.used_pct();
+                    // not reported; if a report was about it before it
+                    // turned read-only, it is not emptied either
+                    // (never a snapshot: none was writable to be reported)
+                    if fill >= close_below
+                        && fill > pool.used_pct()
+                        && !m.source.contains('@')
+                        && held.len() < QUIET_MAX
+                    {
+                        held.push(cut(&m.target, 400).to_string());
+                    }
                 } else if fill > fullest.as_ref().map_or(pool.used_pct(), |f| f.0) {
                     fullest = Some((fill, avail, m.target.clone()));
                 }
@@ -698,7 +710,7 @@ impl Metrics {
             let figures = Figures::Pool {
                 pool: pool.clone(),
                 quiet: quiet.join("\0"),
-                hold,
+                held: held.join("\0"),
                 fullest,
             };
             all.push((first, figures));
@@ -749,16 +761,18 @@ impl Metrics {
                 Figures::Quota => e = e.with_field("zfs", "dataset"),
                 Figures::Pool {
                     quiet,
-                    hold,
+                    held,
                     fullest,
                     ..
                 } => {
                     e = e.with_field("zfs", "pool");
-                    if hold {
-                        e = e.with_field(FIELD_DISK_HOLD, "yes");
+                    if !held.is_empty() {
+                        e = e.with_field(FIELD_DISK_HOLD, held);
                     }
                     if let Some((_, _, at)) = fullest.filter(|f| f.2 != m.target) {
-                        e = e.with_field("fullest", cut(&at, 200));
+                        e = e
+                            .with_field("fullest", cut(&at, 200))
+                            .with_field(FIELD_DISK_FROM, cut(&at, 400));
                     }
                     if !quiet.is_empty() {
                         e = e.with_field(FIELD_ZFS_QUIET, quiet);

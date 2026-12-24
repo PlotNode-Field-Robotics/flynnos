@@ -989,6 +989,9 @@ fn response_id(v: &Value) -> Option<String> {
     v.get("id").map(Value::to_string)
 }
 
+/// How [`lost_call`]'s message begins.
+pub const LOST_CALL: &str = "the FlynnOS ledger service restarted while this call was in flight";
+
 /// The error a client gets for a call that was in flight when the hub went
 /// away: it may or may not have been applied.
 pub fn lost_call(id: &str) -> String {
@@ -998,7 +1001,7 @@ pub fn lost_call(id: &str) -> String {
         "id": id,
         "error": {
             "code": -32603,
-            "message": "the FlynnOS ledger service restarted while this call was in flight; a write may or may not have been applied, so check with get or find before retrying"
+            "message": format!("{LOST_CALL}; a write may or may not have been applied, so check with get or find before retrying")
         }
     })
     .to_string();

@@ -250,6 +250,37 @@ pub struct McpFlynn {
     /// Where planned work is registered for Kora (FT-1367): the
     /// updater's own `planned/` folder, which she reads. `None`: not registered.
     planned: Option<PlannedFiles>,
+    /// What [`McpFlynn::start_with`] was given, to open the door again.
+    door: (String, String, bool),
+    /// The door closed under a read of the device list.
+    gone: bool,
+}
+
+/// How long the start of a run waits for a door that closed or cannot be
+/// reached: flynnosd restarts itself for a new build (FT-1863).
+const DOOR_PATIENCE: Duration = Duration::from_secs(60);
+const DOOR_PAUSE: Duration = Duration::from_secs(2);
+const NO_ANSWER: &str = "the FlynnOS door did not answer";
+
+/// Did the door close, or not open? Anything else is an answer.
+fn door_gone(e: &str) -> bool {
+    e.starts_with("door closed")
+        || e == "the door closed"
+        || e.starts_with(NO_ANSWER)
+        || e.starts_with(crate::hub::LOST_CALL)
+}
+
+/// `f` again while the door is gone, for at most [`DOOR_PATIENCE`].
+fn patiently<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let end = Instant::now() + DOOR_PATIENCE;
+    loop {
+        match f() {
+            Err(e) if door_gone(&e) && Instant::now() + DOOR_PAUSE < end => {
+                std::thread::sleep(DOOR_PAUSE);
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Why a tool call did not give data.
@@ -260,7 +291,7 @@ struct ToolErr {
 
 impl McpFlynn {
     pub fn start(mcp: &str, data: &str, agent: &str, epic: &str) -> Result<McpFlynn, String> {
-        Self::start_with(mcp, data, agent, epic, true)
+        patiently(|| Self::start_with(mcp, data, agent, epic, true))
     }
 
     /// `narrow` is the real door: joins the running service with the
@@ -309,16 +340,31 @@ impl McpFlynn {
             epic: epic.into(),
             agent: agent.into(),
             planned: None,
+            door: (mcp.into(), data.into(), narrow),
+            gone: false,
         };
         f.rpc(
             "initialize",
             json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tentacle-fleet","version":"1"}}),
             30,
         )
-        .map_err(|e| format!("the FlynnOS door did not answer (is flynnosd running?): {e}"))?;
-        f.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        .map_err(|e| format!("{NO_ANSWER} (is flynnosd running?): {e}"))?;
+        f.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .map_err(|e| format!("{NO_ANSWER}: {e}"))?;
         let _ = f.tool("brief", json!({}), 30);
         Ok(f)
+    }
+
+    /// A new door in place of one that closed.
+    fn reopen(&mut self) -> Result<(), String> {
+        let (mcp, data, narrow) = self.door.clone();
+        let mut new = Self::start_with(&mcp, &data, &self.agent, &self.epic, narrow)?;
+        std::mem::swap(&mut self.child, &mut new.child);
+        std::mem::swap(&mut self.stdin, &mut new.stdin);
+        std::mem::swap(&mut self.lines, &mut new.lines);
+        self.id = new.id;
+        self.gone = false;
+        Ok(())
     }
 
     /// Register planned work in Kora's folder (FT-1367).
@@ -577,9 +623,17 @@ impl Flynn for McpFlynn {
     }
 
     fn devices(&mut self) -> Result<Vec<Dev>, String> {
-        let r = self
-            .tool("get", json!({"ids": ["@devices"]}), 60)
-            .map_err(|e| e.message)?;
+        // a read: asking again is safe, over a new door
+        let r = patiently(|| {
+            if self.gone {
+                self.reopen()?;
+            }
+            let r = self
+                .tool("get", json!({"ids": ["@devices"]}), 60)
+                .map_err(|e| e.message);
+            self.gone = r.as_ref().is_err_and(|e| door_gone(e));
+            r
+        })?;
         let f = &r["items"][0]["fields"];
         let rows = f["listed"].as_array().or_else(|| f["devices"].as_array());
         Ok(rows
@@ -870,5 +924,60 @@ mod release_tests {
         assert_eq!(tags.len(), 101);
         assert_eq!(tags.last().map(String::as_str), Some("tentacle-v0.3.51"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod door_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// FT-1863: the service restarts while a run begins: not there at first,
+    /// then closed under the read of the device list.
+    #[test]
+    fn a_door_that_closes_at_the_start_of_a_run_is_opened_again() {
+        let d = std::env::temp_dir().join(format!("fleet-door-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mcp = d.join("mcp");
+        std::fs::write(
+            &mcp,
+            r#"#!/bin/sh
+n=$(($(cat "$0.n" 2>/dev/null || echo 0) + 1))
+echo "$n" > "$0.n"
+[ "$n" -eq 1 ] && exit 1
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *@devices*)
+      [ "$n" -eq 2 ] && exit 0
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"structuredContent":{"items":[{"fields":{"listed":[{"id":"DV-1","name":"box","reach":"ssh","state":"ready"}]}}]}}}\n' "$id" ;;
+    *'"id":'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut f = McpFlynn::start(mcp.to_str().unwrap(), "data", "a", "FT-1").unwrap();
+        let devs = f.devices().unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].id, "DV-1");
+        assert_eq!(std::fs::read_to_string(d.join("mcp.n")).unwrap(), "3\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_refusal_is_not_asked_again() {
+        assert!(!door_gone("the call was refused"));
+        // the joined client's own words for a restart under a call
+        let lost: Value = serde_json::from_str(&crate::hub::lost_call("1")).unwrap();
+        assert!(door_gone(lost["error"]["message"].as_str().unwrap()));
+        let mut calls = 0;
+        let r: Result<(), String> = patiently(|| {
+            calls += 1;
+            Err("not allowed".into())
+        });
+        assert_eq!((r.is_err(), calls), (true, 1));
     }
 }
