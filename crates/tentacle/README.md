@@ -311,6 +311,16 @@ delete).
   forgotten over a restart of the Tentacle (another one getting through then
   sends it in a batch under a new id, and it can count twice), and so is one
   whose next try she answers with an error of her own.
+- **No item answered at all.** After three items in a row were parked for
+  getting no answer, it is Kora's path for items that fails: no more are split
+  or parked, and the log says so once. Now and then the newest item is sent on
+  its own. One sent so without an answer stays out of the batches, is sent
+  once more under the same id, and then another has the turn (at most eight
+  wait like that; a restart forgets which).
+- **A hold ends** when none of its items is left in the spool.
+- **What was held back comes late.** What the Tentacle says about a condition
+  carries a number (`said_order`, kept in the state folder) by which Kora
+  drops a message older than one she already took, whatever the clocks say.
 - **A full spool** drops parked items first among those of one severity.
 - **Seeing it.** The heartbeat carries `parked` (items) and `held` (shapes);
   Kora's health view shows them. A refused retry is logged.

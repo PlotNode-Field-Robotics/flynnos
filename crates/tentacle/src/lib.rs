@@ -32,6 +32,7 @@ pub mod collectors;
 pub mod conditions;
 pub mod config;
 pub mod keys;
+pub mod order;
 pub mod out;
 pub mod pipeline;
 pub mod planned_marker;

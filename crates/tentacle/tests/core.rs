@@ -2941,3 +2941,46 @@ fn a_hold_ends_when_none_of_its_items_is_left_and_one_more_refusal_holds_again()
     run_pusher(&mut p, &sp, 200_000_000, 600);
     assert_eq!(sp.lock().unwrap().held_shapes(), ["event/journal"]);
 }
+
+#[test]
+fn the_said_number_only_goes_up_and_a_folded_summary_gets_none() {
+    use kora_core::wire::FIELD_ORDER;
+    let dir = tmp("order");
+    let condition = || {
+        Event::new("DV-13", Source::Metrics, 1, Severity::Warning, "disk full")
+            .with_field("condition", "disk_full")
+    };
+    let numbered = |order: &mut tentacle::order::Order| {
+        let mut e = condition();
+        order.stamp(&mut e);
+        let (epoch, n) = e.fields[FIELD_ORDER].split_once(':').unwrap();
+        (epoch.to_string(), n.parse::<u64>().unwrap())
+    };
+    let mut order = tentacle::order::Order::open(&dir);
+    let first = numbered(&mut order);
+    let second = numbered(&mut order);
+    assert_eq!(second, (first.0.clone(), first.1 + 1));
+    // over a restart, also one that saved nothing on the way out
+    let third = numbered(&mut tentacle::order::Order::open(&dir));
+    assert!(third.0 == first.0 && third.1 > second.1, "{third:?}");
+    let mut plain = Event::new("DV-13", Source::Journal, 1, Severity::Error, "x");
+    order.stamp(&mut plain);
+    assert!(!plain.fields.contains_key(FIELD_ORDER));
+    // the summary of folded lines says an old thing again
+    let mut p = Pipeline::new(Settings::new("DV-13"), 0).unwrap();
+    let mut outs = p.process(condition(), 1);
+    outs.extend(p.process(condition(), 2));
+    outs.extend(p.flush(1_000_000));
+    let summary = outs
+        .iter()
+        .filter_map(|o| match o {
+            Out::Event(e) => Some(e),
+            _ => None,
+        })
+        .find(|e| e.fields.contains_key(FIELD_ORDER))
+        .expect("a summary");
+    let mut again = summary.clone();
+    order.stamp(&mut again);
+    assert_eq!(again.fields[FIELD_ORDER], "");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -19,6 +19,7 @@ use crate::collectors::{
 };
 use crate::config::{Act, Config};
 use crate::keys::DeviceKey;
+use crate::order::Order;
 use crate::out::{Jsonl, Line};
 use crate::pipeline::{Out, Pipeline, PipelineState, Settings};
 use crate::push::{self, Gate, Https};
@@ -123,6 +124,8 @@ const STUCK_REMIND_MS: i64 = 10 * 60_000;
 /// What could not be spooled yet (already scrubbed), oldest first.
 #[derive(Default)]
 struct Held {
+    /// Numbers what Kora keeps a state by ([`crate::order`]).
+    order: Option<Order>,
     items: VecDeque<(Kind, Severity, serde_json::Value)>,
     /// Items that did not fit.
     lost: u64,
@@ -182,7 +185,11 @@ impl Sinks {
                 }
             }
             (Sinks::Live { spool, held, .. }, Out::Event(e)) => {
-                if let Ok(v) = serde_json::to_value(e) {
+                let mut e = e.clone();
+                if let Some(o) = held.order.as_mut() {
+                    o.stamp(&mut e);
+                }
+                if let Ok(v) = serde_json::to_value(&e) {
                     held.put(spool, Kind::Event, e.severity, v);
                 }
             }
@@ -1010,7 +1017,10 @@ pub fn run(opts: Options) -> Result<(), String> {
             Sinks::Live {
                 spool,
                 warn_log,
-                held: Held::default(),
+                held: Held {
+                    order: Some(Order::open(&state_dir)),
+                    ..Held::default()
+                },
             }
         }
     };

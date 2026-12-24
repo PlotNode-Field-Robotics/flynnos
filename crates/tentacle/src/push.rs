@@ -47,7 +47,9 @@
 //! * an item that gets no answer while other pushes do is parked. After
 //!   [`SILENT_LIMIT`] in a row with no item answered, it is the path for
 //!   items that fails, not the items: no more are split or parked, and now
-//!   and then the newest item is tried on its own, to see (FT-1911);
+//!   and then the newest item is tried on its own, to see (FT-1911). One
+//!   sent so without an answer stays out of the batches (Kora may have taken
+//!   it), is tried once more under its id, and then another has the turn;
 //! * after a refusal, heartbeats travel on their own, with their own
 //!   backoff, so they keep flowing whenever Kora takes them;
 //! * heartbeats taken for a batch go back in the queue if the batch cannot
@@ -764,6 +766,21 @@ struct Lost {
 /// After this many unanswered tries of one item, while other pushes get
 /// through, it is parked and the next item has its turn.
 const MAX_UNANSWERED: u32 = 3;
+/// Most items kept out of the batches for having been sent on their own
+/// without an answer.
+const MAX_ALONE: usize = 8;
+
+/// An item sent on its own to see whether items get through, with no answer.
+#[derive(Debug, Clone, Copy, Default)]
+struct Alone {
+    sends: u32,
+    /// [`Pusher::looks`] at its last send.
+    tried: u64,
+    /// As [`Unanswered::times`] and [`Unanswered::taken`], counted once the
+    /// path works.
+    times: u32,
+    taken: u64,
+}
 
 /// Whether this answer says that the path for items works.
 fn answers_items(status: u16) -> bool {
@@ -914,6 +931,12 @@ pub struct Pusher {
     silent_run: u32,
     /// Past [`SILENT_LIMIT`]: try the newest item on its own.
     look: bool,
+    /// Items tried so without an answer, by their number: out of the batches
+    /// until she answers for them. Not kept over a restart.
+    alone: BTreeMap<u64, Alone>,
+    /// Takes turns between those and the batches.
+    alone_turn: bool,
+    looks: u64,
     /// Lines for the local log ([`Pusher::take_notes`]).
     notes: Vec<String>,
     /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
@@ -977,6 +1000,9 @@ impl Pusher {
             lost: None,
             silent_run: 0,
             look: false,
+            alone: BTreeMap::new(),
+            alone_turn: false,
+            looks: 0,
             notes: Vec::new(),
             heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
@@ -1105,15 +1131,20 @@ impl Pusher {
         };
         let (id, seqs) = match resumed {
             Some((id, mut seqs)) => {
-                seqs.retain(|s| spool.get(*s).is_some_and(|i| spool.open_to_send(i)));
+                seqs.retain(|s| {
+                    !self.alone.contains_key(s)
+                        && spool.get(*s).is_some_and(|i| spool.open_to_send(i))
+                });
                 (Some(id), seqs)
             }
             None => (
                 None,
                 spool
-                    .peek_open(self.cur_max)
+                    .peek_open(self.cur_max + self.alone.len())
                     .iter()
                     .map(|i| i.seq)
+                    .filter(|s| !self.alone.contains_key(s))
+                    .take(self.cur_max)
                     .collect(),
             ),
         };
@@ -1447,9 +1478,58 @@ impl Pusher {
         }
     }
 
-    /// The path for items gets no answer: try the newest one on its own, so
-    /// that a few bad items at the front cannot hold the rest for ever. Its
-    /// `batch_id` is the item's, so it is not taken twice.
+    /// The item to try on its own, sealed. While the path fails: one tried
+    /// once, again under its id; else the newest not tried; else the one
+    /// tried longest ago. Once it works: that last one. One that does not
+    /// parse is dropped here, as sealing a batch drops it.
+    fn pick_alone(&mut self, sp: &mut Spool, now: i64) -> Option<(u64, Batch)> {
+        self.alone
+            .retain(|s, _| sp.get(*s).is_some_and(|i| sp.open_to_send(i)));
+        let failing = self.silent_run >= SILENT_LIMIT;
+        loop {
+            let oldest = self.alone.iter().min_by_key(|(_, a)| a.tried);
+            let oldest = oldest.map(|(s, _)| *s);
+            let seq = if failing {
+                let once = self.alone.iter().find(|(_, a)| a.sends == 1);
+                let fresh = || {
+                    if self.alone.len() >= MAX_ALONE {
+                        return None;
+                    }
+                    let open = sp.peek_open(usize::MAX);
+                    let newest = open.iter().rev().find(|i| !self.alone.contains_key(&i.seq));
+                    newest.map(|i| i.seq)
+                };
+                once.map(|(s, _)| *s).or_else(fresh).or(oldest)
+            } else {
+                oldest
+            }?;
+            let item = sp.get(seq)?;
+            let mut batch = self.batch_of(probe_id(item), now, Vec::new());
+            if matches!(add_item(&mut batch, item), Added::Yes) {
+                return Some((seq, batch));
+            }
+            self.alone.remove(&seq);
+            let _ = sp.ack(&[seq]);
+        }
+    }
+
+    /// The batch being sent holds `seq`, which goes another way now: seal it
+    /// again without.
+    fn unseal(&mut self, spool: &Mutex<Spool>, seq: u64) {
+        if !self.pending.as_ref().is_some_and(|p| p.seqs.contains(&seq)) {
+            return;
+        }
+        if let Some(p) = self.pending.take() {
+            self.requeue_heartbeats(p.batch.heartbeats);
+        }
+        if let Ok(mut sp) = spool.lock() {
+            sp.clear_batch();
+        }
+    }
+
+    /// The path for items gets no answer: try one item on its own, so that a
+    /// few bad ones cannot hold the rest for ever. Its `batch_id` is the
+    /// item's, so it is not taken twice.
     fn step_look(
         &mut self,
         spool: &Mutex<Spool>,
@@ -1457,31 +1537,59 @@ impl Pusher {
         events: &mut Vec<Event>,
     ) -> Option<Step> {
         let (seq, batch) = {
-            let sp = spool.lock().ok()?;
-            let item = *sp.peek_open(usize::MAX).last()?;
-            let mut batch = self.batch_of(probe_id(item), now, Vec::new());
-            if !matches!(add_item(&mut batch, item), Added::Yes) {
-                return None;
-            }
-            (item.seq, batch)
+            let mut sp = spool.lock().ok()?;
+            self.pick_alone(&mut sp, now)?
         };
         self.probed = true;
-        let resp = match self.send(&batch) {
+        self.looks += 1;
+        let sent = self.send(&batch);
+        if self.away.is_some() {
+            // she may have taken it: not in a batch, under another id
+            self.unseal(spool, seq);
+            let failing = self.silent_run >= SILENT_LIMIT;
+            let taken = self.taken;
+            let a = self.alone.entry(seq).or_default();
+            a.sends += 1;
+            a.tried = self.looks;
+            if !failing {
+                // other pushes get through: it is this item, in the end
+                if a.times == 0 || a.taken != taken {
+                    a.times += 1;
+                    a.taken = taken;
+                }
+                if a.times >= MAX_UNANSWERED {
+                    self.alone.remove(&seq);
+                    let mut sp = spool.lock().ok()?;
+                    let name = sp.shape_of(sp.get(seq)?).to_string();
+                    sp.set_parked(&[seq], true);
+                    if self.silent.insert(seq) {
+                        count_silent(&mut self.silent_run, &mut self.notes, &name);
+                    }
+                }
+            }
+        }
+        let resp = match sent {
             Ok((r, _)) => r,
             Err(e) => {
                 self.backoff.after(now, self.away);
                 return Some(Step::Retry(e));
             }
         };
+        if self.away.is_none() && resp.status != 429 {
+            self.alone.remove(&seq);
+        }
         if self.away.is_none() && answers_items(resp.status) {
             self.silent_run = 0;
         }
         let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
+        if matches!(resp.status, 400 | 409) && is_clock_refusal(&reply) {
+            return Some(self.clock_refused(now, events));
+        }
         Some(match resp.status {
             200..=299 => {
                 self.taken += 1;
                 self.backoff.ok();
-                let in_batch = self.pending.as_ref().is_some_and(|p| p.seqs.contains(&seq));
+                self.unseal(spool, seq);
                 if let Ok(mut sp) = spool.lock() {
                     if let Some(name) = sp.get(seq).map(|i| sp.shape_of(i).to_string()) {
                         sp.set_shape(&name, Shape::default());
@@ -1489,25 +1597,41 @@ impl Pusher {
                     if let Err(e) = sp.ack(&[seq]) {
                         events.push(spool_failed(&self.device, &e));
                     }
-                    if in_batch {
-                        sp.clear_batch();
-                    }
-                }
-                // sealed again, without it
-                if in_batch && let Some(p) = self.pending.take() {
-                    self.requeue_heartbeats(p.batch.heartbeats);
                 }
                 Step::Delivered {
                     items: 1,
                     orders: reply.orders,
                 }
             }
+            403 => self.not_taken(reply, now, events),
             429 => self.slow_down(now, resp.retry_after_s),
             _ => {
                 self.backoff.after(now, self.away);
                 Step::Retry(answered(&resp))
             }
         })
+    }
+
+    /// A 403: Kora does not take this device. The spool is kept.
+    fn not_taken(&mut self, reply: Reply, now: i64, events: &mut Vec<Event>) -> Step {
+        let state: String = reply
+            .state
+            .or(reply.error)
+            .unwrap_or_else(|| "refused".into())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(32)
+            .collect();
+        if !self.refused_reported {
+            self.refused_reported = true;
+            events.push(push_event(
+                &self.device,
+                Severity::Warning,
+                format!("Kora does not take this device yet ({state}); keeping the spool"),
+            ));
+        }
+        self.backoff.fail_capped(now, REFUSED_MAX_WAIT_MS);
+        Step::Refused(state)
     }
 
     /// Send one batch (or wait). Self-events to record go to `events`.
@@ -1533,8 +1657,21 @@ impl Pusher {
         if !self.backoff.ready(now) {
             return Step::Waiting;
         }
-        if std::mem::take(&mut self.look)
-            && self.silent_run >= SILENT_LIMIT
+        let failing = self.silent_run >= SILENT_LIMIT;
+        let asked = std::mem::take(&mut self.look) && failing;
+        // what was tried alone takes turns with the batches, once the path
+        // works or when there is nothing else
+        let turn = !self.alone.is_empty() && {
+            self.alone_turn = !self.alone_turn;
+            self.alone_turn
+                && (!failing
+                    || spool.lock().is_ok_and(|s| {
+                        s.peek_open(self.alone.len() + 1)
+                            .iter()
+                            .all(|i| self.alone.contains_key(&i.seq))
+                    }))
+        };
+        if (asked || turn)
             && let Some(s) = self.step_look(spool, now, events)
         {
             return s;
@@ -1628,26 +1765,7 @@ impl Pusher {
                 }
             }
             400 => self.bad_batch(spool, p, reply_why(reply), now, events),
-            403 => {
-                let state: String = reply
-                    .state
-                    .or(reply.error)
-                    .unwrap_or_else(|| "refused".into())
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .take(32)
-                    .collect();
-                if !self.refused_reported {
-                    self.refused_reported = true;
-                    events.push(push_event(
-                        &self.device,
-                        Severity::Warning,
-                        format!("Kora does not take this device yet ({state}); keeping the spool"),
-                    ));
-                }
-                self.backoff.fail_capped(now, REFUSED_MAX_WAIT_MS);
-                Step::Refused(state)
-            }
+            403 => self.not_taken(reply, now, events),
             413 => {
                 // Not taken: seal again, smaller, under a new id. The
                 // heartbeats go back in the queue.
