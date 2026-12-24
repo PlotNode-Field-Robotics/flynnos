@@ -2917,3 +2917,112 @@ fn the_service_leaves_room_for_the_package_check() {
         assert!(nix.contains(line), "{line}");
     }
 }
+
+#[test]
+fn a_hold_ends_when_none_of_its_items_is_left_and_one_more_refusal_holds_again() {
+    let (mut p, _) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let sp = spool_from(Source::Journal, Severity::Info, &numbered("bad", LIMIT));
+    run_pusher(&mut p, &sp, 1000, 600);
+    assert_eq!(sp.lock().unwrap().held_shapes(), ["event/journal"]);
+    // the held items leave the device's storage, and nothing new comes
+    {
+        let mut s = sp.lock().unwrap();
+        let gone: Vec<u64> = s
+            .peek(usize::MAX)
+            .iter()
+            .filter(|i| s.shape_of(i) == "event/journal")
+            .map(|i| i.seq)
+            .collect();
+        s.ack(&gone).unwrap();
+    }
+    p.step(&sp, 100_000_000, &mut Vec::new());
+    assert!(sp.lock().unwrap().held_shapes().is_empty());
+    put(&sp, Source::Journal, Severity::Info, "bad again");
+    run_pusher(&mut p, &sp, 200_000_000, 600);
+    assert_eq!(sp.lock().unwrap().held_shapes(), ["event/journal"]);
+}
+
+#[test]
+fn the_said_number_only_goes_up_and_a_folded_summary_gets_none() {
+    use kora_core::wire::FIELD_ORDER;
+    let dir = tmp("order");
+    let condition = || {
+        Event::new("DV-13", Source::Metrics, 1, Severity::Warning, "disk full")
+            .with_field("condition", "disk_full")
+    };
+    let numbered = |order: &mut tentacle::order::Order| {
+        let mut e = condition();
+        order.stamp(&mut e);
+        let (epoch, n) = e.fields[FIELD_ORDER].split_once(':').unwrap();
+        (epoch.to_string(), n.parse::<u64>().unwrap())
+    };
+    let mut order = tentacle::order::Order::open(&dir);
+    let first = numbered(&mut order);
+    let second = numbered(&mut order);
+    assert!(second.0 == first.0 && second.1 > first.1, "{second:?}");
+    // over a restart, also one that saved nothing on the way out
+    let third = numbered(&mut tentacle::order::Order::open(&dir));
+    assert!(third.0 == first.0 && third.1 > second.1, "{third:?}");
+    let mut plain = Event::new("DV-13", Source::Journal, 1, Severity::Error, "x");
+    order.stamp(&mut plain);
+    assert!(!plain.fields.contains_key(FIELD_ORDER));
+    // the summary of folded lines says an old thing again
+    let mut p = Pipeline::new(Settings::new("DV-13"), 0).unwrap();
+    let mut outs = p.process(condition(), 1);
+    outs.extend(p.process(condition(), 2));
+    outs.extend(p.flush(1_000_000));
+    let summary = outs
+        .iter()
+        .filter_map(|o| match o {
+            Out::Event(e) => Some(e),
+            _ => None,
+        })
+        .find(|e| e.fields.contains_key(FIELD_ORDER))
+        .expect("a summary");
+    let mut again = summary.clone();
+    order.stamp(&mut again);
+    assert_eq!(again.fields[FIELD_ORDER], "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_restored_or_odd_count_file_still_goes_up() {
+    use kora_core::wire::{FIELD_ORDER, MAX_FIELDS};
+    use tentacle::order::Order;
+    let dir = tmp("order-restored");
+    let file = dir.join("said_order");
+    let condition = || {
+        Event::new("DV-13", Source::Metrics, 1, Severity::Warning, "disk full")
+            .with_field("condition", "disk_full")
+    };
+    let said = |order: &mut Order, clock: i64| {
+        let mut e = condition();
+        order.stamp_at(&mut e, clock);
+        let (epoch, n) = e.fields[FIELD_ORDER].split_once(':').unwrap();
+        (epoch.to_string(), n.parse::<u64>().unwrap())
+    };
+    let clock = 1_800_000_000_000;
+    // an old copy of the file put back: the clock takes it past
+    std::fs::write(&file, "abc 5\n").unwrap();
+    let mut order = Order::open(&dir);
+    assert_eq!(said(&mut order, clock), ("abc".into(), clock as u64));
+    // a clock that is behind (before time sync) does not take it back
+    assert_eq!(said(&mut order, 0).1, clock as u64 + 1);
+    assert_eq!(said(&mut order, -5).1, clock as u64 + 2);
+    // and one that comes right is followed, without a restart
+    assert_eq!(said(&mut order, clock + 9000).1, clock as u64 + 9000);
+    // an absurd clock is not believed, an absurd file starts again
+    assert_eq!(said(&mut order, i64::MAX).1, clock as u64 + 9001);
+    std::fs::write(&file, format!("abc {}\n", u64::MAX)).unwrap();
+    let (epoch, n) = said(&mut Order::open(&dir), clock);
+    assert!(epoch != "abc" && n == clock as u64, "{epoch} {n}");
+    // no room for another field: none is added
+    let mut full = condition();
+    for i in 0..MAX_FIELDS - 1 {
+        full = full.with_field(format!("f{i}"), "x");
+    }
+    order.stamp_at(&mut full, clock);
+    assert_eq!(full.fields.len(), MAX_FIELDS);
+    assert!(!full.fields.contains_key(FIELD_ORDER));
+    let _ = std::fs::remove_dir_all(&dir);
+}

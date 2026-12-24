@@ -524,6 +524,11 @@ impl Spool {
         self.shapes.get(name).copied().unwrap_or_default()
     }
 
+    /// Whether any item of this shape is in the spool.
+    pub fn has_shape(&self, name: &str) -> bool {
+        self.items.values().any(|i| self.shape_of(i) == name)
+    }
+
     /// The shapes whose items are held.
     pub fn held_shapes(&self) -> Vec<String> {
         self.shapes

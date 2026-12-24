@@ -3162,3 +3162,208 @@ fn a_collector_that_runs_again_ends_its_incident_and_its_plan() {
     said("b-3", t1 + 60_000, Severity::Error, stalled);
     assert_eq!((open_now(), plans()), (1, 2));
 }
+
+// ---- FT-1785: a condition message that comes late ----
+
+/// Post one disk message made at `made`, in a batch sent at `sent` on the
+/// device's clock and received at `now`.
+fn disk_said(kora: &Kora, k: &Ed25519KeyPair, state: &str, made: i64, sent: i64, now: i64) {
+    let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made).with_field("state", state);
+    let id = format!("b-{state}-{made}-{now}");
+    let b = batch_of("DV-13", &id, vec![e], vec![], sent);
+    assert_eq!(post(kora, k, &b, now).status, 200);
+}
+
+fn open_disks(kora: &Kora, now: i64) -> usize {
+    kora.incidents_view(true, REAL, 10, now)["incidents"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn a_late_cleared_closes_nothing_and_a_late_over_opens_nothing() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_said(&kora, &k, "over", at(0), at(0), at(0));
+    // the "cleared" of minute 10 is held back; it is over again at 20
+    disk_said(&kora, &k, "over", at(20), at(20), at(20));
+    disk_said(&kora, &k, "cleared", at(10), at(30), at(30));
+    assert_eq!(open_disks(&kora, at(30)), 1);
+    // the other way: over at 40 is held back, cleared at 50 gets through
+    disk_said(&kora, &k, "cleared", at(50), at(50), at(50));
+    disk_said(&kora, &k, "over", at(40), at(60), at(60));
+    assert_eq!(open_disks(&kora, at(60)), 0);
+}
+
+#[test]
+fn a_late_over_after_a_cleared_that_found_nothing_open_opens_nothing() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-first");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    disk_said(
+        &kora,
+        &k,
+        "cleared",
+        T0 + 10 * MIN,
+        T0 + 10 * MIN,
+        T0 + 10 * MIN,
+    );
+    // also after a restart of Kora
+    drop(kora);
+    let kora = open(t.path(), None);
+    disk_said(&kora, &k, "over", T0, T0 + 20 * MIN, T0 + 20 * MIN);
+    assert_eq!(open_disks(&kora, T0 + 20 * MIN), 0);
+}
+
+#[test]
+fn a_device_clock_set_back_is_still_heard() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-clock");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_said(&kora, &k, "over", at(60), at(60), at(60));
+    // the clock steps back 30 minutes: what it says from now on still counts
+    disk_said(&kora, &k, "cleared", at(31), at(31), at(61));
+    assert_eq!(open_disks(&kora, at(61)), 0);
+    disk_said(&kora, &k, "over", at(32), at(32), at(62));
+    assert_eq!(open_disks(&kora, at(62)), 1);
+    // and on the new clock what is late is still dropped
+    disk_said(&kora, &k, "cleared", at(31), at(33), at(63));
+    assert_eq!(open_disks(&kora, at(63)), 1);
+}
+
+#[test]
+fn a_clock_far_fast_is_still_told_late_from_new() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-fast");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    // what is said at real minute `at` by a clock an hour fast
+    let fast = |m: i64| T0 + (m + 60) * MIN;
+    let at = |m: i64| T0 + m * MIN;
+    disk_said(&kora, &k, "over", fast(0), fast(0), at(0));
+    // the "cleared" of minute 10 is held back; over again at 20
+    disk_said(&kora, &k, "over", fast(20), fast(20), at(20));
+    disk_said(&kora, &k, "cleared", fast(10), fast(30), at(30));
+    assert_eq!(open_disks(&kora, at(30)), 1);
+    assert_eq!(kora.store_health(at(30))["late_messages_dropped"], 1);
+    // the other way: over at 40 held back, cleared at 50 gets through
+    disk_said(&kora, &k, "cleared", fast(50), fast(50), at(50));
+    disk_said(&kora, &k, "over", fast(40), fast(60), at(60));
+    assert_eq!(open_disks(&kora, at(60)), 0);
+    // the clock is put right: what it says now is heard
+    disk_said(&kora, &k, "over", at(65), at(65), at(65));
+    assert_eq!(open_disks(&kora, at(65)), 1);
+    disk_said(&kora, &k, "cleared", at(66), at(66), at(66));
+    assert_eq!(open_disks(&kora, at(66)), 0);
+}
+
+/// As [`disk_said`], with the Tentacle's number for the message.
+fn disk_numbered(kora: &Kora, k: &Ed25519KeyPair, state: &str, order: &str, made: i64, now: i64) {
+    let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made)
+        .with_field("state", state)
+        .with_field(kora_core::wire::FIELD_ORDER, order);
+    let id = format!("b-{}-{now}", order.replace(':', "-"));
+    let b = batch_of("DV-13", &id, vec![e], vec![], now);
+    assert_eq!(post(kora, k, &b, now).status, 200);
+}
+
+#[test]
+fn numbered_messages_go_by_their_number_whatever_the_clock_did() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-numbered");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_numbered(&kora, &k, "over", "a:5", at(60), at(60));
+    // the clock stepped back while offline, and the new one has passed the
+    // old mark by the time this is sent: it is said once, and taken
+    disk_numbered(&kora, &k, "cleared", "a:6", at(50), at(90));
+    assert_eq!(open_disks(&kora, at(90)), 0);
+    // an older number is late, however new its time looks
+    disk_numbered(&kora, &k, "over", "a:4", at(91), at(91));
+    assert_eq!(open_disks(&kora, at(91)), 0);
+    // another epoch: the device lost its count, so it is taken
+    disk_numbered(&kora, &k, "over", "b:0", at(40), at(92));
+    assert_eq!(open_disks(&kora, at(92)), 1);
+    // and a message with no number goes by time
+    disk_said(&kora, &k, "cleared", at(30), at(93), at(93));
+    assert_eq!(open_disks(&kora, at(93)), 1);
+}
+
+#[test]
+fn a_count_that_went_back_is_followed_from_the_second_new_message() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-restored");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_numbered(&kora, &k, "over", "a:1000", at(100), at(100));
+    // restored, with a clock an hour and a half slow
+    let slow = |m: i64| at(m - 90);
+    let say = |state: &str, order: &str, made: i64, sent: i64, now: i64| {
+        let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made)
+            .with_field("state", state)
+            .with_field(kora_core::wire::FIELD_ORDER, order);
+        let id = format!("b-{}-{now}", order.replace(':', "-"));
+        let b = batch_of("DV-13", &id, vec![e], vec![], sent);
+        assert_eq!(post(&kora, &k, &b, now).status, 200);
+    };
+    // held old messages, however many, change nothing
+    say("cleared", "a:3", slow(40), slow(101), at(101));
+    say("cleared", "a:4", slow(41), slow(102), at(102));
+    assert_eq!(open_disks(&kora, at(102)), 1);
+    // one new one alone does not either
+    say("cleared", "a:10", slow(103), slow(103), at(103));
+    assert_eq!(open_disks(&kora, at(103)), 1);
+    say("cleared", "a:11", slow(104), slow(104), at(104));
+    assert_eq!(open_disks(&kora, at(104)), 0);
+    say("over", "a:12", slow(105), slow(105), at(105));
+    assert_eq!(open_disks(&kora, at(105)), 1);
+}
+
+#[test]
+fn a_held_numbered_cleared_does_not_close_what_an_unnumbered_message_said_since() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-mixed");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_numbered(&kora, &k, "over", "a:10", at(0), at(0));
+    disk_said(&kora, &k, "over", at(20), at(20), at(20));
+    disk_numbered(&kora, &k, "cleared", "a:11", at(10), at(30));
+    assert_eq!(open_disks(&kora, at(30)), 1);
+}
+
+#[test]
+fn a_numbered_sample_and_its_line_are_one_saying() {
+    let t = Tmp::new("late-sample");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let line = |msg: &str, order: &str| {
+        Event::new("DV-13", Source::Packages, T0, Severity::Warning, msg)
+            .with_field("os", "macos")
+            .with_field("check", "posture")
+            .with_field(kora_core::wire::FIELD_ORDER, order)
+    };
+    let sample = line("security posture sample", "a:5")
+        .with_field("sample", "posture")
+        .with_field("firewall", "off");
+    let sample = Event {
+        severity: Severity::Info,
+        ..sample
+    };
+    let off = line("macOS security setting firewall is off", "a:6")
+        .with_field("state", "off")
+        .with_field("setting", "firewall");
+    let b = batch_of("DV-13", "b-sample", vec![sample, off], vec![], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    assert_eq!(kora.store_health(T0)["late_messages_dropped"], 0);
+    assert_eq!(open_disks(&kora, T0), 1);
+}

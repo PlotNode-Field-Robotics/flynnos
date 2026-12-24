@@ -1528,3 +1528,47 @@ fn marks_stored_before_occurrences_still_load() {
     let m: kora::model::Mark = serde_json::from_str(old).unwrap();
     assert_eq!((m.incident, m.occurrence), (None, None));
 }
+
+// ---- FT-1911 ----
+
+#[test]
+fn occurrences_past_the_twenty_shown_are_still_named() {
+    let t = Tmp::new("row-many");
+    let (kora, k, id) = disk_row(&t);
+    flynn(&kora, &id, Verdict::Agreed, T0 + MIN);
+    for n in 1..=24 {
+        comes_back(&kora, &k, T0 + n * 20 * MIN);
+        flynn(&kora, &id, Verdict::Agreed, T0 + n * 20 * MIN + MIN);
+    }
+    let row = &disk_rows(&kora, false)[0];
+    assert_eq!(row["earlier_scores"].as_array().unwrap().len(), 20);
+    assert_eq!(row["earlier_scores_left_out"], 4, "{row}");
+    assert_eq!(
+        row["earlier_occurrences_left_out"],
+        json!([T0 + 60 * MIN, T0 + 40 * MIN, T0 + 20 * MIN, 0]),
+        "{row}"
+    );
+    shown(&kora, &id, Verdict::Wrong, Some(0), T0 + 600 * MIN).unwrap();
+    assert_eq!(disk_score(&kora)["wrong"], 1);
+}
+
+#[test]
+fn an_occurrence_sent_with_a_missed_record_is_refused() {
+    let t = Tmp::new("miss-occ");
+    let (kora, _, _) = disk_row(&t);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    let plan = score(&kora, &inc, "missed", "k-mo-1", T0 + MIN);
+    let record = plan["ops"][0]["occurrences"][0]["record"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = shown(&kora, &record, Verdict::Noise, Some(1), T0 + 2 * MIN).unwrap_err();
+    assert!(e.contains("send no occurrence"), "{e}");
+    let ops = json!([{"op": "kora_score", "target": record, "occurrence": 1,
+        "verdict": "noise", "note": "n"}]);
+    let e = kora.score_plan(&ops, &who(), T0 + 3 * MIN).unwrap_err();
+    assert!(e.message.contains("send no occurrence"), "{}", e.message);
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 1);
+    shown(&kora, &record, Verdict::Noise, None, T0 + 4 * MIN).unwrap();
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 0);
+}

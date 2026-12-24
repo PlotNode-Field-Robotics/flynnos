@@ -32,6 +32,10 @@ pub const ORDER_DOMAIN: &[u8] = b"kora-order/1\n";
 pub const MAX_MESSAGE: usize = 16 * 1024;
 /// Most fields on one event.
 pub const MAX_FIELDS: usize = 64;
+
+/// The field in which a Tentacle numbers what it says about a condition:
+/// `<epoch>:<n>`, `n` only ever going up while the epoch stays (FT-1785).
+pub const FIELD_ORDER: &str = "said_order";
 /// Longest field key.
 pub const MAX_FIELD_KEY: usize = 64;
 /// Longest field value.

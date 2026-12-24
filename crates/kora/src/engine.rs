@@ -164,6 +164,14 @@ struct Saved {
     /// What each device's clock read lately ([`clock`]).
     #[serde(default)]
     clocks: BTreeMap<String, clock::ClockWatch>,
+    /// The last condition message taken (FT-1785).
+    #[serde(default)]
+    heard: BTreeMap<String, condition::Heard>,
+    #[serde(default)]
+    late_dropped: u64,
+    /// The incidents of replaced rows (FT-1911).
+    #[serde(default)]
+    past_rows: BTreeMap<String, Vec<String>>,
     /// The unit files installed on each device (FT-1374).
     #[serde(default)]
     installed: DeviceUnits,
@@ -250,9 +258,9 @@ pub struct Engine {
     /// Silence incidents whose plan a window kept quiet, to the end of
     /// that window: if the device is still silent then, the plan is made.
     held_silence: BTreeMap<String, (String, i64)>,
-    /// The fleet updater's failed runs in a row, by device.
     /// Saved: when incidents came back.
     returns: BTreeMap<String, Vec<i64>>,
+    /// The fleet updater's failed runs in a row, by device.
     updater: BTreeMap<String, UpdaterRuns>,
     /// The security settings accepted as off, by device (FT-1437).
     accepted: BTreeMap<String, BTreeSet<String>>,
@@ -282,6 +290,22 @@ pub struct Engine {
     /// The tries counted for each problem ([`tries`]).
     tries: BTreeMap<String, tries::Tries>,
     clocks: BTreeMap<String, clock::ClockWatch>,
+    /// The last condition message taken, by fingerprint ([`condition`]).
+    heard: BTreeMap<String, condition::Heard>,
+    /// The send time of the batch being processed ([`Engine::set_sent`]).
+    sent_ms: Option<i64>,
+    /// When the event being processed was made, as the device has it.
+    made: Option<condition::Made>,
+    /// Condition messages dropped as late, ever.
+    pub late_dropped: u64,
+    /// Late drops by device and condition: the last line, and those since.
+    late_lines: BTreeMap<String, (i64, u64)>,
+    late_notes: Vec<String>,
+    /// Devices whose count may have gone back (FT-1785).
+    behind: BTreeMap<String, condition::Behind>,
+    /// The incidents counted on rows that were replaced, by their
+    /// would-have: their returns stay with it (FT-1911).
+    past_rows: BTreeMap<String, Vec<String>>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -406,6 +430,9 @@ impl Engine {
         let mut rows = BTreeMap::new();
         let mut folded = Vec::new();
         let mut clocks = BTreeMap::new();
+        let mut heard = BTreeMap::new();
+        let mut late_dropped = 0;
+        let mut past_rows = BTreeMap::new();
         let mut tries = BTreeMap::new();
         let mut installed = DeviceUnits::default();
         let mut watch = BTreeMap::new();
@@ -428,6 +455,9 @@ impl Engine {
             rows = saved.rows;
             folded = saved.folded;
             clocks = saved.clocks;
+            heard = saved.heard;
+            late_dropped = saved.late_dropped;
+            past_rows = saved.past_rows;
             tries = saved.tries;
             installed = saved.installed;
             watch = saved
@@ -489,6 +519,14 @@ impl Engine {
             folded,
             tries,
             clocks,
+            heard,
+            sent_ms: None,
+            made: None,
+            late_dropped,
+            late_lines: BTreeMap::new(),
+            late_notes: Vec::new(),
+            behind: BTreeMap::new(),
+            past_rows,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -1036,6 +1074,14 @@ impl Engine {
     /// is the planner's clock (receive time for real devices, the event's
     /// own time in a replay).
     pub fn process(&mut self, e: &Event, now_ms: i64) -> Outcome {
+        // kept from before the clamp below, for what came late (FT-1785)
+        let before = self.made.replace(condition::Made::of(e));
+        let out = self.process_made(e, now_ms);
+        self.made = before;
+        out
+    }
+
+    fn process_made(&mut self, e: &Event, now_ms: i64) -> Outcome {
         let time_ms = settings::not_ahead(e.time_ms, now_ms);
         let held;
         // only Kora says that an expected item is missing (FT-1374)
@@ -2124,6 +2170,15 @@ impl Engine {
         for id in &ids {
             self.keep_returns(id);
         }
+        // bounded: only those of a suggestion still in memory
+        if self.past_rows.len() > RECENT_WOULD_HAVES / 2 {
+            let kept: BTreeSet<&str> = self
+                .would_haves
+                .iter()
+                .map(|w| w.plan.id.as_str())
+                .collect();
+            self.past_rows.retain(|wh, _| kept.contains(wh.as_str()));
+        }
         // bounded: only those a suggestion still in memory is about
         if self.returns.len() > RECENT_WOULD_HAVES {
             let folded = self.counted_incidents();
@@ -2167,6 +2222,9 @@ impl Engine {
             folded: self.folded.clone(),
             tries: self.tries.clone(),
             clocks: self.clocks.clone(),
+            heard: self.heard.clone(),
+            late_dropped: self.late_dropped,
+            past_rows: self.past_rows.clone(),
             installed: self.installed.clone(),
             watch: self
                 .watch

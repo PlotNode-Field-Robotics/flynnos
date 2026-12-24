@@ -651,3 +651,294 @@ fn koras_own_503_is_a_refusal_and_her_restart_is_not() {
         assert_eq!(why.contains("store_unavailable"), !away, "{why}");
     }
 }
+
+/// Takes heartbeats sent on their own; while `broken`, no batch of items
+/// gets an answer.
+struct NoItems {
+    broken: Arc<Mutex<bool>>,
+}
+
+impl push::Transport for NoItems {
+    fn post(
+        &self,
+        _path: &str,
+        body: &[u8],
+        _headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let alone = v["batch_id"].as_str().unwrap().starts_with("h-");
+        if !alone && *self.broken.lock().unwrap() {
+            return Err("timed out".into());
+        }
+        Ok(push::Response {
+            status: 200,
+            body: b"{}".to_vec(),
+            retry_after_s: None,
+        })
+    }
+}
+
+/// Step `steps` times, half a second apart, with a heartbeat now and then.
+/// Gives what was noted for the log.
+fn keep_pushing(p: &mut push::Pusher, sp: &Mutex<Spool>, now: &mut i64, steps: u64) -> Vec<String> {
+    let mut notes = Vec::new();
+    for n in 0..steps {
+        if n % 4 == 0 {
+            p.heartbeat(beat(n));
+        }
+        p.step(sp, *now, &mut Vec::new());
+        notes.extend(p.take_notes());
+        *now += 500;
+    }
+    notes
+}
+
+#[test]
+fn a_kora_that_answers_no_items_does_not_get_the_whole_spool_parked() {
+    let broken = Arc::new(Mutex::new(true));
+    let mut p = push::Pusher::new(
+        Box::new(NoItems {
+            broken: broken.clone(),
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    let sp = spool_with(40);
+    let mut now = 1_000_000;
+    let notes = keep_pushing(&mut p, &sp, &mut now, 6000);
+    assert_eq!(sp.lock().unwrap().depth(), 40);
+    let parked = sp.lock().unwrap().parked().count();
+    assert_eq!(parked, push::SILENT_LIMIT as usize);
+    let said = notes
+        .iter()
+        .filter(|n| n.contains("path for items"))
+        .count();
+    assert_eq!(said, 1, "{notes:?}");
+    *broken.lock().unwrap() = false;
+    keep_pushing(&mut p, &sp, &mut now, 4000);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+}
+
+#[test]
+fn more_bad_items_than_the_limit_do_not_hold_up_the_rest() {
+    let mut p = push::Pusher::new(
+        Box::new(Poisoned {
+            down: Default::default(),
+            posts: Default::default(),
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    let sp = spool_with(0);
+    let bad = push::SILENT_LIMIT as usize + 1;
+    let lines = std::iter::repeat_n("poisoned", bad).chain(std::iter::repeat_n("good", 5));
+    for line in lines {
+        let e = Event::new("DV-13", Source::Journal, 1, Severity::Info, line);
+        let v = serde_json::to_value(&e).unwrap();
+        sp.lock()
+            .unwrap()
+            .push(Kind::Event, Severity::Info, v)
+            .unwrap();
+    }
+    let mut now = 1_000_000;
+    keep_pushing(&mut p, &sp, &mut now, 6000);
+    let sp = sp.lock().unwrap();
+    assert_eq!(sp.depth(), bad as u64);
+    assert!(
+        sp.peek(usize::MAX)
+            .iter()
+            .all(|i| i.body.to_string().contains("poisoned"))
+    );
+}
+
+#[test]
+fn a_batch_split_on_a_503_still_waits_out_her_retry_after() {
+    let slow = Ok((503, Some(100)));
+    let fine = Ok((200, None));
+    let (mut p, ids) = pusher(vec![slow, fine, slow, fine, slow]);
+    let sp = spool_with(2);
+    p.step(&sp, 1_000_000, &mut Vec::new());
+    let mut last = Step::Idle;
+    for now in [1_200_000, 1_400_000] {
+        // a heartbeat gets through between the tries
+        p.heartbeat(beat(1));
+        p.step(&sp, now, &mut Vec::new());
+        last = p.step(&sp, now, &mut Vec::new());
+    }
+    assert!(
+        matches!(&last, Step::Retry(why) if why.contains("halving")),
+        "{last:?}"
+    );
+    assert_eq!(p.step(&sp, 1_499_000, &mut Vec::new()), Step::Waiting);
+    let posted = ids.lock().unwrap().len();
+    p.step(&sp, 1_530_000, &mut Vec::new());
+    assert_eq!(ids.lock().unwrap().len(), posted + 1);
+}
+
+/// What [`Judged`] says to a post with items: None, no answer.
+type Says2 = Arc<Mutex<Option<(u16, &'static str)>>>;
+type Posts = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Takes heartbeats sent on their own, answers items as told, and keeps
+/// every post with items: (`batch_id`, body).
+struct Judged {
+    items: Says2,
+    posts: Posts,
+}
+
+impl push::Transport for Judged {
+    fn post(
+        &self,
+        _path: &str,
+        body: &[u8],
+        _headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        let text = String::from_utf8_lossy(body).into_owned();
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let id = v["batch_id"].as_str().unwrap().to_string();
+        let says = if id.starts_with("h-") {
+            Some((200, "{}"))
+        } else {
+            self.posts.lock().unwrap().push((id, text));
+            *self.items.lock().unwrap()
+        };
+        let (status, body) = says.ok_or_else(|| "timed out".to_string())?;
+        Ok(push::Response {
+            status,
+            body: body.as_bytes().to_vec(),
+            retry_after_s: None,
+        })
+    }
+}
+
+fn judged_pusher() -> (push::Pusher, Says2, Posts) {
+    let items: Says2 = Default::default();
+    let posts: Posts = Default::default();
+    let p = push::Pusher::new(
+        Box::new(Judged {
+            items: items.clone(),
+            posts: posts.clone(),
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    (p, items, posts)
+}
+
+#[test]
+fn an_item_sent_alone_without_an_answer_keeps_its_id() {
+    let (mut p, items, posts) = judged_pusher();
+    let sp = spool_with(40);
+    let mut now = 1_000_000;
+    keep_pushing(&mut p, &sp, &mut now, 2000);
+    *items.lock().unwrap() = Some((200, "{}"));
+    keep_pushing(&mut p, &sp, &mut now, 4000);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    let posts = posts.lock().unwrap();
+    // the newest was tried alone first: never again in a batch
+    let has = |body: &str| body.contains("\"line 39\"");
+    let first = posts
+        .iter()
+        .position(|(id, body)| id.starts_with("p-") && has(body))
+        .expect("tried alone");
+    let ids: BTreeSet<&String> = posts[first..]
+        .iter()
+        .filter(|(_, body)| has(body))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert!(posts[first..].iter().filter(|(_, b)| has(b)).count() > 1);
+}
+
+#[test]
+fn a_bad_newest_item_in_the_batch_does_not_stop_everything() {
+    let posts: Arc<Mutex<Vec<String>>> = Default::default();
+    let mut p = push::Pusher::new(
+        Box::new(Poisoned {
+            down: Default::default(),
+            posts,
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    let sp = spool_with(0);
+    let bad = push::SILENT_LIMIT as usize;
+    let lines = std::iter::repeat_n("poisoned", bad).chain(["good", "poisoned"]);
+    for line in lines {
+        let e = Event::new("DV-13", Source::Journal, 1, Severity::Info, line);
+        let v = serde_json::to_value(&e).unwrap();
+        sp.lock()
+            .unwrap()
+            .push(Kind::Event, Severity::Info, v)
+            .unwrap();
+    }
+    // and nothing newer ever comes
+    let mut now = 1_000_000;
+    keep_pushing(&mut p, &sp, &mut now, 6000);
+    let sp = sp.lock().unwrap();
+    assert_eq!(sp.depth(), bad as u64 + 1);
+    assert!(
+        sp.peek(usize::MAX)
+            .iter()
+            .all(|i| i.body.to_string().contains("poisoned"))
+    );
+}
+
+#[test]
+fn a_junk_newest_item_does_not_stop_the_looking() {
+    let (mut p, items, posts) = judged_pusher();
+    let sp = spool_with(10);
+    let mut now = 1_000_000;
+    keep_pushing(&mut p, &sp, &mut now, 2000);
+    let junk = serde_json::json!({"x": 1});
+    sp.lock()
+        .unwrap()
+        .push(Kind::Event, Severity::Info, junk)
+        .unwrap();
+    let before = posts.lock().unwrap().len();
+    keep_pushing(&mut p, &sp, &mut now, 2000);
+    assert_eq!(sp.lock().unwrap().depth(), 10);
+    let posts = posts.lock().unwrap();
+    assert!(posts[before..].iter().any(|(id, _)| id.starts_with("p-")));
+    drop(posts);
+    *items.lock().unwrap() = Some((200, "{}"));
+    keep_pushing(&mut p, &sp, &mut now, 4000);
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+}
+
+#[test]
+fn a_403_or_a_clock_refusal_of_an_item_alone_is_said_as_one() {
+    for (status, body) in [(403, "{}"), (400, r#"{"error":"clock_skew"}"#)] {
+        let (mut p, items, _) = judged_pusher();
+        let sp = spool_with(10);
+        let mut now = 1_000_000;
+        keep_pushing(&mut p, &sp, &mut now, 2000);
+        *items.lock().unwrap() = Some((status, body));
+        let mut said = false;
+        for n in 0..2000 {
+            if n % 4 == 0 {
+                p.heartbeat(beat(n));
+            }
+            let step = p.step(&sp, now, &mut Vec::new());
+            now += 500;
+            match step {
+                Step::Refused(_) if status == 403 && p.probed() => said = true,
+                Step::Retry(why) if p.probed() => {
+                    assert!(!why.contains("HTTP 400"), "{why}");
+                    said |= status == 400 && why.contains("clock");
+                }
+                _ => {}
+            }
+        }
+        assert!(said, "{status}");
+        assert_eq!(sp.lock().unwrap().depth(), 10);
+    }
+}
