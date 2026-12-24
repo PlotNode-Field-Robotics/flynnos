@@ -197,9 +197,25 @@ impl RuleRow {
     }
 }
 
+/// What a source holds but does not serve, and the owner should hear of
+/// (FT-1879). It carries ids only, never a rule's text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleGaps {
+    /// Live rules the owner once confirmed that no longer read as confirmed
+    /// (changed since, or a field that cannot be read).
+    pub altered: Vec<String>,
+    /// The owner has confirmed a safety rule before, and none is served now.
+    pub no_safety: bool,
+}
+
 /// Where the rules come from. Implemented by the later rule plugin.
 pub trait RuleSource {
     fn rules(&self, view: &View) -> Vec<RuleRow>;
+
+    /// The rules left out that must not go unsaid.
+    fn gaps(&self, _view: &View) -> RuleGaps {
+        RuleGaps::default()
+    }
 }
 
 /// Stage 2's source: no rules.

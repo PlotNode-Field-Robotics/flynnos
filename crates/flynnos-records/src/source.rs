@@ -25,7 +25,7 @@ use crate::kinds::RULE;
 use crate::rules::content_hash;
 use flynnos_items::ids;
 use flynnos_items::model::{ItemState, View};
-use flynnos_sextant::rules::{OwnerToken, Provenance, RuleRow, RuleSource, RuleStrength};
+use flynnos_sextant::rules::{OwnerToken, Provenance, RuleGaps, RuleRow, RuleSource, RuleStrength};
 use flynnos_tron::clu;
 use serde_json::Value;
 
@@ -71,11 +71,57 @@ pub fn row_of(view: &View, it: &ItemState) -> Option<RuleRow> {
     .ok()
 }
 
+/// Whether the owner ever wrote this record's `confirmed_hash`, whoever
+/// wrote it last.
+fn ever_confirmed(view: &View, it: &ItemState) -> bool {
+    it.history.iter().any(|h| {
+        h.ev.changed().iter().any(|p| p == "/fields/confirmed_hash")
+            && view
+                .journal
+                .get(&h.meta.rc)
+                .is_some_and(|j| clu::written_by_owner(&j.blob))
+    })
+}
+
+/// A rule that should be in force and is not: confirmed once, neither
+/// retired, closed nor voided, not waiting as proposed or confirmed, and yet
+/// no row.
+fn left_out(view: &View, it: &ItemState) -> bool {
+    it.kind == RULE
+        && !it.voided
+        && it.closed.is_none()
+        && it
+            .fields
+            .get("state")
+            .is_some_and(|s| !matches!(s.as_str(), Some("proposed" | "confirmed" | "retired")))
+        && ever_confirmed(view, it)
+        && row_of(view, it).is_none()
+}
+
 impl RuleSource for RecordRules {
     fn rules(&self, view: &View) -> Vec<RuleRow> {
         view.items
             .values()
             .filter_map(|it| row_of(view, it))
             .collect()
+    }
+
+    fn gaps(&self, view: &View) -> RuleGaps {
+        let altered = view
+            .items
+            .values()
+            .filter(|it| left_out(view, it))
+            .map(|it| ids::display(it.id))
+            .collect();
+        // retired and voided ones count here: the ledger has held them
+        let held = view.items.values().any(|it| {
+            it.kind == RULE && text(it, "strength") == Some("safety") && ever_confirmed(view, it)
+        });
+        let no_safety = held
+            && !view
+                .items
+                .values()
+                .any(|it| row_of(view, it).is_some_and(|r| r.strength() == RuleStrength::Safety));
+        RuleGaps { altered, no_safety }
     }
 }

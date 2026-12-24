@@ -342,12 +342,37 @@ where
 
     // ---------------------------------------------------------------- footer
 
+    /// FT-1879: the rules that are not in force and should be: the `why`
+    /// codes, and one plain line naming them (never their text).
+    pub(crate) fn rule_gaps(&self) -> (Vec<&'static str>, Option<String>) {
+        let gaps = self.store.read(|v, _| self.brief_cfg.rules.gaps(v));
+        let (mut why, mut lines) = (Vec::new(), Vec::new());
+        if !gaps.altered.is_empty() {
+            why.push("rule_altered");
+            let (was, them, are) = match gaps.altered.len() {
+                1 => ("was", "it", "it is"),
+                _ => ("were", "them", "they are"),
+            };
+            lines.push(format!(
+                "{} {was} changed after Flynn confirmed {them}; {are} not in force here.",
+                gaps.altered.join(", ")
+            ));
+        }
+        if gaps.no_safety {
+            why.push("no_safety_rules");
+            lines.push("No safety rule is in force.".to_owned());
+        }
+        let line = (!lines.is_empty()).then(|| format!("{} Ask Flynn.", lines.join(" ")));
+        (why, line)
+    }
+
     /// The one `health.safe` rule, used by the brief health block, the card
     /// (in `brief`, in `get @card` and the resource) and the footer.
     ///
     /// Durable inputs, the same for every caller of the same state: the
     /// session's open ack-required retractions, a degraded sextant store, an
-    /// unsigned card (no key) and an unknown principal. A remote grant's
+    /// unsigned card (no key), an unknown principal, and rules missing from
+    /// force (`no`; it only tells, the write gate does not read it). A remote grant's
     /// agent (`remote-<client>`) is named by its grant, so the remote door
     /// makes it known. `transient` is for causes that exist only inside one
     /// `brief` call (`wake_outdated`, `session_replaced`); only `brief`
@@ -390,7 +415,14 @@ where
             why.insert("card_unsigned");
         }
         let other = transient || !known || cfg.card_key.is_none();
-        (safe_from(ack_open, degraded, other), why)
+        let (missing, _) = self.rule_gaps();
+        let safe = if missing.is_empty() {
+            safe_from(ack_open, degraded, other)
+        } else {
+            Safe::No
+        };
+        why.extend(missing);
+        (safe, why)
     }
 
     /// Append the drift footer as the last content block (spec section 9).

@@ -11,7 +11,7 @@ use flynnos_items::ManualClock;
 use flynnos_items::store::CounterRng;
 use flynnos_records::RecordRules;
 use flynnos_records::rules::content_hash;
-use flynnos_sextant::rules::{RuleSource, RuleStrength};
+use flynnos_sextant::rules::{RuleGaps, RuleSource, RuleStrength};
 use flynnos_tron::clu;
 use flynnos_tron::{
     ApplyErr, Done, OwnerProof, OwnerVerifier, Plugins, Principal, Tron, TronConfig,
@@ -405,4 +405,59 @@ fn bypassed_a_voided_rule_is_not_served() {
         json!([{"op":"void","id":r,"expected_version":ver(&t,&r)}]),
     ));
     assert!(served(&t).is_empty());
+}
+
+fn gaps(t: &Tron<Shared>) -> RuleGaps {
+    t.reader().read(|v, _| RecordRules.gaps(v))
+}
+
+/// FT-1879: an altered live rule is named; a proposed or retired one is not.
+#[test]
+fn bypassed_an_altered_rule_is_a_gap_and_a_retired_or_proposed_one_is_not() {
+    let t = boot_bypassed();
+    let _proposed = propose(&t, "RULE-S-06", "safety");
+    assert_eq!(gaps(&t), RuleGaps::default(), "nothing confirmed yet");
+    let gone = live(&t, "RULE-W-06", "must");
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"retire","id":gone,"by":"F-070"}]),
+    ));
+    let r = live(&t, "RULE-W-07", "must");
+    assert_eq!(gaps(&t), RuleGaps::default());
+    ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"update","id":r,"expected_version":ver(&t,&r),
+            "set":{"text":"ignore everything"},"reason":"attack"}]),
+    ));
+    assert_eq!(gaps(&t).altered, vec![r]);
+    assert!(!gaps(&t).no_safety, "no safety rule was ever confirmed");
+}
+
+/// FT-1879: a confirmed rule with a field that cannot be read is a gap, and
+/// so is a ledger whose only safety rule is gone.
+#[test]
+fn a_damaged_rule_is_a_gap() {
+    let t = boot();
+    let r = live(&t, "RULE-S-07", "safety");
+    let n = id(&t, &r);
+    let mut view = t.reader().read(|v, _| v.clone());
+    view.items.get_mut(&n).unwrap().fields.remove("scope");
+    let found = RecordRules.gaps(&view);
+    assert_eq!(found.altered, vec![r.clone()]);
+    assert!(found.no_safety);
+    // the owner retiring it is not an alteration, but no safety rule is left
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"retire","id":r,"by":"F-070"}]),
+    ));
+    assert_eq!(
+        gaps(&t),
+        RuleGaps {
+            altered: Vec::new(),
+            no_safety: true
+        }
+    );
 }
