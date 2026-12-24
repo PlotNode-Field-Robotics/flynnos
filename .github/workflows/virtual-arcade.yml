@@ -136,6 +136,7 @@ jobs:
           # 32 MB a set, so such a binary levels off near 320 MB whatever its
           # tests do. Measured 12-24: 255 MB on 12-22, 280 MB after the
           # scrubber grew. Kora herself is smaller: one set on the device.
+          # FT-1913: back to 256 MB after FT-1913.
           BUDGET_KB: "393216"
         run: |
           export BIN_DIR="$RUNNER_TEMP/bin" OUT="$RUNNER_TEMP/twin-out"

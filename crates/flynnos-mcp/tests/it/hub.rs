@@ -223,6 +223,16 @@ fn hub_pids(ledger: &Path) -> Vec<i32> {
         .collect()
 }
 
+/// Whether `pid` is now a `flynnos-mcp --hub` for this ledger, by its command
+/// line (the order of the arguments a client starts its hub with).
+fn is_hub_of(pid: i32, ledger: &Path) -> bool {
+    let out = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output();
+    let want = format!("flynnos-mcp --hub --data {} ", ledger.display());
+    out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&want))
+}
+
 /// Stops every hub of a ledger when a test ends, pass or fail, and then
 /// removes the ledger's folder. A test must not remove that folder itself:
 /// the hubs' pids are read from the log in it, and with the log gone nothing
@@ -234,8 +244,12 @@ pub(crate) struct Hubs(pub(crate) PathBuf);
 impl Drop for Hubs {
     fn drop(&mut self) {
         for pid in hub_pids(&self.0) {
-            // SAFETY: kill(2) on a pid this test's clients started.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+            // the log also names hubs that have ended, and their pids may
+            // since belong to anyone's process
+            if is_hub_of(pid, &self.0) {
+                // SAFETY: kill(2) on a hub serving this test's own ledger.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
         }
         if let Some(dir) = self.0.parent() {
             let _ = std::fs::remove_dir_all(dir);
