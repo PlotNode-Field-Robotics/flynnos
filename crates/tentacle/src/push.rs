@@ -931,6 +931,12 @@ fn keep_newest_state(queue: &mut [Heartbeat]) {
     }
 }
 
+/// The self-event of an item tried on its own that could not be taken out of
+/// the spool.
+fn spool_failed(device: &str, why: &str) -> Event {
+    push_event(device, Severity::Error, format!("spool: {why}"))
+}
+
 /// A self-event from the sending side.
 pub fn push_event(device: &str, sev: Severity, msg: String) -> Event {
     Event::new(device, Source::App, crate::util::now_ms(), sev, msg)
@@ -1388,11 +1394,7 @@ impl Pusher {
                 self.silent.remove(&seq);
                 if let Ok(mut sp) = spool.lock() {
                     if let Err(e) = sp.ack(&[seq]) {
-                        events.push(push_event(
-                            &self.device,
-                            Severity::Error,
-                            format!("spool: {e}"),
-                        ));
+                        events.push(spool_failed(&self.device, &e));
                     }
                     if was_parked {
                         // Kora takes what she refused: try them all again.
@@ -1485,11 +1487,7 @@ impl Pusher {
                         sp.set_shape(&name, Shape::default());
                     }
                     if let Err(e) = sp.ack(&[seq]) {
-                        events.push(push_event(
-                            &self.device,
-                            Severity::Error,
-                            format!("spool: {e}"),
-                        ));
+                        events.push(spool_failed(&self.device, &e));
                     }
                     if in_batch {
                         sp.clear_batch();
