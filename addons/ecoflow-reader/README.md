@@ -63,7 +63,10 @@ Each change is range-checked, sent, then confirmed by the unit's own next
 report. The result is in the log and in the **Last write** sensor. If the unit
 does not report the new value in `write_timeout_s`, the log says `MISMATCH`.
 One write at a time: a change sent while the previous one is still waiting
-for the unit is refused, and so is any change while one of the unit's parts
+for the unit is refused. A change that waited more than 5 seconds, arrived
+while the unit or the broker was not connected yet, or is a retained or
+redelivered MQTT message is never sent: the log and **Last write** say why.
+So is any change while one of the unit's parts
 has not reported for 15 seconds. **AC output off cuts power to whatever is plugged
 into the AC sockets. Power off switches the whole unit off** (every output);
 it counts as confirmed only when the unit closes the link after the command was

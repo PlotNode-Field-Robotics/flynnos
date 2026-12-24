@@ -9,10 +9,11 @@
 //! reported at WARN in a rate-limited summary, and shown on a diagnostic sensor.
 
 use crate::config::MqttCfg;
+pub use crate::device::Command;
 use crate::device::Sink;
 use crate::discovery::{BRIDGE_STATUS, Topics};
 use crate::log;
-use rumqttc::{Client, Event, LastWill, MqttOptions, Packet, QoS};
+use rumqttc::{Client, Event, LastWill, MqttOptions, Outgoing, Packet, QoS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -157,8 +158,106 @@ impl Sink for MqttSink {
     }
 }
 
-/// A command for one device: the setting key and the payload text.
-pub type Command = (String, String);
+/// Nothing is a command until the broker has acknowledged the subscriptions
+/// asked for on this connection. rumqttc keeps what it had already read when a
+/// connection fails and hands it out after the reconnect, where a publish
+/// would be stamped as just received.
+struct CommandGate {
+    closed: bool,
+    /// Subscriptions that have to be acknowledged before it opens.
+    need: usize,
+    acked: usize,
+    /// Ids of the subscriptions sent, and not yet acknowledged, since it closed.
+    asked: Vec<u16>,
+}
+
+impl CommandGate {
+    fn new(need: usize) -> Self {
+        CommandGate {
+            closed: true,
+            need,
+            acked: 0,
+            asked: Vec::new(),
+        }
+    }
+
+    fn lost(&mut self) {
+        *self = CommandGate::new(self.need);
+    }
+
+    fn see(&mut self, ev: &Event) {
+        match ev {
+            Event::Outgoing(Outgoing::Subscribe(id)) if self.closed => self.asked.push(*id),
+            // A SubAck left over from before an error has an id not in here.
+            Event::Incoming(Packet::SubAck(a)) if self.asked.contains(&a.pkid) => {
+                self.asked.retain(|id| *id != a.pkid);
+                self.acked += 1;
+                self.closed = self.acked < self.need;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the broker sends, turned into commands. No I/O, so it is tested with
+/// made-up events.
+struct Inbound {
+    routes: Vec<(Topics, Sender<Command>)>,
+    ha_status: String,
+    gate: CommandGate,
+}
+
+impl Inbound {
+    fn new(
+        routes: Vec<(Topics, Sender<Command>)>,
+        ha_status: String,
+        subscribe_commands: bool,
+    ) -> Self {
+        // The Home Assistant status topic, then one command filter per device.
+        let need = 1 + if subscribe_commands { routes.len() } else { 0 };
+        Inbound {
+            routes,
+            ha_status,
+            gate: CommandGate::new(need),
+        }
+    }
+
+    /// Take one event. True when Home Assistant announced it is online.
+    fn event(&mut self, ev: &Event) -> bool {
+        self.gate.see(ev);
+        let Event::Incoming(Packet::Publish(p)) = ev else {
+            return false;
+        };
+        let long = p.payload.len() > 128;
+        if p.topic == self.ha_status {
+            return !long && !p.retain && String::from_utf8_lossy(&p.payload).trim() == "online";
+        }
+        let refused = if p.retain {
+            Some("a retained message is not a command")
+        } else if p.dup {
+            Some("a redelivered (dup) message is not a command")
+        } else if long {
+            Some("the message is too long")
+        } else if self.gate.closed {
+            Some("received before the command subscription was acknowledged")
+        } else {
+            None
+        };
+        for (t, tx) in &self.routes {
+            if let Some(key) = t.command_key(&p.topic) {
+                let payload = if long {
+                    "(too long)".into()
+                } else {
+                    String::from_utf8_lossy(&p.payload)
+                };
+                let mut c = Command::new(key, &payload);
+                c.refused = refused;
+                let _ = tx.send(c);
+            }
+        }
+        false
+    }
+}
 
 /// Connect and start the network thread. The returned counter goes up on every
 /// (re)connect and when Home Assistant announces it is online; devices re-send
@@ -196,9 +295,15 @@ pub fn connect(
     let generation = Arc::new(AtomicU64::new(1));
     let gen2 = Arc::clone(&generation);
     let c2 = client.clone();
+    let mut inbound = Inbound::new(routes, ha_status.clone(), subscribe_commands);
     std::thread::spawn(move || {
         let mut failing = false;
         for ev in connection.iter() {
+            if let Ok(e) = &ev
+                && inbound.event(e)
+            {
+                gen2.fetch_add(1, Ordering::SeqCst);
+            }
             match ev {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
                     log::info("mqtt connected");
@@ -210,32 +315,16 @@ pub fn connect(
                         log::warn(&format!("mqtt subscribe failed: {e}"));
                     }
                     if subscribe_commands {
-                        for (t, _) in &routes {
+                        for (t, _) in &inbound.routes {
                             if let Err(e) = c2.try_subscribe(t.command_filter(), QoS::AtLeastOnce) {
                                 log::warn(&format!("mqtt command subscribe failed: {e}"));
                             }
                         }
                     }
                 }
-                Ok(Event::Incoming(Packet::Publish(p))) => {
-                    if p.payload.len() > 128 || p.retain {
-                        continue;
-                    }
-                    let body = String::from_utf8_lossy(&p.payload).into_owned();
-                    if p.topic == ha_status {
-                        if body.trim() == "online" {
-                            gen2.fetch_add(1, Ordering::SeqCst);
-                        }
-                        continue;
-                    }
-                    for (t, tx) in &routes {
-                        if let Some(key) = t.command_key(&p.topic) {
-                            let _ = tx.send((key.to_string(), body.clone()));
-                        }
-                    }
-                }
                 Ok(_) => {}
                 Err(e) => {
+                    inbound.gate.lost();
                     ob.set_connected(false);
                     if !failing {
                         log::warn(&format!("mqtt connection problem: {e}; retrying"));
@@ -346,6 +435,79 @@ mod tests {
         assert_eq!(Sink::dropped(&sink), 7);
         sink.publish("t/0", "newer", true);
         assert_eq!(ob.dropped(), 7);
+    }
+
+    const SET: &str = "ecoflow_reader/ecoflow_delta_pro/set/ac_out";
+
+    fn inbound() -> (Inbound, std::sync::mpsc::Receiver<Command>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let routes = vec![(Topics::new("ecoflow_delta_pro"), tx)];
+        (Inbound::new(routes, "ha/status".into(), true), rx)
+    }
+
+    fn asked(i: &mut Inbound, id: u16) {
+        i.event(&Event::Outgoing(Outgoing::Subscribe(id)));
+    }
+
+    fn acked(i: &mut Inbound, pkid: u16) {
+        i.event(&Event::Incoming(Packet::SubAck(rumqttc::SubAck {
+            pkid,
+            return_codes: Vec::new(),
+        })));
+    }
+
+    /// Deliver `OFF` to the AC output and return why it was refused, if it was.
+    fn deliver(
+        i: &mut Inbound,
+        rx: &std::sync::mpsc::Receiver<Command>,
+        retain: bool,
+        dup: bool,
+    ) -> Option<&'static str> {
+        let mut p = rumqttc::Publish::new(SET, QoS::AtLeastOnce, "OFF");
+        p.retain = retain;
+        p.dup = dup;
+        i.event(&Event::Incoming(Packet::Publish(p)));
+        let c = rx.try_recv().expect("handed on, to be logged and shown");
+        assert_eq!((c.key.as_str(), c.payload.as_str()), ("ac_out", "OFF"));
+        c.refused
+    }
+
+    #[test]
+    fn nothing_is_a_command_until_the_subscriptions_are_acked() {
+        let (mut i, rx) = inbound();
+        let before = |w: Option<&str>| w.is_some_and(|w| w.contains("before"));
+        assert!(before(deliver(&mut i, &rx, false, false)));
+        asked(&mut i, 1);
+        asked(&mut i, 2);
+        acked(&mut i, 1);
+        assert!(
+            before(deliver(&mut i, &rx, false, false)),
+            "status topic only"
+        );
+        acked(&mut i, 2);
+        assert_eq!(deliver(&mut i, &rx, false, false), None);
+        // after an error: what was acked or left over no longer counts
+        i.gate.lost();
+        assert!(before(deliver(&mut i, &rx, false, false)));
+        acked(&mut i, 2);
+        asked(&mut i, 3);
+        asked(&mut i, 4);
+        acked(&mut i, 3);
+        acked(&mut i, 1);
+        assert!(before(deliver(&mut i, &rx, false, false)));
+        acked(&mut i, 4);
+        assert_eq!(deliver(&mut i, &rx, false, false), None);
+    }
+
+    #[test]
+    fn a_retained_or_redelivered_message_is_not_a_command() {
+        let (mut i, rx) = inbound();
+        asked(&mut i, 1);
+        asked(&mut i, 2);
+        acked(&mut i, 1);
+        acked(&mut i, 2);
+        assert!(deliver(&mut i, &rx, true, false).is_some_and(|w| w.contains("retained")));
+        assert!(deliver(&mut i, &rx, false, true).is_some_and(|w| w.contains("dup")));
     }
 
     #[test]
