@@ -378,14 +378,7 @@ fn a_password_key_before_a_host_takes_the_whole_value() {
                 for eq in ["=", ":"] {
                     let line = format!("db=1{sep}{key}{eq}{a}!{b}@x.de{tail}");
                     let out = clean(&line);
-                    // `;pw:x@x.de` reads as `user:password@host` to an earlier
-                    // rule, as on main: the password goes, the path stays.
-                    let tail_stays = eq == ":" && sep != "&";
-                    let gone = if tail_stays { "" } else { "TailPart" };
-                    for part in [a.as_str(), b.as_str(), gone] {
-                        if part.is_empty() {
-                            continue;
-                        }
+                    for part in [a.as_str(), b.as_str(), "TailPart"] {
                         assert!(!out.contains(part), "{line} -> {out}");
                     }
                 }
