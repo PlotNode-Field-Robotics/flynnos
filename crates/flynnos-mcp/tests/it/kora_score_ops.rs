@@ -140,7 +140,7 @@ fn a_key_never_stands_for_both_an_item_write_and_koras_marks() {
     let seen: Seen = Seen::default();
     let c = core(&seen);
     let who = agent("desk-a");
-    let capture = json!([{"op": "capture", "subject": "a thing"}]);
+    let capture = json!([{"op": "capture", "title": "a thing"}]);
     let (a, err) = call(
         &c,
         &who,

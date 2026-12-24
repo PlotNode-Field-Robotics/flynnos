@@ -2321,6 +2321,12 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
 
 // ---- review fixes: rollback only when it is safe ----
 
+/// Was the Mac sent the rollback script? (`kickstart -k` alone does not say
+/// so: the check of the log job may restart that job too.)
+fn mac_rolled_back(fx: &Fx) -> bool {
+    fx.touched("MAC", "no tentacle.prev to go back to")
+}
+
 fn rolled_back(fx: &Fx, name: &str) -> bool {
     fx.touched(name, LINUX_ROLLBACK)
 }
@@ -3081,7 +3087,7 @@ fn a_mac_that_went_bad_is_put_back_proven_ticketed_and_halts_only_the_macs() {
         .unwrap();
     assert!(t.1.contains("Only the Macs are halted") && t.1.contains("halted-mac-0.3.22"));
     assert!(!t.1.contains("rollout of 0.3.22 is halted"), "{}", t.1);
-    assert!(fx.touched("MAC", "launchctl kickstart -k system/org.flynnos.tentacle"));
+    assert!(mac_rolled_back(&fx));
     assert_eq!(*fx.nodes[1].now.borrow(), OLD, "the old program is back");
     assert!(
         fx.tickets
@@ -3162,7 +3168,7 @@ fn nothing_that_happens_before_the_switch_is_rolled_back_or_ticketed() {
         assert!(w.contains("nothing was changed"), "{case}: {w}");
         assert!(fx.tickets.is_empty(), "{case}: no ticket");
         assert!(!r.halted && r.failed() == 0, "{case}");
-        assert!(!fx.touched("MAC", "kickstart"), "{case}: no rollback");
+        assert!(!mac_rolled_back(&fx), "{case}: no rollback");
         assert!(
             st.halted_mac(flynnos_mcp::fleet::release::Version(0, 3, 22))
                 .is_none()
@@ -5042,7 +5048,7 @@ fn a_mac_whose_result_was_lost_but_is_healthy_is_not_restored() {
         "{}",
         r.line()
     );
-    assert!(!fx.touched("MAC", "kickstart -k"));
+    assert!(!mac_rolled_back(&fx));
     assert!(st.pending("DV-7").is_none() && st.halted_mac(v(22)).is_none());
 }
 
@@ -5079,7 +5085,7 @@ fn a_mac_left_half_done_is_settled_after_a_restart() {
             "{tag}: {}",
             r.line()
         );
-        assert!(!fx.touched("MAC", "kickstart -k"), "{tag}");
+        assert!(!mac_rolled_back(&fx), "{tag}");
         assert!(st.halted_mac(v(22)).is_none(), "{tag}");
     }
 }
