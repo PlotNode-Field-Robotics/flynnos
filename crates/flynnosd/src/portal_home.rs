@@ -1023,6 +1023,8 @@ mod tests {
         let b = Board::new();
         let mut silent = target("s", "Sigma", State::Down);
         silent.failed = Some(Level::Reachable);
+        // it did not answer at its last check
+        silent.last_seen_ms = Some(1_000);
         let mut off = target("o", "Omega", State::Off);
         off.why = Some("timed out".into());
         b.publish(vec![target("a", "Alpha", State::Up), silent, off]);
