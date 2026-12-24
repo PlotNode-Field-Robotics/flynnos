@@ -267,7 +267,7 @@ fn stopped_after_the_batch_is_read_and_before_it_is_saved() {
 }
 
 #[test]
-fn stopped_after_the_batch_is_saved_and_before_it_is_answered() {
+fn a_saved_batch_whose_answer_is_lost_is_not_taken_again() {
     let (tmp, gate) = (Tmp::new("after"), Arc::new(Gate::default()));
     let kora = open(&tmp.0, &gate);
     let k = enrolled(&kora);

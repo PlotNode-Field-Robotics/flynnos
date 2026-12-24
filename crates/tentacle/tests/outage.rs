@@ -196,42 +196,85 @@ fn a_short_outage_writes_nothing() {
     let mut log = PushLog::default();
     let mut now = 1_000;
     while now < 1_000 + AWAY_QUIET_MS {
-        assert_eq!(log.failed_away(now, "Kora answered HTTP 502"), None);
+        assert_eq!(log.failed_away(now, "Kora answered HTTP 502", 0), None);
         now += 5_000;
     }
     assert_eq!(log.delivered(now), None, "nor when it works again");
 }
 
 #[test]
-fn a_long_outage_writes_one_line_and_one_when_it_ends() {
+fn a_long_outage_is_said_once_then_every_ten_minutes() {
     let mut log = PushLog::default();
-    let lines: Vec<String> = (0..2_000)
-        .filter_map(|i| log.failed_away(1_000 + i * 30_000, "connection failed"))
+    // 42 minutes of tries, 30 s apart
+    let lines: Vec<String> = (0..=84)
+        .filter_map(|i| log.failed_away(1_000 + i * 30_000, "connection failed", 0))
         .collect();
-    assert_eq!(lines.len(), 1, "no reminders: {lines:?}");
+    assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(
         lines[0],
         "push to Kora failed for 120s (5 tries): connection failed"
     );
-    let back = log.delivered(90_000_000).unwrap();
-    assert!(back.contains("works again after 2000"), "{back}");
-    assert_eq!(log.delivered(90_001_000), None);
+    assert_eq!(
+        lines[1],
+        "push to Kora still failing for 720s (25 tries): connection failed"
+    );
+    let back = log.delivered(1_000 + 85 * 30_000).unwrap();
+    assert!(back.contains("works again after 85"), "{back}");
+    assert_eq!(log.delivered(3_000_000), None);
     // the next outage starts afresh
-    assert_eq!(log.failed_away(91_000_000, "connection failed"), None);
+    assert_eq!(log.failed_away(9_000_000, "connection failed", 0), None);
+}
+
+/// One restart every ten minutes, all day.
+#[test]
+fn a_deploy_every_ten_minutes_stays_quiet() {
+    let mut log = PushLog::default();
+    for deploy in 0..30 {
+        let from = 1_000 + deploy * 600_000;
+        for i in 0..3 {
+            let at = from + i * 20_000;
+            assert_eq!(log.failed_away(at, "Kora answered HTTP 502", 0), None);
+        }
+        assert_eq!(log.delivered(from + 60_000), None);
+        for i in 2..10 {
+            assert_eq!(log.delivered(from + i * 60_000), None);
+        }
+    }
+}
+
+/// Up for a moment every 90 s is never two minutes down, and still said.
+#[test]
+fn a_server_that_is_mostly_down_is_said() {
+    let mut log = PushLog::default();
+    let mut lines = Vec::new();
+    for cycle in 0..40 {
+        let from = 1_000 + cycle * 90_000;
+        for i in 0..4 {
+            lines.extend(log.failed_away(from + i * 20_000, "connection failed", 0));
+        }
+        lines.extend(log.delivered(from + 80_000));
+    }
+    // an hour of it: one line every ten minutes or so, and no "works again"
+    assert!((5..=7).contains(&lines.len()), "{lines:?}");
+    for l in &lines {
+        assert!(l.contains("keeps failing"), "{l}");
+    }
 }
 
 #[test]
-fn one_try_before_a_sleep_and_one_after_it_are_not_an_outage() {
+fn tries_before_and_after_a_sleep_are_not_one_outage() {
     let mut log = PushLog::default();
-    assert_eq!(log.failed_away(1_000, "connection failed"), None);
-    assert_eq!(log.failed_away(36_000_000, "connection failed"), None);
-    assert_eq!(log.delivered(36_010_000), None);
+    assert_eq!(log.failed_away(1_000, "connection failed", 0), None);
+    // and two just after it woke
+    assert_eq!(log.failed_away(36_000_000, "connection failed", 0), None);
+    assert_eq!(log.failed_away(36_010_000, "connection failed", 0), None);
+    assert_eq!(log.delivered(36_020_000), None);
 }
 
 #[test]
 fn a_refusal_is_said_at_once_even_during_an_outage() {
     let mut log = PushLog::default();
-    assert_eq!(log.failed_away(1_000, "connection failed"), None);
+    assert_eq!(log.failed_away(1_000, "connection failed", 0), None);
     let line = log.failed(3_000, "Kora answered HTTP 401").unwrap();
     assert!(line.ends_with("failed: Kora answered HTTP 401"), "{line}");
     assert!(log.delivered(4_000).is_some());
@@ -239,9 +282,110 @@ fn a_refusal_is_said_at_once_even_during_an_outage() {
     // and right after the outage line, not a minute later
     let mut log = PushLog::default();
     for i in 0..5 {
-        log.failed_away(1_000 + i * 30_000, "connection failed");
+        log.failed_away(1_000 + i * 30_000, "connection failed", 0);
     }
     let line = log.failed(122_000, "Kora answered HTTP 401").unwrap();
     assert!(line.contains("HTTP 401"), "{line}");
     assert_eq!(log.failed(123_000, "Kora answered HTTP 400"), None);
+}
+
+#[test]
+fn a_long_retry_after_is_not_taken_for_a_sleep() {
+    let mut log = PushLog::default();
+    let lines: Vec<String> = (0..4)
+        .filter_map(|i| log.failed_away(1_000 + i * 300_000, "x", 300_000))
+        .collect();
+    assert!(!lines.is_empty());
+}
+
+#[test]
+fn retry_after_zero_is_not_a_busy_loop() {
+    for status in [429, 502, 503, 504] {
+        let (mut p, ids) = pusher(vec![Ok((status, Some(0))), Ok((200, None))]);
+        let sp = spool_with(1);
+        p.step(&sp, 1_000_000, &mut Vec::new());
+        assert_eq!(
+            p.step(&sp, 1_001_499, &mut Vec::new()),
+            Step::Waiting,
+            "{status}"
+        );
+        assert_eq!(ids.lock().unwrap().len(), 1, "{status}");
+        p.step(&sp, 1_003_000, &mut Vec::new());
+        assert_eq!(ids.lock().unwrap().len(), 2, "{status}");
+    }
+}
+
+#[test]
+fn two_items_tried_on_their_own_have_two_ids() {
+    let (mut p, ids) = pusher(vec![
+        Ok((400, None)), // both
+        Ok((400, None)), // the first, parked
+        Ok((400, None)), // the second, parked
+        Ok((200, None)),
+        Ok((200, None)),
+    ]);
+    // of two shapes, so that one getting through does not unpark the other
+    let sp = spool_with(1);
+    let e = Event::new("DV-13", Source::Kmsg, 1, Severity::Info, "another");
+    sp.lock()
+        .unwrap()
+        .push(
+            Kind::Event,
+            Severity::Info,
+            serde_json::to_value(&e).unwrap(),
+        )
+        .unwrap();
+    let mut now = 1_000_000;
+    for _ in 0..1000 {
+        if sp.lock().unwrap().depth() == 0 {
+            break;
+        }
+        p.step(&sp, now, &mut Vec::new());
+        now += 10_000;
+    }
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    let ids = ids.lock().unwrap();
+    let probes: BTreeSet<&String> = ids.iter().filter(|i| i.starts_with("p-")).collect();
+    assert_eq!(probes.len(), 2, "{ids:?}");
+}
+
+/// Answers every post with one status and body.
+struct Says(u16, &'static str);
+
+impl push::Transport for Says {
+    fn post(
+        &self,
+        _path: &str,
+        _body: &[u8],
+        _headers: &[(&'static str, String)],
+    ) -> Result<push::Response, String> {
+        Ok(push::Response {
+            status: self.0,
+            body: self.1.as_bytes().to_vec(),
+            retry_after_s: None,
+        })
+    }
+}
+
+#[test]
+fn koras_own_503_is_a_refusal_and_her_restart_is_not() {
+    for (body, away) in [
+        ("", true),
+        ("<html>503 Service Unavailable</html>", true),
+        (r#"{"error":"restarting","retry_after_s":5}"#, true),
+        (r#"{"error":"store_unavailable"}"#, false),
+    ] {
+        let mut p = push::Pusher::new(
+            Box::new(Says(503, body)),
+            DeviceKey::from_seed([3; 32]),
+            "DV-13",
+            200,
+            Duration::from_secs(300),
+        );
+        let Step::Retry(why) = p.step(&spool_with(1), 1_000, &mut Vec::new()) else {
+            panic!("{body}");
+        };
+        assert_eq!(p.away(), away, "{body}");
+        assert_eq!(why.contains("store_unavailable"), !away, "{why}");
+    }
 }

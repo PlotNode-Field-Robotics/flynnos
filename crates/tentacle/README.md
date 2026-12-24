@@ -266,14 +266,19 @@ for minutes and slowed every collector down (FT-1768). The PiKVM drop-in keeps i
 ## When Kora is away (FT-1376)
 
 ARCADE's service restarts for every new build, and the proxy in front of it
-answers 502 meanwhile. A Kora that cannot be reached, or answers 502, 503 or
-504, is tried again at most 30 s apart (spread, so devices do not arrive
-together), or after `Retry-After`. The log says nothing until it has lasted 2
-minutes, then one line, and one when it works again. Nothing is lost
-meanwhile: the spool keeps it, and a batch sent again keeps its id, so Kora
-takes it once. A refusal (400, 401, 403, 413 and the rest) is logged at once.
-Kora's own silence check (3 missed heartbeats) is what finds a device that
-stays away.
+answers 502 meanwhile. A Kora that cannot be reached, answers 502 or 504, or
+answers 503 from the proxy or as `restarting`, is tried again at most 30 s
+apart (spread, so devices do not arrive together), or after `Retry-After`.
+
+The log says nothing until that has lasted 2 minutes, or tries have failed for
+3 of the last 10 minutes; then a line at most every 10 minutes, and one when a
+lasting outage ends. A refusal (400, 401, 403, 413 and the rest), a TLS
+failure and Kora's own 503 (`store_unavailable`) are logged at once.
+
+The spool keeps everything meanwhile, and a batch sent again keeps its id, so
+Kora takes it once when she is stopped as a service. A kill or a power cut in
+the middle can still take a batch again. Kora's own silence check (3 missed
+heartbeats) is what finds a device that stays away.
 
 ## When Kora refuses a batch (FT-1570)
 
