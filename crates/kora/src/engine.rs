@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::digest::{Digest, Notice};
 use crate::jobs::JobNote;
-use crate::model::{IncidentKind, IncidentRecord, Mark, Origin, StoredWouldHave};
+use crate::model::{IncidentKind, IncidentRecord, MAX_RETURNS, Mark, Origin, StoredWouldHave};
 use crate::store::Store;
 
 mod clock;
@@ -93,6 +93,19 @@ pub struct EngineCfg {
     pub cross_min_devices: usize,
 }
 
+/// Add the returns `new` of one incident, keeping the newest.
+fn merge_returns(all: &mut BTreeMap<String, Vec<i64>>, id: &str, new: &[i64]) {
+    if new.is_empty() {
+        return;
+    }
+    let list = all.entry(id.to_string()).or_default();
+    list.extend(new);
+    list.sort_unstable();
+    list.dedup();
+    let over = list.len().saturating_sub(MAX_RETURNS);
+    list.drain(..over);
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Saved {
     /// The fleet updater's failed runs, by device (FT-1356). Kora counts
@@ -100,6 +113,10 @@ struct Saved {
     /// the count must outlast a restart: an update restarts her too.
     #[serde(default)]
     updater: BTreeMap<String, UpdaterRuns>,
+    /// [`Engine::returns_of`], so that a return is still known when its
+    /// closed incident has left memory (FT-1402).
+    #[serde(default)]
+    returns: BTreeMap<String, Vec<i64>>,
     #[serde(default)]
     planner: Option<PlannerState>,
     /// The unit lists devices told her (FT-1367); they age by themselves.
@@ -234,6 +251,8 @@ pub struct Engine {
     /// that window: if the device is still silent then, the plan is made.
     held_silence: BTreeMap<String, (String, i64)>,
     /// The fleet updater's failed runs in a row, by device.
+    /// Saved: when incidents came back.
+    returns: BTreeMap<String, Vec<i64>>,
     updater: BTreeMap<String, UpdaterRuns>,
     /// The security settings accepted as off, by device (FT-1437).
     accepted: BTreeMap<String, BTreeSet<String>>,
@@ -375,6 +394,7 @@ impl Engine {
         let mut units = DeviceUnits::default();
         let mut held_silence = BTreeMap::new();
         let mut updater = BTreeMap::new();
+        let mut returns: BTreeMap<String, Vec<i64>> = BTreeMap::new();
         let mut problems = None;
         let mut own = BTreeMap::new();
         let mut listed = BTreeMap::new();
@@ -396,6 +416,7 @@ impl Engine {
             units = saved.units;
             held_silence = saved.held_silence;
             updater = saved.updater;
+            returns = saved.returns;
             problems = saved.problems;
             own = saved.own;
             listed = saved.listed;
@@ -425,6 +446,10 @@ impl Engine {
             }
         }
         let skip = closed.len().saturating_sub(RECENT_CLOSED);
+        // those left out of memory still say when they came back
+        for r in closed.iter().take(skip) {
+            merge_returns(&mut returns, &r.id, &r.returned_ms);
+        }
         for r in closed.into_iter().skip(skip) {
             incidents.insert(r.id.clone(), r);
         }
@@ -479,6 +504,7 @@ impl Engine {
             user_lines: VecDeque::new(),
             held_silence,
             updater,
+            returns,
             incidents,
             cross: BTreeMap::new(),
             would_haves,
@@ -2057,6 +2083,7 @@ impl Engine {
             let drop = v.len() - RECENT_CLOSED;
             for (_, id) in v.into_iter().take(drop) {
                 if !self.dirty.contains(&id) {
+                    self.keep_returns(&id);
                     self.incidents.remove(&id);
                 }
             }
@@ -2064,9 +2091,51 @@ impl Engine {
         closed
     }
 
+    /// Keep when `id` came back, apart from the incident itself.
+    fn keep_returns(&mut self, id: &str) {
+        let Some(new) = self.incidents.get(id).map(|r| r.returned_ms.clone()) else {
+            return;
+        };
+        merge_returns(&mut self.returns, id, &new);
+    }
+
+    /// When the incident `id` came back, oldest first, also when it has left
+    /// memory.
+    pub fn returns_of(&self, id: &str) -> Vec<i64> {
+        let mut out = self.returns.get(id).cloned().unwrap_or_default();
+        if let Some(r) = self.incidents.get(id) {
+            out.extend(&r.returned_ms);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Drop an incident from memory, as the cap on closed ones does. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn forget_incident(&mut self, id: &str) {
+        self.incidents.remove(id);
+    }
+
     /// Write changed incidents and the planner state.
     pub fn flush(&mut self) -> Result<(), String> {
         let ids: Vec<String> = std::mem::take(&mut self.dirty).into_iter().collect();
+        for id in &ids {
+            self.keep_returns(id);
+        }
+        // bounded: only those a suggestion still in memory is about
+        if self.returns.len() > RECENT_WOULD_HAVES {
+            let folded = self.counted_incidents();
+            let used: BTreeSet<String> = self
+                .would_haves
+                .iter()
+                .filter_map(|w| w.incident.as_deref())
+                .chain(folded.values().flatten().copied())
+                .map(str::to_string)
+                .collect();
+            self.returns.retain(|id, _| used.contains(id));
+        }
         let mut first_err = None;
         for id in ids {
             if let Some(r) = self.incidents.get(&id)
@@ -2080,6 +2149,7 @@ impl Engine {
             units: self.units.clone(),
             held_silence: self.held_silence.clone(),
             updater: self.updater.clone(),
+            returns: self.returns.clone(),
             problems: Some(self.problems.clone()),
             own: self
                 .own

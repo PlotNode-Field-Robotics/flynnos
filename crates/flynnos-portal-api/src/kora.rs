@@ -12,8 +12,11 @@
 //! * `GET /api/v1/kora/unexplained` (FT-1360): per device, the error lines no
 //!   playbook explains (count, first and last seen, a sample, what a full
 //!   table dropped); Critical first. They are not incidents.
-//! * `POST /api/v1/kora/score` with `{"ns","target","verdict","note"}`:
-//!   mark a would-have `agreed`, `wrong` or `noise`, or an incident or
+//! * `POST /api/v1/kora/score` with `{"ns","target","verdict","note","occurrence"}`:
+//!   `occurrence` is the one the page showed (a row's `occurrence`, 0 when it
+//!   has none, or one of its `earlier_scores`; FT-1402); without it, a row
+//!   that came back and is not scored since is refused ("this came back,
+//!   reload"). It marks a would-have `agreed`, `wrong` or `noise`, or an incident or
 //!   would-have `missed`. A mark made here is Flynn's (the signed-in person);
 //!   an agent scores through the MCP (`kora_score`, `kora_miss`, FT-1363),
 //!   its marks show apart (`score.who`) and Flynn's mark on a row wins.
@@ -50,6 +53,7 @@ pub trait KoraSource: Send + Sync + 'static {
         verdict: &str,
         note: &str,
         by: &str,
+        occurrence: Option<i64>,
     ) -> Result<Value, String>;
 }
 
@@ -160,6 +164,8 @@ struct ScoreBody {
     verdict: String,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    occurrence: Option<i64>,
 }
 
 /// `POST /api/v1/kora/score`.
@@ -206,7 +212,8 @@ pub(crate) async fn score(State(s): State<ApiState>, req: Request) -> Response {
                 // the writer comes from the session alone: a signed-in
                 // Portal person (the body cannot name one)
                 tokio::task::spawn_blocking(move || {
-                    match src.score(&ns, &b.target, &b.verdict, &b.note, "flynn (portal)") {
+                    let by = "flynn (portal)";
+                    match src.score(&ns, &b.target, &b.verdict, &b.note, by, b.occurrence) {
                         Ok(v) => reply(StatusCode::OK, v),
                         Err(e) => reply(
                             StatusCode::BAD_REQUEST,

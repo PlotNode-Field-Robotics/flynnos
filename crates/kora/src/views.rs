@@ -622,20 +622,32 @@ impl Kora {
             ));
             row["copies"] = json!(grp.ids.len());
             if let Some(of) = of {
+                // what a mark sends to say which occurrence it was shown;
+                // left out for the first (0)
+                if let Some(since) = of.since() {
+                    row["occurrence"] = json!(since);
+                }
                 if of.back > 0 {
                     row["returned_since_score"] = json!(of.back);
                 }
                 // the marks of the occurrences before this one
-                let earlier: Vec<Value> = of
+                let marked: Vec<_> = of
                     .all()
                     .iter()
                     .rev()
                     .skip(1)
-                    .filter_map(|o| Some((o.since, o.mark?)))
+                    .filter_map(|o| Some((o, o.mark?)))
+                    .collect();
+                let cut = marked.len().saturating_sub(crate::model::MAX_RETURNS);
+                if cut > 0 {
+                    row["earlier_scores_left_out"] = json!(cut);
+                }
+                let earlier: Vec<Value> = marked
+                    .into_iter()
                     .take(crate::model::MAX_RETURNS)
-                    .map(|(since, m)| {
-                        json!({"came_back": since.map(utc_time), "verdict": m.verdict.as_str(),
-                               "who": m.who.as_str(), "by": m.by})
+                    .map(|(o, m)| {
+                        json!({"occurrence": o.value(), "came_back": o.since.map(utc_time),
+                               "verdict": m.verdict.as_str(), "who": m.who.as_str(), "by": m.by})
                     })
                     .collect();
                 if !earlier.is_empty() {

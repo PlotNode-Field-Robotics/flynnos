@@ -279,7 +279,7 @@ pub struct Mark {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<u32>,
     /// A mark on a suggestion's row (FT-1402): which occurrence of the row,
-    /// named by the return that started it. None is the first one, and what
+    /// named by the return that started it, 0 for the first. None is what
     /// marks stored before say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of_return_ms: Option<i64>,

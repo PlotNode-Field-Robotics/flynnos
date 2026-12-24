@@ -1395,6 +1395,132 @@ fn a_miss_stored_before_of_an_incident_that_had_come_back_counts_once() {
     assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 1);
 }
 
+/// The number that names the occurrence a row is in.
+fn occurrence_of(kora: &Kora) -> i64 {
+    disk_rows(kora, false)[0]["occurrence"]
+        .as_i64()
+        .unwrap_or(0)
+}
+
+fn shown(
+    kora: &Kora,
+    id: &str,
+    v: Verdict,
+    occurrence: Option<i64>,
+    now: i64,
+) -> Result<(), String> {
+    kora.mark_shown(REAL, id, v, "n", "flynn (portal)", occurrence, now)
+        .map(|_| ())
+}
+
+#[test]
+fn an_earlier_occurrence_can_be_corrected_by_naming_it() {
+    let t = Tmp::new("row-earlier");
+    let (kora, k, id) = disk_row(&t);
+    score(&kora, &id, "wrong", "k-early-1", T0 + MIN);
+    comes_back(&kora, &k, T0 + 20 * MIN);
+    flynn(&kora, &id, Verdict::Agreed, T0 + 21 * MIN);
+    let row = &disk_rows(&kora, false)[0];
+    let first = row["earlier_scores"][0]["occurrence"].as_i64().unwrap();
+    assert_eq!(first, 0, "{row}");
+    assert_eq!(occurrence_of(&kora), T0 + 20 * MIN);
+    assert_eq!(disk_score(&kora)["wrong"], 1);
+
+    // the mistaken wrong of the first one, from the page
+    shown(&kora, &id, Verdict::Agreed, Some(first), T0 + 22 * MIN).unwrap();
+    let s = disk_score(&kora);
+    assert_eq!((&s["agreed"], &s["wrong"]), (&json!(2), &json!(0)), "{s}");
+    assert!(shown(&kora, &id, Verdict::Noise, Some(7), T0 + 23 * MIN).is_err());
+
+    // and by an agent, through plan and apply
+    comes_back(&kora, &k, T0 + 40 * MIN);
+    let second = T0 + 20 * MIN;
+    score(&kora, &id, "wrong", "k-early-2", T0 + 41 * MIN);
+    for (n, target) in [
+        json!({"target": id, "occurrence": T0 + 40 * MIN}),
+        json!({"targets": [{"id": id, "occurrence": second}]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut op = target;
+        op["op"] = json!("kora_score");
+        op["verdict"] = json!("noise");
+        op["note"] = json!("n");
+        let now = T0 + 42 * MIN + n as i64;
+        let plan = kora.score_plan(&json!([op]), &who(), now).unwrap();
+        apply(&kora, &plan, &format!("k-early-n{n}"), now).unwrap();
+    }
+    // Flynn's mark of the second occurrence still wins over the agent's
+    let s = disk_score(&kora);
+    assert_eq!(
+        (&s["agreed"], &s["noise"], &s["wrong"]),
+        (&json!(2), &json!(1), &json!(0)),
+        "{s}"
+    );
+    let ops = json!([{"op": "kora_score", "target": id, "occurrence": 7,
+        "verdict": "noise", "note": "n"}]);
+    let e = kora.score_plan(&ops, &who(), T0 + 45 * MIN).unwrap_err();
+    assert_eq!(e.code, "not_found", "{}", e.message);
+}
+
+#[test]
+fn an_earlier_miss_can_be_corrected_by_naming_it() {
+    let t = Tmp::new("miss-earlier");
+    let (kora, k, _) = disk_row(&t);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    score(&kora, &inc, "missed", "k-em-1", T0 + MIN);
+    comes_back(&kora, &k, T0 + 20 * MIN);
+    let ops = json!([{"op": "kora_score", "target": inc, "occurrence": 1,
+        "verdict": "missed", "note": "again"}]);
+    let plan = kora.score_plan(&ops, &who(), T0 + 21 * MIN).unwrap();
+    apply(&kora, &plan, "k-em-2", T0 + 21 * MIN).unwrap();
+    // the same record again, not a second miss
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 1);
+    shown(&kora, &inc, Verdict::Missed, Some(1), T0 + 22 * MIN).unwrap();
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 1);
+}
+
+#[test]
+fn a_page_that_names_no_occurrence_is_told_the_row_came_back() {
+    let t = Tmp::new("row-stale");
+    let (kora, k, id) = disk_row(&t);
+    // never back: no occurrence is needed
+    shown(&kora, &id, Verdict::Noise, None, T0 + MIN).unwrap();
+    comes_back(&kora, &k, T0 + 20 * MIN);
+    let e = shown(&kora, &id, Verdict::Agreed, None, T0 + 21 * MIN).unwrap_err();
+    assert!(e.contains("this came back, reload"), "{e}");
+    assert_eq!(disk_score(&kora)["agreed"], 0);
+    let now = Some(occurrence_of(&kora));
+    shown(&kora, &id, Verdict::Agreed, now, T0 + 22 * MIN).unwrap();
+    // scored since: a mark that names none is of that one
+    shown(&kora, &id, Verdict::Wrong, None, T0 + 23 * MIN).unwrap();
+    let s = disk_score(&kora);
+    assert_eq!((&s["noise"], &s["wrong"]), (&json!(1), &json!(1)), "{s}");
+}
+
+#[test]
+fn an_unscored_return_stays_when_its_incident_leaves_memory() {
+    let t = Tmp::new("row-gone");
+    let (kora, k, id) = disk_row(&t);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    flynn(&kora, &id, Verdict::Agreed, T0 + MIN);
+    comes_back(&kora, &k, T0 + 20 * MIN);
+    // planned for the current occurrence, then the incident is dropped
+    let ops = json!([{"op": "kora_score", "target": id, "verdict": "right", "note": "n"}]);
+    let plan = kora.score_plan(&ops, &who(), T0 + 21 * MIN).unwrap();
+    kora.with_real_mut(|e| e.forget_incident(&inc));
+    let back = disk_rows(&kora, true);
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(back[0]["returned_since_score"], 1, "{back:?}");
+    apply(&kora, &plan, "k-gone-1", T0 + 22 * MIN).unwrap();
+    drop(kora);
+    // and over a restart
+    let kora = open(t.path());
+    kora.with_real_mut(|e| e.forget_incident(&inc));
+    assert_eq!(disk_score(&kora)["would_haves"], 2);
+}
+
 #[test]
 fn marks_stored_before_occurrences_still_load() {
     let old = r#"{"ns":"real","target":"miss-0000000000000000","verdict":"missed",

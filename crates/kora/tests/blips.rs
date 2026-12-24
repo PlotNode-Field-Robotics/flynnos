@@ -2146,6 +2146,38 @@ fn a_pikvm_unit_back_within_two_quiet_days_counts_up_and_later_is_new() {
     assert!(rows[0]["score"].is_null(), "{rows:?}");
 }
 
+/// FT-1402: however often it came back, one row is one right towards the
+/// proof.
+#[test]
+fn one_row_right_after_ten_returns_is_not_ready_to_discuss() {
+    let t = Tmp::new("kvmdproof");
+    let kora = open_pikvm(&t, true, false, T0);
+    let k = enrol(&kora, "DV-4", T0);
+    let right = |id: &str, at: i64| {
+        kora.mark(REAL, id, Verdict::Agreed, "n", "flynn (portal)", at)
+            .unwrap();
+    };
+    otg_restart(&kora, &k, 0, T0);
+    let id = only_row(&kora, "kvmd_down")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    right(&id, T0 + MIN);
+    // back within two quiet days each time: the same row, over 16 days
+    for n in 1..=10 {
+        let at = T0 + n * 40 * HOUR;
+        kora.tick(at - HOUR, None);
+        otg_restart(&kora, &k, 0, at);
+        assert_eq!(only_row(&kora, "kvmd_down")["id"].as_str(), Some(&*id));
+        right(&id, at + MIN);
+    }
+    let card = kora.scorecard(REAL, 60);
+    assert_eq!(card["totals"]["agreed"], 11, "{card}");
+    let proof = &card["proof"][0];
+    assert_eq!(proof["ready_to_discuss"], false, "{proof}");
+    assert_eq!(proof["with_flynn"]["agreed"], 1, "{proof}");
+}
+
 #[test]
 fn a_users_unit_is_not_the_one_a_job_named() {
     for (scope, said) in [("system", vec![WORKING]), ("user:1000", vec![])] {
