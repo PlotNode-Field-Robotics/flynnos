@@ -150,3 +150,50 @@ fn a_look_alike_of_a_cleaned_name_is_still_scrubbed() {
     let out = clean_name("<x>-bob@example.com~0badc0de", tag).expect("changed");
     assert!(!out.contains("bob@"), "{out}");
 }
+
+/// Ordinary escaped mount, device and scope names, and display connectors.
+#[test]
+fn escaped_names_of_ordinary_things_stay() {
+    for name in [
+        "sys-devices-platform-gpu-drm-card1-card1\\x2dHDMI\\x2dA\\x2d1.device",
+        "sys-devices-platform-gpu-drm-card0-card0\\x2deDP\\x2d1.device",
+        "sys-devices-pci0000:00-0000:00:02.0-drm-card1-card1\\x2dDP\\x2d2.device",
+        "system-systemd\\x2dcryptsetup.slice",
+        "system-systemd\\x2dfsck.slice",
+        "systemd-cryptsetup@luks\\x2d0a1b2c3d\\x2d4e5f\\x2d6789\\x2dabcd\\x2def0123456789.service",
+        "app-gnome-gnome\\x2dkeyring\\x2dpkcs11-2250.scope",
+        "dev-disk-by\\x2dlabel-FEDORA.device",
+        "dev-disk-by\\x2dpartlabel-EFI\\x20System\\x20Partition.device",
+        "run-media-user-My\\x20Disk.mount",
+        "mnt-media\\x2dpool.mount",
+    ] {
+        assert_eq!(clean_name(name, tag), None, "{name}");
+    }
+}
+
+/// An escaped part is judged whole too: a key with its dashes written out.
+#[test]
+fn a_key_with_literal_dashes_in_an_escaped_name_goes() {
+    let key = ["xoxb", "-123456789012-", "AbCdEfGhIjKlMnOpQrStUvWx"].concat();
+    for name in [
+        format!("job\\x20{key}.service"),
+        format!("mnt\\x20{key}.mount"),
+    ] {
+        let out = clean_name(&name, tag).expect("changed");
+        assert!(!out.contains("AbCdEf"), "{name} -> {out}");
+    }
+}
+
+/// A name too long, or in too many pieces, is hidden unread.
+#[test]
+fn a_name_that_is_no_name_is_hidden_whole() {
+    for name in [
+        format!("{}a@x.mount", "a-".repeat(5000)),
+        format!("{}a.mount", "a-".repeat(60)),
+        "y".repeat(MAX_ID + 1),
+    ] {
+        let out = clean_name(&name, tag).expect("changed");
+        assert!(out.starts_with("<name>~"), "{out}");
+        assert_eq!(clean_name(&out, tag), None, "{out}");
+    }
+}

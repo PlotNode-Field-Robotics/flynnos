@@ -229,6 +229,20 @@ impl DeviceUnits {
         );
     }
 
+    /// Put new names in place of old ones in `device`'s list (FT-1378: a
+    /// private name by its tagged form). The digest stays the device's, so
+    /// its digest-only reports still vouch for the list.
+    pub fn rename(&mut self, device: &str, renames: &[(String, String)]) {
+        let Some(held) = self.by.get_mut(device) else {
+            return;
+        };
+        for (old, new) in renames {
+            if held.names.remove(old) {
+                held.names.insert(new.clone());
+            }
+        }
+    }
+
     /// Forget a device's list.
     pub fn forget(&mut self, device: &str) {
         self.by.remove(device);

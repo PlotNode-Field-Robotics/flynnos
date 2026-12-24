@@ -595,6 +595,18 @@ impl Engine {
         self.units.apply(device, report, now_ms);
     }
 
+    /// FT-1378: private names in the lists a device sent, held by their
+    /// tagged form (the unit list and the installed unit files).
+    pub fn rename_units(
+        &mut self,
+        device: &str,
+        units: &[(String, String)],
+        installed: &[(String, String)],
+    ) {
+        self.units.rename(device, units);
+        self.installed.rename(device, installed);
+    }
+
     /// A device's heartbeat had no unit report (an old Tentacle, a device
     /// without systemd, a rolled-back Tentacle): forget the list she held,
     /// so it is `Unknown` again at once.

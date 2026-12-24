@@ -8,24 +8,54 @@
 //! own tag once it is updated: the two do not agree (only the device has
 //! its secret), so such a unit shows as a new one once.
 //!
+//! The lists of unit names (the heartbeat's, and the installed unit files of
+//! a state report) keep their other names, and a private one is held by its
+//! tagged form. A list is judged when it differs from the last one that
+//! device sent; the same one again costs a comparison.
+//!
 //! Left alone: the Tentacle's own check answers and planned-work field (made
-//! by its code from names it had cleaned), numbers, and the state report
-//! (judged and not kept as sent; a Tentacle leaves private names out of it,
-//! and scrubbing its lists on every report would cost more than the batch).
+//! by its code from names it had cleaned), numbers, and the rest of a state
+//! report (active units, containers, mounts), which is matched against the
+//! dependency map and not kept.
+//!
+//! The work for names is bounded per batch ([`MAX_NAME_COST`]); a name past
+//! it is hidden without being judged.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
-use kora_core::names::{TAG_LEN, clean_name};
-use kora_core::reality::MAX_UNITS;
-use kora_core::wire::{MAX_FIELD_VALUE, MAX_MESSAGE, safe_arg};
+use kora_core::names::{SUFFIXES, TAG_LEN, clean_name, hidden_name, name_cost};
+use kora_core::reality::{MAX_UNITS, UnitReport};
+use kora_core::wire::{MAX_FIELD_VALUE, MAX_ID, MAX_MESSAGE, safe_arg};
 use kora_core::{Event, Heartbeat, Scrubber, WouldHave};
+
+/// Most scrubber runs one batch spends on names. A full unit list takes
+/// about a third of it.
+const MAX_NAME_COST: usize = 20_000;
+
+/// Old names and what took their place.
+type Renames = Vec<(String, String)>;
+
+/// Per device and list (`true`: installed unit files), the last one judged
+/// and what was renamed in it.
+pub(crate) type ListCache = Mutex<BTreeMap<(String, bool), (Vec<String>, Renames)>>;
+
+/// What was renamed in one heartbeat's lists.
+#[derive(Default)]
+pub(crate) struct Lists {
+    pub units: Renames,
+    pub installed: Renames,
+}
 
 pub(crate) struct Arrival<'a> {
     key: &'a [u8],
     /// Names judged in this batch: a unit is named by many events, and
     /// judging one runs the scrubber several times.
     judged: RefCell<HashMap<String, Judged>>,
+    /// Scrubber runs spent on names, see [`MAX_NAME_COST`].
+    spent: Cell<usize>,
+    lists: &'a ListCache,
 }
 
 /// What the scrubber makes of one name.
@@ -45,35 +75,54 @@ struct Names {
 }
 
 impl<'a> Arrival<'a> {
-    pub(crate) fn new(key: &'a [u8]) -> Arrival<'a> {
+    pub(crate) fn new(key: &'a [u8], lists: &'a ListCache) -> Arrival<'a> {
         Arrival {
             key,
             judged: RefCell::default(),
+            spent: Cell::new(0),
+            lists,
         }
     }
 
-    fn judge(&self, n: &str) -> Judged {
-        if let Some(j) = self.judged.borrow().get(n) {
-            return j.clone();
-        }
+    fn tag(&self, v: &str) -> String {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.key);
-        let tag = |v: &str| {
-            let t = ring::hmac::sign(&key, v.as_bytes());
-            crate::batch::hex(&t.as_ref()[..TAG_LEN / 2])
-        };
-        let clean = clean_name(n, tag);
+        let t = ring::hmac::sign(&key, v.as_bytes());
+        crate::batch::hex(&t.as_ref()[..TAG_LEN / 2])
+    }
+
+    /// Judge a name, or `None` when the batch has spent its share.
+    fn try_judge(&self, n: &str) -> Option<Judged> {
+        if let Some(j) = self.judged.borrow().get(n) {
+            return Some(j.clone());
+        }
+        let spent = self.spent.get().saturating_add(name_cost(n));
+        if spent > MAX_NAME_COST {
+            return None;
+        }
+        self.spent.set(spent);
+        let clean = clean_name(n, |v| self.tag(v));
         let mut kept = Vec::new();
         if clean.is_none() {
-            let stem = n.rsplit_once('.').map_or(n, |(stem, _)| stem);
-            for v in [n, stem] {
-                if !v.is_empty() && Scrubber::new().clean(v) != v {
-                    kept.push(v.to_string());
+            let suffix = SUFFIXES.iter().find(|s| n.ends_with(**s)).copied();
+            let stem = &n[..n.len() - suffix.map_or(0, str::len)];
+            if shieldable(stem) {
+                for v in [n, stem] {
+                    if !v.is_empty() && Scrubber::new().clean(v) != v {
+                        kept.push(v.to_string());
+                    }
                 }
             }
         }
         let j = Judged { clean, kept };
         self.judged.borrow_mut().insert(n.to_string(), j.clone());
-        j
+        Some(j)
+    }
+
+    fn judge(&self, n: &str) -> Judged {
+        self.try_judge(n).unwrap_or_else(|| Judged {
+            clean: Some(hidden_name(n, |v| self.tag(v))),
+            kept: Vec::new(),
+        })
     }
 
     fn name(&self, name: &mut Option<String>, names: &mut Names) {
@@ -131,27 +180,52 @@ impl<'a> Arrival<'a> {
         }
     }
 
-    /// A heartbeat: the collectors' errors scrubbed, and no unit list that
-    /// holds a name the scrubber would change. A Tentacle leaves such names
-    /// out itself, so the list is then dropped whole (Kora knows nothing
-    /// about that device's units). A list over the cap is dropped unread:
-    /// Kora would not take it.
-    pub(crate) fn heartbeat(&self, h: &mut Heartbeat) {
+    /// A heartbeat: the collectors' errors scrubbed, and what is to be
+    /// renamed in its lists once they are held. The lists themselves stay as
+    /// sent, for their digests to be checked. One over the cap, or past the
+    /// batch's share, is dropped (Kora then does not know it).
+    pub(crate) fn heartbeat(&self, device: &str, h: &mut Heartbeat) -> Lists {
         for c in h.collectors.values_mut() {
             if let Some(e) = &mut c.error {
                 self.text(e, &Names::default(), MAX_MESSAGE);
             }
         }
-        let refused = h
-            .units
-            .as_ref()
-            .and_then(|u| u.names.as_ref())
-            .is_some_and(|list| {
-                list.len() > MAX_UNITS || list.iter().any(|n| self.judge(n).clean.is_some())
-            });
-        if refused {
-            h.units = None;
+        Lists {
+            units: self.list(device, false, &mut h.units),
+            installed: match &mut h.state {
+                Some(state) => self.list(device, true, &mut state.installed),
+                None => Vec::new(),
+            },
         }
+    }
+
+    fn list(&self, device: &str, installed: bool, report: &mut Option<UnitReport>) -> Renames {
+        let Some(names) = report.as_ref().and_then(|u| u.names.as_ref()) else {
+            return Vec::new();
+        };
+        if names.len() > MAX_UNITS {
+            *report = None;
+            return Vec::new();
+        }
+        let key = (device.to_string(), installed);
+        let cache = || self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((sent, renames)) = cache().get(&key)
+            && sent == names
+        {
+            return renames.clone();
+        }
+        let mut renames = Vec::new();
+        for n in names {
+            let Some(j) = self.try_judge(n) else {
+                *report = None;
+                return Vec::new();
+            };
+            if let Some(clean) = j.clean {
+                renames.push((n.clone(), clean));
+            }
+        }
+        cache().insert(key, (names.clone(), renames.clone()));
+        renames
     }
 
     /// Scrub `s`, with the cleaned names in place of the old ones and the kept
@@ -164,30 +238,13 @@ impl<'a> Arrival<'a> {
         for (old, new) in &names.changed {
             t = t.replace(old.as_str(), new);
         }
-        // other unit names the text holds (`sync@tty1.service`): cleaned as
-        // names, and an ordinary one is not read as an e-mail address
         let mut kept = names.kept.clone();
-        for unit in units_in(&t) {
-            let mut name = Some(unit.clone());
-            let mut found = Names::default();
-            self.name(&mut name, &mut found);
-            match found.changed.pop() {
-                Some((old, new)) => t = t.replace(&old, &new),
-                None => kept.push(unit),
-            }
+        let t = self.unit_words(&t, &mut kept);
+        let mut t = t;
+        for (i, name) in kept.iter().enumerate().take(names.kept.len()) {
+            t = t.replace(name.as_str(), &mark(i));
         }
-        let held: Vec<(String, &String)> = kept
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (format!("kora-name-{i}-"), name))
-            .collect();
-        for (mark, name) in &held {
-            t = t.replace(name.as_str(), mark);
-        }
-        t = Scrubber::new().clean(&t);
-        for (mark, name) in &held {
-            t = t.replace(mark, name);
-        }
+        let mut t = restore(&Scrubber::new().clean(&t), &kept);
         if t.len() > max {
             let mut end = max;
             while !t.is_char_boundary(end) {
@@ -197,28 +254,90 @@ impl<'a> Arrival<'a> {
         }
         *s = t;
     }
+
+    /// The other unit names the text holds (`sync@tty1.service`), in one
+    /// pass: a private one gets its tagged form, and an ordinary one is put
+    /// aside (into `kept`, a mark in its place) so that it is not read as an
+    /// e-mail address.
+    fn unit_words(&self, t: &str, kept: &mut Vec<String>) -> String {
+        let in_word = |c: char| c.is_ascii_alphanumeric() || "._-@:\\".contains(c);
+        let mut out = String::with_capacity(t.len());
+        let mut rest = t;
+        while !rest.is_empty() {
+            let start = rest.find(in_word).unwrap_or(rest.len());
+            out.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let end = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
+            let (run, after) = rest.split_at(end);
+            rest = after;
+            let word = run.trim_end_matches(['.', ':']);
+            let unit = (word.contains('@') || word.contains("\\x40"))
+                && SUFFIXES.iter().any(|s| word.ends_with(s));
+            if !unit {
+                out.push_str(run);
+                continue;
+            }
+            if word.len() > MAX_ID {
+                out.push_str("<name>");
+            } else if let Some(clean) = self.judge(word).clean {
+                out.push_str(&clean);
+            } else {
+                let stem = word.rsplit_once('.').map_or(word, |(stem, _)| stem);
+                // behind `//` it is the user and host of an address
+                if stem.contains('@') && shieldable(stem) && !out.ends_with("//") {
+                    out.push_str(&mark(kept.len()));
+                    kept.push(word.to_string());
+                } else {
+                    out.push_str(word);
+                }
+            }
+            out.push_str(&run[word.len()..]);
+        }
+        out
+    }
 }
 
-/// Most unit names looked at in one text.
-const MAX_UNITS_IN_TEXT: usize = 32;
+/// What stands for a name put aside.
+fn mark(i: usize) -> String {
+    format!("kora-name-{i}-")
+}
 
-/// The instantiated unit names written in a text, longest first.
-fn units_in(t: &str) -> Vec<String> {
-    let mut found: Vec<String> = t
-        .split(|c: char| !(c.is_ascii_alphanumeric() || "._-@:\\".contains(c)))
-        .map(|w| w.trim_end_matches(['.', ':']))
-        .filter(|w| {
-            w.contains('@')
-                && [
-                    ".service", ".socket", ".timer", ".mount", ".scope", ".device",
-                ]
-                .iter()
-                .any(|s| w.ends_with(s))
-        })
-        .map(str::to_string)
-        .collect();
-    found.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    found.dedup();
-    found.truncate(MAX_UNITS_IN_TEXT);
-    found
+/// Put the names back where their marks are.
+fn restore(t: &str, kept: &[String]) -> String {
+    let mut parts = t.split("kora-name-");
+    let mut out = parts.next().unwrap_or("").to_string();
+    for part in parts {
+        let name = part.split_once('-').and_then(|(i, after)| {
+            let name = kept.get(i.parse::<usize>().ok()?)?;
+            Some((name, after))
+        });
+        match name {
+            Some((name, after)) => {
+                out.push_str(name);
+                out.push_str(after);
+            }
+            None => {
+                out.push_str("kora-name-");
+                out.push_str(part);
+            }
+        }
+    }
+    out
+}
+
+/// May a unit name (its suffix off) be held back from the text rules? Only a
+/// plain template with an instance that is no domain: `admin:pw@host.example`
+/// and `bob@example.com` are for the scrubber.
+fn shieldable(stem: &str) -> bool {
+    let Some((template, instance)) = stem.split_once('@') else {
+        return true;
+    };
+    let plain = !template.is_empty()
+        && template
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-\\".contains(&b));
+    let domain = instance
+        .rsplit_once('.')
+        .is_some_and(|(_, last)| last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic()));
+    plain && !instance.contains('@') && !domain
 }

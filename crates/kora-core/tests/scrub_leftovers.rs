@@ -218,6 +218,35 @@ fn no_combination_of_forms_shows_a_secret() {
             }
         }
     }
+    // a stray apostrophe on each side makes the quotes pair up wrongly
+    for secret in &secrets {
+        for flag in [
+            format!("-u admin:{secret}"),
+            format!("-uadmin:{secret}"),
+            format!("--user=admin:{secret}"),
+        ] {
+            for middle in [
+                "-H 'a;sudo'",
+                "-H 'a;docker'",
+                "-H 'a&&sudo'",
+                "-H 'a|sudo'",
+                "-H 'a; then sudo'",
+                "-H 'a; env sort'",
+                "-H 'a; git'",
+                "-H 'a; journalctl'",
+                "-H 'a;sudo ls'",
+            ] {
+                check(
+                    format!("can't run curl {middle} {flag} h, didn't work"),
+                    secret,
+                );
+            }
+        }
+        check(
+            format!("can't run curl -H 'a; wget' -U admin:{secret} h, didn't work"),
+            secret,
+        );
+    }
     assert!(
         shown.is_empty(),
         "{} shown: {:#?}",

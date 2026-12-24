@@ -330,6 +330,10 @@ pub struct Kora {
     explain: explain::store::Store,
     /// The secret behind the tag of a name Kora cleans itself (FT-1378).
     name_key: Vec<u8>,
+    /// The last unit lists judged per device (FT-1378). Memory only.
+    name_lists: arrival::ListCache,
+    /// Batches scrubbed on arrival, for tests.
+    arrival_scrubs: std::sync::atomic::AtomicU64,
     /// Scoring plans an agent made over the MCP, waiting to be applied
     /// (FT-1363).
     score_plans: Mutex<score::Book>,
@@ -636,6 +640,8 @@ impl Kora {
             act_mode: std::sync::atomic::AtomicBool::new(false),
             explain: explain::store::Store::open(dir),
             name_key,
+            name_lists: arrival::ListCache::default(),
+            arrival_scrubs: std::sync::atomic::AtomicU64::new(0),
             config_errors,
             ingest_off: Mutex::new(None),
             score_plans: Mutex::new(score_plans),
@@ -731,6 +737,14 @@ impl Kora {
         self.ingest_from(key_hex, sig_hex, body, now_ms, None)
     }
 
+    /// Batches scrubbed on arrival since Kora opened: a sender that is not
+    /// taken costs none. For tests.
+    #[doc(hidden)]
+    pub fn arrival_scrubs(&self) -> u64 {
+        self.arrival_scrubs
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// [`Kora::ingest`] with the request's `User-Agent`. It is not signed,
     /// so it chooses one thing only: the reply code for a wrong clock. A
     /// Tentacle that understands it hears 409 `clock_skew`; any other (or
@@ -821,18 +835,6 @@ impl Kora {
             e.fields.remove(kora_core::planned::FIELD_PLANNED);
             e.fields.remove(kora_core::planned::FIELD_AFTER_WINDOW);
         }
-        // FT-1378: scrubbed again before it is stored or judged, and before
-        // Kora's lock is taken: a full batch is seconds of work
-        let arrival = arrival::Arrival::new(&self.name_key);
-        for e in &mut b.events {
-            arrival.event(e);
-        }
-        for w in &mut b.would_haves {
-            arrival.would_have(w);
-        }
-        for h in &mut b.heartbeats {
-            arrival.heartbeat(h);
-        }
         let mut g = lock(&self.inner);
         let seen = g.enrol.standing(&b.device, &key, now_ms);
         match seen.standing {
@@ -864,9 +866,9 @@ impl Kora {
         }
         // more about one watched device than its cap in one batch can
         // never be taken: refused for good, not "try later"
-        let mut per_subject: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut per_subject: BTreeMap<String, u32> = BTreeMap::new();
         for e in b.events.iter().filter(|e| e.device != b.device) {
-            let n = per_subject.entry(e.device.as_str()).or_default();
+            let n = per_subject.entry(e.device.clone()).or_default();
             *n = n.saturating_add(1);
         }
         if per_subject
@@ -916,7 +918,7 @@ impl Kora {
         // flood one subject (the batch is still counted to the watcher)
         let over = per_subject.iter().any(|(d, n)| {
             g.rate
-                .get(*d)
+                .get(d)
                 .filter(|w| w.minute == minute)
                 .map_or(0, |w| w.events)
                 .saturating_add(*n)
@@ -934,24 +936,79 @@ impl Kora {
                 json!({"error": "rate_limited", "retry_after_s": wait.max(1)}),
             );
         }
-        for (d, n) in per_subject {
-            let w = g.rate.entry(d.to_string()).or_default();
+        for (d, n) in &per_subject {
+            let w = g.rate.entry(d.clone()).or_default();
             if w.minute != minute {
                 *w = RateWin {
                     minute,
                     ..RateWin::default()
                 };
             }
-            w.events = w.events.saturating_add(n);
+            w.events = w.events.saturating_add(*n);
+        }
+
+        // FT-1378: scrubbed again before it is stored or judged. A full batch
+        // is seconds of work: it is done with the lock let go, and only for a
+        // batch that is to be taken (its rate is counted above).
+        drop(g);
+        self.arrival_scrubs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let arrival = arrival::Arrival::new(&self.name_key, &self.name_lists);
+        for e in &mut b.events {
+            arrival.event(e);
+        }
+        for w in &mut b.would_haves {
+            arrival.would_have(w);
+        }
+        let device = b.device.clone();
+        let lists: Vec<arrival::Lists> = b
+            .heartbeats
+            .iter_mut()
+            .map(|h| arrival.heartbeat(&device, h))
+            .collect();
+        let mut g = lock(&self.inner);
+        // what may have changed meanwhile: the key revoked, its grant, or
+        // the same batch taken by another request
+        if !g.enrol.is_enrolled(&b.device, &key) {
+            return forbidden();
+        }
+        let grant_after = g.effective_grant(&b.device, &key);
+        if grant_after != grant_now
+            && let Err(m) = b.check_with(now_ms, grant_after.as_ref())
+        {
+            let reply = Reply::new(400, json!({"error": "bad_batch", "message": m}));
+            return self.refused(&mut g, &b.device, now_ms, reply);
+        }
+        if g.seen_batches.contains(&seen_key) {
+            // counted when the first of the two was taken
+            let mine = per_subject.iter().map(|(d, n)| (d.as_str(), 0, *n));
+            for (d, batches, events) in
+                mine.chain(std::iter::once((b.device.as_str(), 1, n_events)))
+            {
+                if let Some(w) = g.rate.get_mut(d).filter(|w| w.minute == minute) {
+                    w.batches = w.batches.saturating_sub(batches);
+                    w.events = w.events.saturating_sub(events);
+                }
+            }
+            return Reply::new(200, json!({"duplicate": true, "batch_id": b.batch_id}));
         }
 
         // store the raw lines first: the event store is the record
         let mut raw = Vec::with_capacity(b.events.len() + b.heartbeats.len());
-        for h in &b.heartbeats {
+        for (h, renamed) in b.heartbeats.iter().zip(&lists) {
             // the state report is judged, not kept: it is big and says the
             // same thing over and over
             let mut h = h.clone();
             h.state = None;
+            if let Some(names) = h.units.as_mut().and_then(|u| u.names.as_mut()) {
+                let by: BTreeMap<&String, &String> =
+                    renamed.units.iter().map(|(old, new)| (old, new)).collect();
+                for n in names {
+                    if let Some(new) = by.get(n) {
+                        n.clone_from(new);
+                    }
+                }
+            }
             raw.push(RawLine::Heartbeat {
                 batch: b.batch_id.clone(),
                 at_ms: now_ms,
@@ -988,7 +1045,7 @@ impl Kora {
         }
 
         g.real.set_tickets_live(self.act_mode());
-        for h in &b.heartbeats {
+        for (h, renamed) in b.heartbeats.iter().zip(&lists) {
             g.real.note_boot(&b.device, h.uptime_s, h.seq, now_ms);
             let failing = h
                 .collectors
@@ -1018,6 +1075,7 @@ impl Kora {
                 Some(u) => g.real.take_unit_report(&b.device, u, now_ms),
                 None => g.real.forget_device_units(&b.device),
             }
+            g.real.rename_units(&b.device, &renamed.units, &[]);
             g.real.device_reported(&b.device, h.held, now_ms);
             // closed whether or not `silent` was remembered: accept and
             // revoke drop the heartbeat state, and a restore may predate the
@@ -1069,7 +1127,7 @@ impl Kora {
         }
         // FT-1374: after the lines, so that a unit's own row of this batch
         // is there to speak for its outage
-        for h in &b.heartbeats {
+        for (h, renamed) in b.heartbeats.iter().zip(&lists) {
             let Some(report) = &h.state else { continue };
             let live = LIVE_REPORT_MS.contains(&b.sent_ms.saturating_sub(h.time_ms));
             if live {
@@ -1083,6 +1141,7 @@ impl Kora {
                 live,
                 now_ms,
             );
+            g.real.rename_units(&b.device, &[], &renamed.installed);
             for line in taken.notes {
                 self.log(Level::Info, &line);
             }

@@ -13,10 +13,11 @@
 //! * ids a machine made are set aside: UUIDs, a 64-digit hex name, and the
 //!   hex runs in mount, device, swap, container, transient and add-on names.
 //!
-use crate::scrub::Scrubber;
+use crate::scrub::{SECRET_KINDS, Scrubber};
 use crate::wire::MAX_ID;
 
-const SUFFIXES: &[&str] = &[
+/// The unit suffixes.
+pub const SUFFIXES: &[&str] = &[
     ".service",
     ".socket",
     ".timer",
@@ -46,6 +47,32 @@ const PATH_SUFFIXES: &[&str] = &[".mount", ".automount", ".swap", ".device"];
 
 /// The shortest hex run taken for an id in such a name.
 const HEX_ID_MIN: usize = 8;
+
+/// Most pieces a name is judged in: more is no real name.
+const MAX_PIECES: usize = 48;
+
+/// Display connectors, as in `card1-HDMI-A-1`.
+const CONNECTORS: &[&str] = &[
+    "HDMI-A",
+    "HDMI-B",
+    "DVI-I",
+    "DVI-D",
+    "DVI-A",
+    "DP",
+    "eDP",
+    "VGA",
+    "LVDS",
+    "DSI",
+    "DPI",
+    "Virtual",
+    "Writeback",
+    "Composite",
+    "SVIDEO",
+    "TV",
+    "DIN",
+    "SPI",
+    "USB",
+];
 
 /// Characters of the tag.
 pub const TAG_LEN: usize = 8;
@@ -100,6 +127,37 @@ fn uuid_at(b: &[u8], i: usize) -> bool {
         && edge(Some(i + 36))
 }
 
+/// The length of a display connector's id (`card1-eDP-1`) at `i`, if one
+/// starts there.
+fn connector_at(b: &[u8], i: usize) -> Option<usize> {
+    let digits = |from: usize| {
+        b.get(from..)
+            .map_or(0, |r| r.iter().take_while(|c| c.is_ascii_digit()).count())
+    };
+    if !b.get(i..)?.starts_with(b"card")
+        || i.checked_sub(1)
+            .and_then(|j| b.get(j))
+            .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    let mut at = i + 4;
+    let n = digits(at);
+    at += n;
+    if n == 0 || b.get(at) != Some(&b'-') {
+        return None;
+    }
+    at += 1;
+    let kind = CONNECTORS.iter().find(|k| {
+        b.get(at..)
+            .is_some_and(|r| r.starts_with(k.as_bytes()) && r.get(k.len()) == Some(&b'-'))
+    })?;
+    at += kind.len() + 1;
+    let n = digits(at);
+    at += n;
+    (n > 0 && b.get(at).is_none_or(|c| !c.is_ascii_alphanumeric())).then_some(at - i)
+}
+
 /// `s` with the ids a machine made replaced by a word, to be judged without
 /// them. `hex` says the name is of a kind that carries hex ids.
 fn without_ids(s: &str, hex: bool) -> String {
@@ -107,10 +165,15 @@ fn without_ids(s: &str, hex: bool) -> String {
     let mut plain = String::new();
     let (mut i, mut from) = (0, 0);
     while i < b.len() {
-        if uuid_at(b, i) {
+        let id = if uuid_at(b, i) {
+            Some(36)
+        } else {
+            connector_at(b, i)
+        };
+        if let Some(len) = id {
             plain.push_str(&s[from..i]);
             plain.push_str("id");
-            i += 36;
+            i += len;
             from = i;
         } else {
             i += 1;
@@ -135,34 +198,94 @@ fn without_ids(s: &str, hex: bool) -> String {
     out
 }
 
-/// One half of a name with what is private in it removed, or `None`.
-fn clean_part(part: &str, path: bool, hex: bool) -> Option<String> {
+/// Does the text hold a secret known by its shape (a key, a token), whatever
+/// else the scrubber makes of it?
+fn holds_key(s: &str) -> bool {
+    Scrubber::new()
+        .scrub(s)
+        .redactions
+        .counts
+        .keys()
+        .any(|k| SECRET_KINDS.contains(k) && !matches!(*k, "high_entropy" | "split"))
+}
+
+/// What the judge makes of one half of a name.
+enum Part {
+    Ordinary,
+    Private(String),
+    /// Too many pieces to be a name.
+    NoName,
+}
+
+/// One half of a name, judged piece by piece and, where it is escaped, as a
+/// whole.
+fn clean_part(part: &str, path: bool, hex: bool) -> Part {
     let decoded = unescape(part);
-    let pieces: Vec<String> = if path || part.contains("\\x") {
-        // `-` stands for `/`; a real one is escaped
-        part.split('-').map(unescape).collect()
+    let split = if path || part.contains("\\x") {
+        Some('-')
     } else if part.starts_with("k8s_") {
-        without_ids(&decoded, hex)
-            .split('_')
-            .map(str::to_string)
-            .collect()
+        Some('_')
     } else {
-        vec![decoded.clone()]
+        None
     };
-    let private = pieces.iter().any(|p| {
+    if split.is_some_and(|c| part.matches(c).count() >= MAX_PIECES) {
+        return Part::NoName;
+    }
+    let pieces: Vec<String> = match split {
+        // `-` stands for `/`; a real one is escaped
+        Some('-') => part.split('-').map(unescape).collect(),
+        Some(c) => without_ids(&decoded, hex)
+            .split(c)
+            .map(str::to_string)
+            .collect(),
+        None => vec![decoded.clone()],
+    };
+    let mut private = pieces.iter().any(|p| {
         let p = without_ids(p, hex);
         scrubbed(&p) != p
     });
+    // A token written with literal dashes falls apart into pieces. In a
+    // mount or device name those dashes are slashes, and a long path is no
+    // secret by its look alone.
+    if !private && part.contains("\\x") {
+        let whole = without_ids(&decoded, hex);
+        private = if path {
+            holds_key(&whole)
+        } else {
+            scrubbed(&whole) != whole
+        };
+    }
     if !private {
-        return None;
+        return Part::Ordinary;
     }
     let whole = scrubbed(&decoded);
-    Some(if whole == decoded {
+    Part::Private(if whole == decoded {
         let parts: Vec<String> = pieces.iter().map(|p| scrubbed(p)).collect();
         parts.join("-")
     } else {
         whole
     })
+}
+
+/// The unit suffix of a name, or nothing.
+fn suffix_of(name: &str) -> &'static str {
+    SUFFIXES
+        .iter()
+        .find(|s| name.ends_with(**s))
+        .copied()
+        .unwrap_or("")
+}
+
+/// The stand-in for a name that is not judged at all (too long or in too many
+/// pieces to be one): nothing of it but its tag and suffix.
+pub fn hidden_name(name: &str, tag: impl FnOnce(&str) -> String) -> String {
+    format!("<name>~{}{}", tag(name), suffix_of(name))
+}
+
+/// What judging `name` costs, in runs of the scrubber, at most.
+pub fn name_cost(name: &str) -> usize {
+    let dashes = name.bytes().filter(|b| matches!(b, b'-' | b'_')).count();
+    4 + dashes.min(MAX_PIECES)
 }
 
 /// Was this name cleaned before (by the device)? Then it stays as it is.
@@ -180,11 +303,10 @@ fn cleaned(stem: &str) -> bool {
 /// name; give it a secret key, or a short secret in the name could be
 /// guessed from the tag.
 pub fn clean_name(name: &str, tag: impl FnOnce(&str) -> String) -> Option<String> {
-    let suffix = SUFFIXES
-        .iter()
-        .find(|s| name.ends_with(**s))
-        .copied()
-        .unwrap_or("");
+    if name.len() > MAX_ID {
+        return Some(hidden_name(name, tag));
+    }
+    let suffix = suffix_of(name);
     let stem = &name[..name.len() - suffix.len()];
     if cleaned(stem) {
         return None;
@@ -193,20 +315,26 @@ pub fn clean_name(name: &str, tag: impl FnOnce(&str) -> String) -> Option<String
     let hex = path || ID_PREFIXES.iter().any(|p| stem.starts_with(p));
     let clean = match stem.split_once('@') {
         Some((template, instance)) if !suffix.is_empty() => {
-            let (t, i) = (
+            match (
                 clean_part(template, path, hex),
                 clean_part(instance, path, hex),
-            );
-            if t.is_none() && i.is_none() {
-                return None;
+            ) {
+                (Part::NoName, _) | (_, Part::NoName) => return Some(hidden_name(name, tag)),
+                (Part::Ordinary, Part::Ordinary) => return None,
+                (t, i) => {
+                    let text = |p: Part, was: &str| match p {
+                        Part::Private(clean) => clean,
+                        _ => was.to_string(),
+                    };
+                    format!("{}@{}", text(t, template), text(i, instance))
+                }
             }
-            format!(
-                "{}@{}",
-                t.as_deref().unwrap_or(template),
-                i.as_deref().unwrap_or(instance)
-            )
         }
-        _ => clean_part(stem, path, hex)?,
+        _ => match clean_part(stem, path, hex) {
+            Part::Ordinary => return None,
+            Part::NoName => return Some(hidden_name(name, tag)),
+            Part::Private(clean) => clean,
+        },
     };
     let tag = tag(name);
     let mut end = clean

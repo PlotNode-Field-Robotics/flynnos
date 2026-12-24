@@ -918,7 +918,14 @@ fn what_arrives_is_scrubbed_before_it_is_stored() {
         "tentacle_version": "0.3.0", "interval_ms": 60_000, "uptime_s": 100,
         "spool_depth": 0, "spool_dropped": 0,
         "collectors": {"journal": {"ok": false, "error": format!("bad key {key}")}},
-        "units": {"digest": "u-1", "names": [private, "nginx.service"]},
+        "units": {
+            "digest": digest(&[private, "nginx.service"]),
+            "names": [private, "nginx.service"],
+        },
+        "state": {"installed": {
+            "digest": digest(&["sync@dee@example.com.service", "ssh.service"]),
+            "names": ["ssh.service", "sync@dee@example.com.service"],
+        }},
     }))
     .unwrap();
     let body = serde_json::to_vec(&Batch {
@@ -954,6 +961,7 @@ fn what_arrives_is_scrubbed_before_it_is_stored() {
     for text in [&shown, &stored] {
         assert!(!text.contains("bob@") && !text.contains("amy@"), "{text}");
         assert!(!text.contains("cal@"), "{text}");
+        assert!(!text.contains("dee@"), "{text}");
         assert!(!text.contains(&key), "{text}");
         assert!(text.contains("user@1000.service"), "{text}");
     }
@@ -962,7 +970,119 @@ fn what_arrives_is_scrubbed_before_it_is_stored() {
         .skip(1)
         .map(|rest| &rest[..8])
         .collect();
-    // bob, amy and cal
-    assert_eq!(tagged.len(), 3, "{stored}");
+    // bob, amy, cal, and dee of the installed list
+    assert_eq!(tagged.len(), 4, "{stored}");
+    // the lists keep their other names
+    assert!(stored.contains("nginx.service"), "{stored}");
+    assert!(stored.contains("ssh.service"), "{stored}");
     assert!(stored.contains("getty@tty1.service"), "{stored}");
+}
+
+fn digest(names: &[&str]) -> String {
+    kora_core::reality::units_digest(&names.iter().map(|n| n.to_string()).collect())
+}
+
+fn send(kora: &Kora, k: &Ed25519KeyPair, id: &str, message: &str) -> kora::Reply {
+    let b = Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: id.into(),
+        sent_ms: T0,
+        events: vec![Event::new(
+            "DV-13",
+            Source::Journal,
+            T0,
+            Severity::Info,
+            message,
+        )],
+        heartbeats: Vec::new(),
+        would_haves: Vec::new(),
+    };
+    let body = serde_json::to_vec(&b).unwrap();
+    kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(k, &body),
+        &body,
+        T0,
+    )
+}
+
+fn everything_stored(dir: &Path) -> String {
+    let mut stored = String::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                stored.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    stored
+}
+
+/// A sender whose batch is not taken costs no scrubbing, and the same batch
+/// sent twice at once is stored and counted once.
+#[test]
+fn only_a_batch_that_is_taken_is_scrubbed() {
+    let t = Tmp::new("cost");
+    let kora = open(t.path(), |c| c.batches_per_min = 3);
+    let k = tentacle();
+    // a key nobody accepted
+    for _ in 0..3 {
+        assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    }
+    assert_eq!(kora.arrival_scrubs(), 0);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    assert_eq!(send(&kora, &k, "b-1", "one").status, 200);
+    assert_eq!(kora.arrival_scrubs(), 1);
+    // a duplicate
+    assert_eq!(send(&kora, &k, "b-1", "one").status, 200);
+    assert_eq!(kora.arrival_scrubs(), 1);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| assert_eq!(send(&kora, &k, "b-2", "twin-line").status, 200));
+        }
+    });
+    let events = t
+        .path()
+        .join("kora/real/events")
+        .join(format!("{}.jsonl", kora::store::utc_day(T0)));
+    let events = std::fs::read_to_string(events).unwrap();
+    assert_eq!(events.matches("twin-line").count(), 1, "{events}");
+    // the third of three a minute: the twins counted as one
+    let before = kora.arrival_scrubs();
+    assert_eq!(send(&kora, &k, "b-3", "three").status, 200);
+    assert_eq!(kora.arrival_scrubs(), before + 1);
+    // over the rate
+    assert_eq!(send(&kora, &k, "b-4", "four").status, 429);
+    assert_eq!(kora.arrival_scrubs(), before + 1);
+}
+
+/// Text that only looks like a unit name is scrubbed like any other.
+#[test]
+fn an_address_that_ends_like_a_unit_is_scrubbed() {
+    let t = Tmp::new("shield");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let password = ["Sup3r", "S3cret"].concat();
+    let many: String = (0..40).map(|i| format!("job@{i}.service ")).collect();
+    let message = format!(
+        "redis://admin:{password}@cache.example.service and bob@example.com.service \
+         {many}sync@quux\\x40example.com.service getty@tty1.service"
+    );
+    assert_eq!(send(&kora, &k, "b-1", &message).status, 200);
+    let stored = everything_stored(t.path());
+    for part in [password.as_str(), "bob@example", "quux"] {
+        let at = stored.find(part).map(|i| &stored[i.saturating_sub(60)..]);
+        assert!(at.is_none(), "{part}: {at:?}");
+    }
+    assert!(stored.contains("getty@tty1.service"), "{stored}");
+    assert!(stored.contains("job@39.service"), "{stored}");
 }

@@ -3019,6 +3019,8 @@ struct Carried {
     login: Login,
     /// The quotes of a line of the command did not pair up.
     unsure: bool,
+    /// A quote stood on a line of the command.
+    quoted: bool,
 }
 
 /// Where the login changes along a text, and what goes on after it.
@@ -3030,17 +3032,19 @@ type Changes = (Vec<(usize, Option<Login>)>, Option<Carried>);
 ///
 /// A login goes on to the end of the line (and over continued lines). It
 /// ends only when that is certain: at a separator (`&&`, `||`, `|`, `;`,
-/// `&` on its own, or at the end of a word, not escaped; `;`, `|` or `&&`
-/// glued in front of one of [`GLUED`]) that is outside every quoted
+/// `&` on its own, or at the end of a word, not escaped) that is outside every quoted
 /// argument ([`Quotes::outside`]) on a line whose quotes pair up, followed
 /// by a command of [`NOT_LOGIN`], which starts afresh. So does such a
-/// command inside `$(...)`, up to its `)`. Anything unsure keeps the login
-/// on, which hides more.
+/// command inside `$(...)`, up to its `)`. A separator glued in front of one
+/// of [`GLUED`], the [`WRAPPERS`], `git`, `journalctl` and `wget`'s own `-U`
+/// count only with no quote in front of them in the command. Anything unsure
+/// keeps the login on, which hides more.
 fn login_changes(s: &str, before: Option<Carried>) -> Changes {
     let mut changes = Vec::new();
     let mut start = 0;
     let mut login = before.map(|c| c.login);
     let mut unsure = before.is_some_and(|c| c.unsure);
+    let mut quoted = before.is_some_and(|c| c.quoted);
     // Where a command starts: 0 no, 1 yes, 2 yes, behind a wrapper.
     let (mut engine, mut command) = (false, 0u8);
     // The string the login command stands in.
@@ -3051,6 +3055,10 @@ fn login_changes(s: &str, before: Option<Carried>) -> Changes {
         unsure |= !Quotes::balanced(line);
         // a string named on an earlier line is not one of this one's
         let mut held = None;
+        // With any quote in front, a stray apostrophe can make the quotes
+        // pair up wrongly: only what ended a login before the rewrite does.
+        let first_quote = line.find(['"', '\'', '`']);
+        let quote_before = |to: usize| quoted || first_quote.is_some_and(|q| q < to);
         changes.push((start, login));
         for word in line.split_whitespace() {
             let in_line = word.as_ptr() as usize - line.as_ptr() as usize;
@@ -3072,10 +3080,14 @@ fn login_changes(s: &str, before: Option<Carried>) -> Changes {
             let starts = command > 0;
             if starts {
                 let name = inner.trim_end_matches([')', ';']);
-                if NOT_LOGIN.contains(&command_name(name).as_str()) {
+                let plain = !quote_before(in_line);
+                let word_name = command_name(name);
+                if NOT_LOGIN.contains(&word_name.as_str())
+                    && (plain || !matches!(word_name.as_str(), "git" | "journalctl"))
+                {
                     (login, engine, command) = (None, false, 0);
                     changes.push((at, login));
-                } else if wrapper(name, command == 2) {
+                } else if plain && wrapper(name, command == 2) {
                     if WRAPPERS.contains(&command_name(name).as_str()) {
                         command = 2;
                     }
@@ -3089,7 +3101,9 @@ fn login_changes(s: &str, before: Option<Carried>) -> Changes {
                 engine |= engine_name(&name);
                 let found = match name.as_str() {
                     "curl" => Some(Login::Curl),
-                    "wget" if login == Some(Login::Curl) && !starts => Some(Login::Curl),
+                    "wget" if login == Some(Login::Curl) && (!starts || quote_before(in_line)) => {
+                        Some(Login::Curl)
+                    }
                     "wget" => Some(Login::Wget),
                     "login" if engine => login.or(Some(Login::Registry)),
                     _ => None,
@@ -3105,16 +3119,15 @@ fn login_changes(s: &str, before: Option<Carried>) -> Changes {
                 }
                 from += token.len();
             }
-            if let Some((k, cmd)) = glued_command(word) {
-                quotes.read(line, in_line + k - 1);
-                if !unsure && quotes.outside(held) {
-                    let name = command_name(cmd);
-                    if NOT_LOGIN.contains(&name.as_str()) {
-                        (login, engine) = (None, engine_name(&name));
-                        changes.push((at + k, login));
-                    } else {
-                        command = 2;
-                    }
+            if let Some((k, cmd)) = glued_command(word)
+                && !quote_before(in_line + k)
+            {
+                let name = command_name(cmd);
+                if NOT_LOGIN.contains(&name.as_str()) {
+                    (login, engine) = (None, engine_name(&name));
+                    changes.push((at + k, login));
+                } else {
+                    command = 2;
                 }
             }
             if bare.ends_with(')')
@@ -3136,11 +3149,16 @@ fn login_changes(s: &str, before: Option<Carried>) -> Changes {
             }
         }
         start += line.len();
+        quoted |= first_quote.is_some();
         if continued(line) {
-            carried = login.map(|login| Carried { login, unsure });
+            carried = login.map(|login| Carried {
+                login,
+                unsure,
+                quoted,
+            });
         } else {
             carried = None;
-            (login, engine, command, unsure) = (None, false, 0, false);
+            (login, engine, command, unsure, quoted) = (None, false, 0, false, false);
             outer.clear();
         }
     }
