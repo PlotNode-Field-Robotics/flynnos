@@ -35,6 +35,7 @@
 // owner check on Kora's key and the lab token file; std has no binding).
 #![deny(unsafe_code)]
 
+mod arrival;
 pub mod batch;
 pub mod config;
 pub mod digest;
@@ -327,6 +328,8 @@ pub struct Kora {
     act_mode: std::sync::atomic::AtomicBool,
     /// The hosted explain line's cache and call counter (FT-1144).
     explain: explain::store::Store,
+    /// The secret behind the tag of a name Kora cleans itself (FT-1378).
+    name_key: Vec<u8>,
     /// Scoring plans an agent made over the MCP, waiting to be applied
     /// (FT-1363).
     score_plans: Mutex<score::Book>,
@@ -631,6 +634,7 @@ impl Kora {
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
             explain: explain::store::Store::open(dir),
+            name_key: arrival::name_key(dir),
             config_errors,
             ingest_off: Mutex::new(None),
             score_plans: Mutex::new(score_plans),
@@ -928,6 +932,16 @@ impl Kora {
             w.events = w.events.saturating_add(n);
         }
 
+        // FT-1378: scrubbed again before it is stored or judged
+        let arrival = arrival::Arrival {
+            key: &self.name_key,
+        };
+        for e in &mut b.events {
+            arrival.event(e);
+        }
+        for w in &mut b.would_haves {
+            arrival.would_have(w);
+        }
         // store the raw lines first: the event store is the record
         let mut raw = Vec::with_capacity(b.events.len() + b.heartbeats.len());
         for h in &b.heartbeats {
@@ -935,6 +949,7 @@ impl Kora {
             // same thing over and over
             let mut h = h.clone();
             h.state = None;
+            arrival.stored_heartbeat(&mut h);
             raw.push(RawLine::Heartbeat {
                 batch: b.batch_id.clone(),
                 at_ms: now_ms,

@@ -34,6 +34,7 @@ use kora_core::detect::{
     Finding, Rarity, RarityVerdict, TrendVerdict, detector_template, time_to_threshold,
 };
 use kora_core::drain::Change;
+use kora_core::names::clean_name;
 use kora_core::planned::{FIELD_AFTER_WINDOW, FIELD_PLANNED, Window};
 use kora_core::planner::{
     FIELD_CLEAN_REMOVAL, FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS,
@@ -254,6 +255,8 @@ pub struct Stats {
 pub struct Pipeline {
     s: Settings,
     scrubbers: BTreeMap<Source, Scrubber>,
+    /// The secret behind the tag of a name the scrubber changes (FT-1378).
+    name_key: Vec<u8>,
     drain: Drain,
     rarity: Rarity,
     planner: Planner,
@@ -351,6 +354,13 @@ pub fn usb_port_of_block(sys_root: &std::path::Path, name: &str) -> Option<Strin
         .map(str::to_string)
 }
 
+/// The tag of a cleaned name: HMAC-SHA256 under the device's own secret.
+fn name_tag(key: &[u8], name: &str) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&key, name.as_bytes());
+    crate::util::hex(&tag.as_ref()[..kora_core::names::TAG_LEN / 2])
+}
+
 fn clean_id(s: &str) -> String {
     let c: String = s.chars().filter(|c| !c.is_control()).collect();
     crate::collectors::cut(&c, MAX_ID).to_string()
@@ -373,6 +383,7 @@ impl Pipeline {
         Ok(Pipeline {
             s,
             scrubbers: BTreeMap::new(),
+            name_key: Vec::new(),
             drain: Drain::default(),
             rarity: Rarity::default(),
             planner,
@@ -388,6 +399,12 @@ impl Pipeline {
             timers: crate::update_quiet::TimerJobs::new(s_dirs, std::time::Duration::from_secs(60)),
             stats: Stats::default(),
         })
+    }
+
+    /// Set the secret for the tags of cleaned unit and container names
+    /// (made from the device key, so they stay the same over restarts).
+    pub fn set_name_key(&mut self, key: &[u8]) {
+        self.name_key = key.to_vec();
     }
 
     /// The playbook modes (id to mode), for the order gate.
@@ -574,6 +591,12 @@ impl Pipeline {
         let s = sc.scrub_stream(&writer, &e.message);
         self.stats.redactions += u64::from(s.redactions.total());
         e.message = s.text;
+        for name in [&mut e.unit, &mut e.container].into_iter().flatten() {
+            if let Some(clean) = clean_name(name, |n| name_tag(&self.name_key, n)) {
+                *name = clean;
+                self.stats.redactions += 1;
+            }
+        }
         for v in e.fields.values_mut() {
             // Plain integers (counts, exit codes) cannot hide a secret.
             // Anything with a dot can be an address, so it is scrubbed.
@@ -1118,8 +1141,9 @@ impl Pipeline {
         };
         self.timers_seen_ms = at;
         let mut said = Vec::new();
-        let sc = self.scrubbers.entry(Source::Metrics).or_default();
-        let mut scrub = |name: &str| sc.scrub_field(name, name).text;
+        let key = &self.name_key;
+        let mut scrub =
+            |name: &str| clean_name(name, |n| name_tag(key, n)).unwrap_or_else(|| name.to_string());
         self.conditions
             .timers(&self.s.device, at, &timers, &mut scrub, &mut said);
         self.say(said, now_ms, outs);

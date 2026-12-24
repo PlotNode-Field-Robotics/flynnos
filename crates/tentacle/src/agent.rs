@@ -978,6 +978,7 @@ pub fn run(opts: Options) -> Result<(), String> {
                     key.fingerprint()
                 ));
             }
+            pipeline.set_name_key(&key.sign(b"flynnos/name-tag/1"));
             match &cfg.kora {
                 Some(k) => {
                     let ca = match &k.ca_file {

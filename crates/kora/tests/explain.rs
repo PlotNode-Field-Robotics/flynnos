@@ -827,3 +827,94 @@ fn old_stored_incidents_are_sent_for_explanation_only_when_a_problem_has_a_playb
     // the note and the old closed noise are skipped; the other three go
     assert_eq!(kora.explain_pending(T0), 3);
 }
+
+/// FT-1378: wherever the explanation shows, it carries its label: the
+/// Portal API's two lists and `get @kora`. The brief does not show it.
+#[test]
+fn every_place_an_explanation_shows_says_ai_written_and_unverified() {
+    let t = Tmp::new("labels");
+    let kora = open(t.path(), on);
+    incident_on(&kora, "DV-13", &leaky("DV-13"));
+    let (mut m, _) = mock(Ok(GOOD.into()));
+    assert_eq!(kora.explain_pass(&mut m, T0), 1);
+    let id = ids(&kora)[0].clone();
+    let labelled = |e: &serde_json::Value| {
+        assert_eq!(e["label"], "AI-written and unverified", "{e}");
+        assert_eq!(e["verified"], false, "{e}");
+        assert!(e["text"].is_string(), "{e}");
+    };
+    let get = |path: &str| kora.mcp_view(path, T0).unwrap();
+    labelled(&kora.incidents_view(true, REAL, 10, T0)["incidents"][0]["explain"]);
+    labelled(&get("incidents")["incidents"][0]["explain"]);
+    labelled(&get(&id)["explain"]);
+    let portal = kora.would_haves_view(&kora::views::WouldHaveQuery {
+        ns: Some(REAL.into()),
+        ..Default::default()
+    });
+    for view in [portal, get("would-haves"), get("open-ticket-would-haves")] {
+        for r in view["would_haves"].as_array().unwrap() {
+            if r["incident"].is_string() {
+                labelled(&r["explain"]);
+            }
+        }
+    }
+    // the brief and the summary carry titles only, none of the model's words
+    for v in [kora.brief_block(T0), get("")] {
+        assert!(!v.to_string().contains("lost a USB drive"), "{v}");
+    }
+}
+
+/// FT-1378: what arrives is scrubbed again, names too: ordinary names stay,
+/// two private ones stay two, and nothing private is stored.
+#[test]
+fn what_arrives_is_scrubbed_before_it_is_stored() {
+    let t = Tmp::new("arrival");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    post(&kora, &k, "DV-13", "b-hello", vec![], T0);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let key = ["AKIA", "ABCDEFGHIJKLMNOP"].concat();
+    let events: Vec<Event> = [
+        "sync@bob@example.com.service",
+        "sync@amy@example.com.service",
+        "user@1000.service",
+    ]
+    .iter()
+    .map(|unit| {
+        Event::new(
+            "DV-13",
+            Source::Systemd,
+            T0,
+            Severity::Error,
+            format!("{unit} failed with result 'exit-code' key {key}"),
+        )
+        .with_unit(*unit)
+    })
+    .collect();
+    post(&kora, &k, "DV-13", "b-1", events, T0);
+    let shown = kora.incidents_view(true, REAL, 10, T0).to_string();
+    let mut stored = String::new();
+    let mut folders = vec![t.path().to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                stored.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    for text in [&shown, &stored] {
+        assert!(!text.contains("bob@") && !text.contains("amy@"), "{text}");
+        assert!(!text.contains(&key), "{text}");
+        assert!(text.contains("user@1000.service"), "{text}");
+    }
+    let tagged: std::collections::BTreeSet<&str> = stored
+        .split("sync@<email>~")
+        .skip(1)
+        .map(|rest| &rest[..8])
+        .collect();
+    assert_eq!(tagged.len(), 2, "{stored}");
+}
