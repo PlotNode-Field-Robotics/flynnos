@@ -191,6 +191,70 @@ impl ResumeGate {
 /// received, so that one that waited too long is refused, not run late.
 pub type Command = (String, String, Instant);
 
+/// Wait after a connection error before the client tries again.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// The network thread: act on each event, sending commands to their device.
+/// `subscribe` runs on every (re)connect.
+fn listen<E: std::fmt::Display>(
+    events: impl Iterator<Item = Result<Event, E>>,
+    outbox: &Outbox,
+    generation: &AtomicU64,
+    routes: &[(Topics, Sender<Command>)],
+    ha_status: &str,
+    retry: Duration,
+    mut subscribe: impl FnMut(),
+) {
+    let mut failing = false;
+    let mut gate = ResumeGate::default();
+    for ev in events {
+        if let Ok(e) = &ev {
+            gate.see(e);
+        }
+        match ev {
+            Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                log::info("mqtt connected");
+                failing = false;
+                generation.fetch_add(1, Ordering::SeqCst);
+                outbox.set_connected(true);
+                outbox.push(BRIDGE_STATUS, "online", true);
+                subscribe();
+            }
+            Ok(Event::Incoming(Packet::Publish(p))) => {
+                if p.payload.len() > 128 || p.retain {
+                    continue;
+                }
+                let body = String::from_utf8_lossy(&p.payload).into_owned();
+                if p.topic == ha_status {
+                    if body.trim() == "online" {
+                        generation.fetch_add(1, Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                if gate.closed {
+                    log::info("mqtt: a message read before the reconnect is dropped");
+                    continue;
+                }
+                for (t, tx) in routes {
+                    if let Some(key) = t.command_key(&p.topic) {
+                        let _ = tx.send((key.to_string(), body.clone(), Instant::now()));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                gate.lost();
+                outbox.set_connected(false);
+                if !failing {
+                    log::warn(&format!("mqtt connection problem: {e}; retrying"));
+                    failing = true;
+                }
+                std::thread::sleep(retry);
+            }
+        }
+    }
+}
+
 /// Connect and start the network thread. The returned counter goes up on every
 /// (re)connect and when Home Assistant announces it is online; devices re-send
 /// discovery when it changes.
@@ -228,63 +292,27 @@ pub fn connect(
     let gen2 = Arc::clone(&generation);
     let c2 = client.clone();
     std::thread::spawn(move || {
-        let mut failing = false;
-        let mut gate = ResumeGate::default();
-        for ev in connection.iter() {
-            if let Ok(e) = &ev {
-                gate.see(e);
+        let subscribe = || {
+            if let Err(e) = c2.try_subscribe(ha_status.as_str(), QoS::AtLeastOnce) {
+                log::warn(&format!("mqtt subscribe failed: {e}"));
             }
-            match ev {
-                Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    log::info("mqtt connected");
-                    failing = false;
-                    gen2.fetch_add(1, Ordering::SeqCst);
-                    ob.set_connected(true);
-                    ob.push(BRIDGE_STATUS, "online", true);
-                    if let Err(e) = c2.try_subscribe(ha_status.as_str(), QoS::AtLeastOnce) {
-                        log::warn(&format!("mqtt subscribe failed: {e}"));
+            if subscribe_commands {
+                for (t, _) in &routes {
+                    if let Err(e) = c2.try_subscribe(t.command_filter(), QoS::AtLeastOnce) {
+                        log::warn(&format!("mqtt command subscribe failed: {e}"));
                     }
-                    if subscribe_commands {
-                        for (t, _) in &routes {
-                            if let Err(e) = c2.try_subscribe(t.command_filter(), QoS::AtLeastOnce) {
-                                log::warn(&format!("mqtt command subscribe failed: {e}"));
-                            }
-                        }
-                    }
-                }
-                Ok(Event::Incoming(Packet::Publish(p))) => {
-                    if p.payload.len() > 128 || p.retain {
-                        continue;
-                    }
-                    let body = String::from_utf8_lossy(&p.payload).into_owned();
-                    if p.topic == ha_status {
-                        if body.trim() == "online" {
-                            gen2.fetch_add(1, Ordering::SeqCst);
-                        }
-                        continue;
-                    }
-                    if gate.closed {
-                        log::info("mqtt: a message read before the reconnect is dropped");
-                        continue;
-                    }
-                    for (t, tx) in &routes {
-                        if let Some(key) = t.command_key(&p.topic) {
-                            let _ = tx.send((key.to_string(), body.clone(), Instant::now()));
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    gate.lost();
-                    ob.set_connected(false);
-                    if !failing {
-                        log::warn(&format!("mqtt connection problem: {e}; retrying"));
-                        failing = true;
-                    }
-                    std::thread::sleep(Duration::from_secs(5));
                 }
             }
-        }
+        };
+        listen(
+            connection.iter(),
+            &ob,
+            &gen2,
+            &routes,
+            &ha_status,
+            RETRY_AFTER,
+            subscribe,
+        );
     });
     (MqttSink(outbox), generation)
 }
@@ -414,6 +442,41 @@ mod tests {
         g.lost();
         g.see(&acked(3));
         assert!(g.closed);
+    }
+
+    #[test]
+    fn a_command_read_before_a_reconnect_never_reaches_the_device() {
+        let publish = |body: &str| {
+            Ok::<_, String>(Event::Incoming(Packet::Publish(rumqttc::Publish::new(
+                "eg4_reader/inv/set/eq_time",
+                QoS::AtLeastOnce,
+                body,
+            ))))
+        };
+        let events = vec![
+            publish("first"),
+            Err("connection reset".to_string()),
+            publish("left over"),
+            Ok(Event::Outgoing(Outgoing::Subscribe(2))),
+            publish("still before the ack"),
+            Ok(Event::Incoming(Packet::SubAck(rumqttc::SubAck {
+                pkid: 2,
+                return_codes: Vec::new(),
+            }))),
+            publish("new"),
+        ];
+        let (tx, rx) = std::sync::mpsc::channel();
+        listen(
+            events.into_iter(),
+            &Outbox::new(),
+            &AtomicU64::new(1),
+            &[(Topics::new("inv"), tx)],
+            "homeassistant/status",
+            Duration::ZERO,
+            || {},
+        );
+        let got: Vec<String> = rx.try_iter().map(|c| c.1).collect();
+        assert_eq!(got, ["first", "new"]);
     }
 
     #[test]

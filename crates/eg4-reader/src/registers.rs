@@ -18,7 +18,7 @@
 //! rules are in [`LINKS`] and are checked against the inverter's current values
 //! before a write goes out.
 
-use crate::modbus::{Client, Transport};
+use crate::modbus::{Client, Error, Transport};
 use std::time::Instant;
 
 #[derive(Debug, PartialEq)]
@@ -712,11 +712,24 @@ pub fn perform_write_by<T: Transport>(
         ));
         return Err(WriteError::Refused(e));
     }
-    if let Err(e) = client.write_register(r, raw) {
-        log(format!(
-            "write failed device={device} reg={r} old={old:?} new={raw} source={source}: {e}"
-        ));
-        return Err(WriteError::Line(e.to_string()));
+    match client.write_register_by(r, raw, not_after) {
+        Ok(()) => {}
+        // Sent, then too old to send again: only the inverter knows the result,
+        // so it is read back below. A trigger has nothing to read.
+        Err(e @ Error::Expired { sent: true }) => {
+            log(format!(
+                "write result UNKNOWN device={device} reg={r} old={old:?} new={raw} source={source}: {e}"
+            ));
+            if !readable {
+                return Err(WriteError::Line(e.to_string()));
+            }
+        }
+        Err(e) => {
+            log(format!(
+                "write failed device={device} reg={r} old={old:?} new={raw} source={source}: {e}"
+            ));
+            return Err(WriteError::Line(e.to_string()));
+        }
     }
     if !readable {
         log(format!(
@@ -1074,6 +1087,42 @@ mod tests {
         let mut c = Client::new(mock, opts());
         let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |_| {});
         assert!(matches!(out, Err(WriteError::Line(_))));
+    }
+
+    #[test]
+    fn a_lost_write_reply_past_the_deadline_is_read_back_not_resent() {
+        // Old value, no reply to the write, then the read-back.
+        let mock = Mock::new(vec![reply(1, 3, &[300]), vec![], reply(1, 3, &[600])]);
+        let mut c = Client::new(
+            mock,
+            ClientOptions {
+                attempts: 3,
+                backoff: Duration::from_millis(300),
+                ..opts()
+            },
+        );
+        let mut lines = Vec::new();
+        let out = perform_write_by(
+            &mut c,
+            ON,
+            "inv",
+            335,
+            "600",
+            "mqtt",
+            Some(Instant::now() + Duration::from_millis(200)),
+            &mut |l| lines.push(l),
+        );
+        assert_eq!(
+            out,
+            Ok(WriteOutcome::Ok {
+                old: Some(300),
+                new: 600
+            })
+        );
+        assert!(lines[0].contains("result UNKNOWN"), "{lines:?}");
+        let w = c.into_transport().written;
+        assert_eq!(w.len(), 3, "read, one write, read back");
+        assert_eq!(w.iter().filter(|f| f[1] == 6).count(), 1);
     }
 
     #[test]

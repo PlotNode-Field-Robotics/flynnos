@@ -302,8 +302,13 @@ pub fn messages(dev: &DeviceInfo<'_>, opts: &Options<'_>) -> Vec<(String, String
     p.insert("value_template".into(), json!(tpl("health")));
     p.insert("device_class".into(), json!("enum"));
     p.insert("options".into(), json!(["up", "degraded", "down"]));
+    // Carries the note, for example that read cycles are slow.
+    p.insert("json_attributes_topic".into(), json!(topics.health));
     p.insert("entity_category".into(), json!("diagnostic"));
     out.push(put("sensor", "health", p, &bridge_only));
+
+    // The stand-in shown while the serial number was still unknown.
+    out.push((waiting_topic(opts.prefix, dev.slug), String::new()));
 
     // Settings.
     for reg in REGISTERS {
@@ -398,6 +403,26 @@ pub fn messages(dev: &DeviceInfo<'_>, opts: &Options<'_>) -> Vec<(String, String
         }
     }
     out
+}
+
+fn waiting_topic(prefix: &str, slug: &str) -> String {
+    format!("{prefix}/sensor/eg4_{slug}/serial_status/config")
+}
+
+/// The one entity announced before the serial number is known. It belongs to no
+/// device and has its own unique id, so it cannot change or double the ids that
+/// [`messages`] uses; [`messages`] removes it.
+pub fn waiting_message(name: &str, slug: &str, prefix: &str) -> (String, String) {
+    let topics = Topics::new(slug);
+    let payload = json!({
+        "name": format!("{name} status"),
+        "unique_id": format!("eg4_reader_{slug}_serial_status"),
+        "state_topic": topics.health,
+        "value_template": "{{ value_json.note | default('ok') | truncate(255) }}",
+        "entity_category": "diagnostic",
+        "availability": [{"topic": BRIDGE_STATUS}],
+    });
+    (waiting_topic(prefix, slug), payload.to_string())
 }
 
 /// Turn what an HA entity sent into text `Reg::parse` understands.

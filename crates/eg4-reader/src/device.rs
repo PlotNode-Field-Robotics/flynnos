@@ -22,6 +22,11 @@ use std::time::{Duration, Instant};
 /// waited longer was, in normal use, held up by a line that is failing.
 pub const MAX_COMMAND_AGE: Duration = Duration::from_secs(5);
 
+/// A read cycle that takes this long is called slow in the log and the health
+/// message. A healthy one takes well under a second; this long means that
+/// several reads ran into their timeout.
+pub const SLOW_CYCLE: Duration = Duration::from_secs(10);
+
 /// Log a command that is refused before it gets near the inverter, in the same
 /// form as `registers::perform_write`.
 pub fn refuse_command(device: &str, key: &str, payload: &str, why: &str) {
@@ -54,12 +59,15 @@ const SETTINGS_FAILURES: u32 = 2;
 /// config slug becomes the unique id. A read that fails is no answer.
 const NO_SERIAL_ANSWERS: u32 = 3;
 
-fn health_body(level: Health) -> String {
-    serde_json::json!({
+fn health_body(level: Health, note: Option<&str>) -> String {
+    let mut body = serde_json::json!({
         "health": level.as_str(),
         "up": if level == Health::Up { "ON" } else { "OFF" },
-    })
-    .to_string()
+    });
+    if let Some(note) = note {
+        body["note"] = note.into();
+    }
+    body.to_string()
 }
 
 /// Say that a device is not being read, before there is a poller for it. The
@@ -67,7 +75,7 @@ fn health_body(level: Health) -> String {
 /// run left on the broker.
 pub fn publish_down<S: Sink>(sink: &mut S, topics: &Topics) {
     sink.publish(&topics.availability, "offline", true);
-    sink.publish(&topics.health, &health_body(Health::Down), false);
+    sink.publish(&topics.health, &health_body(Health::Down, None), false);
 }
 
 pub struct Poller<T: Transport, S: Sink> {
@@ -85,6 +93,12 @@ pub struct Poller<T: Transport, S: Sink> {
     no_serial: u32,
     /// Good polls that had to leave discovery waiting for the serial number.
     id_waits: u32,
+    /// Why the last serial number read got no answer.
+    serial_error: Option<String>,
+    slow_after: Duration,
+    /// Slow read cycles in a row, and how long the last one took.
+    slow_cycles: u32,
+    last_took: Duration,
     /// Set once discovery has gone out; the id it used is fixed for this run.
     discovered_id: Option<String>,
     last_slow: Option<Instant>,
@@ -122,6 +136,10 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             serial: None,
             no_serial: 0,
             id_waits: 0,
+            serial_error: None,
+            slow_after: SLOW_CYCLE,
+            slow_cycles: 0,
+            last_took: Duration::ZERO,
             discovered_id: None,
             last_slow: None,
             slow_retry: false,
@@ -167,6 +185,7 @@ impl<T: Transport, S: Sink> Poller<T, S> {
     /// `generation` goes up whenever discovery must be re-sent (broker
     /// reconnect, Home Assistant restart).
     pub fn cycle(&mut self, now: Instant, generation: u64) -> Duration {
+        let started = Instant::now();
         let slow_due = self.slow_retry
             || self
                 .last_slow
@@ -185,6 +204,9 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             .and_then(|r| decode::decode_live(&r));
         let Some(live) = live else {
             self.health.error();
+            // A setting may be changed on the unit while it is not being read:
+            // these show as unknown until they have been read again.
+            self.settings.clear();
             let n = self.health.consecutive_errors();
             if n == 1 || n.is_multiple_of(12) {
                 log::warn(&format!(
@@ -192,13 +214,14 @@ impl<T: Transport, S: Sink> Poller<T, S> {
                     self.cfg.name
                 ));
             }
+            self.time_cycle(started.elapsed());
             self.publish_health(now, generation);
             return self.backoff();
         };
         if self.health.consecutive_errors() > 0 {
             log::info(&format!("{}: reading again", self.cfg.name));
-            // A setting may have been changed on the unit while it was not
-            // being read, whether or not a settings read fell in the outage.
+            // Read the settings again, whether or not a settings read fell in
+            // the outage.
             self.slow_retry = true;
         }
         self.health.ok(now);
@@ -218,8 +241,42 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         }
         self.sink
             .publish(&self.topics.state, &snap.to_json().to_string(), false);
+        self.time_cycle(started.elapsed());
         self.publish_health(now, generation);
         self.poll_interval
+    }
+
+    fn time_cycle(&mut self, took: Duration) {
+        self.last_took = took;
+        if took < self.slow_after {
+            self.slow_cycles = 0;
+            return;
+        }
+        self.slow_cycles = self.slow_cycles.saturating_add(1);
+        if self.slow_cycles == 1 || self.slow_cycles.is_multiple_of(12) {
+            log::warn(&format!(
+                "{}: slow read cycle, {} s ({} in a row)",
+                self.cfg.name,
+                took.as_secs(),
+                self.slow_cycles
+            ));
+        }
+    }
+
+    /// What the health message says beyond the level.
+    fn note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.discovered_id.is_none() && self.id_waits > 0 {
+            let why = self
+                .serial_error
+                .as_deref()
+                .unwrap_or("no serial number yet");
+            parts.push(format!("waiting for the serial number: {why}"));
+        }
+        if self.slow_cycles > 0 {
+            parts.push(format!("slow read cycle: {} s", self.last_took.as_secs()));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     fn backoff(&self) -> Duration {
@@ -235,8 +292,13 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             Ok(r) => decode::decode_serial(&r),
             // Illegal function or address: this inverter has no such registers.
             Err(Error::Exception(1 | 2)) => None,
-            Err(_) => return,
+            // Tried again on the next poll: no other id is safe to announce.
+            Err(e) => {
+                self.serial_error = Some(e.to_string());
+                return;
+            }
         };
+        self.serial_error = None;
         if answer.is_some() {
             self.serial = answer;
             self.no_serial = 0;
@@ -305,6 +367,13 @@ impl<T: Transport, S: Sink> Poller<T, S> {
                     self.cfg.name
                 ));
             }
+            // With no id there may be no entity at all yet, so one that needs
+            // none says why. Not at once: one failed read is common.
+            if self.id_waits == NO_SERIAL_ANSWERS || self.id_waits.is_multiple_of(60) {
+                let (topic, payload) =
+                    discovery::waiting_message(&self.cfg.name, &self.cfg.slug, &self.prefix);
+                self.sink.publish(&topic, &payload, true);
+            }
             return false;
         };
         let dev = DeviceInfo {
@@ -341,8 +410,8 @@ impl<T: Transport, S: Sink> Poller<T, S> {
             }
             self.last_availability = Some((generation, online));
         }
-        self.sink
-            .publish(&self.topics.health, &health_body(level), false);
+        let body = health_body(level, self.note().as_deref());
+        self.sink.publish(&self.topics.health, &body, false);
     }
 
     /// Run one command from the queue, unless it is older than
@@ -399,6 +468,8 @@ impl<T: Transport, S: Sink> Poller<T, S> {
                 ));
             }
             Ok(WriteOutcome::Mismatch { .. }) => {
+                self.settings.remove(&reg.reg);
+                self.slow_retry = true;
                 log::error(&format!(
                     "{name}: {key} could not be read back after writing"
                 ));
@@ -678,6 +749,90 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert!(s[1].get("cfg_max_charging_voltage").is_none());
         assert_eq!(s[2]["cfg_max_charging_voltage"], 56.4);
+    }
+
+    #[test]
+    fn old_settings_are_not_published_on_the_first_poll_after_an_outage() {
+        let mut replies = first_cycle_replies();
+        replies.push(vec![]); // one failed live read, settings not due
+        replies.extend(live_replies());
+        replies.extend(first_cycle_replies());
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        for s in [0, 5, 10, 15] {
+            p.cycle(t0 + Duration::from_secs(s), 0);
+        }
+        let s = states(&p);
+        assert_eq!(s.len(), 3);
+        assert!(s[1].get("cfg_max_charging_voltage").is_none());
+        assert_eq!(s[2]["cfg_max_charging_voltage"], 56.4);
+    }
+
+    fn last_health(p: &Poller<Mock, Collect>) -> serde_json::Value {
+        let m = p
+            .sink()
+            .0
+            .iter()
+            .rfind(|m| m.0 == "eg4_reader/inverter_1/health")
+            .unwrap();
+        serde_json::from_str(&m.1).unwrap()
+    }
+
+    #[test]
+    fn a_refused_serial_read_on_a_new_install_is_explained() {
+        let mut refused = vec![1, 0x83, 0x04];
+        let crc = crate::crc::crc16(&refused);
+        refused.extend_from_slice(&crc.to_le_bytes());
+        let mut replies = first_cycle_replies();
+        replies[0] = refused.clone();
+        for _ in 0..2 {
+            replies.push(refused.clone());
+            replies.extend(live_replies());
+        }
+        replies.push(reply(1, 3, &serial_regs()));
+        replies.extend(live_replies());
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        for i in 0..3 {
+            p.cycle(t0 + Duration::from_secs(5 * i), 1);
+        }
+        let status = "homeassistant/sensor/eg4_inverter_1/serial_status/config";
+        let sent = |p: &Poller<Mock, Collect>| -> Vec<String> {
+            p.sink()
+                .0
+                .iter()
+                .filter(|m| m.0 == status)
+                .map(|m| m.1.clone())
+                .collect()
+        };
+        let shown: serde_json::Value = serde_json::from_str(&sent(&p)[0]).unwrap();
+        assert!(shown.get("device").is_none(), "it must not make a device");
+        assert!(battery_ids(&p).is_empty());
+        let note = last_health(&p)["note"].as_str().unwrap().to_string();
+        assert!(
+            note.contains("serial number: modbus exception 0x04"),
+            "{note}"
+        );
+        // Read at last: the real ids, and the stand-in entity is removed.
+        p.cycle(t0 + Duration::from_secs(15), 1);
+        assert_eq!(battery_ids(&p), ["eg4_test0000000001_battery_voltage"]);
+        assert_eq!(sent(&p).last().unwrap(), "");
+        assert!(last_health(&p).get("note").is_none());
+    }
+
+    #[test]
+    fn a_slow_read_cycle_is_said_in_the_health_message() {
+        let mut replies = first_cycle_replies();
+        replies.extend(live_replies());
+        let mut p = poller(replies, Policy::default());
+        let t0 = Instant::now();
+        p.cycle(t0, 0);
+        assert!(last_health(&p).get("note").is_none());
+        p.slow_after = Duration::ZERO;
+        p.cycle(t0 + Duration::from_secs(5), 0);
+        let h = last_health(&p);
+        assert!(h["note"].as_str().unwrap().starts_with("slow read cycle"));
+        assert_eq!(h["health"], "up");
     }
 
     #[test]
