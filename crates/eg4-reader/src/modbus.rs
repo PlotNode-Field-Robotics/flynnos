@@ -380,8 +380,8 @@ impl<T: Transport> Client<T> {
     }
 
     /// True when the last write sent a frame and the inverter may have taken
-    /// it, whatever the call returned. Only a refusal of the one frame sent
-    /// rules that out.
+    /// it, whatever the call returned. Only exception 1, 2 or 3 in answer to
+    /// the one frame sent rules that out.
     pub fn write_may_have_landed(&self) -> bool {
         self.maybe_written
     }
@@ -413,10 +413,14 @@ impl<T: Transport> Client<T> {
             match self.write_once(&req, not_after) {
                 Ok(()) => return Ok(()),
                 Err(e @ Error::Expired { .. }) => return Err(e),
-                // A refused write (illegal value or address) is not retried.
-                // It says nothing about a frame sent before this one.
-                Err(e @ Error::Exception(_)) => {
-                    self.maybe_written = earlier;
+                // No exception is retried. 1, 2 and 3 (illegal function,
+                // address, value) say this frame changed nothing, though not
+                // that an earlier one did not. Others (4 failed while doing
+                // it, 5 still working on it) say neither.
+                Err(e @ Error::Exception(code)) => {
+                    if matches!(code, 1..=3) {
+                        self.maybe_written = earlier;
+                    }
                     return Err(e);
                 }
                 Err(e) => last = e,

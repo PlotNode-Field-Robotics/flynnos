@@ -1076,7 +1076,11 @@ mod tests {
 
     /// The reply that refuses a function 06 write.
     fn refusal() -> Vec<u8> {
-        let mut f = vec![1, 0x86, 0x03];
+        exception(3)
+    }
+
+    fn exception(code: u8) -> Vec<u8> {
+        let mut f = vec![1, 0x86, code];
         let crc = crate::crc::crc16(&f);
         f.extend_from_slice(&crc.to_le_bytes());
         f
@@ -1109,6 +1113,28 @@ mod tests {
         assert!(matches!(out, Err(WriteError::Line(_))));
         assert!(lines[0].starts_with("write failed"), "{lines:?}");
         assert_eq!(c.into_transport().written.len(), 2);
+    }
+
+    #[test]
+    fn only_exceptions_1_to_3_say_that_nothing_was_written() {
+        for code in [1, 2, 3, 4, 5] {
+            let mut replies = vec![reply(1, 3, &[300]), exception(code)];
+            replies.push(reply(1, 3, &[600]));
+            let mut c = Client::new(Mock::new(replies), opts());
+            let mut lines = Vec::new();
+            let out = perform_write(&mut c, ON, "inv", 335, "600", "cli", &mut |l| lines.push(l));
+            let sent = c.into_transport().written;
+            assert_eq!(sent.iter().filter(|f| f[1] == 6).count(), 1, "{code}");
+            if code <= 3 {
+                assert!(matches!(out, Err(WriteError::Line(_))), "{code}");
+                assert!(lines[0].starts_with("write failed"), "{lines:?}");
+                assert_eq!(sent.len(), 2, "{code}");
+            } else {
+                assert!(matches!(out, Ok(WriteOutcome::Ok { .. })), "{code}");
+                assert!(lines[0].contains("result UNKNOWN"), "{lines:?}");
+                assert_eq!(sent.len(), 3, "{code}");
+            }
+        }
     }
 
     #[test]

@@ -127,7 +127,8 @@ Every write, from a control, the command line or an MQTT message:
   the broker before a reconnect: press the control again once the inverter is
   back;
 - if no good reply comes to a write that was sent (every try lost, too old to
-  send again, or a retry refused), logs that the result is unknown and reads the
+  send again, or an error reply other than a plain refusal, Modbus exception
+  1, 2 or 3, of the only try), logs that the result is unknown and reads the
   value back without sending the write again;
 - reads the old value, writes it (Modbus function 06), reads it back and
   compares; a mismatch or an unreadable read-back is logged as an error;
