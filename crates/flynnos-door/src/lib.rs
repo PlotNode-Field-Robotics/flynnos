@@ -1,7 +1,9 @@
 //! The door: one MCP tool call at a time, as line JSON-RPC over a child
 //! process's stdio (`ssh <host>` whose forced command is `flynnos-mcp
 //! --agent importer`). No shell is involved: the command is an argument
-//! list. Errors never carry the server's text.
+//! list. Errors never carry the server's text. Shared by flynnos-copy,
+//! flynnos-pin, flynnos-exam and flynnos-periscope.
+#![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -180,8 +182,8 @@ impl Door for LineRpc {
         let b64 = r["contents"][0]["blob"]
             .as_str()
             .ok_or(DoorError::Protocol("blob reply has no bytes"))?;
-        let bytes = crate::util::base64_decode(b64).ok_or(DoorError::Protocol("bad base64"))?;
-        if crate::util::sha_hex(&bytes) != hex {
+        let bytes = base64_decode(b64).ok_or(DoorError::Protocol("bad base64"))?;
+        if sha_hex(&bytes) != hex {
             return Err(DoorError::Protocol("blob bytes do not match their hash"));
         }
         Ok(bytes)
@@ -200,5 +202,58 @@ impl Door for LineRpc {
             body,
             is_error: r["isError"].as_bool() == Some(true),
         })
+    }
+}
+
+/// Lower-case hex of `bytes`.
+pub fn hex(bytes: &[u8]) -> String {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(H[(b >> 4) as usize] as char);
+        s.push(H[(b & 15) as usize] as char);
+    }
+    s
+}
+
+/// sha256 of `data` as 64 hex digits.
+pub fn sha_hex(data: &[u8]) -> String {
+    hex(&disc_sha256::sha256(data))
+}
+
+/// Decode standard base64 (padding optional, no whitespace).
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_of_abc() {
+        assert_eq!(
+            sha_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

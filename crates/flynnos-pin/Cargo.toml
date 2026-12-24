@@ -1,0 +1,20 @@
+[package]
+name = "flynnos-pin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Procedures written to disk, pinned by digest and checked: into a worker clone's .claude/skills, or into a Claude Code plugin folder. Reads through the MCP door only."
+license.workspace = true
+
+[dependencies]
+# The door the procedures are read through.
+flynnos-door = { path = "../flynnos-door" }
+# The procedure manifest and its digest.
+flynnos-records = { path = "../flynnos-records" }
+serde_json = "1"
+# sha256 of the files and the listing digest (std only).
+disc-sha256 = { path = "../disc-sha256" }
+# The repo's own skill rules, run over every procedure before it is rendered
+# into the plugin: one rule set for CI and for the plugin repo.
+skill-check = { path = "../../tools/skill-check" }

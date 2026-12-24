@@ -651,15 +651,16 @@ version = "0.1.0"
 dependencies = [
  "disc-sha256",
  "disc-store-file",
+ "flynnos-door",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-mirror",
+ "flynnos-pin",
  "flynnos-platform",
  "flynnos-records",
  "flynnos-sextant",
  "flynnos-tron",
  "serde_json",
- "skill-check",
  "toml",
 ]
 
@@ -674,10 +675,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "flynnos-door"
+version = "0.1.0"
+dependencies = [
+ "disc-sha256",
+ "serde_json",
+]
+
+[[package]]
 name = "flynnos-exam"
 version = "0.1.0"
 dependencies = [
- "flynnos-copy",
+ "flynnos-door",
  "serde_json",
 ]
 
@@ -808,13 +817,24 @@ dependencies = [
 name = "flynnos-periscope"
 version = "0.1.0"
 dependencies = [
- "flynnos-copy",
+ "flynnos-door",
  "libc",
  "ring",
  "rustls",
  "serde_json",
  "toml",
  "ureq",
+]
+
+[[package]]
+name = "flynnos-pin"
+version = "0.1.0"
+dependencies = [
+ "disc-sha256",
+ "flynnos-door",
+ "flynnos-records",
+ "serde_json",
+ "skill-check",
 ]
 
 [[package]]
@@ -1092,12 +1112,12 @@ dependencies = [
  "flynnos-bridge",
  "flynnos-codex",
  "flynnos-config",
- "flynnos-copy",
  "flynnos-exam",
  "flynnos-gem-pages",
  "flynnos-items",
  "flynnos-mcp",
  "flynnos-periscope",
+ "flynnos-pin",
  "flynnos-projects",
  "flynnos-records",
  "flynnos-resolver",
