@@ -2737,6 +2737,9 @@ fn cut_keys(
 fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> String {
     let s = &cut_logins(p, s, None, n, seen);
     let spaced_at = p.space_password_command.find(s).map(|m| m.start());
+    // Where the command part in front of a match starts, and how far that
+    // has been looked for: matches only move on, so the line is read once.
+    let (mut part, mut read) = (0, 0);
     scan(&p.flag_value, s, |c| {
         let (Some(m), Some(dash), Some(name), Some(gap), Some(val)) =
             (c.get(0), c.get(1), c.get(2), c.get(3), c.get(4))
@@ -2744,7 +2747,14 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
             return Scan::Resume(c.get(0).map_or(0, |m| m.end()));
         };
         // `curl --user name:password`: the part after the colon goes.
-        let box_cmd = container_command(&s[..m.start()]);
+        if let Some(i) = s
+            .get(read..m.start())
+            .and_then(|new| new.rfind(['|', '&', ';', '(', '\n']))
+        {
+            part = read + i + 1;
+        }
+        read = read.max(m.start());
+        let box_cmd = container_command(&s[part..m.start()]);
         if let Some(user) = user_pair(dash.as_str(), name.as_str(), val.as_str(), box_cmd) {
             *n += 1;
             remember(seen, &user.1);
@@ -2797,11 +2807,7 @@ fn cut_flags(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>) -> Stri
 /// leading `sudo` does not matter), not any earlier word on the line. Not a
 /// registry login (`docker login`) and not a command that runs `curl` or
 /// `wget` (`kubectl exec x -- curl`): there `-u` names a login (FT-1389).
-fn container_command(before: &str) -> bool {
-    let part = before
-        .rsplit(['|', '&', ';', '(', '\n'])
-        .next()
-        .unwrap_or("");
+fn container_command(part: &str) -> bool {
     let mut words = part.split_whitespace();
     let mut first = words.next().unwrap_or("");
     if first == "sudo"
