@@ -31,6 +31,10 @@ fn plugins() -> Plugins {
 }
 
 fn boot(tag: &str) -> T {
+    boot_with(tag, plugins())
+}
+
+fn boot_with(tag: &str, plugins: Plugins) -> T {
     let dir = std::env::temp_dir().join(format!("fmcodex-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("root")).unwrap();
@@ -38,7 +42,7 @@ fn boot(tag: &str) -> T {
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let tron = Tron::boot(
         MemStore::new(),
-        plugins(),
+        plugins,
         TronConfig::default(),
         clock.clone(),
         Arc::new(CounterRng::default()),
@@ -441,7 +445,11 @@ fn only_loose_uploads_wait_for_an_article() {
 /// hash is not offered to whoever reads `@codex`.
 #[test]
 fn a_file_taken_off_a_person_is_counted_and_not_offered() {
-    let t = boot("wait-hidden");
+    // person records come with the full plugin set, not the Codex's alone
+    let t = boot_with(
+        "wait-hidden",
+        flynnos_mcp::default_plugins(&HomeZone::default()).unwrap(),
+    );
     let up = |byte: u8, key: &str| -> String {
         let r = t.ok(
             "upload",
@@ -456,7 +464,12 @@ fn a_file_taken_off_a_person_is_counted_and_not_offered() {
             {"op":"attach","id":"$p","blob":private,"filename":"f.bin"}]),
         "key-apply-1554-1",
     );
-    t.apply(json!([{"op":"detach","link":"LK-1"}]), "key-apply-1554-2");
+    let hex = private.strip_prefix("blob:sha256:").unwrap();
+    let link = t
+        .core
+        .store
+        .read(|v, _| v.blob_attachments(hex)[0].display());
+    t.apply(json!([{"op":"detach","link":link}]), "key-apply-1554-2");
     let l = get(&t, "@codex", "full");
     let needs = &l["fields"]["needs"];
     assert_eq!(needs["waiting_count"], 2, "{l}");
