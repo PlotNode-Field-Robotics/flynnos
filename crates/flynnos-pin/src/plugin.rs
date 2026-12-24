@@ -42,7 +42,6 @@
 //! This is the render only. Pushing the folder to the private repo needs a
 //! GitHub write token that Flynn creates (FT-215); that step is not here.
 
-use crate::config;
 use crate::door::Door;
 use crate::pin::{MAX_BYTES, Pinned, check_bytes, digest_ok, hex};
 use flynnos_records::procedure::{self, SKILL_FILE};
@@ -271,6 +270,41 @@ fn put(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -> R
     Ok(())
 }
 
+/// An `https://` URL for a connector entry: a plain host (letters, digits,
+/// `.` and `-`), an optional port, an optional path of plain characters; no
+/// user info, query or fragment.
+pub fn connector_url_ok(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    if s.len() > 300 {
+        return false;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    let port_ok =
+        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    let path_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        && !path.contains("..")
+        && !path.contains("//");
+    host_ok && port_ok && path_ok
+}
+
 /// Render `procs` into a folder tree. Pure: no clock, no I/O, no order
 /// dependence (the input is sorted by name). `connector_url` is the
 /// `[copy] plugin_connector_url` setting.
@@ -281,7 +315,7 @@ pub fn render(procs: &[(Pinned, Vec<String>)], connector_url: &str) -> Result<Tr
                 .into(),
         );
     }
-    if !config::connector_url_ok(connector_url) {
+    if !connector_url_ok(connector_url) {
         return Err("plugin_connector_url is not a plain https URL".into());
     }
     if procs.is_empty() {
@@ -919,25 +953,19 @@ mod tests {
     }
 
     #[test]
-    fn the_connector_url_comes_from_config_and_is_never_in_code() {
+    fn the_connector_url_is_the_one_given_and_is_never_in_code() {
         let mut door = Fake::default();
         door.add("good-one", &[]);
         let got = fetch(&mut door, &[]).unwrap();
         // not set: refused
-        let cfg = config::parse(&toml::Table::new()).unwrap();
-        let e = render(&got.procs, &cfg.plugin_connector_url).unwrap_err();
+        let e = render(&got.procs, "").unwrap_err();
         assert!(e.contains("not set"), "{e}");
         // set: it is exactly what .mcp.json holds, whatever it is
         for url in [
             "https://mcp.example.test/mcp",
             "https://other.example.test:8443",
         ] {
-            let cfg = config::from_flynnos_toml(
-                &format!("[copy]\nplugin_connector_url = \"{url}\"\n"),
-                None,
-            )
-            .unwrap();
-            let t = render(&got.procs, &cfg.plugin_connector_url).unwrap();
+            let t = render(&got.procs, url).unwrap();
             let mcp: Value = serde_json::from_slice(&t.files[".mcp.json"]).unwrap();
             assert_eq!(mcp["mcpServers"]["flynnos"]["url"], json!(url));
             assert_eq!(mcp["mcpServers"]["flynnos"]["type"], json!("http"));

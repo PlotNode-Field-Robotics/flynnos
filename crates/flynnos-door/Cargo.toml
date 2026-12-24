@@ -1,0 +1,13 @@
+[package]
+name = "flynnos-door"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The FlynnOS MCP door client: one tool call at a time, as line JSON-RPC over a child process's stdio, and stored files read back and checked against their hash. No shell, no store access."
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+# sha256 of a stored file's bytes (std only).
+disc-sha256 = { path = "../disc-sha256" }
