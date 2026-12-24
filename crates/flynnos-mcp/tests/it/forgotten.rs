@@ -679,6 +679,20 @@ fn a_preview_job_finishing_after_a_forget_drops_its_output() {
     cache.mark_forgotten(&id).unwrap();
     cache.put(&id, "text/plain", None, &done()).unwrap();
     assert_eq!(std::fs::read_dir(dir.join("previews")).unwrap().count(), 1);
+    // a new mark waits for a write in progress, so the wipe comes after it
+    let lock = std::fs::File::open(dir.join("previews/forgotten/LOCK")).unwrap();
+    lock.lock_shared().unwrap();
+    let writing = std::sync::atomic::AtomicBool::new(true);
+    std::thread::scope(|s| {
+        let mark = s.spawn(|| {
+            cache.mark_forgotten(&id).unwrap();
+            assert!(!writing.load(std::sync::atomic::Ordering::SeqCst));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        writing.store(false, std::sync::atomic::Ordering::SeqCst);
+        lock.unlock().unwrap();
+        mark.join().unwrap();
+    });
     fn files(dir: &Path) -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir)
             .into_iter()
@@ -693,7 +707,8 @@ fn a_preview_job_finishing_after_a_forget_drops_its_output() {
             })
             .collect()
     }
-    let left = files(&dir.join("previews"));
+    let mut left = files(&dir.join("previews"));
+    left.retain(|p| !p.ends_with("forgotten/LOCK"));
     assert_eq!(left, [dir.join("previews/forgotten").join(id.hex())]);
     let _ = std::fs::remove_dir_all(&dir);
 }

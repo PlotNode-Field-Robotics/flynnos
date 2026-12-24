@@ -606,18 +606,22 @@ pub fn retry_purge(
     hashes: Vec<String>,
     waits: &[Duration],
     log: fn(&str),
-) -> JoinHandle<()> {
+) -> Option<JoinHandle<()>> {
     let waits = waits.to_vec();
-    std::thread::spawn(move || {
-        for wait in waits {
-            std::thread::sleep(wait);
-            let failed = purge_forgotten(&blobs_dir, &hashes);
-            if failed.is_empty() {
-                return;
+    std::thread::Builder::new()
+        .name("purge-retry".into())
+        .spawn(move || {
+            for wait in waits {
+                std::thread::sleep(wait);
+                let failed = purge_forgotten(&blobs_dir, &hashes);
+                if failed.is_empty() {
+                    return;
+                }
+                failed.iter().for_each(|why| log(why));
             }
-            failed.iter().for_each(|why| log(why));
-        }
-    })
+        })
+        .map_err(|e| log(&format!("no thread to try again in: {e}")))
+        .ok()
 }
 
 /// The stored bytes of blob `hex` in the store at `dir`, at most `max`,
@@ -690,7 +694,7 @@ where
     /// does everything; `log` gets each thing that still could not be done.
     pub fn retry_purge(&self, waits: &[Duration], log: fn(&str)) -> Option<JoinHandle<()>> {
         let dir = self.uploads.as_ref()?.dir.clone();
-        Some(retry_purge(dir, self.forgotten_hashes(), waits, log))
+        retry_purge(dir, self.forgotten_hashes(), waits, log)
     }
 
     /// [`purge_forgotten`] for every file this ledger says is forgotten.

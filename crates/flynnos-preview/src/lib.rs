@@ -546,6 +546,16 @@ fn signal_of(_: &std::process::ExitStatus) -> String {
 /// The cache's folder of marks for forgotten files ([`Cache::mark_forgotten`]).
 const FORGOTTEN_DIR: &str = "forgotten";
 
+/// The lock file among the marks: a write of a result holds it shared from
+/// its look at the mark to its rename, a new mark takes it alone. A file
+/// lock, so it holds between processes that share the cache too.
+const FORGET_LOCK: &str = "LOCK";
+
+/// Put a folder's added and removed names on stable storage.
+fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
 /// What a job on a forgotten file is answered.
 const FORGOTTEN_REASON: &str = "the file was forgotten";
 
@@ -604,14 +614,27 @@ impl Cache {
             .write(true)
             .open(self.purged_record(blob))?
             .sync_all()?;
-        File::open(self.dir.join(FORGOTTEN_DIR))?.sync_all()
+        sync_dir(&self.dir.join(FORGOTTEN_DIR))
     }
 
-    /// Mark `blob` as forgotten, before [`Cache::wipe`]: a job that finishes
-    /// after the wipe sees the mark and drops its output. A record of an
-    /// earlier finished purge goes: this one has not finished.
+    /// The open lock file, not yet locked; unlocked when dropped.
+    fn forget_lock(&self) -> std::io::Result<File> {
+        let dir = self.dir.join(FORGOTTEN_DIR);
+        make_private_dirs(&dir)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(FORGET_LOCK))
+    }
+
+    /// Mark `blob` as forgotten, before [`Cache::wipe`]: a result being
+    /// written is in place first, so the wipe removes it, and a later one
+    /// sees the mark and is not written. A record of an earlier finished
+    /// purge goes: this one has not finished.
     pub fn mark_forgotten(&self, blob: &flynnos_blobs::BlobId) -> std::io::Result<()> {
-        make_private_dirs(&self.dir.join(FORGOTTEN_DIR))?;
+        let lock = self.forget_lock()?;
+        lock.lock()?;
         match std::fs::remove_file(self.purged_record(blob)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -621,7 +644,8 @@ impl Cache {
             .truncate(false)
             .write(true)
             .open(self.forgotten_mark(blob))?;
-        f.sync_all()
+        f.sync_all()?;
+        sync_dir(&self.dir.join(FORGOTTEN_DIR))
     }
 
     /// Remove every cached result; the marks stay. The whole cache, because a
@@ -646,7 +670,11 @@ impl Cache {
                     _ => {}
                 }
             }
-            Ok(())
+            // also when nothing was left: an earlier wipe may not have synced
+            match sync_dir(dir) {
+                Err(x) if !gone(&x) => Err(x),
+                _ => Ok(()),
+            }
         }
         let list = match std::fs::read_dir(&self.dir) {
             Ok(l) => l,
@@ -664,7 +692,7 @@ impl Cache {
                 std::fs::remove_file(e.path())?;
             }
         }
-        Ok(())
+        sync_dir(&self.dir)
     }
 
     /// The output of a job that ran while its file was forgotten is dropped.
@@ -814,7 +842,10 @@ impl Cache {
         if !matches!(job, Job::Preview) && o.kind() == "error" {
             return Ok(());
         }
-        // nothing of a forgotten file is written at all
+        // nothing of a forgotten file is written at all. Held to the rename;
+        // the job itself ran without it
+        let lock = self.forget_lock()?;
+        lock.lock_shared()?;
         if self.is_forgotten(blob) {
             return Ok(());
         }
@@ -835,11 +866,7 @@ impl Cache {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &p)?;
-        // looked at after the rename: a forget that came while the job ran
-        // either wiped this entry already or its mark is seen here
-        if self.is_forgotten(blob) {
-            return std::fs::remove_file(&p);
-        }
+        drop(lock);
         if !matches!(job, Job::Preview) {
             self.trim_views();
         }
