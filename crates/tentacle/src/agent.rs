@@ -672,6 +672,9 @@ fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop
         }
         let now = now_ms();
         let step = ctx.pusher.step(spool, now, &mut events);
+        for note in ctx.pusher.take_notes() {
+            log(&note);
+        }
         for e in &events {
             spool_event(spool, e);
         }

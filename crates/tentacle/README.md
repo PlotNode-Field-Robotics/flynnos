@@ -304,7 +304,10 @@ delete).
   its shape, so that she takes it once. An item that never gets an answer
   does not hold up the rest: after three such tries with other pushes getting
   through in between (an outage does not count), it is parked and the next
-  item has its turn. Not covered: which one that was is
+  item has its turn. A batch that gets no answer three times in that way is
+  halved until the item is found and parked, as a refused batch is; the log
+  says once that it was parked. If Kora had taken what she did not answer for,
+  it can count twice under the new id. Not covered: which one that was is
   forgotten over a restart of the Tentacle (another one getting through then
   sends it in a batch under a new id, and it can count twice), and so is one
   whose next try she answers with an error of her own.

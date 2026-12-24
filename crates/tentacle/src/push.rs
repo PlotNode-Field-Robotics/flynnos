@@ -702,6 +702,14 @@ pub fn run_act(socket: &str, order: &Order, timeout: Duration) -> serde_json::Va
     }
 }
 
+/// The log line for an item of the shape `name` that is parked for getting
+/// no answer.
+fn silent_note(name: &str) -> String {
+    format!(
+        "a {name} item got no answer {MAX_UNANSWERED} times while other pushes got through: parked, and tried on its own"
+    )
+}
+
 /// One sealed batch, sent until Kora answers for it.
 #[derive(Debug, Clone)]
 struct Sealed {
@@ -733,6 +741,15 @@ struct Unanswered {
     /// the one before (an outage counts once).
     times: u32,
     /// [`Pusher::taken`] at the last one that counted.
+    taken: u64,
+}
+
+/// The unanswered sends of one batch.
+#[derive(Debug, Clone)]
+struct Lost {
+    seqs: Vec<u64>,
+    /// As [`Unanswered::times`].
+    times: u32,
     taken: u64,
 }
 
@@ -864,6 +881,10 @@ pub struct Pusher {
     /// Items parked because no try of theirs got an answer: another item of
     /// their shape getting through does not put them back into a batch.
     silent: BTreeSet<u64>,
+    /// The batch that got no answer, and how often.
+    lost: Option<Lost>,
+    /// Lines for the local log ([`Pusher::take_notes`]).
+    notes: Vec<String>,
     /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
     pub heartbeats: Arc<Mutex<Vec<Heartbeat>>>,
 }
@@ -916,6 +937,8 @@ impl Pusher {
             probed: false,
             taken: 0,
             silent: BTreeSet::new(),
+            lost: None,
+            notes: Vec::new(),
             heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -935,6 +958,57 @@ impl Pusher {
     /// Whether the last step's post was one held or parked item on its own.
     pub fn probed(&self) -> bool {
         self.probed
+    }
+
+    /// What was parked for getting no answers, to log: each item once, and
+    /// nothing of what it holds.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// The batch `p` got no answer of hers. An outage only repeats it. When
+    /// other pushes get through (heartbeats go on their own meanwhile, to
+    /// see), something in it is what she never answers: after
+    /// [`MAX_UNANSWERED`] such sends it is halved, down to the one item,
+    /// which is parked. None: send it again as it is.
+    fn batch_unanswered(&mut self, spool: &Mutex<Spool>, p: &Sealed, now: i64) -> Option<Step> {
+        self.trouble = true;
+        let times = match self.lost.as_ref().filter(|l| l.seqs == p.seqs) {
+            Some(l) if l.taken == self.taken => l.times,
+            Some(l) => l.times + 1,
+            None => 1,
+        };
+        if times < MAX_UNANSWERED {
+            self.lost = Some(Lost {
+                seqs: p.seqs.clone(),
+                times,
+                taken: self.taken,
+            });
+            return None;
+        }
+        let mut sp = spool.lock().ok()?;
+        // Seal again, under a new id.
+        self.lost = None;
+        self.pending = None;
+        sp.clear_batch();
+        self.requeue_heartbeats(p.batch.heartbeats.clone());
+        self.backoff.ok();
+        self.backoff.fail(now);
+        if p.seqs.len() > 1 {
+            self.cur_max = p.seqs.len() / 2;
+            return Some(Step::Retry(
+                "a batch gets no answer; halving to find the item".into(),
+            ));
+        }
+        self.cur_max = self.batch_max;
+        let seq = *p.seqs.first()?;
+        let name = sp.shape_of(sp.get(seq)?).to_string();
+        sp.set_parked(&[seq], true);
+        drop(sp);
+        if self.silent.insert(seq) {
+            self.notes.push(silent_note(&name));
+        }
+        Some(Step::Retry(format!("a {name} item gets no answer")))
     }
 
     /// Forget the batch being sent, after a panic in a step; the spool
@@ -1232,11 +1306,13 @@ impl Pusher {
                 });
             } else {
                 probe.unanswered = None;
-                self.silent.insert(seq);
                 if let Ok(mut sp) = spool.lock()
                     && !sp.is_parked(seq)
                 {
                     sp.set_parked(&[seq], true);
+                }
+                if self.silent.insert(seq) {
+                    self.notes.push(silent_note(&name));
                 }
             }
         }
@@ -1348,7 +1424,14 @@ impl Pusher {
         // an outage or a wrong clock must not carry the old time.
         p.batch.sent_ms = now;
         let p = p.clone();
-        let (resp, sent_len) = match self.send(&p.batch) {
+        let sent = self.send(&p.batch);
+        if self.away.is_some()
+            && !p.seqs.is_empty()
+            && let Some(step) = self.batch_unanswered(spool, &p, now)
+        {
+            return step;
+        }
+        let (resp, sent_len) = match sent {
             Ok(x) => x,
             Err(e) => {
                 self.backoff.after(now, self.away);

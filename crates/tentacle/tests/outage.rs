@@ -416,6 +416,82 @@ impl push::Transport for Poisoned {
     }
 }
 
+fn beat(seq: u64) -> kora_core::Heartbeat {
+    kora_core::Heartbeat {
+        v: kora_core::wire::HEARTBEAT_V,
+        device: "DV-13".into(),
+        time_ms: 1000,
+        seq,
+        tentacle_version: tentacle::VERSION.into(),
+        interval_ms: 60_000,
+        uptime_s: 5,
+        spool_depth: 0,
+        spool_dropped: 0,
+        parked: 0,
+        held: 0,
+        collectors: Default::default(),
+        units: None,
+        state: None,
+    }
+}
+
+/// The same item, this time in the batches: as after a restart, when a
+/// success put it back into one.
+#[test]
+fn a_batch_that_never_gets_an_answer_is_split_down_to_its_item() {
+    let posts: Arc<Mutex<Vec<String>>> = Default::default();
+    let down = Arc::new(Mutex::new(true));
+    let mut p = push::Pusher::new(
+        Box::new(Poisoned {
+            down: down.clone(),
+            posts: posts.clone(),
+        }),
+        DeviceKey::from_seed([3; 32]),
+        "DV-13",
+        200,
+        Duration::from_secs(2),
+    );
+    let sp = spool_with(3);
+    for line in ["poisoned", "after one", "after two"] {
+        let e = Event::new("DV-13", Source::Journal, 1, Severity::Info, line);
+        let v = serde_json::to_value(&e).unwrap();
+        sp.lock()
+            .unwrap()
+            .push(Kind::Event, Severity::Info, v)
+            .unwrap();
+    }
+    let mut now = 1_000_000;
+    let mut notes = Vec::new();
+    // an outage, however long, splits nothing
+    for n in 0..100 {
+        p.heartbeat(beat(n));
+        p.step(&sp, now, &mut Vec::new());
+        now += 10_000;
+    }
+    assert_eq!(sp.lock().unwrap().depth(), 6);
+    assert_eq!(sp.lock().unwrap().parked().count(), 0);
+    *down.lock().unwrap() = false;
+    for n in 0..2000 {
+        if n % 4 == 0 {
+            p.heartbeat(beat(100 + n));
+        }
+        p.step(&sp, now, &mut Vec::new());
+        notes.extend(p.take_notes());
+        now += 500;
+    }
+    let sp = sp.lock().unwrap();
+    let left: Vec<String> = sp
+        .peek(usize::MAX)
+        .iter()
+        .map(|i| i.body.to_string())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("poisoned"), "{left:?}");
+    assert_eq!(sp.parked().count(), 1);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].contains("poisoned"), "{notes:?}");
+}
+
 #[test]
 fn an_item_that_never_gets_an_answer_does_not_hold_up_the_rest() {
     let down = Arc::new(Mutex::new(true));
