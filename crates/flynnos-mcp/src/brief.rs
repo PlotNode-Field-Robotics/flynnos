@@ -972,9 +972,10 @@ where
         o.push("marker", json!(marker_text(marker)));
         o.push("session", json!(sid));
         o.push("now_local", json!(self.local(now)));
-        if safe != Safe::Yes {
+        let missing_line = self.rule_gaps().1;
+        if safe != Safe::Yes || missing_line.is_some() {
             let mut health = json!({"safe": safe.as_str(), "why": why});
-            if let Some(line) = self.rule_gaps().1 {
+            if let Some(line) = missing_line {
                 health["rules_missing"] = json!(line);
             }
             o.push("health", health);
@@ -1298,6 +1299,7 @@ where
             "session_replaced",
             "rule_altered",
             "no_safety_rules",
+            "rule_waiting",
         ];
         let why_list: Vec<&str> = order.iter().copied().filter(|w| why.contains(w)).collect();
 
@@ -1389,9 +1391,10 @@ where
                 .is_some_and(|h| *h == rv),
             _ => false,
         };
-        // FT-1879: with a rule altered, nobody is told "unchanged"
-        let (missing, missing_line) = self.rule_gaps();
-        let rules_unchanged = !missing.contains(&"rule_altered")
+        // FT-1879: with a rule altered or waiting, nobody is told "unchanged"
+        let (missing, missing_line, _) = self.rule_gaps();
+        let held_back = |w: &&str| matches!(*w, "rule_altered" | "rule_waiting");
+        let rules_unchanged = !missing.iter().any(held_back)
             && (session_has || req.rules_v.as_deref() == Some(rv.as_str()));
         o.push("rules_v", json!(rv));
         if rules_unchanged {

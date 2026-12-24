@@ -11,7 +11,7 @@ use flynnos_items::ManualClock;
 use flynnos_items::store::CounterRng;
 use flynnos_records::RecordRules;
 use flynnos_records::rules::content_hash;
-use flynnos_sextant::rules::{RuleGaps, RuleSource, RuleStrength};
+use flynnos_sextant::rules::{RuleGaps, RuleSource, RuleStrength, WaitingRule};
 use flynnos_tron::clu;
 use flynnos_tron::{
     ApplyErr, Done, OwnerProof, OwnerVerifier, Plugins, Principal, Tron, TronConfig,
@@ -456,8 +456,52 @@ fn a_damaged_rule_is_a_gap() {
     assert_eq!(
         gaps(&t),
         RuleGaps {
-            altered: Vec::new(),
-            no_safety: true
+            no_safety: true,
+            ..RuleGaps::default()
         }
     );
+}
+
+/// The update an edit of a live rule is: the new words, back to proposed.
+fn put_back(t: &Tron<Shared>, r: &str) -> Value {
+    json!([{"op":"update","id":r,"expected_version":ver(t,r),
+        "set":{"state":"proposed","text":"synthetic new words"},"reason":"reword"}])
+}
+
+/// FT-1879: an agent's edit leaves a rule waiting; the owner's own does not.
+#[test]
+fn a_rule_an_agent_put_back_waits_until_it_is_confirmed_again() {
+    let t = boot();
+    let mine = live(&t, "RULE-W-08", "must");
+    ok(run(&t, &owner(&t), put_back(&t, &mine)));
+    assert_eq!(gaps(&t), RuleGaps::default(), "the owner's own step");
+    let r = live(&t, "RULE-W-09", "should");
+    ok(run(&t, &agent(), put_back(&t, &r)));
+    assert_eq!(
+        gaps(&t).waiting,
+        vec![WaitingRule {
+            id: r.clone(),
+            by: "claude".into(),
+            safety: false
+        }]
+    );
+    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
+    assert_eq!(gaps(&t), RuleGaps::default());
+}
+
+/// FT-1879: a safety rule still behind its switch has never been in force.
+#[test]
+fn a_safety_rule_that_was_never_live_is_no_loss() {
+    let t = boot();
+    let mut f = rule_fields("RULE-S-10", "safety");
+    f["goes_live"] = json!("on_switch");
+    let c = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"create","kind":"rule","fields":f}]),
+    ));
+    let r = flynnos_items::ids::display(c.created[0].0);
+    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
+    assert_eq!(field(&t, &r, "state"), json!("confirmed"));
+    assert_eq!(gaps(&t), RuleGaps::default());
 }

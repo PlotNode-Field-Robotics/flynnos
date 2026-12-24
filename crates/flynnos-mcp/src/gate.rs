@@ -23,6 +23,7 @@ use flynnos_sextant::card::{Card, CardInput, CardSafe};
 use flynnos_sextant::footer::{FooterIn, Safe, footer, safe_from};
 use flynnos_sextant::gate::{GateMode, GateOutcome, GateView, Targets, Verdict, decide, is_exempt};
 use flynnos_sextant::retract::{classify, compute};
+use flynnos_sextant::rules::WaitingRule;
 use flynnos_sextant::{Principal, RClass, Resolved, Retraction, Sextant};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
@@ -343,8 +344,9 @@ where
     // ---------------------------------------------------------------- footer
 
     /// FT-1879: the rules that are not in force and should be: the `why`
-    /// codes, and one plain line naming them (never their text).
-    pub(crate) fn rule_gaps(&self) -> (Vec<&'static str>, Option<String>) {
+    /// codes, one plain line naming them (never their text), and whether it
+    /// is a fault (`safe` is `no`) and not only a wait for the owner's yes.
+    pub(crate) fn rule_gaps(&self) -> (Vec<&'static str>, Option<String>, bool) {
         let gaps = self.store.read(|v, _| self.brief_cfg.rules.gaps(v));
         let (mut why, mut lines) = (Vec::new(), Vec::new());
         if !gaps.altered.is_empty() {
@@ -362,8 +364,16 @@ where
             why.push("no_safety_rules");
             lines.push("No safety rule is in force.".to_owned());
         }
-        let line = (!lines.is_empty()).then(|| format!("{} Ask Flynn.", lines.join(" ")));
-        (why, line)
+        if !lines.is_empty() {
+            lines.push("Ask Flynn.".to_owned());
+        }
+        let fault = !why.is_empty() || gaps.waiting.iter().any(|w| w.safety);
+        if !gaps.waiting.is_empty() {
+            why.push("rule_waiting");
+            lines.push(waiting_line(&gaps.waiting));
+        }
+        let line = (!lines.is_empty()).then(|| lines.join(" "));
+        (why, line, fault)
     }
 
     /// The one `health.safe` rule, used by the brief health block, the card
@@ -372,7 +382,8 @@ where
     /// Durable inputs, the same for every caller of the same state: the
     /// session's open ack-required retractions, a degraded sextant store, an
     /// unsigned card (no key), an unknown principal, and rules missing from
-    /// force (`no`; it only tells, the write gate does not read it). A remote grant's
+    /// force (`no`, except a `must` or `should` rule that only waits for the
+    /// owner's yes; it only tells, the write gate does not read it). A remote grant's
     /// agent (`remote-<client>`) is named by its grant, so the remote door
     /// makes it known. `transient` is for causes that exist only inside one
     /// `brief` call (`wake_outdated`, `session_replaced`); only `brief`
@@ -415,11 +426,11 @@ where
             why.insert("card_unsigned");
         }
         let other = transient || !known || cfg.card_key.is_none();
-        let (missing, _) = self.rule_gaps();
-        let safe = if missing.is_empty() {
-            safe_from(ack_open, degraded, other)
-        } else {
+        let (missing, _, fault) = self.rule_gaps();
+        let safe = if fault {
             Safe::No
+        } else {
+            safe_from(ack_open, degraded, other)
         };
         why.extend(missing);
         (safe, why)
@@ -632,6 +643,33 @@ where
         };
         Ok(self.card_doc(who, handle).to_string())
     }
+}
+
+/// How many waiting rules the line names.
+const WAITING_NAMED: usize = 5;
+
+/// The line for the rules that wait for the owner's yes.
+fn waiting_line(rules: &[WaitingRule]) -> String {
+    if let [one] = rules {
+        return format!(
+            "{} was in force; {} changed it and it now waits for Flynn's yes. It is not in force here.",
+            one.id, one.by
+        );
+    }
+    let named: Vec<String> = rules
+        .iter()
+        .take(WAITING_NAMED)
+        .map(|r| format!("{} (changed by {})", r.id, r.by))
+        .collect();
+    let more = match rules.len().saturating_sub(WAITING_NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "{} rules were in force and now wait for Flynn's yes: {}{more}. They are not in force here.",
+        rules.len(),
+        named.join(", ")
+    )
 }
 
 /// The session's cursor for counting events: `BEFORE_FIRST` when its last

@@ -392,13 +392,17 @@ mod missing {
         }
 
         fn set(&self, id: &str, set: Value) {
+            self.update(&Principal::mcp("claude", "s1"), id, set);
+        }
+
+        fn update(&self, who: &Principal, id: &str, set: Value) {
             let n = flynnos_items::plan::parse_id(&**self.tron.reader().schema(), id).unwrap();
             let v = self
                 .tron
                 .reader()
                 .read(|v, _| format!("v:{}", v.items[&n].version));
             self.write(
-                &Principal::mcp("claude", "s1"),
+                who,
                 json!({"op":"update","id":id,"expected_version":v,"set":set,"reason":"test"}),
             );
         }
@@ -482,5 +486,61 @@ mod missing {
             assert!(why.contains(&"no_safety_rules".to_owned()));
             assert!(!why.contains(&"rule_altered".to_owned()));
         }
+    }
+
+    fn put_back() -> Value {
+        json!({"state":"proposed","text":"synthetic altered words"})
+    }
+
+    #[test]
+    fn a_rule_an_agent_put_back_is_named_with_the_agent() {
+        let t = Rig::new();
+        t.live("RULE-S-01", "safety");
+        let mine = t.live("RULE-W-01", "must");
+        let r = t.live("RULE-W-02", "must");
+        t.update(&t.owner(), &mine, put_back());
+        let before = brief(&t.core, json!({}));
+        assert_eq!(Rig::health(&before).0, "", "the owner's own step: {before}");
+        t.set(&r, put_back());
+
+        let line = format!(
+            "{r} was in force; claude changed it and it now waits for Flynn's yes. It is not in force here."
+        );
+        let b = brief(&t.core, json!({"rules_v": before["rules_v"]}));
+        assert_ne!(b["rules_v"], before["rules_v"]);
+        assert_eq!(Rig::health(&b).0, line);
+        assert!(Rig::health(&b).1.contains(&"rule_waiting".to_owned()));
+        assert_eq!(b["health"]["safe"], before["health"]["safe"]);
+        assert!(!b["rules"].to_string().contains("synthetic altered"));
+        let again = brief(&t.core, json!({"rules_v": b["rules_v"]}));
+        assert!(again.get("rules_note").is_none(), "{again}");
+        let small = brief(&t.core, json!({"budget": 500}));
+        assert_eq!(small["health"]["rules_missing"], json!(line), "{small}");
+        let s = brief(&t.core, json!({"mode":"session"}));
+        assert_eq!(s["health"]["rules_missing"], json!(line), "{s}");
+        assert!(!s.to_string().contains("synthetic altered"), "{s}");
+
+        t.write(&t.owner(), json!({"op":"confirm","id":r}));
+        let b = brief(&t.core, json!({}));
+        assert_eq!(Rig::health(&b).0, "", "{b}");
+    }
+
+    /// The store here has no CLU rules: with them an agent cannot do this.
+    #[test]
+    fn a_waiting_safety_rule_is_not_safe_and_many_are_counted() {
+        let t = Rig::new();
+        t.live("RULE-S-01", "safety");
+        let safety = t.live("RULE-S-02", "safety");
+        t.set(&safety, put_back());
+        let b = brief(&t.core, json!({}));
+        assert_eq!(b["health"]["safe"], "no", "{b}");
+        for n in 1..=6 {
+            let r = t.live(&format!("RULE-W-0{n}"), "must");
+            t.set(&r, put_back());
+        }
+        let line = Rig::health(&brief(&t.core, json!({}))).0;
+        assert!(line.starts_with("7 rules were in force"), "{line}");
+        assert!(line.contains(" and 2 more."), "{line}");
+        assert_eq!(line.matches("(changed by claude)").count(), 5, "{line}");
     }
 }

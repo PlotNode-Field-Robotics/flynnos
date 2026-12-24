@@ -24,8 +24,10 @@
 use crate::kinds::RULE;
 use crate::rules::content_hash;
 use flynnos_items::ids;
-use flynnos_items::model::{ItemState, View};
-use flynnos_sextant::rules::{OwnerToken, Provenance, RuleGaps, RuleRow, RuleSource, RuleStrength};
+use flynnos_items::model::{Event, ItemState, View};
+use flynnos_sextant::rules::{
+    OwnerToken, Provenance, RuleGaps, RuleRow, RuleSource, RuleStrength, WaitingRule,
+};
 use flynnos_tron::clu;
 use serde_json::Value;
 
@@ -71,31 +73,82 @@ pub fn row_of(view: &View, it: &ItemState) -> Option<RuleRow> {
     .ok()
 }
 
-/// Whether the owner ever wrote this record's `confirmed_hash`, whoever
-/// wrote it last.
-fn ever_confirmed(view: &View, it: &ItemState) -> bool {
-    it.history.iter().any(|h| {
-        h.ev.changed().iter().any(|p| p == "/fields/confirmed_hash")
-            && view
-                .journal
-                .get(&h.meta.rc)
-                .is_some_and(|j| clu::written_by_owner(&j.blob))
-    })
+/// What a record's own history says about its time in force.
+#[derive(Default)]
+struct Past<'a> {
+    /// The owner wrote its `confirmed_hash` at some time.
+    confirmed: bool,
+    /// It has been live, confirmed, as a safety rule.
+    held_safety: bool,
+    /// The last change of state took it from live to proposed and was not
+    /// the owner's: who, and whether it was a safety rule then.
+    moved_by: Option<(&'a str, bool)>,
 }
 
-/// A rule that should be in force and is not: confirmed once, neither
-/// retired, closed nor voided, not waiting as proposed or confirmed, and yet
-/// no row.
-fn left_out(view: &View, it: &ItemState) -> bool {
-    it.kind == RULE
-        && !it.voided
-        && it.closed.is_none()
+fn past<'a>(view: &View, it: &'a ItemState) -> Past<'a> {
+    let mut p = Past::default();
+    let (mut state, mut strength) = (None::<&str>, None::<&str>);
+    let (mut live, mut safety) = (false, false);
+    for h in &it.history {
+        let (set, unset): (_, &[String]) = match &h.ev {
+            Event::Created { fields, .. } => (fields, &[]),
+            Event::Patched { set, unset, .. } => (set, unset),
+            _ => continue,
+        };
+        let by_owner = view
+            .journal
+            .get(&h.meta.rc)
+            .is_some_and(|j| clu::written_by_owner(&j.blob));
+        p.confirmed |= by_owner && set.contains_key("confirmed_hash");
+        let was = state;
+        for (name, value) in [("state", &mut state), ("strength", &mut strength)] {
+            if let Some(v) = set.get(name) {
+                *value = v.as_str();
+            } else if unset.iter().any(|u| u == name) {
+                *value = None;
+            }
+        }
+        if state != was {
+            let back = live && matches!(state, None | Some("proposed"));
+            p.moved_by = (back && !by_owner).then_some((h.meta.agent.as_str(), safety));
+        }
+        live = state == Some("live") && p.confirmed;
+        if live {
+            safety = strength == Some("safety");
+            p.held_safety |= safety;
+        }
+    }
+    p
+}
+
+/// A rule the owner has not taken away: neither voided nor closed.
+fn kept_rule(it: &ItemState) -> bool {
+    it.kind == RULE && !it.voided && it.closed.is_none()
+}
+
+/// A rule that should be in force and is not: confirmed once, not waiting as
+/// proposed or confirmed, not retired, and yet no row.
+fn altered(view: &View, it: &ItemState) -> bool {
+    kept_rule(it)
         && it
             .fields
             .get("state")
             .is_some_and(|s| !matches!(s.as_str(), Some("proposed" | "confirmed" | "retired")))
-        && ever_confirmed(view, it)
+        && past(view, it).confirmed
         && row_of(view, it).is_none()
+}
+
+/// A rule someone other than the owner put back to proposed.
+fn waiting(view: &View, it: &ItemState) -> Option<WaitingRule> {
+    if !kept_rule(it) || !matches!(text(it, "state"), None | Some("proposed")) {
+        return None;
+    }
+    let (by, safety) = past(view, it).moved_by?;
+    Some(WaitingRule {
+        id: ids::display(it.id),
+        by: by.to_owned(),
+        safety,
+    })
 }
 
 impl RuleSource for RecordRules {
@@ -107,21 +160,29 @@ impl RuleSource for RecordRules {
     }
 
     fn gaps(&self, view: &View) -> RuleGaps {
-        let altered = view
+        // retired and voided ones count here: they have been in force
+        let held = view
             .items
             .values()
-            .filter(|it| left_out(view, it))
-            .map(|it| ids::display(it.id))
-            .collect();
-        // retired and voided ones count here: the ledger has held them
-        let held = view.items.values().any(|it| {
-            it.kind == RULE && text(it, "strength") == Some("safety") && ever_confirmed(view, it)
-        });
+            .any(|it| it.kind == RULE && past(view, it).held_safety);
         let no_safety = held
             && !view
                 .items
                 .values()
                 .any(|it| row_of(view, it).is_some_and(|r| r.strength() == RuleStrength::Safety));
-        RuleGaps { altered, no_safety }
+        RuleGaps {
+            altered: view
+                .items
+                .values()
+                .filter(|it| altered(view, it))
+                .map(|it| ids::display(it.id))
+                .collect(),
+            waiting: view
+                .items
+                .values()
+                .filter_map(|it| waiting(view, it))
+                .collect(),
+            no_safety,
+        }
     }
 }
