@@ -27,6 +27,8 @@
   // above the text.
   import type { Snippet } from 'svelte';
   import ArticleHistory from './ArticleHistory.svelte';
+  import FileMore from './FileMore.svelte';
+  import ForgetFile from './ForgetFile.svelte';
   import Lightbox from './Lightbox.svelte';
   import PdfViewer from './PdfViewer.svelte';
   import PhotoSheet from './PhotoSheet.svelte';
@@ -130,6 +132,14 @@
   const pics = $derived(pagePictures(article.files, figures, attachOrder));
   const byName = $derived(filesByName(article.files));
   const otherFiles = $derived(article.files.filter((f) => !isPicture(f) || f.forgotten));
+  /** The sheet of 'Forget this file' (FT-1554), offered on the item page only. */
+  let forgetting = $state<ForgetFile>();
+  /** Every stored version of the pictures: they have no row of their own to hold the menu. */
+  const storedPictures = $derived(
+    article.files
+      .filter((f) => isPicture(f) && !f.forgotten)
+      .flatMap((f) => [f, ...f.older].filter((v) => !v.forgotten).map((v) => ({ v, name: f.name }))),
+  );
   /** The thumbnails under the hero: the next three, then a count of the rest. */
   const THUMBS = 3;
   const thumbs = $derived(pics.all.slice(1, 1 + THUMBS));
@@ -548,12 +558,17 @@
                       {:else}1 version{/if}
                       · added {day.format(new Date(f.at))} by {f.by}
                     </span>
+                    {#if pinnable && hex}<FileMore name={f.name} onforget={() => forgetting?.open(hex)} />{/if}
                     {#if f.older.length}
                       <details>
                         <summary>Older versions</summary>
                         <ul class="older">
                           {#each f.older as o, i (i)}
-                            <li>{sizeText(o.size)}, added {day.format(new Date(o.at))} by {o.by}{#if o.forgotten}. {forgottenText(o.forgotten.at)}{/if}</li>
+                            {@const was = o.forgotten ? null : hexOf(o.blob)}
+                            <li>
+                              {sizeText(o.size)}, added {day.format(new Date(o.at))} by {o.by}{#if o.forgotten}. {forgottenText(o.forgotten.at)}{/if}
+                              {#if pinnable && was}<FileMore name={`${f.name}, ${sizeText(o.size)}, added ${day.format(new Date(o.at))}`} onforget={() => forgetting?.open(was)} />{/if}
+                            </li>
                           {/each}
                         </ul>
                       </details>
@@ -568,8 +583,26 @@
               {otherFiles.length ? 'Plus ' : ''}{pics.all.length} {pics.all.length === 1 ? 'picture' : 'pictures'}.
               <button type="button" class="linkish" onclick={() => (lightAt = 0)}>See {pics.all.length === 1 ? 'it' : 'them all'}</button>
             </p>
+            {#if pinnable && storedPictures.length}
+              <details data-testid="picture-files">
+                <summary>Picture files</summary>
+                <ul class="older">
+                  {#each storedPictures as p, i (i)}
+                    {@const hex = hexOf(p.v.blob)}
+                    <li>
+                      {p.name}, {sizeText(p.v.size)}, added {day.format(new Date(p.v.at))}
+                      {#if hex}<FileMore name={`${p.name}, ${sizeText(p.v.size)}`} onforget={() => forgetting?.open(hex)} />{/if}
+                    </li>
+                  {/each}
+                </ul>
+              </details>
+            {/if}
           {/if}
         </section>
+      {/if}
+
+      {#if pinnable}
+        {#key id}<ForgetFile bind:this={forgetting} onchanged={() => onchanged?.()} />{/key}
       {/if}
 
       {#if article.claims.length}

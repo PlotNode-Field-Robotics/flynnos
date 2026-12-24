@@ -21,6 +21,8 @@
   // History) and a comment box pinned to the bottom. It fills whatever box
   // holds it (the full page or the right pane of the desktop split) and
   // scrolls inside it; the width rules are container queries, not the window.
+  import FileMore from '../lib/FileMore.svelte';
+  import ForgetFile from '../lib/ForgetFile.svelte';
   import { isCodexArticle, keepArticle, keptGeneration } from '../lib/offlineArticles';
   import { untrack } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
@@ -286,6 +288,9 @@
     p.state = 'waiting';
     void sendFiles(item.id);
   }
+
+  /** The sheet of 'Forget this file' (FT-1554). */
+  let forgetting = $state<ForgetFile>();
 
   async function removeFile(a: ItemAttachment) {
     if (!item || saving) return;
@@ -1078,6 +1083,7 @@
         {#if editable}
           <button class="btn btn-quiet" type="button" aria-label="Remove {a.filename}" disabled={saving} onclick={() => void removeFile(a)}>Remove</button>
         {/if}
+        {#if !a.forgotten}<FileMore name={a.filename} onforget={() => forgetting?.open(a.hash)} />{/if}
         {#if reading?.link === a.link}
           {#if reading.text !== null}{@render fileText(a.filename, reading.text)}
           {:else if reading.failed}<span class="note bad" role="alert">Could not read the file. Try again.</span>
@@ -1462,6 +1468,10 @@
       </div>
     {/if}
   </div>
+
+  {#if item && !item.article}
+    {#key item.id}<ForgetFile bind:this={forgetting} onchanged={() => void reload(item.id)} />{/key}
+  {/if}
 
   {#if item && !item.article && editable}
     <!-- the comment box, pinned to the bottom of the box this page sits in -->
