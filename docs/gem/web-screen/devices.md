@@ -14,7 +14,7 @@ Devices shows the machines Claude may work on for you. Nothing here runs a comma
 ## What you can do
 
 - **See the tiles.** Each device is a large tile: a picture of what kind of device it is on the left, then its name, what it is for and whether it is up or off. Under that are when it was last seen, when Claude last ran a command on it, and how it is reached; a screen says it runs no commands. The bottom line shows what it runs and its DV number. The tiles sit in groups: **Waiting for your yes** (a warm band across the top), **Machines** and **Screens**, each with how many there are. Three tiles fit across on a desktop and one on a phone.
-- **Count and filter.** The line under the title counts the devices that are up, off, not known yet, screens and waiting. The buttons All, Up, Off and Screens show only those tiles.
+- **Count and filter.** The line under the title counts the devices that are up, off, down (only when some are), not known yet, screens and waiting. The buttons All, Up, Off, Down (only when some are) and Screens show only those tiles.
 - **The picture.** The page picks it from what the device already says about itself (its name, job, system, tags and whether it is a screen): a server, a Raspberry Pi, a tablet, a home hub, a laptop, a ThinkPad, a KVM, a TV, a mini PC or a sensor board. A device none of those fit gets a plain screen picture. Nothing is stored for it.
 - **Status is a shape and a word.** Up has a filled dot, off an empty ring, checking a dashed ring, unknown a dash, a screen a small rectangle, and waiting a diamond. Colour is never the only sign.
 - **Open a device.** Pressing a tile shows its notes (written in markdown), how to reach it (the login, the address and the port), when it was last used, and the most recent commands run on it. Each command shows why it was run, who ran it, when, and how it ended. The command text itself is folded away: press Command to read it. On a desktop the device opens in a panel on the right, over the tiles; Escape, Back to devices or a press beside the panel closes it. On a phone the device fills the screen and Back to devices returns to the tiles.
@@ -26,6 +26,10 @@ Devices shows the machines Claude may work on for you. Nothing here runs a comma
 ## Up, off and checking
 
 Up or off is what the last look found; the page never contacts a device when it opens, so the list appears at once. A device not looked at yet says "Checking" and fills in within a moment. If it still has no answer after a short while, or this service cannot reach devices at all, it says "Not checked yet". If its last look is more than a few minutes old, it says "Unknown" and the open device shows when it was last seen. Off is normal for some devices, such as a tablet asleep or a Raspberry Pi in its case, so its tile is dimmed and never drawn in the colour of a fault.
+
+## Always on and Down
+
+A device marked **always on** says so on its tile and when open. Only such a device can show **Down** (a filled square and the word): it has not answered for five minutes. Without the mark, a silent device is Off. A device whose login is silent while a watched address of it answers is Up, and the open device says the login did not answer. Ask Claude in a chat to set or remove the mark.
 
 ## What is never shown
 

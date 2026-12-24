@@ -112,6 +112,7 @@ pub fn build(config: &Config, data: &Path) -> Result<Option<Arc<Hub>>, String> {
 
 /// How often the service looks at which devices answer, in seconds.
 pub const LOOK_EVERY_S: u64 = 120;
+const _: () = assert!(flynnos_devices::reach::STALE_LOOK_MS == 3 * LOOK_EVERY_S as i64 * 1000);
 
 /// The key and the known hosts of the `device` tool, under
 /// `<data>/secrets/ssh`. The key is made here on the first start. Without it

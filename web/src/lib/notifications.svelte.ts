@@ -70,6 +70,8 @@ export function notices(): Notice[] {
   }
   for (const d of health?.devices.targets ?? []) {
     if (!DEVICE_DOWN.has(d.state)) continue;
+    // its waiting question is its one row (FT-1798)
+    if (waiting?.rows.some((r) => r.title?.endsWith(`(up:${d.id})`))) continue;
     rows.push({
       key: `device:${d.id}`,
       title: `${d.name}: ${d.word}`,

@@ -124,11 +124,15 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     }
     // "Up": the health of every enabled [[target]] (docs/design/plugins.md)
     {
-        let monitor = flynnos_devices::health::Monitor::new(
+        let mut monitor = flynnos_devices::health::Monitor::new(
             rt.config.up.clone(),
             rt.config.targets.clone(),
             crate::up::now_ms(),
         );
+        // a silent target that is a listed, silent device is Off (FT-1798)
+        if let Some(reach) = rt.reach.clone() {
+            monitor = monitor.with_silent_off(crate::up::switched_off(Arc::clone(&rt.tron), reach));
+        }
         let sink = crate::up::LedgerSink::new(
             Arc::clone(&rt.tron),
             &format!("up-{}", crate::up::now_ms()),
@@ -147,14 +151,25 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     // which devices of the list answer, for every new chat's brief
     if let Some(reach) = rt.reach.clone() {
         let (tron, stop) = (Arc::clone(&rt.tron), rt.shutdown.clone());
+        let board = rt.up.clone();
+        let targets = rt.config.targets.clone();
+        let mut sink = crate::up::LedgerSink::new(
+            Arc::clone(&rt.tron),
+            &format!("dv-{}", crate::up::now_ms()),
+        );
         let h = std::thread::Builder::new()
             .name("device-look".into())
             .spawn(move || {
+                let mut judge = crate::up::DeviceJudge::default();
                 loop {
                     let list = tron
                         .reader()
                         .read(|v, _| flynnos_mcp::reach::ready_machines(v));
                     reach.look(&list, crate::up::now_ms());
+                    let listed = tron
+                        .reader()
+                        .read(|v, _| crate::up::Listed::read(v, &targets));
+                    judge.judge(&listed, &reach, &mut sink, &board, crate::up::now_ms());
                     if stop.sleep(Duration::from_secs(crate::devices::LOOK_EVERY_S)) {
                         break;
                     }

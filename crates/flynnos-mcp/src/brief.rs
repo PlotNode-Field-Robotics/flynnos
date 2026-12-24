@@ -3044,9 +3044,19 @@ fn for_the_card(key: &str, x: &Value) -> Value {
 /// Each name goes in the cut list.
 fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
     if let Some(d) = o.get("devices").cloned() {
-        let off = d.get("off").and_then(Value::as_array).map_or(0, Vec::len);
+        let off = d.get("off").and_then(Value::as_array);
+        let down = off.map_or(0, |l| {
+            l.iter()
+                .filter(|l| l.as_str().is_some_and(|t| t.ends_with(": down")))
+                .count()
+        });
+        let off = off.map_or(0, Vec::len) - down;
         let up = d.get("up").cloned().unwrap_or(json!(0));
-        o.push("devices", json!({"up": up, "off_total": off}));
+        let mut slim = json!({"up": up, "off_total": off});
+        if down > 0 {
+            slim["down_total"] = json!(down);
+        }
+        o.push("devices", slim);
     }
     // health keeps whether the card is signed (FT-1780), and `safe` only
     // when the card does not say it
@@ -3363,7 +3373,9 @@ fn cut_to_budget(
                     .iter()
                     .filter(|l| {
                         l.as_str().is_some_and(|t| {
-                            t.ends_with(": off") || t.contains("waiting for Flynn")
+                            t.ends_with(": off")
+                                || t.ends_with(": down")
+                                || t.contains("waiting for Flynn")
                         })
                     })
                     .cloned()

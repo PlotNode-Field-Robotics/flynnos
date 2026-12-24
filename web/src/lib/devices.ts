@@ -74,6 +74,12 @@ export interface ReadyDevice extends DeviceBase {
   ha_entity: string;
   /** True or false from a recent look; null when not looked at yet or the look is too old. */
   up: boolean | null;
+  /** Marked as one that should always be on. Missing from an older server. */
+  always_on?: boolean;
+  /** Marked always on and silent for long enough (FT-1798). */
+  down?: boolean;
+  /** On (a watched address answers) but its login does not. */
+  login_silent?: boolean;
   /** When the last look was, even when it is too old to say. */
   checked_ms: number | null;
   last_used_ms: number | null;
@@ -109,13 +115,16 @@ export function devicesSummary(devices: Device[]): string {
   const ready = devices.filter((d): d is ReadyDevice => d.state === 'ready');
   const machines = ready.filter((d) => d.reach !== 'screen');
   const up = machines.filter((d) => d.up === true).length;
-  const off = machines.filter((d) => d.up === false).length;
-  const notKnown = machines.length - up - off;
+  const silent = machines.filter((d) => d.up === false).length;
+  const down = machines.filter((d) => d.up === false && d.down).length;
+  const off = silent - down;
+  const notKnown = machines.length - up - silent;
   const screens = ready.length - machines.length;
   const waiting = devices.length - ready.length;
   return [
     `${up} up`,
     `${off} off`,
+    down ? `${down} down` : '',
     notKnown ? `${notKnown} not known yet` : '',
     `${screens} screen${screens === 1 ? '' : 's'}`,
     waiting ? `${waiting} waiting` : '',

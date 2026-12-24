@@ -917,8 +917,15 @@ where
         if self.reach.is_some() {
             let now = self.tron.reader().now_ms();
             f["devices"] = json!(self.store.read(|v, _| self.device_health(v, now)));
+            // FT-1798: a down always-on device is the worst there is
+            if f["devices"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|d| d["state"] == "down"))
+            {
+                f["worst"] = json!("down");
+            }
             f["devices_note"] = json!(
-                "devices: the device list's ready devices; Off means the last look found no answer (off or not on the network); device {\"do\":\"list\"} looks again"
+                "devices: the device list's ready devices; Off means the last look found no answer (off or not on the network), Down the same for an always_on device after five minutes; device {\"do\":\"list\"} looks again"
             );
         }
         f
