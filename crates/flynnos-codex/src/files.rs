@@ -19,6 +19,8 @@ pub struct Version {
     pub mime: String,
     pub at: i64,
     pub by: String,
+    /// When the owner had the file forgotten, if he did.
+    pub forgotten: Option<i64>,
 }
 
 /// The files of article `id`: filename -> versions, newest first.
@@ -50,6 +52,7 @@ pub fn files(view: &View, id: u64) -> BTreeMap<String, Vec<Version>> {
             mime: b.map(|b| b.mime.clone()).unwrap_or_default(),
             at: l.at,
             by: l.by.clone(),
+            forgotten: view.forgotten_at(h),
         });
     }
     for v in m.values_mut() {
@@ -76,6 +79,9 @@ pub fn version_json(v: &Version) -> Value {
         "mime": v.mime, "at": v.at, "by": v.by});
     if let Some(c) = &v.caption {
         j["caption"] = json!(c);
+    }
+    if let Some(t) = v.forgotten {
+        j["forgotten"] = json!({"at": t});
     }
     j
 }
@@ -131,6 +137,7 @@ pub fn waiting(view: &View) -> Vec<(String, u64)> {
     view.blobs
         .values()
         .filter(|b| b.size > 0 && !used.contains(&b.hash))
+        .filter(|b| view.forgotten_at(&b.hash).is_none())
         .map(|b| (format!("blob:sha256:{}", b.hash), b.size))
         .collect()
 }

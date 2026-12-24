@@ -40,7 +40,7 @@
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
   import { ApiFailure, postJson } from './api';
   import { newKey } from './bulk';
-  import { MARK, PROV, sizeText, type ArticleApplies, type ArticleClaim, type ArticleFile, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
+  import { MARK, PROV, forgottenText, sizeText, type ArticleApplies, type ArticleClaim, type ArticleFile, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
   let {
     article,
@@ -129,7 +129,7 @@
   const figures = $derived(list.flatMap((b): Figure[] => (b.t === 'figs' || b.t === 'gallery' ? b.items : [])));
   const pics = $derived(pagePictures(article.files, figures, attachOrder));
   const byName = $derived(filesByName(article.files));
-  const otherFiles = $derived(article.files.filter((f) => !isPicture(f)));
+  const otherFiles = $derived(article.files.filter((f) => !isPicture(f) || f.forgotten));
   /** The thumbnails under the hero: the next three, then a count of the rest. */
   const THUMBS = 3;
   const thumbs = $derived(pics.all.slice(1, 1 + THUMBS));
@@ -259,7 +259,7 @@
   // each claim's PDF and page, worked out once per article
   const claimPdf = $derived(
     article.claims.map((c) => {
-      const f = c.source ? pdfFor(c.source, article.files) : null;
+      const f = c.source ? pdfFor(c.source, article.files.filter((x) => !x.forgotten)) : null;
       return f ? { file: f, page: pageOf(c.source ?? '') } : null;
     }),
   );
@@ -521,7 +521,7 @@
           {#if otherFiles.length}
             <ul class="files">
               {#each otherFiles as f (f.name)}
-                {@const hex = hexOf(f.blob)}
+                {@const hex = f.forgotten ? null : hexOf(f.blob)}
                 <li class="panel file" data-file={f.name}>
                   {#if hex && isPdf(f) && !thumbGone[f.name]}
                     <button type="button" class="pg thumb" data-testid="pdf-thumb" aria-label={`Read ${f.name}`} onclick={() => openPdf(f)}>
@@ -538,6 +538,7 @@
                     {:else}
                       <span class="fname">{f.name}</span>
                     {/if}
+                    {#if f.forgotten}<span class="hint">{forgottenText(f.forgotten.at)}</span>{/if}
                     {#if f.caption}<span class="cap">{f.caption}</span>{/if}
                     {#if hex && isPdf(f)}<button type="button" class="linkish read" data-testid="pdf-read" onclick={() => openPdf(f)}>Read it here</button>{/if}
                     <span class="hint">
@@ -552,7 +553,7 @@
                         <summary>Older versions</summary>
                         <ul class="older">
                           {#each f.older as o, i (i)}
-                            <li>{sizeText(o.size)}, added {day.format(new Date(o.at))} by {o.by}</li>
+                            <li>{sizeText(o.size)}, added {day.format(new Date(o.at))} by {o.by}{#if o.forgotten}. {forgottenText(o.forgotten.at)}{/if}</li>
                           {/each}
                         </ul>
                       </details>

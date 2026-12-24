@@ -31,6 +31,8 @@ export interface ItemAttachment {
   mime: string;
   /** The server shows this type in the browser (image, PDF, plain text); anything else is saved. */
   inline?: boolean;
+  /** Flynn had the file forgotten: there is nothing to open. */
+  forgotten?: { at: number };
 }
 
 export interface ItemPeer {
@@ -130,6 +132,8 @@ export interface ArticleFileVersion {
   at: number;
   by: string;
   caption: string | null;
+  /** Flynn had the file forgotten: there is nothing to open. */
+  forgotten?: { at: number };
 }
 
 /** One attached file: the newest version, how many there are, and the older ones. */
@@ -268,6 +272,11 @@ export function getItem(id: string, signal?: AbortSignal): Promise<ItemResponse>
 /** The address of an attached file. The hash comes from the server and is plain hex. */
 export function blobHref(hash: string): string {
   return `/api/v1/blob/${encodeURIComponent(hash)}`;
+}
+
+/** What stands where a forgotten file's link was. */
+export function forgottenText(at: number): string {
+  return `Forgotten by Flynn on ${new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(new Date(at))}`;
 }
 
 /** The longest text file read in place; a longer one is opened on its own. */

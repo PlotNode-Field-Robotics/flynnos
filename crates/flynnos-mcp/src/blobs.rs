@@ -344,6 +344,8 @@ pub enum StoreErr {
     Blob(flynnos_blobs::Error),
     /// A file's bytes changed between the hash and the copy.
     Changed,
+    /// The owner had this file forgotten; the message says when.
+    Forgotten(String),
 }
 
 /// Why a given filename cannot be used (FT-600): it names the filename sent,
@@ -422,7 +424,10 @@ pub fn attachment_rows(
             if let Some(c) = meta.and_then(|m| m.get("caption")) {
                 j["caption"] = c.clone();
             }
-            if let (Some(p), Some(b)) = (previews, b) {
+            if let Some(t) = v.forgotten_at(h) {
+                // F-103: the row stays; there is nothing to open or preview
+                j["forgotten"] = json!({"at": t});
+            } else if let (Some(p), Some(b)) = (previews, b) {
                 let mut pv = p.cached(h, &b.mime, full).unwrap_or_else(|| {
                     p.request(h, &b.mime);
                     json!({"state": "pending"})
@@ -458,6 +463,9 @@ pub fn add_resource_links(r: &mut CallToolResult) {
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
+            if a.get("forgotten").is_some() {
+                continue;
+            }
             let Some(hex) = a["blob"]
                 .as_str()
                 .and_then(|b| b.strip_prefix("blob:sha256:"))
@@ -580,6 +588,14 @@ where
         self.stored_bytes(hex, MAX_READ)
     }
 
+    /// "forgotten by Flynn on <date>" for a forgotten file, the date in the
+    /// server's time zone; None for every other hash.
+    pub(crate) fn forgotten_note(&self, hex: &str) -> Option<String> {
+        let t = self.store.read(|v, _| v.forgotten_at(hex))?;
+        let date: String = self.local(t).chars().take(10).collect();
+        Some(format!("forgotten by Flynn on {date}"))
+    }
+
     /// The stored bytes of blob `hex` (64 lower-case hex) and its sniffed
     /// type, checked against the hash; at most `cap` bytes. The caller has
     /// checked the reader's scope.
@@ -588,6 +604,9 @@ where
             .store
             .read(|v, _| v.blobs.get(hex).map(|b| (b.size, b.mime.clone())));
         let (size, mime) = rec.ok_or(ReadErr::NotFound)?;
+        if let Some(note) = self.forgotten_note(hex) {
+            return Err(ReadErr::Unavailable(note));
+        }
         if size > cap {
             return Err(ReadErr::TooLarge(size));
         }
@@ -785,6 +804,9 @@ where
             Err(StoreErr::Changed) => {
                 return write_refused(op, "conflict", "a file changed while it was being uploaded; nothing was recorded, send it again".into(), json!({}), json!({}));
             }
+            Err(StoreErr::Forgotten(m)) => {
+                return write_refused(op, "not_permitted", m, json!({}), json!({}));
+            }
         };
         let rows = |existed: &[bool]| -> Vec<Value> {
             recs.iter()
@@ -871,6 +893,12 @@ where
                 size,
                 mime: flynnos_blobs::sniff_media_type(&head).to_owned(),
             });
+        }
+        // before a replay is answered and before any byte is written
+        if let Some(note) = recs.iter().find_map(|r| self.forgotten_note(&r.hash)) {
+            return Err(StoreErr::Forgotten(format!(
+                "that file was {note}; nothing was stored"
+            )));
         }
         if let Some(d) = self.tron.upload_seen(who, &recs, key) {
             return Ok((recs, Ok(d)));
@@ -1070,6 +1098,7 @@ where
                 "conflict",
                 "the bytes changed while they were stored".into(),
             ),
+            StoreErr::Forgotten(m) => ("not_permitted", m),
         })?;
         let existed = match done {
             Ok(Done::Applied((ex, _))) => ex.first().copied().unwrap_or(false),

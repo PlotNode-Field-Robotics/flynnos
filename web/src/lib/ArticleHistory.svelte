@@ -15,7 +15,7 @@
   import Markdown from './Markdown.svelte';
   import { counts, fieldDiffs, type FieldDiff, type VersionText } from './wordDiff';
   import { filesByName, findPicture, hexOf, originalHref, type Pictures } from './codex';
-  import { getArticleAt, PROV, sizeText, WHAT, type ArticleAt, type ArticleView } from './item';
+  import { forgottenText, getArticleAt, PROV, sizeText, WHAT, type ArticleAt, type ArticleView } from './item';
   import { failText, saveOp } from './ticketEdit';
 
   let {
@@ -240,10 +240,10 @@
               <h4>Files then</h4>
               <ul class="ofiles">
                 {#each old.article.files as f (f.name)}
-                  {@const hex = hexOf(f.blob)}
+                  {@const hex = f.forgotten ? null : hexOf(f.blob)}
                   <li>
                     {#if hex}<a href={originalHref(hex)} download={f.name} class="mono">{f.name}</a>{:else}<span class="mono">{f.name}</span>{/if}
-                    <span class="hint">{sizeText(f.size)} · added {day.format(new Date(f.at))} by {f.by}</span>
+                    <span class="hint">{sizeText(f.size)} · added {day.format(new Date(f.at))} by {f.by}{#if f.forgotten} · {forgottenText(f.forgotten.at)}{/if}</span>
                   </li>
                 {/each}
               </ul>

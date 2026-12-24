@@ -6365,6 +6365,12 @@ impl<'a> Sim<'a> {
             );
             return;
         }
+        if let LRef::Blob(h) = &to_ref
+            && let Some(m) = self.view.forgotten_refusal(h)
+        {
+            self.errp(Problem::new(format!("{path}/to"), "invalid_argument", m));
+            return;
+        }
         if self.link_exists(f, ty, t, ext) {
             self.warnings.push(Warning {
                 path: path.to_owned(),

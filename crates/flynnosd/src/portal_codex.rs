@@ -90,6 +90,8 @@ fn hex_of(blob: &str) -> Option<&str> {
 pub(crate) fn card(page: &Value, review: Option<&str>, by: &str) -> Value {
     let a = &page["article"];
     let files: &[Value] = a["files"].as_array().map_or(&[], Vec::as_slice);
+    // a forgotten file is no picture and no PDF any more
+    let files: Vec<&Value> = files.iter().filter(|f| f["forgotten"].is_null()).collect();
     // the main picture: the first picture attached, in the order the files
     // were attached (the reader's fallback while there is no hero field)
     let key = |n: &str| n.trim().to_lowercase();
@@ -108,6 +110,7 @@ pub(crate) fn card(page: &Value, review: Option<&str>, by: &str) -> Value {
     };
     let hero = files
         .iter()
+        .copied()
         .filter(|f| is_picture(f))
         .filter(|f| f["blob"].as_str().and_then(hex_of).is_some())
         .min_by_key(|f| rank(f["name"].as_str().unwrap_or("")))

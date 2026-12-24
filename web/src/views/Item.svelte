@@ -40,6 +40,7 @@
     fieldText,
     getItem,
     blobHref,
+    forgottenText,
     blobId,
     blobText,
     guessKind,
@@ -1051,14 +1052,17 @@
       <li data-attachment={a.link}>
         <!-- the server decides how a file is sent: types it can show are opened in a
              new tab (sandboxed), everything else is saved -->
-        {#if a.inline}
+        {#if a.forgotten}
+          <span class="file">{a.filename}</span>
+          <span class="hint" data-testid="attachment-forgotten">{forgottenText(a.forgotten.at)}</span>
+        {:else if a.inline}
           <a class="file" href={blobHref(a.hash)} target="_blank" rel="noopener noreferrer" data-testid="attachment-open">{a.filename}</a>
         {:else}
           <a class="file" href={blobHref(a.hash)} download={a.filename} data-testid="attachment-download">{a.filename}</a>
         {/if}
-        <span class="hint">{a.inline ? 'Open' : 'Download'}, {a.mime}, {sizeText(a.size)}</span>
+        {#if !a.forgotten}<span class="hint">{a.inline ? 'Open' : 'Download'}, {a.mime}, {sizeText(a.size)}</span>{/if}
         {#if a.caption}<span class="hint">{a.caption}</span>{/if}
-        {#if readable(a)}
+        {#if readable(a) && !a.forgotten}
           {#if marked}
             <span class="marked" data-testid="marked">Marked for Claude</span>
           {:else}
@@ -1068,7 +1072,7 @@
         {#if markNote && markNote.blob === a.hash}
           <span class="hint" role="status" data-testid="mark-note" data-ok={markNote.ok}>{markNote.text}</span>
         {/if}
-        {#if readsHere(a)}
+        {#if readsHere(a) && !a.forgotten}
           <button class="btn" type="button" aria-label="{reading?.link === a.link ? 'Hide' : 'Read'} {a.filename}" aria-expanded={reading?.link === a.link} onclick={() => void toggleRead(a)}>{reading?.link === a.link ? 'Hide' : 'Read'}</button>
         {/if}
         {#if editable}
