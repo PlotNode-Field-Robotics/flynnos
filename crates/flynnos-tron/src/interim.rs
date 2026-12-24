@@ -196,6 +196,29 @@ fn writes_nothing(planned: &Planned, comments: usize, plugin_ops: usize, undoes:
     planned.effects.is_empty() && comments == 0 && plugin_ops == 0 && undoes == 0
 }
 
+/// What a step-up's passkey approved, judged again under the writer lock.
+fn approved_still(
+    schema: &dyn flynnos_items::schema::Schema,
+    view: &View,
+    who: &Principal,
+    n: u64,
+    ops: &Value,
+    plan_digest: &str,
+    approved: &str,
+) -> Result<(), Failure> {
+    let now = crate::step_up::action_now(schema, view, who.session(), n, ops, plan_digest);
+    if now == approved {
+        return Ok(());
+    }
+    let message = "the text changed after the passkey check; nothing was written".to_owned();
+    Err(Failure {
+        code: "conflict",
+        message: message.clone(),
+        problems: vec![Problem::new("/plan_id", "conflict", message).fix("read it again")],
+        ..Default::default()
+    })
+}
+
 /// The owner's confirm of a rule, instruction or procedure, judged again
 /// under the writer lock: the record must still be at the version the confirm
 /// op names, not the one the planner read, which may already be newer. For a
@@ -1193,6 +1216,31 @@ where
 
     /// Apply plan `n` once, under `key`: one DISC batch or nothing.
     pub fn apply(&self, who: &Principal, n: u64, key: &str) -> Result<Done<ApplyOk>, ApplyErr> {
+        self.apply_plan(who, n, key, None)
+    }
+
+    /// [`Tron::apply`] for a step-up: under the writer lock the plan must
+    /// still be the action the passkey approved ([`Tron::step_up_action`]),
+    /// or it is a conflict and nothing is written. A part attached to a
+    /// `words` article moves no version, so only this sees one that landed
+    /// after the passkey was checked (FT-1878).
+    pub fn apply_step_up(
+        &self,
+        who: &Principal,
+        n: u64,
+        key: &str,
+        action: &str,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
+        self.apply_plan(who, n, key, Some(action))
+    }
+
+    fn apply_plan(
+        &self,
+        who: &Principal,
+        n: u64,
+        key: &str,
+        approved: Option<&str>,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
         let actor = who.actor();
         let now = self.reader.now_ms();
         let mut im = self.im();
@@ -1331,6 +1379,9 @@ where
             blob,
             |view, live, recs| {
                 confirm_still_as_read(view, &rec.planned, &rec.plugin_ops)?;
+                if let Some(action) = approved {
+                    approved_still(schema, view, who, n, &rec.ops, &rec.planned.digest, action)?;
+                }
                 crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
             },
         ) {
@@ -1377,21 +1428,16 @@ where
     /// binds a step-up passkey challenge to (FT-466).
     pub fn step_up_action(&self, who: &Principal, n: u64) -> Option<String> {
         let now = self.reader.now_ms();
-        let (ops, mut plan) = {
+        let (ops, plan) = {
             let im = self.im();
             let p = im.plans.get(&n).filter(|p| p.who == *who)?;
             (p.expires_ms > now).then(|| (p.ops.clone(), p.planned.digest.clone()))?
         };
-        // the text of a `words` article as it is now (FT-1557): a part added
-        // after the passkey check was asked for changes the action
         let schema = &**self.plugins.schema();
-        if let Some(parts) = self
-            .reader
-            .read(|v, _| crate::step_up::words_parts(schema, v, &ops))
-        {
-            plan = format!("{plan}+{parts}");
-        }
-        Some(crate::step_up::action_digest(who.session(), n, &ops, &plan))
+        Some(
+            self.reader
+                .read(|v, _| crate::step_up::action_now(schema, v, who.session(), n, &ops, &plan)),
+        )
     }
 
     /// The ops of plan `n`, when `who` made it and it is still held and

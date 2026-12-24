@@ -54,6 +54,8 @@ pub const STEP_UP_OPS: &[&str] = &[
     "archive_category",
     "unarchive_category",
     "answer",
+    "pin",
+    "unpin",
 ];
 
 /// The kind a step-up pin or unpin may target.
@@ -133,7 +135,7 @@ fn pin_target(o: &serde_json::Map<String, Value>) -> Option<(&'static str, Vec<S
 /// article's text is its attached parts, and attaching one does not move the
 /// item's version, so the approved action names them too (FT-1557). `None`
 /// for any other batch.
-pub(crate) fn words_parts(schema: &dyn Schema, view: &View, ops: &Value) -> Option<String> {
+fn words_parts(schema: &dyn Schema, view: &View, ops: &Value) -> Option<String> {
     let [op] = ops.as_array()?.as_slice() else {
         return None;
     };
@@ -198,6 +200,24 @@ pub fn accept_shape(ops: &Value) -> Option<(String, Option<String>)> {
             (only_identity && new != old).then_some((new, Some(old)))
         }
         _ => None,
+    }
+}
+
+/// The action of plan `n` over the view as it is: [`action_digest`], with the
+/// stored parts of a `words` article a pin names (FT-1557) added to the plan
+/// digest, so a part added after the passkey check was asked for is another
+/// action.
+pub(crate) fn action_now(
+    schema: &dyn Schema,
+    view: &View,
+    session: &str,
+    n: u64,
+    ops: &Value,
+    plan_digest: &str,
+) -> String {
+    match words_parts(schema, view, ops) {
+        Some(parts) => action_digest(session, n, ops, &format!("{plan_digest}+{parts}")),
+        None => action_digest(session, n, ops, plan_digest),
     }
 }
 
@@ -298,7 +318,7 @@ pub(crate) fn check(
             problems.push(not_permitted(
                 path,
                 format!(
-                    "a passkey step-up may run only {} in their plain shape (op, its one target, reason; a category op takes a top-level code)",
+                    "a passkey step-up may run only {} in their plain shape (op, its one target, reason; pin and unpin are an update whose set holds pinned alone; a category op takes a top-level code)",
                     STEP_UP_OPS.join(", ")
                 ),
             ));
@@ -689,6 +709,18 @@ mod tests {
             "another new record"
         );
         assert_ne!(both, d(json!([up("DV-2")])), "a plain accept");
+    }
+
+    #[test]
+    fn the_refusal_names_pin_and_unpin_among_the_step_up_ops() {
+        assert!(STEP_UP_OPS.contains(&"pin") && STEP_UP_OPS.contains(&"unpin"));
+        let who = Principal::web_owner("flynn", "portal:s1", "pk-1");
+        let schema = flynnos_items::TestSchema::default();
+        let ops = json!([{"op": "merge_tags"}]);
+        let r = check(&schema, &View::default(), &who, &ops).expect_err("refused");
+        let said = &r.problems[0].message;
+        assert!(said.contains("pin, unpin"), "{said}");
+        assert!(said.contains("set holds pinned alone"), "{said}");
     }
 
     #[test]

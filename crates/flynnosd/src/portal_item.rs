@@ -1350,6 +1350,10 @@ fn article_of(
         "files": files,
         "current": it.version,
         "versions": versions,
+        // who changed the text after Flynn pinned it (FT-1878), else null
+        "changed_since_pin": flynnos_codex::text_changes::of(v, it)
+            .since_pin
+            .map(|c| scrub(&clip(&c.by, MAX_TITLE), &hidden)),
         // the oldest version a rollback may go back to (never past Flynn's own
         // words); null: none at all (a words article)
         "rollback_floor": flynnos_codex::versions::rollback_floor(v, it),
@@ -1386,6 +1390,7 @@ pub fn render_at(schema: &dyn Schema, v: &View, n: u64, at: u32) -> Option<Value
     // the old version's own history rows and floor are not its page's
     if let Some(a) = out["article"].as_object_mut() {
         a.remove("versions");
+        a.remove("changed_since_pin");
         a.remove("rollback_floor");
         a.remove("review");
         a.insert("current".into(), json!(at));

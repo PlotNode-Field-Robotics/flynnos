@@ -64,3 +64,26 @@ test('a text changed meanwhile is not pinned and the page reloads', async ({ pag
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Synthetic note, rewritten');
   expect(state.ownerApplied).toEqual([]);
 });
+
+test('the article is not pinned when it cannot be read again to check it', async ({ page }) => {
+  const state = await start(page);
+  await page.getByTestId('pin-open').click();
+  // the one read between the plan and the passkey check fails
+  await page.route('**/api/v1/items/CDX-1', (route) => route.fulfill({ status: 500, json: { error: 'internal' } }), { times: 1 });
+  await page.getByTestId('pin-passkey').click();
+  await expect(page.getByTestId('pin-note')).toContainText('could not be read again');
+  await expect(page.getByTestId('pin-note')).toContainText('Nothing was pinned');
+  expect(state.ownerApplied).toEqual([]);
+});
+
+test('a pinned article changed since by an agent says so, on its page and in the Codex', async ({ page }) => {
+  const state = await start(page);
+  const d = state.detail['CDX-1'] as { article: Record<string, unknown> };
+  d.article.pinned = true;
+  d.article.changed_since_pin = 'desk-a';
+  state.items.push({ id: 'CDX-1', v: 'v:3', kind: 'article', title: 'Synthetic standing note', tags: [], updated: T0, seq: 1 });
+  await page.goto('/i/CDX-1');
+  await expect(page.getByTestId('changed-since-pin')).toHaveText('changed since you pinned it, by desk-a');
+  await page.goto('/codex');
+  await expect(page.getByTestId('codex-changed-since-pin')).toHaveText('changed since you pinned it, by desk-a');
+});

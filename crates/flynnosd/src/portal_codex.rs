@@ -144,6 +144,7 @@ pub(crate) fn card(page: &Value, review: Option<&str>, by: &str) -> Value {
         "tags": a["tags"],
         "pinned": a["pinned"],
         "favorite": a["favorite"],
+        "changed_since_pin": a["changed_since_pin"],
         "updated": page["updated"],
         "by": by,
         "hero": hero,

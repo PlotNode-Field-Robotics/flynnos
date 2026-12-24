@@ -27,6 +27,8 @@
 
   const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const CHANGED = 'This article changed since you opened it. It is reloaded; look again, then try again.';
+  const UNREAD = 'The article could not be read again to check it. Try again.';
+  class Unread extends Error {}
 
   /** What the sheet showed, held so a reload behind it cannot swap it. */
   let ask = $state<{ id: string; v: string; pin: boolean; title: string; by: string; t: number | null; text: string } | null>(null);
@@ -52,12 +54,13 @@
     ask = { id, v: version, pin: !article.pinned, title, ...lastText(article), text: textOf(version, article) };
   }
 
-  async function changed(a: { id: string; text: string }): Promise<boolean> {
+  /** Null: it could not be read again, so nothing is known. */
+  async function changed(a: { id: string; text: string }): Promise<boolean | null> {
     try {
       const now = await getItem(a.id);
       return !now.article || textOf(now.v, now.article) !== a.text;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -74,7 +77,9 @@
         [a.id],
         async () => {
           // the version is the server's to check; parts of Flynn's words do not move it
-          if (await changed(a)) throw new PlanDiffers();
+          const now = await changed(a);
+          if (now === null) throw new Unread();
+          if (now) throw new PlanDiffers();
         },
       );
       said = { id: a.id, text: a.pin ? 'Pinned. Every agent reads it first.' : 'Unpinned.', failed: false };
@@ -88,6 +93,7 @@
   }
 
   async function why(e: unknown, a: { id: string; text: string }): Promise<string> {
+    if (e instanceof Unread) return UNREAD;
     if (e instanceof Unconfirmed) return 'No clear reply came back, so it is not known if it was saved. Reload before you try again.';
     if (e instanceof PlanDiffers || (e instanceof ApiFailure && (e.status === 409 || e.code === 'conflict'))) return CHANGED;
     if (e instanceof ApiFailure) {

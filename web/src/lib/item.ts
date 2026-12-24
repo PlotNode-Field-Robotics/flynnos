@@ -178,6 +178,8 @@ export interface ArticleView {
   pinned: boolean;
   favorite: boolean;
   label: string | null;
+  /** Who changed the text after Flynn pinned it (FT-1878), else null. */
+  changed_since_pin?: string | null;
   files: ArticleFile[];
   current: number;
   versions: ArticleVersion[];
@@ -206,7 +208,7 @@ export interface ArticleAt {
   by: string;
   prov: Prov;
   title: string | null;
-  article: Omit<ArticleView, 'versions' | 'rollback_floor' | 'review'>;
+  article: Omit<ArticleView, 'versions' | 'rollback_floor' | 'review' | 'changed_since_pin'>;
 }
 
 export function getArticleAt(id: string, at: number, signal?: AbortSignal): Promise<ArticleAt> {

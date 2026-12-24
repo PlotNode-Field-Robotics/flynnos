@@ -25,6 +25,7 @@ export interface Card {
   tags: string[];
   pinned: boolean;
   favorite: boolean;
+  changed_since_pin?: string | null;
   updated: number;
   by: string;
   hero: { hex: string; name: string; caption: string | null } | null;
