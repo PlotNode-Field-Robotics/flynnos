@@ -10,8 +10,10 @@ export interface FilePlace {
   live: boolean;
   /** An attachment (`LK-n`) ... */
   link?: string;
-  /** ... or the field of the item that names the file. */
+  /** ... or the field of the item that names the file ... */
   field?: string;
+  /** ... or a comment (`cm-n`) on it that does. */
+  comment?: string;
 }
 
 export interface FileReport {
@@ -19,6 +21,10 @@ export interface FileReport {
   size: number;
   mime: string;
   names: string[];
+  /** When the bytes were first sent, and by whom. */
+  uploaded: { at: number; by: string };
+  /** Said when a hidden item uses the file, or no name is recorded. */
+  name_note?: string;
   /** Sent back with the forget: the server refuses if it is no longer so. */
   uses: string[];
   places: FilePlace[];

@@ -23,6 +23,7 @@
   let understood = $state(false);
   let busy = $state(false);
   let asked = 0;
+  const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
   const offline = $derived(status.reach === 'down');
 
   export function open(of: string) {
@@ -109,15 +110,17 @@
       {:else if !file}
         <p class="hint" role="status">Reading where it is used…</p>
       {:else}
-        <p class="name"><strong>{file.names.length ? file.names.join(', ') : 'This file has no name'}</strong></p>
+        {#if file.names.length || !file.name_note}<p><strong>{file.names.length ? file.names.join(', ') : 'This file has no name'}</strong></p>{/if}
+        {#if file.name_note}<p data-testid="forget-name-note">{file.name_note}</p>{/if}
         <p class="hint">{file.mime}, {sizeText(file.size)}</p>
+        <p class="hint">Uploaded {day.format(new Date(file.uploaded.at))} by {file.uploaded.by}</p>
         {#if file.places.length || file.hidden}
           <h3>Where it is used</h3>
           <ul data-testid="forget-places">
             {#each file.places as p, i (i)}
               <li>
                 <a href={itemHref(p.item)} onclick={close}>{p.item}</a>
-                {p.kind}, {p.link ? 'attached' : `in ${p.field ?? 'a field'}`}{p.live ? '' : ' (removed)'}
+                {p.kind}, {p.comment ? 'mentioned in a comment' : p.link ? 'attached' : `in ${p.field ?? 'a field'}`}{p.live ? '' : ' (removed)'}
               </li>
             {/each}
             {#if file.hidden}<li>{file.hidden} hidden {file.hidden === 1 ? 'use' : 'uses'}, not named here</li>{/if}

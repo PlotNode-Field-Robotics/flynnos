@@ -668,8 +668,10 @@ export interface StoredFileMock {
   size: number;
   mime: string;
   names: string[];
+  uploaded: { at: number; by: string };
+  name_note?: string;
   uses: string[];
-  places: { item: string; kind: string; live: boolean; link?: string; field?: string }[];
+  places: { item: string; kind: string; live: boolean; link?: string; field?: string; comment?: string }[];
   hidden: number;
   blockers: string[];
   text_stays_in_history: boolean;

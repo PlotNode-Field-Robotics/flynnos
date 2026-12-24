@@ -12,7 +12,7 @@ const DONE = 'Forgotten. The same file cannot be uploaded again.';
 
 function stored(name: string, over: Partial<StoredFileMock> = {}): StoredFileMock {
   return {
-    size: 2048, mime: 'application/zip', names: [name], uses: ['FT-1 attachment LK-11'],
+    size: 2048, mime: 'application/zip', names: [name], uploaded: { at: T0, by: 'desk-a' }, uses: ['FT-1 attachment LK-11'],
     places: [{ item: 'FT-1', kind: 'task', live: true, link: 'LK-11' }],
     hidden: 0, blockers: [], text_stays_in_history: false, ...over,
   };
@@ -47,6 +47,7 @@ test('forget a file: what it is, a tick, the passkey, then the row says so', asy
   const { row, sheet } = await openSheet(page);
   await expect(sheet).toContainText('parts list.zip');
   await expect(sheet).toContainText('application/zip, 2.0 KB');
+  await expect(sheet).toContainText(/Uploaded .*2026.* by desk-a/);
   await expect(sheet.getByRole('link', { name: 'FT-1' })).toHaveAttribute('href', '/i/FT-1');
   await expect(sheet).toContainText('ARCADE keeps the last 14');
   await expect(sheet).not.toContainText('text pulled out');
@@ -69,6 +70,25 @@ test('a blocked file says what blocks it and has no button', async ({ page }) =>
   await expect(page.getByTestId('forget-blocked')).toContainText('PRC-2');
   await expect(sheet).toContainText('and so does text pulled out of it');
   await expect(page.getByTestId('forget-passkey')).toHaveCount(0);
+});
+
+test('a note about the name and a use in a comment are shown; the comment does not block', async ({ page }) => {
+  const note = 'No name is recorded for this file. It is synthetic.';
+  await start(page, {
+    storedFiles: {
+      [ZIP_HASH]: stored('unused', {
+        names: [], name_note: note, uses: ['FT-1 comment cm-3'],
+        places: [{ item: 'FT-1', kind: 'task', live: true, comment: 'cm-3' }],
+      }),
+    },
+  });
+  const { sheet } = await openSheet(page);
+  await expect(page.getByTestId('forget-name-note')).toHaveText(note);
+  await expect(sheet).not.toContainText('This file has no name');
+  await expect(page.getByTestId('forget-places')).toContainText('mentioned in a comment');
+  await expect(sheet.getByRole('link', { name: 'FT-1' })).toBeVisible();
+  await tick(page);
+  await expect(page.getByTestId('forget-passkey')).toBeEnabled();
 });
 
 test('uses that changed meanwhile delete nothing and are shown again', async ({ page }) => {
