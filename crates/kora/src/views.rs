@@ -576,6 +576,8 @@ impl Kora {
         // `new_template` notes left out (FT-1363)
         let (groups, _) = crate::score::groups(eng);
         let mut matching: Vec<(Place, &crate::score::Group<'_>)> = Vec::new();
+        // a row back since it was marked is to score again (FT-1402)
+        let back = crate::score::returned_since_score(eng, &groups);
         for grp in &groups {
             let w = grp.head;
             // the row's place and event time as of the walk's first page
@@ -592,7 +594,7 @@ impl Kora {
                 })
                 || q.since_ms
                     .is_some_and(|s| place.0.max(last.unwrap_or(0)) < s)
-                || (q.unscored && scored)
+                || (q.unscored && scored && !back.contains_key(w.plan.id.as_str()))
                 || (q.scored && !scored)
             {
                 continue;
@@ -616,6 +618,9 @@ impl Kora {
                 utc_time(w.received_ms).replace(' ', "T")
             ));
             row["copies"] = json!(grp.ids.len());
+            if let Some(n) = back.get(w.plan.id.as_str()) {
+                row["returned_since_score"] = json!(n);
+            }
             // FT-1436, FT-1864: the repeats of one problem count here
             row["seen_count"] = json!(w.plan.trigger.count);
             if let Some((count, last_ms)) = eng.seen_of(&w.plan.id).or(w.seen) {

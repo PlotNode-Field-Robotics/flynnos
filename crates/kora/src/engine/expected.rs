@@ -638,7 +638,7 @@ impl Engine {
             .iter()
             .map(|p| p.urgency)
             .fold(Urgency::Normal, Ord::max);
-        let rec = IncidentRecord {
+        let mut rec = IncidentRecord {
             id: id.clone(),
             fingerprint: fp,
             kind: IncidentKind::Events,
@@ -672,9 +672,16 @@ impl Engine {
             cross: None,
             ticket: old.as_ref().and_then(|r| r.ticket.clone()),
             alerted_ms: old.as_ref().and_then(|r| r.alerted_ms),
-            reopens: old.as_ref().map_or(0, |r| r.reopens.saturating_add(1)),
+            reopens: old.as_ref().map_or(0, |r| r.reopens),
+            returned_ms: old
+                .as_ref()
+                .map(|r| r.returned_ms.clone())
+                .unwrap_or_default(),
             unheard: Default::default(),
         };
+        if old.is_some() {
+            rec.came_back(now_ms);
+        }
         let evidence = vec![format!(
             "not running in any report since {} UTC",
             crate::utc_time(since)

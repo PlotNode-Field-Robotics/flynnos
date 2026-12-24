@@ -49,6 +49,13 @@ pub(super) const UNIT_PLAYBOOKS: &[&str] = &[
     "expected_missing",
 ];
 
+impl Problem {
+    /// Its `open_ticket` row and the incidents counted on it.
+    pub(super) fn counted_on_row(&self) -> Option<(&str, &[String])> {
+        self.wh.as_deref().map(|w| (w, self.incidents.as_slice()))
+    }
+}
+
 /// One open suggestion. Every field has a default: a state file that lacks
 /// one must still load.
 #[derive(Debug, Clone, Serialize, Deserialize)]

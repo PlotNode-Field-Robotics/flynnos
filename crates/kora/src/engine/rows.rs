@@ -23,6 +23,8 @@
 //! Rows stored before this version are not taken over: a stored plan says no
 //! scope. A unit still failing gets one new row, once.
 
+use std::collections::HashMap;
+
 use super::problems::unit_key;
 use super::*;
 use crate::score::pair_key;
@@ -485,6 +487,23 @@ impl Engine {
             .partition(|t| t.0 == incident);
         self.folded = left;
         done.into_iter().map(|t| (t.1, t.2, t.3)).collect()
+    }
+
+    /// The incidents counted on each row, by its would-have, besides the
+    /// one the would-have names: a unit's row and a problem's.
+    pub(crate) fn counted_incidents(&self) -> HashMap<&str, Vec<&str>> {
+        let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+        for r in self.rows.values() {
+            out.entry(r.wh.as_str())
+                .or_default()
+                .extend(r.incidents.iter().map(String::as_str));
+        }
+        for (wh, incidents) in self.problems.iter().filter_map(|p| p.counted_on_row()) {
+            out.entry(wh)
+                .or_default()
+                .extend(incidents.iter().map(String::as_str));
+        }
+        out
     }
 
     /// How often, and when last, the problem of a suggestion was seen.

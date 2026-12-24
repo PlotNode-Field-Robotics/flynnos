@@ -1215,12 +1215,12 @@ impl Engine {
                 ticket: None,
                 alerted_ms: None,
                 reopens: 0,
+                returned_ms: Vec::new(),
                 unheard: Default::default(),
             });
         if reopened {
             // it starts again with the weight of this occurrence, not the
             // worst it ever had
-            rec.reopens = rec.reopens.saturating_add(1);
             rec.urgency = Urgency::Low;
             rec.alerted_ms = None;
         }
@@ -1250,6 +1250,11 @@ impl Engine {
         }
         rec.events = events;
         let was_closed = rec.closed_ms.take().is_some();
+        // one closed by something else while the grouper still held it is
+        // back too
+        if was_closed {
+            rec.came_back(now_ms);
+        }
         for p in &matching {
             if !rec.playbooks.contains(p) {
                 rec.playbooks.push(p.clone());
@@ -1620,6 +1625,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            returned_ms: Vec::new(),
             unheard: Default::default(),
         };
         self.cross.entry(class.to_string()).or_default().open = Some(id.clone());
@@ -1734,6 +1740,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            returned_ms: Vec::new(),
             unheard: Default::default(),
         };
         let evidence = vec![format!(
@@ -1803,6 +1810,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            returned_ms: Vec::new(),
             unheard: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
@@ -1925,6 +1933,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            returned_ms: Vec::new(),
             unheard: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);

@@ -406,6 +406,7 @@ impl Engine {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            returned_ms: Vec::new(),
             unheard: Default::default(),
         };
         a.incident = Some(id.clone());

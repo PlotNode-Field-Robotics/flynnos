@@ -1062,3 +1062,159 @@ fn a_damaged_key_file_is_kept_aside_and_said_in_health() {
     let h = open(t.path()).health_view(T0);
     assert!(h["score_keys_error"].is_string(), "{h}");
 }
+
+// ---- FT-1402: each occurrence of an incident is scored apart ----
+
+const MIN: i64 = 60_000;
+
+/// A full disk on DV-13, said or cleared at `t`.
+fn disk(kora: &Kora, k: &Ed25519KeyPair, state: &str, t: i64) {
+    let e = Event::new(
+        "DV-13",
+        Source::Metrics,
+        t,
+        Severity::Warning,
+        "disk / is 91% full",
+    )
+    .with_field("condition", "disk_full")
+    .with_field("subject", "/")
+    .with_field("state", state);
+    let id = format!("b-disk-{t}");
+    let r = post(kora, k, &batch_of("DV-13", &id, vec![e], t), t);
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
+fn disk_incident(kora: &Kora, now: i64) -> Value {
+    let v = kora.incidents_view(false, REAL, 10, now);
+    let all = v["incidents"].as_array().unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    all[0].clone()
+}
+
+/// Score `target` through plan and apply, and give the plan.
+fn score(kora: &Kora, target: &str, verdict: &str, key: &str, now: i64) -> Value {
+    let ops = json!([{"op": "kora_score", "target": target, "verdict": verdict, "note": "n"}]);
+    let plan = kora.score_plan(&ops, &who(), now).unwrap();
+    apply(kora, &plan, key, now).unwrap();
+    plan
+}
+
+#[test]
+fn two_returns_of_one_incident_are_two_misses_and_one_marked_twice_is_one() {
+    let t = Tmp::new("returns");
+    let kora = open(t.path());
+    let k = enrol(&kora, "DV-13");
+    disk(&kora, &k, "over", T0);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+
+    let mut records = Vec::new();
+    for (n, at) in [(2, T0 + 20 * MIN), (3, T0 + 40 * MIN)] {
+        disk(&kora, &k, "cleared", at - 10 * MIN);
+        disk(&kora, &k, "over", at);
+        assert_eq!(disk_incident(&kora, at)["reopens"], n - 1);
+        let plan = score(&kora, &inc, "missed", &format!("k-ret-{n}-a"), at + 1);
+        let occ = &plan["ops"][0]["occurrences"][0];
+        assert_eq!(occ["occurrence"], n, "{occ}");
+        assert!(occ["already_marked"].is_null(), "{occ}");
+        assert!(occ["came_back"].is_string(), "{occ}");
+        records.push(occ["record"].as_str().unwrap().to_string());
+        // the same return again: the same record
+        let again = score(&kora, &inc, "missed", &format!("k-ret-{n}-b"), at + 2);
+        let occ = &again["ops"][0]["occurrences"][0];
+        assert_eq!(occ["record"], records.last().unwrap().as_str());
+        assert_eq!(occ["already_marked"], "missed");
+        if n == 3 {
+            assert_eq!(occ["recorded_earlier"][0]["occurrence"], 2, "{occ}");
+            assert_eq!(occ["recorded_earlier"][0]["record"], records[0].as_str());
+        }
+    }
+    assert_ne!(records[0], records[1]);
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 2);
+    // a record withdrawn by its id keeps the occurrence it named
+    score(&kora, &records[0], "noise", "k-ret-off", T0 + 45 * MIN);
+    let kept = kora.with_real(|e| e.marks()[&records[0]].clone());
+    assert_eq!(kept.occurrence, Some(2));
+    assert_eq!(kept.incident.as_deref(), Some(inc.as_str()));
+}
+
+#[test]
+fn flynns_miss_on_an_incident_is_of_the_occurrence_it_is_in() {
+    let t = Tmp::new("portal-miss");
+    let kora = open(t.path());
+    let k = enrol(&kora, "DV-13");
+    disk(&kora, &k, "over", T0);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    let flynn = |now: i64| {
+        kora.mark(REAL, &inc, Verdict::Missed, "no", "flynn (portal)", now)
+            .unwrap()
+    };
+    // the first occurrence is stored as before, and an agent's mark of it
+    // is the same record
+    assert_eq!(flynn(T0 + 1).target, inc);
+    let plan = score(&kora, &inc, "missed", "k-portal-1", T0 + 2);
+    assert_eq!(plan["ops"][0]["occurrences"][0]["record"], inc.as_str());
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 1);
+
+    disk(&kora, &k, "cleared", T0 + 10 * MIN);
+    disk(&kora, &k, "over", T0 + 20 * MIN);
+    let second = flynn(T0 + 21 * MIN);
+    assert!(second.target.starts_with("miss-"), "{}", second.target);
+    assert_eq!(second.occurrence, Some(2));
+    assert_eq!(flynn(T0 + 22 * MIN).target, second.target);
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 2);
+}
+
+#[test]
+fn a_return_after_a_score_is_said_on_the_row_until_someone_looks() {
+    let t = Tmp::new("row-back");
+    let kora = open(t.path());
+    let k = enrol(&kora, "DV-13");
+    disk(&kora, &k, "over", T0);
+    let rows = |unscored: bool| {
+        kora.would_haves_view(&kora::views::WouldHaveQuery {
+            playbook: Some("disk_full".into()),
+            unscored,
+            ..Default::default()
+        })["would_haves"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let id = rows(false)[0]["id"].as_str().unwrap().to_string();
+    score(&kora, &id, "right", "k-row-1", T0 + MIN);
+    assert!(rows(true).is_empty());
+    assert!(rows(false)[0].get("returned_since_score").is_none());
+    let before = kora.scorecard(REAL, 14)["totals"].clone();
+    assert!(before.get("returned_since_score").is_none(), "{before}");
+
+    // it comes back within the plan's cooldown: no new row
+    disk(&kora, &k, "cleared", T0 + 10 * MIN);
+    disk(&kora, &k, "over", T0 + 20 * MIN);
+    assert_eq!(rows(false).len(), 1);
+    let back = rows(true);
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(back[0]["returned_since_score"], 1);
+    assert_eq!(back[0]["score"]["verdict"], "agreed");
+    let now = kora.scorecard(REAL, 14)["totals"].clone();
+    assert_eq!(now["returned_since_score"], 1, "{now}");
+    assert_eq!(now["agreed"], before["agreed"]);
+    assert_eq!(now["unscored"], before["unscored"]);
+
+    // a `where` picks it up again, and the new mark ends it
+    let ops = json!([{"op": "kora_score", "where": {"playbook": "disk_full"},
+        "verdict": "right", "note": "n"}]);
+    let plan = kora.score_plan(&ops, &who(), T0 + 30 * MIN).unwrap();
+    assert_eq!(plan["ops"][0]["rows"], 1, "{plan}");
+    assert_eq!(plan["ops"][0]["rows_back_since_scored"], 1, "{plan}");
+    apply(&kora, &plan, "k-row-2", T0 + 30 * MIN).unwrap();
+    assert!(rows(true).is_empty());
+    assert!(rows(false)[0].get("returned_since_score").is_none());
+}
+
+#[test]
+fn marks_stored_before_occurrences_still_load() {
+    let old = r#"{"ns":"real","target":"miss-0000000000000000","verdict":"missed",
+        "by":"remote-claude","at_ms":1,"who":"agent"}"#;
+    let m: kora::model::Mark = serde_json::from_str(old).unwrap();
+    assert_eq!((m.incident, m.occurrence), (None, None));
+}

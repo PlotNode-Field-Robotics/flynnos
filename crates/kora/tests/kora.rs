@@ -2311,6 +2311,7 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
             ticket: None,
             alerted_ms: None,
             reopens: 0,
+            returned_ms: Vec::new(),
             unheard: Default::default(),
         };
         store
