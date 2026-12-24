@@ -598,6 +598,7 @@ impl Kora {
         if let Some((w, _)) = &warning {
             log(Level::Warn, w);
         }
+        let name_key = key.name_secret();
         let kora = Kora {
             cfg,
             dir: dir.to_path_buf(),
@@ -634,7 +635,7 @@ impl Kora {
             lab_chunks: std::sync::atomic::AtomicU64::new(0),
             act_mode: std::sync::atomic::AtomicBool::new(false),
             explain: explain::store::Store::open(dir),
-            name_key: arrival::name_key(dir),
+            name_key,
             config_errors,
             ingest_off: Mutex::new(None),
             score_plans: Mutex::new(score_plans),
@@ -942,6 +943,9 @@ impl Kora {
         for w in &mut b.would_haves {
             arrival.would_have(w);
         }
+        for h in &mut b.heartbeats {
+            arrival.heartbeat(h);
+        }
         // store the raw lines first: the event store is the record
         let mut raw = Vec::with_capacity(b.events.len() + b.heartbeats.len());
         for h in &b.heartbeats {
@@ -949,7 +953,6 @@ impl Kora {
             // same thing over and over
             let mut h = h.clone();
             h.state = None;
-            arrival.stored_heartbeat(&mut h);
             raw.push(RawLine::Heartbeat {
                 batch: b.batch_id.clone(),
                 at_ms: now_ms,

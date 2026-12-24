@@ -117,10 +117,10 @@ fn very_long_hostile_lines_are_scrubbed_quickly() {
     let started = Instant::now();
     for piece in [
         "curl \" ; | && ;docker $( ' \\\" wget then FOO=1 -u a:b ",
-        ";sort|su&&ps",
-        "a!;pw=x@y.de;",
-        "pw:abcdefg@x.de/",
-        "curl \\\n",
+        ";sort|su&&ps -u a:b ",
+        "a!;pw=x@y.de; -u a:b ",
+        "pw:abcdefg@x.de/ -u \"a:b ",
+        "curl -u a:b \\\n",
     ] {
         let line = format!("curl {}", piece.repeat(200_000 / piece.len()));
         let mut s = Scrubber::new();
@@ -128,4 +128,100 @@ fn very_long_hostile_lines_are_scrubbed_quickly() {
         cut_password_values(&line);
     }
     assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+/// Ways a login line is written: the command, then what surrounds a middle
+/// argument that holds a separator which is none, then the login flag. No
+/// secret may show, whatever the combination.
+#[test]
+fn no_combination_of_forms_shows_a_secret() {
+    // (what stands in front of the arguments, what stands behind them)
+    let commands = [
+        ("curl", ""),
+        ("/usr/bin/curl", ""),
+        (r#""curl""#, ""),
+        ("'curl'", ""),
+        (r#""/usr/bin/curl""#, ""),
+        (r#"echo "run curl""#, ""),
+        ("can't reach: curl", ""),
+        (r#"can't reach: "curl""#, ""),
+        ("exit 1: cmd=curl", ""),
+    ];
+    let middles = [
+        "",
+        r#"-H "x | sort""#,
+        r#"-H 'x | sort'"#,
+        r#"-H "x;sort""#,
+        r#"-H 'x;sudo'"#,
+        r#"-H "x&&docker""#,
+        r#"-H "x; then sort""#,
+        r#"-H "x && sudo""#,
+        r#"-H "it's | sort""#,
+        r#"-H "it's;sudo""#,
+        r"-d a=x\;sort",
+        r"-d a=x\|sort",
+        r"-d a=x\;sudo",
+        r"-d x\; sort",
+        r"-d x \; sort",
+        r"-d x \| sort",
+        "-d a=x;sort",
+        "-d x; echo",
+    ];
+    let secrets = [
+        "qzv".to_string(),
+        ["Zq7vK2mT", "4xPw9RbN"].concat(),
+        ["Sup3r", "S3cret!"].concat(),
+    ];
+    let mut shown = Vec::new();
+    let mut check = |line: String, secret: &str| {
+        for out in [clean(&line), cut_password_values(&line)] {
+            if out.contains(secret) {
+                shown.push(format!("{line} -> {out}"));
+            }
+        }
+    };
+    for secret in &secrets {
+        let flags = [
+            format!("-u admin:{secret}"),
+            format!("-uadmin:{secret}"),
+            format!("--user=admin:{secret}"),
+            format!("--user admin:{secret}"),
+            format!("--proxy-user admin:{secret}"),
+        ];
+        for flag in &flags {
+            for middle in middles {
+                for (front, back) in commands {
+                    check(format!("{front} {middle} {flag} h{back}"), secret);
+                }
+                // inside `sh -c`, with the other quote
+                let quote = if middle.contains('\'') { '"' } else { '\'' };
+                if middle != "-d x; echo" && !(middle.contains('\'') && middle.contains('"')) {
+                    check(
+                        format!("sh -c {quote}curl {middle} {flag} h{quote}"),
+                        secret,
+                    );
+                }
+            }
+            // an argv list
+            let argv_flag = flag.replacen(' ', r#"", ""#, 1);
+            for middle in [
+                "x | sort",
+                "x;sort",
+                "x; then sort",
+                "x && sudo",
+                "it's | sort",
+            ] {
+                check(
+                    format!(r#"["curl", "-H", "{middle}", "{argv_flag}", "h"]"#),
+                    secret,
+                );
+            }
+        }
+    }
+    assert!(
+        shown.is_empty(),
+        "{} shown: {:#?}",
+        shown.len(),
+        &shown[..shown.len().min(40)]
+    );
 }

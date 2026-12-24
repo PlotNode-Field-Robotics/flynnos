@@ -34,6 +34,77 @@ fn ordinary_names_stay_as_they_are() {
     }
 }
 
+/// Names a machine made up stay, whatever their digits look like.
+#[test]
+fn machine_made_names_stay() {
+    let id = "0123456789abcdef".repeat(4);
+    let uuid = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+    let slice = uuid.replace('-', "_");
+    let mount = uuid.replace('-', "\\x2d");
+    for name in [
+        // containers and compose
+        id.clone(),
+        "proj_web_1".into(),
+        "stack-redis-2".into(),
+        format!("docker-{id}.scope"),
+        format!("libpod-{id}.scope"),
+        format!("libpod-conmon-{id}.scope"),
+        format!("crio-{id}.scope"),
+        format!("cri-containerd-{id}.scope"),
+        // Kubernetes
+        format!("k8s_coredns_coredns-7db6d8ff4d-x2k9p_kube-system_{uuid}_0"),
+        format!("k8s_POD_web-0_default_{uuid}_1"),
+        format!("kubepods-besteffort-pod{slice}.slice"),
+        // Home Assistant
+        "app_1a2b3c4d_name".into(),
+        "addon_1a2b3c4d_zigbee2mqtt".into(),
+        "hassio_supervisor".into(),
+        "homeassistant".into(),
+        // mounts, swaps and devices
+        format!("var-lib-docker-overlay2-{id}-merged.mount"),
+        format!("var-lib-docker-containers-{id}-mounts-shm.mount"),
+        "run-docker-netns-0a1b2c3d4e5f.mount".into(),
+        "run-user-1000.mount".into(),
+        "boot-efi.mount".into(),
+        "snap-core22-1380.mount".into(),
+        "proc-sys-fs-binfmt_misc.automount".into(),
+        format!("dev-disk-by\\x2duuid-{mount}.device"),
+        "dev-mapper-fedora\\x2droot.swap".into(),
+        "sys-subsystem-net-devices-eth0.device".into(),
+        "dev-ttyS0.device".into(),
+        "swapfile.swap".into(),
+        // transient and templates
+        "run-p1234-i5678.scope".into(),
+        "run-u42.service".into(),
+        "run-r0123456789abcdef0123456789abcdef.scope".into(),
+        "session-12.scope".into(),
+        "container-getty@1.service".into(),
+        "serial-getty@ttyS0.service".into(),
+        "modprobe@efi_pstore.service".into(),
+        // launchd labels
+        "com.apple.Safari".into(),
+        "com.apple.metadata.mds".into(),
+        "homebrew.mxcl.postgresql@16".into(),
+        "org.nix-community.home.agent".into(),
+    ] {
+        assert_eq!(clean_name(&name, tag), None, "{name}");
+    }
+}
+
+/// systemd's escapes hide nothing.
+#[test]
+fn an_escaped_private_name_is_cleaned() {
+    let name = "sync@bob\\x40example.com.service";
+    let out = clean_name(name, tag).expect("changed");
+    assert!(
+        out.starts_with("sync@<email>~") && out.ends_with(".service"),
+        "{out}"
+    );
+    assert!(!out.contains("bob"), "{out}");
+    let mount = clean_name("mnt-bob\\x40example.com.mount", tag).expect("changed");
+    assert!(!mount.contains("bob"), "{mount}");
+}
+
 #[test]
 fn a_private_name_is_cleaned_and_stays_apart() {
     let names = [

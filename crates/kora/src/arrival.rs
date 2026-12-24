@@ -4,37 +4,17 @@
 //! were. Names go through [`kora_core::names`], so an ordinary one stays as
 //! it is, and so do the fingerprints the device made.
 //!
+//! A private name from an older Tentacle gets Kora's tag, and the device's
+//! own tag once it is updated: the two do not agree (only the device has
+//! its secret), so such a unit shows as a new one once.
+//!
 //! Left alone: the Tentacle's own check answers and planned-work field (made
-//! by its code from names it had cleaned), numbers, and the state report
-//! (judged, never kept, and matched only against names the scrubber leaves).
-
-use std::path::Path;
+//! by its code from names it had cleaned) and numbers.
 
 use kora_core::names::{TAG_LEN, clean_name};
+use kora_core::reality::UnitReport;
 use kora_core::wire::{MAX_FIELD_VALUE, MAX_MESSAGE, safe_arg};
 use kora_core::{Event, Heartbeat, Scrubber, WouldHave};
-use ring::rand::SecureRandom;
-
-use crate::files;
-
-/// The key file of the tags on names Kora has to clean itself.
-const KEY_FILE: &str = "names.key";
-
-/// The secret behind the tag of a name: read from Kora's folder, or made
-/// there. If it cannot be kept it lasts until the restart.
-pub(crate) fn name_key(dir: &Path) -> Vec<u8> {
-    let path = dir.join(KEY_FILE);
-    if let Ok(key) = files::read_capped(&path, 64)
-        && key.len() == 32
-    {
-        return key;
-    }
-    let mut key = vec![0u8; 32];
-    // on the OS random source failing the tag is still a tag
-    let _ = ring::rand::SystemRandom::new().fill(&mut key);
-    let _ = files::write_atomic(&path, &key);
-    key
-}
 
 pub(crate) struct Arrival<'a> {
     pub key: &'a [u8],
@@ -79,13 +59,13 @@ impl Arrival<'_> {
         let mut names = Names::default();
         self.name(&mut e.unit, &mut names);
         self.name(&mut e.container, &mut names);
-        text(&mut e.message, &names, MAX_MESSAGE);
+        self.text(&mut e.message, &names, MAX_MESSAGE);
         for (k, v) in &mut e.fields {
             let own = k == kora_core::reality::FIELD_CHECKS
                 || k == kora_core::planned::FIELD_PLANNED
                 || v.bytes().all(|b| b.is_ascii_digit() || b == b'-');
             if !own {
-                text(v, &names, MAX_FIELD_VALUE);
+                self.text(v, &names, MAX_FIELD_VALUE);
             }
         }
     }
@@ -94,11 +74,11 @@ impl Arrival<'_> {
         let mut names = Names::default();
         self.name(&mut w.trigger.unit, &mut names);
         self.name(&mut w.trigger.container, &mut names);
-        text(&mut w.trigger.message, &names, MAX_MESSAGE);
-        text(&mut w.explain, &names, MAX_MESSAGE);
-        text(&mut w.expected, &names, MAX_MESSAGE);
+        self.text(&mut w.trigger.message, &names, MAX_MESSAGE);
+        self.text(&mut w.explain, &names, MAX_MESSAGE);
+        self.text(&mut w.expected, &names, MAX_MESSAGE);
         for t in w.notes.iter_mut().chain(w.blocked.iter_mut()) {
-            text(t, &names, MAX_MESSAGE);
+            self.text(t, &names, MAX_MESSAGE);
         }
         // keys, checks and targets change only where a changed name stands
         for (old, new) in &names.changed {
@@ -118,53 +98,106 @@ impl Arrival<'_> {
         }
     }
 
-    /// The copy of a heartbeat that is stored: the collectors' errors
-    /// scrubbed, and no unit name the scrubber would change.
-    pub(crate) fn stored_heartbeat(&self, h: &mut Heartbeat) {
+    /// A heartbeat: the collectors' errors scrubbed, and no unit or
+    /// container name the scrubber would change. A Tentacle leaves those out
+    /// itself, so a list that holds one is not to be trusted: the unit list
+    /// is then dropped whole (Kora knows nothing about its units), and a
+    /// state report loses those rows.
+    pub(crate) fn heartbeat(&self, h: &mut Heartbeat) {
         for c in h.collectors.values_mut() {
             if let Some(e) = &mut c.error {
-                text(e, &Names::default(), MAX_MESSAGE);
+                self.text(e, &Names::default(), MAX_MESSAGE);
             }
         }
-        if let Some(list) = h.units.as_mut().and_then(|u| u.names.as_mut()) {
-            list.retain(|n| {
-                let mut name = Some(n.clone());
-                self.name(&mut name, &mut Names::default());
-                name.as_deref() == Some(n.as_str())
-            });
+        let ordinary = |n: &String| {
+            let mut name = Some(n.clone());
+            self.name(&mut name, &mut Names::default());
+            name.as_deref() == Some(n.as_str())
+        };
+        let private = |u: &UnitReport| u.names.iter().flatten().any(|n| !ordinary(n));
+        if h.units.as_ref().is_some_and(private) {
+            h.units = None;
         }
+        let Some(state) = &mut h.state else {
+            return;
+        };
+        if state.installed.as_ref().is_some_and(private) {
+            state.installed = None;
+        }
+        if let Some(list) = state.units.as_mut().and_then(|s| s.items.as_mut()) {
+            list.retain(ordinary);
+        }
+        state.oneshot.retain(ordinary);
+        if let Some(list) = state.containers.as_mut().and_then(|s| s.items.as_mut()) {
+            list.retain(|c| ordinary(&c.name));
+        }
+    }
+
+    /// Scrub `s`, with the cleaned names in place of the old ones and the kept
+    /// names held out of the way.
+    fn text(&self, s: &mut String, names: &Names, max: usize) {
+        if s.is_empty() {
+            return;
+        }
+        let mut t = s.clone();
+        for (old, new) in &names.changed {
+            t = t.replace(old.as_str(), new);
+        }
+        // other unit names the text holds (`sync@tty1.service`): cleaned as
+        // names, and an ordinary one is not read as an e-mail address
+        let mut kept = names.kept.clone();
+        for unit in units_in(&t) {
+            let mut name = Some(unit.clone());
+            let mut found = Names::default();
+            self.name(&mut name, &mut found);
+            match found.changed.pop() {
+                Some((old, new)) => t = t.replace(&old, &new),
+                None => kept.push(unit),
+            }
+        }
+        let held: Vec<(String, &String)> = kept
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (format!("kora-name-{i}-"), name))
+            .collect();
+        for (mark, name) in &held {
+            t = t.replace(name.as_str(), mark);
+        }
+        t = Scrubber::new().clean(&t);
+        for (mark, name) in &held {
+            t = t.replace(mark, name);
+        }
+        if t.len() > max {
+            let mut end = max;
+            while !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            t.truncate(end);
+        }
+        *s = t;
     }
 }
 
-/// Scrub `s`, with the cleaned names in place of the old ones and the kept
-/// names held out of the way.
-fn text(s: &mut String, names: &Names, max: usize) {
-    if s.is_empty() {
-        return;
-    }
-    let mut t = s.clone();
-    for (old, new) in &names.changed {
-        t = t.replace(old.as_str(), new);
-    }
-    let held: Vec<(String, &String)> = names
-        .kept
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (format!("kora-name-{i}"), name))
+/// Most unit names looked at in one text.
+const MAX_UNITS_IN_TEXT: usize = 32;
+
+/// The instantiated unit names written in a text, longest first.
+fn units_in(t: &str) -> Vec<String> {
+    let mut found: Vec<String> = t
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "._-@:\\".contains(c)))
+        .map(|w| w.trim_end_matches(['.', ':']))
+        .filter(|w| {
+            w.contains('@')
+                && [
+                    ".service", ".socket", ".timer", ".mount", ".scope", ".device",
+                ]
+                .iter()
+                .any(|s| w.ends_with(s))
+        })
+        .map(str::to_string)
         .collect();
-    for (mark, name) in &held {
-        t = t.replace(name.as_str(), mark);
-    }
-    t = Scrubber::new().clean(&t);
-    for (mark, name) in &held {
-        t = t.replace(mark, name);
-    }
-    if t.len() > max {
-        let mut end = max;
-        while !t.is_char_boundary(end) {
-            end -= 1;
-        }
-        t.truncate(end);
-    }
-    *s = t;
+    found.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    found.dedup();
+    found.truncate(MAX_UNITS_IN_TEXT);
+    found
 }

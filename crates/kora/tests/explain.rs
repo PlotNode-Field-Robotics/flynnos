@@ -887,12 +887,57 @@ fn what_arrives_is_scrubbed_before_it_is_stored() {
             Source::Systemd,
             T0,
             Severity::Error,
-            format!("{unit} failed with result 'exit-code' key {key}"),
+            format!("{unit} failed with result 'exit-code' key {key} after getty@tty1.service"),
         )
         .with_unit(*unit)
     })
     .collect();
+    let mut events = events;
+    events[0]
+        .fields
+        .insert("note".into(), format!("sync@bob@example.com.service {key}"));
     post(&kora, &k, "DV-13", "b-1", events, T0);
+    // a would-have and a heartbeat from an older Tentacle
+    let private = "sync@cal@example.com.service";
+    let would_have = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "wh-1", "device": "DV-13", "playbook": "unit_failed",
+        "mode": "warn", "at_ms": T0, "key": format!("unit_failed:{private}"),
+        "urgency": "normal", "explain": format!("{private} failed, key {key}"),
+        "trigger": {
+            "fingerprint": "f-1", "source": "systemd", "time_ms": T0, "count": 1,
+            "message": format!("{private} failed, then getty@tty1.service"),
+            "unit": private,
+        },
+        "preconditions": [{"check": format!("unit_failed:{private}"), "outcome": "passed"}],
+        "actions": [{"verb": "restart_unit", "args": [private]}],
+        "expected": format!("{private} is active"), "attempt": 1, "escalated": false,
+    }))
+    .unwrap();
+    let heartbeat = serde_json::from_value(serde_json::json!({
+        "v": 1, "device": "DV-13", "time_ms": T0, "seq": 1,
+        "tentacle_version": "0.3.0", "interval_ms": 60_000, "uptime_s": 100,
+        "spool_depth": 0, "spool_dropped": 0,
+        "collectors": {"journal": {"ok": false, "error": format!("bad key {key}")}},
+        "units": {"digest": "u-1", "names": [private, "nginx.service"]},
+    }))
+    .unwrap();
+    let body = serde_json::to_vec(&Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: "b-2".into(),
+        sent_ms: T0,
+        events: Vec::new(),
+        heartbeats: vec![heartbeat],
+        would_haves: vec![would_have],
+    })
+    .unwrap();
+    let r = kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(&k, &body),
+        &body,
+        T0,
+    );
+    assert_eq!(r.status, 200, "{r:?}");
     let shown = kora.incidents_view(true, REAL, 10, T0).to_string();
     let mut stored = String::new();
     let mut folders = vec![t.path().to_path_buf()];
@@ -908,6 +953,7 @@ fn what_arrives_is_scrubbed_before_it_is_stored() {
     }
     for text in [&shown, &stored] {
         assert!(!text.contains("bob@") && !text.contains("amy@"), "{text}");
+        assert!(!text.contains("cal@"), "{text}");
         assert!(!text.contains(&key), "{text}");
         assert!(text.contains("user@1000.service"), "{text}");
     }
@@ -916,5 +962,7 @@ fn what_arrives_is_scrubbed_before_it_is_stored() {
         .skip(1)
         .map(|rest| &rest[..8])
         .collect();
-    assert_eq!(tagged.len(), 2, "{stored}");
+    // bob, amy and cal
+    assert_eq!(tagged.len(), 3, "{stored}");
+    assert!(stored.contains("getty@tty1.service"), "{stored}");
 }

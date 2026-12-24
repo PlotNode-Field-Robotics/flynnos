@@ -825,6 +825,9 @@ fn handle_order(ctx: &PushCtx, order: &kora_core::Order, spool: &Arc<Mutex<Spool
     }
 }
 
+/// What the device key signs to make the secret of name tags (FT-1378).
+const NAME_TAG_DOMAIN: &[u8] = b"flynnos/name-tag/1";
+
 /// Run until stopped.
 pub fn run(opts: Options) -> Result<(), String> {
     let cfg = opts.config;
@@ -950,7 +953,20 @@ pub fn run(opts: Options) -> Result<(), String> {
     let states: States = Arc::new(Mutex::new(BTreeMap::new()));
     let hb_slot: Arc<Mutex<Vec<Heartbeat>>> = Arc::new(Mutex::new(Vec::new()));
     let mut sinks = match &opts.out {
-        Some(p) => Sinks::File(Jsonl::open(p, 0)?),
+        Some(p) => {
+            // the installed key when it can be read, so names get the same
+            // tags as the installed Tentacle's; else one of this run's own
+            let installed = cfg
+                .key_file
+                .clone()
+                .unwrap_or_else(|| cfg.state_dir.join(crate::keys::KEY_FILE));
+            let key = match DeviceKey::load_file(&installed) {
+                Ok(key) => key,
+                Err(_) => DeviceKey::load_or_create(&state_dir)?.0,
+            };
+            pipeline.set_name_key(&key.sign(NAME_TAG_DOMAIN));
+            Sinks::File(Jsonl::open(p, 0)?)
+        }
         None => {
             let spool = Arc::new(Mutex::new(Spool::open(
                 &state_dir.join("spool"),
@@ -978,7 +994,7 @@ pub fn run(opts: Options) -> Result<(), String> {
                     key.fingerprint()
                 ));
             }
-            pipeline.set_name_key(&key.sign(b"flynnos/name-tag/1"));
+            pipeline.set_name_key(&key.sign(NAME_TAG_DOMAIN));
             match &cfg.kora {
                 Some(k) => {
                     let ca = match &k.ca_file {

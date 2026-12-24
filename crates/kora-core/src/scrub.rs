@@ -590,7 +590,7 @@ pub struct Scrubber {
     join: Join,
     /// The last line was continued (`\`) after a login command: the next
     /// one belongs to it (FT-1869).
-    login: Option<Login>,
+    login: Option<Carried>,
     /// The state of named writers, and when each was last heard.
     streams: BTreeMap<String, (u64, Stream)>,
     /// Lines of named writers seen.
@@ -711,7 +711,7 @@ struct Stream {
     pem: Option<Pem>,
     carry: Option<Carry>,
     join: Join,
-    login: Option<Login>,
+    login: Option<Carried>,
 }
 
 impl Stream {
@@ -2839,16 +2839,23 @@ const NOT_LOGIN: &[&str] = &[
 ];
 
 /// Words that run the command after them: the command is looked for behind
-/// them, their flags, numbers (`timeout 5`) and `NAME=value` words (FT-1869).
+/// them and `NAME=value` words, and after one of them behind flags and
+/// numbers (`timeout 5`) too (FT-1869).
 const WRAPPERS: &[&str] = &[
     "!", "{", "command", "do", "elif", "else", "env", "exec", "if", "ionice", "nice", "nohup",
     "setsid", "stdbuf", "then", "time", "timeout", "while",
 ];
 
-/// Is `word`, at the start of a command, one that runs a later word?
-fn wrapper(word: &str) -> bool {
+/// The only commands that end a login when glued to their separator
+/// (`h;docker run -u app:grp`), with [`WRAPPERS`]. Kept short: text like
+/// `a=x;sort` is as likely part of an argument.
+const GLUED: &[&str] = &["docker", "kubectl", "nerdctl", "podman", "sudo"];
+
+/// Is `word`, where a command starts, one that runs a later word?
+/// `wrapped` says a wrapper stands in front of it.
+fn wrapper(word: &str, wrapped: bool) -> bool {
     WRAPPERS.contains(&command_name(word).as_str())
-        || word.starts_with(['-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'])
+        || (wrapped && word.starts_with(['-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']))
         || word.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
@@ -2906,16 +2913,19 @@ impl Quote {
     }
 }
 
-/// The quotes of a line as far as it has been read: those open from its
-/// start, and those opened after the login command.
+/// The quotes of a line as far as it has been read from its start: the
+/// string that is open, and the one open inside it (the shell text of
+/// `sh -c "..."` has quotes of its own).
 #[derive(Debug, Default)]
 struct Quotes {
     at: usize,
     slashes: usize,
-    line: Quote,
-    since: Quote,
-    /// Was a quote open where the login command stood?
-    inside: bool,
+    outer: Quote,
+    inner: Quote,
+    /// Strings opened so far: it names the one that is open.
+    opened: usize,
+    /// A string closed with a quote still open inside it.
+    crooked: bool,
 }
 
 impl Quotes {
@@ -2925,38 +2935,70 @@ impl Quotes {
                 self.slashes += 1;
                 continue;
             }
-            self.line.feed(c, self.slashes);
-            self.since.feed(c, self.slashes);
+            let was = self.outer.0.is_some();
+            self.outer.feed(c, self.slashes);
+            match (was, self.outer.0.is_some()) {
+                (true, true) => self.inner.feed(c, self.slashes),
+                (false, true) => self.opened += 1,
+                (true, false) => {
+                    self.crooked |= self.inner.0.is_some();
+                    self.inner = Quote::default();
+                }
+                (false, false) => {}
+            }
             self.slashes = 0;
         }
         self.at = self.at.max(to);
     }
 
-    /// A login command stands here.
-    fn login_here(&mut self) {
-        self.since = Quote::default();
-        self.inside = self.line.0.is_some();
+    /// The open string, if any.
+    fn string(&self) -> Option<usize> {
+        self.outer.0.map(|_| self.opened)
+    }
+
+    /// The quote character in force here.
+    fn top(&self) -> Option<u8> {
+        self.inner.0.or(self.outer.0).map(|(q, _)| q)
+    }
+
+    /// Do the quotes of the whole line pair up? An odd apostrophe
+    /// (`can't`) or a quote cut off leaves the parse a guess.
+    fn balanced(line: &str) -> bool {
+        let mut q = Quotes::default();
+        q.read(line, line.len());
+        q.outer.0.is_none() && !q.crooked
     }
 
     /// Is a separator here one of the login command's shell, not text of a
-    /// quoted argument of it? Either no quote opened after the command is
-    /// open, or the string that held the command has ended. A quote read
-    /// wrong keeps the login on, which hides more.
-    fn outside(&self) -> bool {
-        self.since.0.is_none() || (self.inside && self.line.0.is_none())
+    /// quoted argument of it? Either no string is open, or the one that
+    /// held the command is, with no quote open inside it.
+    fn outside(&self, command: Option<usize>) -> bool {
+        match self.string() {
+            None => true,
+            open => open == command && self.inner.0.is_none(),
+        }
     }
 }
 
-/// A command glued to the separator in front of it (`h;docker`, `x|sort`):
-/// where it starts in `word`, and the command.
+/// Is the separator that ends at `at` of `word` escaped (`a=x\;sort`)?
+fn escaped_separator(word: &str, at: usize) -> bool {
+    let head = word.get(..at).unwrap_or(word);
+    let before = head.trim_end_matches([';', '|', '&']);
+    (before.len() - before.trim_end_matches('\\').len()) % 2 == 1
+}
+
+/// A command glued to the separator in front of it (`h;docker`): where the
+/// separator ends in `word`, and the command. Only [`GLUED`] and
+/// [`WRAPPERS`].
 fn glued_command(word: &str) -> Option<(usize, &str)> {
     let at = word
         .rfind([';', '|'])
         .max(word.rfind("&&").map(|i| i + 1))?
         + 1;
     let cmd = word[at..].trim_end_matches(['"', '\'', '`', ')', '\\']);
-    (NOT_LOGIN.contains(&command_name(cmd).as_str())
-        || WRAPPERS.contains(&command_name(cmd).as_str()))
+    let name = command_name(cmd);
+    ((GLUED.contains(&name.as_str()) || WRAPPERS.contains(&name.as_str()))
+        && !escaped_separator(word, at))
     .then_some((at, cmd))
 }
 
@@ -2965,25 +3007,44 @@ fn continued(s: &str) -> bool {
     s.trim_end().ends_with('\\')
 }
 
+/// A login that goes on to the next line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Carried {
+    login: Login,
+    /// The quotes of a line of the command did not pair up.
+    unsure: bool,
+}
+
+/// Where the login changes along a text, and what goes on after it.
+type Changes = (Vec<(usize, Option<Login>)>, Option<Carried>);
+
 /// Where `-u` and `--user` name a login, as changes along the text: from each
 /// position on there is none, or whose it is. Also the login that goes on to
 /// the next line, when the text ends in `\`. One walk over the words.
 ///
-/// A login goes on to the end of the line (and over continued lines), unless
-/// a separator (`&&`, `||`, `|`, `;`, `&` on its own, or at the end of a
-/// word; also `;`, `|` or `&&` glued in front of the command) is followed by
-/// a command of [`NOT_LOGIN`], which starts afresh. So does such a command
-/// inside `$(...)`, up to its `)`. A separator inside a quoted argument of
-/// the login command does not count ([`Quotes::outside`]).
-fn login_changes(s: &str, before: Option<Login>) -> (Vec<(usize, Option<Login>)>, Option<Login>) {
+/// A login goes on to the end of the line (and over continued lines). It
+/// ends only when that is certain: at a separator (`&&`, `||`, `|`, `;`,
+/// `&` on its own, or at the end of a word, not escaped; `;`, `|` or `&&`
+/// glued in front of one of [`GLUED`]) that is outside every quoted
+/// argument ([`Quotes::outside`]) on a line whose quotes pair up, followed
+/// by a command of [`NOT_LOGIN`], which starts afresh. So does such a
+/// command inside `$(...)`, up to its `)`. Anything unsure keeps the login
+/// on, which hides more.
+fn login_changes(s: &str, before: Option<Carried>) -> Changes {
     let mut changes = Vec::new();
     let mut start = 0;
-    let (mut login, mut engine, mut command) = (before, false, false);
+    let mut login = before.map(|c| c.login);
+    let mut unsure = before.is_some_and(|c| c.unsure);
+    // Where a command starts: 0 no, 1 yes, 2 yes, behind a wrapper.
+    let (mut engine, mut command) = (false, 0u8);
+    // The string the login command stands in.
     let mut outer = Vec::new();
-    let mut quotes = Quotes::default();
     let mut carried = None;
     for line in s.split_inclusive('\n') {
-        quotes.at = 0;
+        let mut quotes = Quotes::default();
+        unsure |= !Quotes::balanced(line);
+        // a string named on an earlier line is not one of this one's
+        let mut held = None;
         changes.push((start, login));
         for word in line.split_whitespace() {
             let in_line = word.as_ptr() as usize - line.as_ptr() as usize;
@@ -2993,23 +3054,27 @@ fn login_changes(s: &str, before: Option<Login>) -> (Vec<(usize, Option<Login>)>
             let inner = bare.rsplit("$(").next().unwrap_or("");
             let mut substitution = inner.len() < bare.len();
             if substitution {
-                // `'$(x'` after the command is text, not a substitution.
+                // `'$(x'` is text, not a substitution.
                 quotes.read(line, in_line + word.rfind("$(").unwrap_or(0));
-                substitution = !matches!(quotes.since.0, Some((b'\'', _)));
+                substitution = !unsure && quotes.top() != Some(b'\'');
             }
             if substitution {
                 outer.push(login);
-                command = true;
+                command = 1;
             }
             // Is this word where a command starts?
-            let starts = command;
-            if command {
+            let starts = command > 0;
+            if starts {
                 let name = inner.trim_end_matches([')', ';']);
                 if NOT_LOGIN.contains(&command_name(name).as_str()) {
-                    (login, engine, command) = (None, false, false);
+                    (login, engine, command) = (None, false, 0);
                     changes.push((at, login));
+                } else if wrapper(name, command == 2) {
+                    if WRAPPERS.contains(&command_name(name).as_str()) {
+                        command = 2;
+                    }
                 } else {
-                    command = wrapper(name);
+                    command = 0;
                 }
             }
             let mut from = at;
@@ -3027,7 +3092,7 @@ fn login_changes(s: &str, before: Option<Login>) -> (Vec<(usize, Option<Login>)>
                     let end = token.trim_end_matches(WORD_GLUE).len();
                     if login.is_none() || starts {
                         quotes.read(line, from - start + end);
-                        quotes.login_here();
+                        held = quotes.string();
                     }
                     login = found;
                     changes.push((from + end, login));
@@ -3035,14 +3100,14 @@ fn login_changes(s: &str, before: Option<Login>) -> (Vec<(usize, Option<Login>)>
                 from += token.len();
             }
             if let Some((k, cmd)) = glued_command(word) {
-                quotes.read(line, in_line + k);
-                if quotes.outside() {
+                quotes.read(line, in_line + k - 1);
+                if !unsure && quotes.outside(held) {
                     let name = command_name(cmd);
                     if NOT_LOGIN.contains(&name.as_str()) {
                         (login, engine) = (None, engine_name(&name));
                         changes.push((at + k, login));
                     } else {
-                        command = true;
+                        command = 2;
                     }
                 }
             }
@@ -3056,20 +3121,21 @@ fn login_changes(s: &str, before: Option<Login>) -> (Vec<(usize, Option<Login>)>
                 || word.ends_with(';')
                 || word.ends_with("&&")
                 || word.ends_with("||");
-            if separated {
+            if separated && !escaped_separator(word, word.len()) {
                 quotes.read(line, in_line + word.len() - 1);
-                command |= quotes.outside();
-                engine = false;
+                if !unsure && quotes.outside(held) {
+                    command = 1;
+                    engine = false;
+                }
             }
         }
         start += line.len();
         if continued(line) {
-            carried = login;
+            carried = login.map(|login| Carried { login, unsure });
         } else {
             carried = None;
-            (login, engine, command) = (None, false, false);
+            (login, engine, command, unsure) = (None, false, 0, false);
             outer.clear();
-            quotes = Quotes::default();
         }
     }
     (changes, carried)
@@ -3078,8 +3144,15 @@ fn login_changes(s: &str, before: Option<Login>) -> (Vec<(usize, Option<Login>)>
 /// Where the password of a login that starts at `at` ends. `lead` is the
 /// quote the whole `user:password` opened with (`"`, `'`, `\"`), or nothing.
 fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
-    let line = s[at..].split('\n').next().unwrap_or("");
+    // The rest of the text; nothing below reads past the end of the line.
+    let line = &s[at..];
     let b = line.as_bytes();
+    let line_end = |from: usize| {
+        at + b
+            .get(from..)
+            .and_then(|r| r.iter().position(|c| *c == b'\n'))
+            .map_or(b.len(), |i| from + i)
+    };
     // May a string end in front of `i`?
     let boundary = |i: usize| {
         b.get(i)
@@ -3091,6 +3164,9 @@ fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
     let close = |from: usize, q: u8, deep: usize| {
         let mut slashes = 0;
         for (i, &c) in b.iter().enumerate().skip(from) {
+            if c == b'\n' {
+                break;
+            }
             if c == q
                 && if deep == 0 {
                     q == b'\'' || slashes % 2 == 0
@@ -3107,7 +3183,7 @@ fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
     let mut i = 0;
     if let Some(&q) = lead.as_bytes().last() {
         let Some((end, after)) = close(0, q, lead.len() - 1) else {
-            return at + line.len();
+            return line_end(0);
         };
         if boundary(after) {
             return at + end;
@@ -3129,14 +3205,14 @@ fn login_password_end(s: &str, at: usize, lead: &str) -> usize {
                     return at + i;
                 }
                 let Some((_, after)) = close(i + 1, q, 0) else {
-                    return at + line.len();
+                    return line_end(i);
                 };
                 i = after;
             }
             _ => i += 1,
         }
     }
-    at + line.len()
+    at + b.len()
 }
 
 /// Is it a flag a registry login takes the pair after: a long one, or `-u`,
@@ -3155,7 +3231,7 @@ fn registry_flag(flag: &str) -> bool {
 fn cut_logins(
     p: &Patterns,
     s: &str,
-    before: Option<Login>,
+    before: Option<Carried>,
     n: &mut u32,
     seen: &mut Vec<String>,
 ) -> String {

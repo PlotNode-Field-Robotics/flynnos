@@ -68,6 +68,12 @@ impl KoraKey {
         &self.path
     }
 
+    /// The secret behind the tag of a name Kora cleans itself (FT-1378):
+    /// a signature only the holder of the key can make, the same every time.
+    pub(crate) fn name_secret(&self) -> Vec<u8> {
+        self.pair.sign(b"kora/name-tag/1").as_ref().to_vec()
+    }
+
     /// An unsigned order from a would-have, for `mode` (`enforce`, or an
     /// `ask` Flynn approved). Refused for a plan that is not ready (a check
     /// not passed, or anything blocked), an empty one, or a warn/observe
