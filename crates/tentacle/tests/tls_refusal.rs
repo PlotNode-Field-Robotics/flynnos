@@ -153,6 +153,14 @@ fn post(base: &str, ca: Option<&Path>) -> Result<u16, String> {
 
 /// What the pusher makes of it: a try that is not an outage.
 fn not_away(base: &str, ca: Option<&Path>) {
+    let (away, line) = tried(base, ca);
+    assert!(!away);
+    assert!(line.is_some());
+}
+
+/// One try of the pusher: whether it found Kora away, and the line it would
+/// write at once.
+fn tried(base: &str, ca: Option<&Path>) -> (bool, Option<String>) {
     let pem = ca.map(|p| std::fs::read(p).unwrap());
     let https = Https::new(base, Duration::from_secs(10), pem.as_deref()).unwrap();
     let mut p = push::Pusher::new(
@@ -170,8 +178,17 @@ fn not_away(base: &str, ca: Option<&Path>) {
         serde_json::to_value(&e).unwrap(),
     )
     .unwrap();
-    p.step(&Mutex::new(s), 1_000, &mut Vec::new());
-    assert!(!p.away());
+    let step = p.step(&Mutex::new(s), 1_000, &mut Vec::new());
+    let push::Step::Retry(why) = step else {
+        panic!("{step:?}");
+    };
+    let mut log = push::PushLog::default();
+    let line = if p.away() {
+        log.failed_away(1_000, &why, p.asked_ms())
+    } else {
+        log.failed(1_000, &why)
+    };
+    (p.away(), line)
 }
 
 #[test]
@@ -193,6 +210,82 @@ fn a_certificate_for_another_name_is_a_tls_error_and_no_outage() {
     let why = post(&base, Some(&ca)).unwrap_err();
     assert_eq!(why, "TLS error: the certificate is for another name");
     not_away(&base, Some(&ca));
+}
+
+#[test]
+fn an_expired_certificate_is_said_at_once() {
+    let d = certs("expired", "IP:127.0.0.1");
+    // the same key and request, signed again for days long past
+    std::fs::write(d.join("index.txt"), "").unwrap();
+    std::fs::write(d.join("serial"), "1000\n").unwrap();
+    std::fs::write(
+        d.join("ca.cnf"),
+        "[ca]\ndefault_ca = t\n[t]\ndatabase = index.txt\nserial = serial\n\
+         new_certs_dir = .\ndefault_md = sha256\npolicy = p\n[p]\ncommonName = supplied\n",
+    )
+    .unwrap();
+    openssl(
+        &d,
+        &[
+            "ca",
+            "-batch",
+            "-notext",
+            "-config",
+            "ca.cnf",
+            "-cert",
+            "ca.pem",
+            "-keyfile",
+            "ca.key",
+            "-in",
+            "leaf.csr",
+            "-out",
+            "leaf.pem",
+            "-extfile",
+            "ext",
+            "-startdate",
+            "20200101000000Z",
+            "-enddate",
+            "20200102000000Z",
+        ],
+    );
+    let base = tls_server(&d);
+    let ca = d.join("ca.pem");
+    let why = post(&base, Some(&ca)).unwrap_err();
+    assert_eq!(why, "TLS error: the certificate has expired");
+    not_away(&base, Some(&ca));
+}
+
+#[test]
+fn an_alert_from_the_server_is_said_at_once() {
+    let base = listen(|mut s| {
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf);
+        // a fatal handshake_failure alert
+        let _ = s.write_all(&[0x15, 3, 3, 0, 2, 2, 40]);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+    });
+    let why = post(&base, None).unwrap_err();
+    assert_eq!(why, "TLS error");
+    not_away(&base, None);
+}
+
+/// A server restarting in the middle of a handshake is away, not wrong.
+#[test]
+fn a_connection_dropped_mid_handshake_stays_a_quiet_outage() {
+    let base = listen(|mut s| {
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf);
+        // the start of a handshake record of 100 bytes, and no more
+        let _ = s.write_all(&[0x16, 3, 3, 0, 100, 2, 0, 0]);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+    });
+    let why = post(&base, None).unwrap_err();
+    assert!(!why.starts_with("TLS error"), "{why}");
+    let (away, line) = tried(&base, None);
+    assert!(away, "{why}");
+    assert_eq!(line, None);
 }
 
 #[test]

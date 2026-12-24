@@ -657,6 +657,11 @@ fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop
     let mut probe_log = push::PushLog::default();
     while !stop.load(Ordering::Relaxed) {
         let mut events = Vec::new();
+        // nothing left to try on its own (it left another way): what was
+        // said of those items is over
+        if probe_log.is_failing() && spool.lock().is_ok_and(|s| !push::has_probe_items(&s)) {
+            probe_log = push::PushLog::default();
+        }
         let now = now_ms();
         let step = ctx.pusher.step(spool, now, &mut events);
         for e in &events {
@@ -697,9 +702,7 @@ fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop
             }
             // Each wait is long, so each one gets its line.
             push::Step::ProbeRefused(why) => {
-                if let Some(line) = probe_log.delivered(now) {
-                    log(&line);
-                }
+                probe_log.still_refused(now);
                 log(&why);
             }
             push::Step::Heartbeat { orders } => {

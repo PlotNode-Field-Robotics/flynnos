@@ -291,11 +291,102 @@ fn a_refusal_is_said_at_once_even_during_an_outage() {
 
 #[test]
 fn a_long_retry_after_is_not_taken_for_a_sleep() {
+    // past 720 s the quarter on top is longer than the gap allowed
+    for asked in [300_000, 1_000_000, 3_600_000] {
+        let mut log = PushLog::default();
+        let apart = asked + asked / 4;
+        let lines: Vec<String> = (0..4)
+            .filter_map(|i| log.failed_away(1_000 + i * apart, "x", asked))
+            .collect();
+        assert!(!lines.is_empty(), "{asked}");
+    }
+}
+
+#[test]
+fn a_clock_set_back_leaves_nothing_counted() {
+    // flapping, then the clock is set back an hour
     let mut log = PushLog::default();
+    let t = 10_000_000;
+    for i in 0..3 {
+        assert_eq!(log.failed_away(t + i * 60_000, "x", 0), None);
+        assert_eq!(log.delivered(t + i * 60_000 + 50_000), None);
+    }
+    // the same again after it: counted from nothing, so said as late as the
+    // first time would be, and no sooner or later
+    let t = t - 3_600_000;
     let lines: Vec<String> = (0..4)
-        .filter_map(|i| log.failed_away(1_000 + i * 300_000, "x", 300_000))
+        .filter_map(|i| {
+            let at = t + i * 60_000;
+            let line = log.failed_away(at, "x", 0);
+            assert_eq!(log.delivered(at + 50_000), None);
+            line
+        })
         .collect();
-    assert!(!lines.is_empty());
+    assert_eq!(lines.len(), 0, "{lines:?}");
+    let line = log.failed_away(t + 4 * 60_000, "x", 0).unwrap();
+    assert!(line.contains("200s of the last 600s"), "{line}");
+}
+
+#[test]
+fn a_still_refused_item_does_not_work_again() {
+    let mut log = PushLog::default();
+    assert!(
+        log.failed(1_000, "Kora answered HTTP 500 to a x item")
+            .is_some()
+    );
+    log.still_refused(2_000);
+    assert!(log.is_failing());
+    assert!(log.delivered(3_000).unwrap().contains("works again"));
+    // and a quiet outage that ends in a refusal is forgotten
+    assert_eq!(log.failed_away(10_000, "connection failed", 0), None);
+    log.still_refused(20_000);
+    assert!(!log.is_failing());
+}
+
+#[test]
+fn items_tried_on_their_own_can_leave_another_way() {
+    let (mut p, _) = pusher(vec![Ok((400, None))]);
+    let sp = spool_with(1);
+    assert!(!push::has_probe_items(&sp.lock().unwrap()));
+    assert!(matches!(
+        p.step(&sp, 1_000, &mut Vec::new()),
+        Step::Parked(_)
+    ));
+    assert!(push::has_probe_items(&sp.lock().unwrap()));
+    let seqs: Vec<u64> = sp.lock().unwrap().parked().map(|i| i.seq).collect();
+    sp.lock().unwrap().ack(&seqs).unwrap();
+    assert!(!push::has_probe_items(&sp.lock().unwrap()));
+}
+
+/// She took an item tried on its own and the answer was lost: it is tried
+/// again before another of its shape can get through and unpark it.
+#[test]
+fn a_lost_answer_is_asked_for_again_before_another_item() {
+    let (mut p, ids) = pusher(vec![
+        Ok((400, None)), // both
+        Ok((400, None)), // one, parked
+        Ok((400, None)), // the other, parked
+        Err("timed out"),
+        Ok((502, None)),
+        Ok((200, None)),
+        Ok((200, None)),
+    ]);
+    let sp = spool_with(2);
+    let mut now = 1_000_000;
+    for _ in 0..1000 {
+        if sp.lock().unwrap().depth() == 0 {
+            break;
+        }
+        p.step(&sp, now, &mut Vec::new());
+        now += 10_000;
+    }
+    assert_eq!(sp.lock().unwrap().depth(), 0);
+    let ids = ids.lock().unwrap();
+    assert!(ids.len() >= 7, "{ids:?}");
+    assert!(ids[3].starts_with("p-"), "{ids:?}");
+    assert_eq!(ids[4], ids[3], "{ids:?}");
+    assert_eq!(ids[5], ids[3], "{ids:?}");
+    assert_ne!(ids[6], ids[3], "{ids:?}");
 }
 
 #[test]

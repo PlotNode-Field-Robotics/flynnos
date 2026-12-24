@@ -430,7 +430,9 @@ impl PushLog {
     /// Account the time since a try that found Kora away.
     fn tried(&mut self, now_ms: i64) {
         if let Some((then, asked)) = self.away_last.take() {
-            if (0..=AWAY_GAP_MS.saturating_add(asked)).contains(&now_ms.saturating_sub(then)) {
+            // the wait is what was asked and up to a quarter more
+            let most = asked.saturating_add(asked / 4).saturating_add(AWAY_GAP_MS);
+            if (0..=most).contains(&now_ms.saturating_sub(then)) {
                 self.down.push_back((then, now_ms));
             } else {
                 // asleep, or a clock that jumped: nothing is known of it
@@ -440,10 +442,10 @@ impl PushLog {
                 self.failures = 0;
             }
         }
+        // nor anything from before a clock was set back: it would end after
+        // now, stay counted, and take time away from what comes after it
         let from = now_ms.saturating_sub(AWAY_WINDOW_MS);
-        while self.down.front().is_some_and(|d| d.1 <= from) {
-            self.down.pop_front();
-        }
+        self.down.retain(|d| d.1 > from && d.1 <= now_ms);
     }
 
     /// Kora answered, so no outage is going on.
@@ -506,6 +508,22 @@ impl PushLog {
         self.tried(now_ms);
         self.not_away();
         None
+    }
+
+    /// She answered at `now_ms` and still refuses: any outage is over, and
+    /// nothing works again yet.
+    pub fn still_refused(&mut self, now_ms: i64) {
+        self.tried(now_ms);
+        self.not_away();
+        if !self.said {
+            self.failing_since_ms = None;
+            self.failures = 0;
+        }
+    }
+
+    /// Whether there is a failure that a success would end.
+    pub fn is_failing(&self) -> bool {
+        self.said || self.failing_since_ms.is_some()
     }
 
     /// A failed try at `now_ms`: the line to log, if one is due.
@@ -700,6 +718,10 @@ struct Probe {
     /// Where the walk through the older items has got to.
     cursor: u64,
     older_next: bool,
+    /// The item whose try found Kora away: she may have taken it. It is
+    /// tried again, under its id, before any other of its shape, so that no
+    /// other gets through first and sends it into a batch under a new one.
+    unanswered: Option<u64>,
 }
 
 impl Probe {
@@ -711,6 +733,7 @@ impl Probe {
             tried: BTreeSet::new(),
             cursor: 0,
             older_next: false,
+            unanswered: None,
         }
     }
 
@@ -719,6 +742,11 @@ impl Probe {
     /// oldest, so that neither a new item nor an old one waits for ever.
     fn pick(&mut self, held: &[&Item]) -> Option<u64> {
         let oldest = held.first()?.seq;
+        if let Some(seq) = self.unanswered
+            && held.iter().any(|i| i.seq == seq)
+        {
+            return Some(seq);
+        }
         let newest = held
             .iter()
             .filter(|i| !self.tried.contains(&i.seq))
@@ -739,6 +767,19 @@ impl Probe {
         }
         Some(seq)
     }
+}
+
+/// Whether any item is left that is tried on its own: parked, or held.
+pub fn has_probe_items(spool: &Spool) -> bool {
+    if spool.parked().next().is_some() {
+        return true;
+    }
+    let held = spool.held_shapes();
+    !held.is_empty()
+        && spool
+            .peek(usize::MAX)
+            .iter()
+            .any(|i| held.iter().any(|h| h == spool.shape_of(i)))
 }
 
 /// What one [`Pusher::step`] did.
@@ -1151,6 +1192,10 @@ impl Pusher {
         let sent = self.send(&batch);
         let away = self.away;
         let probe = self.probes.get_mut(&name)?;
+        // no answer of hers: a later one says what became of it
+        if away.is_some() {
+            probe.unanswered = Some(seq);
+        }
         let resp = match sent {
             Ok((r, _)) => r,
             Err(e) => {
@@ -1158,6 +1203,9 @@ impl Pusher {
                 return Some(Step::Retry(e));
             }
         };
+        if away.is_none() && resp.status != 429 {
+            probe.unanswered = None;
+        }
         let reply: Reply = serde_json::from_slice(&resp.body).unwrap_or_default();
         if matches!(resp.status, 400 | 409) && is_clock_refusal(&reply) {
             probe.wait.fail(now);

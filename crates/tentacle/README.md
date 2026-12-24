@@ -299,6 +299,12 @@ delete).
   quarter) one held or parked item per shape is sent on its own. Any one Kora
   takes lifts the hold; a parked one also unparks its whole shape. A restart
   keeps the marks.
+- **A lost answer.** An item tried on its own goes under the same id every
+  time, and one whose try found Kora away is tried again before any other of
+  its shape, so that she takes it once. Not covered: which one that was is
+  forgotten over a restart of the Tentacle (another one getting through then
+  sends it in a batch under a new id, and it can count twice), and so is one
+  whose next try she answers with an error of her own.
 - **A full spool** drops parked items first among those of one severity.
 - **Seeing it.** The heartbeat carries `parked` (items) and `held` (shapes);
   Kora's health view shows them. A refused retry is logged.
