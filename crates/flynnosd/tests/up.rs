@@ -9,7 +9,7 @@ use flynnos_devices::{Hub, NoCredentials, parse_devices};
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Principal, Tron, TronConfig};
-use flynnosd::up::{DeviceJudge, LedgerSink, always_on, close_reason, step, switched_off};
+use flynnosd::up::{DeviceJudge, LedgerSink, Listed, close_reason, step, switched_off};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -467,7 +467,9 @@ fn an_always_on_device_is_asked_about_once_and_cleared_when_it_answers() {
     let t = |s: i64| 1_000_000 + s * 1000;
     let mut look = |s: i64, marked: &[(String, String)]| {
         reach.look(&machine, t(s));
-        judge.judge(marked, &reach, &mut sink, &r.board, t(s));
+        let mut listed = r.tron.reader().read(|v, _| Listed::read(v, &[]));
+        listed.marked = marked.to_vec();
+        judge.judge(&listed, &reach, &mut sink, &r.board, t(s));
     };
 
     // silent but not marked: nothing, however long
@@ -475,7 +477,12 @@ fn an_always_on_device_is_asked_about_once_and_cleared_when_it_answers() {
         look(s, &[]);
     }
     assert!(r.items("question").is_empty());
-    assert!(r.board.devices_down().is_empty());
+    assert!(
+        r.board
+            .devices()
+            .iter()
+            .all(|d| d.status.state != State::Down)
+    );
 
     // marked: down, one question, also on the next round
     look(480, &marked);
@@ -483,12 +490,17 @@ fn an_always_on_device_is_asked_about_once_and_cleared_when_it_answers() {
     let q = r.items("question");
     assert_eq!(q.len(), 1, "{q:?}");
     assert_eq!(q[0].1["subject"], "bench is Down (up:DV-1)");
-    assert_eq!(r.board.devices_down().len(), 1);
+    assert_eq!(down(&r.board), 1);
 
     answers.store(true, std::sync::atomic::Ordering::SeqCst);
     look(720, &marked);
     assert!(r.items("question")[0].2, "closed");
-    assert!(r.board.devices_down().is_empty());
+    assert!(
+        r.board
+            .devices()
+            .iter()
+            .all(|d| d.status.state != State::Down)
+    );
 }
 
 /// Put a ready device at `address` on the list, as Flynn's yes leaves it.
@@ -507,52 +519,144 @@ fn listed(r: &Rig, address: &str, always_on: bool) {
     r.tron.apply(&yes, p.n, "k-dv-yes").unwrap();
 }
 
-/// The ha-yellow target goes silent for ten minutes while the service looks at
-/// the device list every two. Afterwards: its state, the open questions and how
-/// many devices are down.
-fn silent_for_ten_minutes(device: Option<(&str, bool)>) -> (State, Vec<String>, usize) {
-    let mut r = rig();
-    if let Some((address, always_on)) = device {
-        listed(&r, address, always_on);
+fn down(board: &Board) -> usize {
+    board
+        .devices()
+        .iter()
+        .filter(|d| d.status.state == State::Down)
+        .count()
+}
+
+/// The service with the device list judging: the ha-yellow target answered,
+/// then goes silent for ten minutes while the devices are looked at every two.
+struct Run {
+    r: Rig,
+    answers: Arc<std::sync::atomic::AtomicBool>,
+    reach: Arc<flynnos_devices::reach::Reach>,
+    judge: DeviceJudge,
+    sink: LedgerSink<MemStore>,
+}
+
+impl Run {
+    fn new(device: Option<(&str, bool)>) -> Run {
+        let mut r = rig();
+        if let Some((address, always_on)) = device {
+            listed(&r, address, always_on);
+        }
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reach = Arc::new(flynnos_devices::reach::Reach::with_carry(
+            std::path::Path::new("/nonexistent"),
+            Arc::new(Flip(answers.clone())),
+        ));
+        let (up, raw) = parse_targets(CFG).unwrap();
+        let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
+        r.monitor = Monitor::new(up, targets, 0)
+            .with_silent_off(switched_off(Arc::clone(&r.tron), reach.clone()));
+        let sink = LedgerSink::new(Arc::clone(&r.tron), "dv1");
+        let mut run = Run {
+            r,
+            answers,
+            reach,
+            judge: DeviceJudge::default(),
+            sink,
+        };
+        run.at(0);
+        *run.r.reach.0.lock().unwrap() = Err("timed out".into());
+        run
     }
-    let reach = Arc::new(flynnos_devices::reach::Reach::with_carry(
-        std::path::Path::new("/nonexistent"),
-        Arc::new(Flip(Arc::default())),
-    ));
-    let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000_000));
-    let (up, raw) = parse_targets(CFG).unwrap();
-    let targets = resolve(&raw, &parse_devices(CFG).unwrap()).unwrap();
-    let at = clock.clone();
-    r.monitor = Monitor::new(up, targets, 0).with_silent_off(switched_off(
-        Arc::clone(&r.tron),
-        reach.clone(),
-        move || at.load(std::sync::atomic::Ordering::SeqCst),
-    ));
-    r.step(1_000_000);
-    *r.reach.0.lock().unwrap() = Err("timed out".into());
-    let mut judge = DeviceJudge::default();
-    let mut sink = LedgerSink::new(Arc::clone(&r.tron), "dv1");
-    for s in (30..=600).step_by(5) {
+
+    /// One moment, `s` seconds in: the target check, and every two minutes
+    /// the device look.
+    fn at(&mut self, s: i64) {
         let now = 1_000_000 + s * 1000;
-        clock.store(now, std::sync::atomic::Ordering::SeqCst);
-        r.step(now);
+        self.r.step(now);
         if s % 120 == 0 {
-            let machines = r
+            let machines = self
+                .r
                 .tron
                 .reader()
                 .read(|v, _| flynnos_mcp::reach::ready_machines(v));
-            reach.look(&machines, now);
-            let marked = r.tron.reader().read(|v, _| always_on(v));
-            judge.judge(&marked, &reach, &mut sink, &r.board, now);
+            self.reach.look(&machines, now);
+            let listed = self.r.tron.reader().read(|v, _| Listed::read(v, &[]));
+            self.judge
+                .judge(&listed, &self.reach, &mut self.sink, &self.r.board, now);
         }
     }
-    let asked = r
-        .items("question")
-        .into_iter()
-        .filter(|q| !q.2)
-        .map(|q| q.1["subject"].as_str().unwrap().to_owned())
-        .collect();
-    (r.state(), asked, r.board.devices_down().len())
+
+    fn run(&mut self, from: i64, to: i64) {
+        for s in (from..=to).step_by(5) {
+            self.at(s);
+        }
+    }
+
+    fn open(&self) -> Vec<String> {
+        self.r
+            .items("question")
+            .into_iter()
+            .filter(|q| !q.2)
+            .map(|q| q.1["subject"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn set_answers(&self, on: bool) {
+        self.answers.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn silent_for_ten_minutes(device: Option<(&str, bool)>) -> (State, Vec<String>, usize) {
+    let mut run = Run::new(device);
+    run.set_answers(false);
+    run.run(30, 600);
+    // every question ever raised was still open: none was asked and dropped
+    assert_eq!(run.r.items("question").len(), run.open().len());
+    (run.r.state(), run.open(), down(&run.r.board))
+}
+
+/// FT-1798: the device answers and only the target's port is silent: the
+/// target alarms, and one later missed look neither drops nor repeats it.
+#[test]
+fn a_silent_port_on_a_device_that_answers_still_alarms() {
+    let mut run = Run::new(Some(("ha.example", true)));
+    run.run(30, 355);
+    assert_eq!(run.r.state(), State::Down);
+    let asked = run.open();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].ends_with("(up:ha-yellow)"), "{asked:?}");
+
+    run.set_answers(false);
+    run.run(360, 400);
+    assert_eq!(run.r.state(), State::Down);
+    assert_eq!(run.open(), asked);
+    run.set_answers(true);
+    run.run(405, 600);
+    assert_eq!(run.open(), asked);
+    assert_eq!(run.r.items("question").len(), 1);
+}
+
+/// FT-1798: after a restart the judge knows nothing, and still drops the
+/// question of a device that is no longer marked.
+#[test]
+fn a_question_is_dropped_after_a_restart_when_the_mark_is_gone() {
+    let mut run = Run::new(Some(("ha.example", true)));
+    run.set_answers(false);
+    run.run(30, 600);
+    assert_eq!(run.open(), ["bench is Down (up:DV-1)"]);
+
+    let who = Principal::mcp("desk-a", "desk-a-conn");
+    let v = run.r.tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .find(|i| i.kind == "device")
+            .unwrap()
+            .version
+    });
+    let ops = serde_json::json!([{"op": "update", "id": "DV-1",
+        "expected_version": format!("v:{v}"), "set": {"always_on": false}}]);
+    let p = run.r.tron.plan(&who, &ops, None).unwrap();
+    run.r.tron.apply(&who, p.n, "k-dv-unmark").unwrap();
+    run.judge = DeviceJudge::default();
+    run.at(720);
+    assert!(run.open().is_empty(), "{:?}", run.open());
 }
 
 /// FT-1798: a silent target that no device record names alarms as before.

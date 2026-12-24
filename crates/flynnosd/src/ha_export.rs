@@ -11,7 +11,7 @@ use flynnos_assets::computed::{
     OffsetFn, asset_readings, location, meter_defs, reading_at, ref_id, text,
 };
 use flynnos_assets::kinds::{ASSET, PLACE_PREFIX};
-use flynnos_devices::health::{Board, TargetStatus};
+use flynnos_devices::health::{Board, State, TargetStatus, WatchedDevice};
 use flynnos_ha_export::assets::{AssetFacts, MeterFact, MeterValue};
 use flynnos_ha_export::collect::Inputs;
 use flynnos_ha_export::model::{SeaCounts, UpEntry};
@@ -222,7 +222,7 @@ impl Inputs for DaemonInputs {
     }
 
     fn up_list(&self) -> Vec<UpEntry> {
-        up_entries(&self.up.snapshot())
+        up_entries(&self.up.snapshot(), &self.up.devices())
     }
 
     fn take_urgent(&self) -> u32 {
@@ -237,16 +237,26 @@ impl Inputs for DaemonInputs {
 /// The Up board as the publisher's list: one entry per target, in the
 /// board's own words (`State::as_str`). A switched-off target stays on the
 /// list as `off`. Ids are made safe later, in the publisher.
-fn up_entries(board: &[TargetStatus]) -> Vec<UpEntry> {
-    board
-        .iter()
-        .map(|t| UpEntry {
-            id: t.id.clone(),
-            name: t.name.clone(),
-            state: t.state,
-            last_seen: t.last_seen_ms.map(|ms| ms.div_euclid(1000)),
-        })
-        .collect()
+///
+/// An always-on device (FT-1798) is on the list once: as the target at its
+/// address, which keeps its entity name and reads `down` when the device is,
+/// else as an entry of its own.
+fn up_entries(board: &[TargetStatus], devices: &[WatchedDevice]) -> Vec<UpEntry> {
+    let entry = |t: &TargetStatus| UpEntry {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        state: t.state,
+        last_seen: t.last_seen_ms.map(|ms| ms.div_euclid(1000)),
+    };
+    let mut out: Vec<UpEntry> = board.iter().map(entry).collect();
+    for d in devices {
+        match out.iter().position(|e| d.targets.contains(&e.id)) {
+            Some(i) if d.status.state == State::Down => out[i].state = State::Down,
+            Some(_) => {}
+            None => out.push(entry(&d.status)),
+        }
+    }
+    out
 }
 
 pub(crate) struct DaemonHost {
@@ -518,14 +528,52 @@ mod tests {
             target("nas", State::Off, None),
             target("eg4", State::KeyFailed, Some(-1)),
         ]);
-        let list = up_entries(&board.snapshot());
+        let list = up_entries(&board.snapshot(), &[]);
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].state.as_str(), "up");
         assert_eq!(list[0].last_seen, Some(5));
         assert_eq!(list[1].state.as_str(), "off");
         assert_eq!(list[1].last_seen, None);
         assert_eq!(list[2].state.as_str(), "key_failed");
-        assert!(up_entries(&[]).is_empty());
+        assert!(up_entries(&[], &[]).is_empty());
+    }
+
+    /// FT-1798: a down always-on device reaches Home Assistant, once.
+    #[test]
+    fn a_down_device_is_exported_once() {
+        let status = |id: &str, state| TargetStatus {
+            id: id.into(),
+            name: id.into(),
+            state,
+            why: None,
+            failed: None,
+            latency_ms: None,
+            version: None,
+            important: true,
+            device: None,
+            asset: None,
+            last_check_ms: None,
+            last_seen_ms: None,
+            last_change_ms: None,
+            fails: 0,
+        };
+        let device = |id: &str, targets: &[&str]| WatchedDevice {
+            status: status(id, State::Down),
+            targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+        };
+        let list = up_entries(
+            &[status("web", State::Off), status("web-2", State::Off)],
+            &[device("DV-1", &["web", "web-2"]), device("DV-2", &[])],
+        );
+        let got: Vec<(&str, State)> = list.iter().map(|e| (e.id.as_str(), e.state)).collect();
+        assert_eq!(
+            got,
+            [
+                ("web", State::Down),
+                ("web-2", State::Off),
+                ("DV-2", State::Down)
+            ]
+        );
     }
 
     // ---- per-asset devices (FT-304) and the Install button (FT-310)

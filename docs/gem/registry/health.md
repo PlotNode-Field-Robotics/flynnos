@@ -20,7 +20,7 @@ The "Up" list: one entry for each thing FlynnOS checks (a plugin device or a pla
 - `latency_ms`, `version`, `failures_in_a_row`;
 - `checked_s_ago`, `seen_s_ago` and `changed_s_ago`, ages in seconds.
 
-[system](../registry/system.md) carries the same list in its `up` field. Targets are switched on in `flynnos.toml`, under `[[target]]`. A silent target whose `host` is an address of one ready device that does not answer either is Off and not listed; that device is in `devices`. There, `down` (word Down) is an `always_on` device silent for five minutes, and it makes `worst` `down`; `unknown` is also a last look over six minutes old.
+[system](../registry/system.md) carries the same list in its `up` field. Targets are switched on in `flynnos.toml`, under `[[target]]`. A silent target whose `host` is an address of one ready device that has been silent for five minutes is Off and not listed; that device is in `devices`. There, `down` (word Down) is an `always_on` device silent for five minutes, and it makes `worst` `down`; `unknown` is also a last look over six minutes old.
 
 It needs the `devices:read` scope on top of read. Without it the call is refused `not_permitted` with `needs_scope`. Only the owner can add the scope: reconnect the connector so a consent page opens, or on the box run `flynnosd grants pending` and `flynnosd grants approve`. Nothing is granted automatically.
 

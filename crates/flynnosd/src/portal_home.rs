@@ -25,7 +25,7 @@
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
 use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
-use flynnos_devices::health::{Board, State};
+use flynnos_devices::health::{Board, Level, State};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::Schema;
@@ -477,12 +477,21 @@ pub fn arcade_json(snap: &Value, now_ms: i64) -> Value {
 /// `off`: Home must not draw it as a device that is off (FT-1670).
 pub fn devices_json(board: &Board, now_ms: i64) -> Value {
     let mut all = board.snapshot();
-    let total = all.len();
+    // switched off in the file only: a silent Off one has a why (FT-1798)
+    let off = all
+        .iter()
+        .filter(|s| s.state == State::Off && s.why.is_none())
+        .count();
     all.retain(|s| s.state != State::Off);
-    let checked = all.len();
-    let off = total - checked;
-    // the always-on devices of the list that are down (FT-1798)
-    all.extend(board.devices_down());
+    // the always-on devices that are down, each machine once: its own silent
+    // targets give way to it
+    for d in board.devices() {
+        if d.status.state != State::Down {
+            continue;
+        }
+        all.retain(|s| !(s.failed == Some(Level::Reachable) && d.targets.contains(&s.id)));
+        all.push(d.status);
+    }
     all.sort_by(|a, b| (a.state, &a.name).cmp(&(b.state, &b.name)));
     let checked = all.len();
     let worst = all.first().map(|s| s.state);
@@ -1012,9 +1021,18 @@ mod tests {
     #[test]
     fn a_down_always_on_device_is_in_the_strip() {
         let b = Board::new();
-        b.publish(vec![target("a", "Alpha", State::Up)]);
-        b.publish_devices_down(vec![target("DV-1", "bench", State::Down)]);
+        let mut silent = target("s", "Sigma", State::Down);
+        silent.failed = Some(Level::Reachable);
+        let mut off = target("o", "Omega", State::Off);
+        off.why = Some("timed out".into());
+        b.publish(vec![target("a", "Alpha", State::Up), silent, off]);
+        b.publish_devices(vec![flynnos_devices::health::WatchedDevice {
+            status: target("DV-1", "bench", State::Down),
+            targets: vec!["s".into()],
+        }]);
         let d = devices_json(&b, 10_000);
+        // the silent target of the same machine is not counted beside it, and
+        // a silent Off one is not "switched off in the file"
         assert_eq!(d["targets"][0]["id"], "DV-1");
         assert_eq!(d["worst"], "down");
         assert_eq!((&d["checked"], &d["off"]), (&json!(2), &json!(0)));

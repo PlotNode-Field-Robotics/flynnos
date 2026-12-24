@@ -39,7 +39,7 @@ A device name may not be blank. If you create one whose name is close to an exis
 
 ## Always on
 
-A device marked `always_on` that has not answered for five minutes is `down`: Devices says so, Home counts it, and one question for Flynn is raised, which closes by itself when the device answers again. A device without the mark that does not answer is only `off`. A device not looked at yet, or not for six minutes, is unknown. Set or remove the mark like any other field; the device's access does not change: `{"op":"update","id":"DV-3","expected_version":"v:1","set":{"always_on":true}}`.
+A device marked `always_on` that has not answered for five minutes is `down`: Devices says so, Home counts it, and one question for Flynn is raised, which closes by itself when the device answers again. Home Assistant gets it too: the watched address of the same machine reads `down`, or the device has an entry of its own. A device without the mark that does not answer is only `off`. A device not looked at yet, or not for six minutes, is unknown. Set or remove the mark like any other field; the device's access does not change: `{"op":"update","id":"DV-3","expected_version":"v:1","set":{"always_on":true}}`.
 
 ## Example
 
