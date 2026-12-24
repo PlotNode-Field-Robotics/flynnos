@@ -410,8 +410,8 @@ fn files_are_listed_once_and_cut_before_the_body() {
     );
 }
 
-/// FT-963: a file once attached, or named by a record, is not waiting for
-/// an article; a loose upload still is.
+/// FT-963, FT-1554: a file an item names is not waiting for an article; a
+/// loose upload is, and so is one whose attachment was removed.
 #[test]
 fn only_loose_uploads_wait_for_an_article() {
     let t = boot("wait963");
@@ -434,7 +434,7 @@ fn only_loose_uploads_wait_for_an_article() {
     let lk = get(&t, "CDX-1", "work")["attachments"][0]["lk"].clone();
     t.apply(json!([{"op":"detach","link":lk}]), "key-apply-963-02");
     let l = get(&t, "@codex", "full");
-    assert_eq!(l["fields"]["needs"]["waiting_count"], 1, "{l}");
+    assert_eq!(l["fields"]["needs"]["waiting_count"], 2, "{l}");
 }
 
 /// FT-898: under a byte budget @codex cuts its lists (waiting files) and

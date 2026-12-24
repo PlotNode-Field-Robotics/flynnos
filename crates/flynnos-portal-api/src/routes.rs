@@ -534,6 +534,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/owner/begin", any(crate::owner::begin))
         .route("/api/v1/owner/finish", any(crate::owner::finish))
         .route("/api/v1/owner/file", any(crate::owner::file))
+        .route("/api/v1/owner/files", any(crate::owner::files))
+        // the bytes of one of those files, a download only
+        .route("/api/v1/owner/files/{hash}", any(crate::blob::blob))
         // photo to fact (stage 8): mark an item's photo or PDF for Claude
         .route("/api/v1/items/{id}/read-me", any(crate::read_me::read_me))
         // "I've read it" on a Codex article (FT-1031)

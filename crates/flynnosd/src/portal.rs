@@ -179,6 +179,13 @@ where
         }
     }
 
+    fn unattached_files(&self, who: &Stamp) -> CommandReply {
+        match who.principal() {
+            WhoPrincipal::Portal(_) => self.read_unattached(),
+            _ => forbidden(),
+        }
+    }
+
     fn owner_apply(
         &self,
         who: &Stamp,

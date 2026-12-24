@@ -7,6 +7,7 @@
 //! | `POST /api/v1/owner/finish` | `{plan_id, idempotency_key, assertion}` | check the passkey answer against that action and apply the plan |
 //!
 //! | `POST /api/v1/owner/file` | `{blob}` | read only, no passkey: what is known about one stored file before it is forgotten (FT-1554): names, size, every place it is used, what blocks it |
+//! | `GET /api/v1/owner/files` | | read only: the stored files that are on no item, with no bytes (FT-1554) |
 //!
 //! All need a signed-in session (the cookie, never an agent token) and pass
 //! the same-origin guard of every write. Only a few actions plan at
@@ -84,6 +85,24 @@ pub(crate) async fn file(State(s): State<ApiState>, req: Request) -> Response {
     let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
     let commands = Arc::clone(&s.commands);
     let r = match blocking(move || commands.forget_read(&stamp, &b.blob)).await {
+        Some(done) => reply(done.status, done.body),
+        None => internal(),
+    };
+    with_cookie(r, &access)
+}
+
+/// `GET /api/v1/owner/files`.
+pub(crate) async fn files(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::GET {
+        return gated_unknown(State(s), req).await;
+    }
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
+    let commands = Arc::clone(&s.commands);
+    let r = match blocking(move || commands.unattached_files(&stamp)).await {
         Some(done) => reply(done.status, done.body),
         None => internal(),
     };

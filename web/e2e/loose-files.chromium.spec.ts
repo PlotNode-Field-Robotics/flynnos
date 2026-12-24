@@ -1,0 +1,76 @@
+import { expect, test } from './fixtures';
+import { LINK, PNG_HASH, ZIP_HASH, addVirtualAuthenticator, mockApi, newState, type StoredFileMock } from './mockapi';
+
+// Files not attached to anything (FT-1554): the Codex chip opens the list;
+// each file can be downloaded to look at, or forgotten from its menu.
+
+// a passkey needs a host name; the default address is an IP
+test.use({ baseURL: 'http://localhost:4173' });
+
+const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+const row = (hex: string, names: string[], name_hidden = false) => ({
+  blob: `blob:sha256:${hex}`, names, name_hidden, mime: 'application/zip', size: 2048, uploaded: { at: T0, by: 'desk-a' },
+});
+
+const stored: StoredFileMock = {
+  size: 2048, mime: 'application/zip', names: ['parts list.zip'], uploaded: { at: T0, by: 'desk-a' }, uses: [],
+  places: [], hidden: 0, blockers: [], text_stays_in_history: false,
+};
+
+async function start(page: import('@playwright/test').Page, over: Parameters<typeof newState>[0] = {}) {
+  const state = newState(over);
+  await mockApi(page, state);
+  await addVirtualAuthenticator(page);
+  await page.goto(`/enrol#${LINK}`);
+  await page.getByLabel('Name this device').fill('Synthetic test phone');
+  await page.getByRole('button', { name: 'Make the passkey' }).click();
+  await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
+  await page.goto('/codex');
+  return state;
+}
+
+const chip = (page: import('@playwright/test').Page) => page.getByRole('button', { name: /files? waits? for a page/ });
+
+test('the chip opens the list, and a file is forgotten from its menu', async ({ page }) => {
+  const state = await start(page, {
+    storedFiles: { [ZIP_HASH]: stored },
+    loose: { files: [row(ZIP_HASH, ['parts list.zip']), row(PNG_HASH, []), row('c'.repeat(64), [], true)], total: 3, hidden: 2 },
+  });
+  await expect(page.getByTestId('loose-files')).toHaveCount(0);
+  await chip(page).click();
+  const list = page.getByTestId('loose-files');
+  await expect(list).toContainText('These were uploaded and are not on any ticket or page. They stay until you forget them.');
+  await expect(list).toContainText('2 more files are used only by records that are not shown here.');
+  const first = list.locator(`[data-loose="${ZIP_HASH}"]`);
+  await expect(first).toContainText('parts list.zip');
+  await expect(first).toContainText('application/zip, 2.0 KB');
+  await expect(first).toContainText(/Uploaded .*2026.* by desk-a/);
+  await expect(first.getByRole('link', { name: 'Download to look at it' })).toHaveAttribute('href', `/api/v1/owner/files/${ZIP_HASH}`);
+  await expect(list.locator(`[data-loose="${PNG_HASH}"]`)).toContainText('No name');
+  const unnamed = list.locator(`[data-loose="${'c'.repeat(64)}"]`);
+  await expect(unnamed).toContainText('Name not shown');
+  await expect(unnamed.getByRole('link')).toHaveCount(0);
+  expect(await list.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+  await first.getByLabel('More for parts list.zip').click();
+  await first.getByTestId('forget-open').click();
+  await page.getByLabel('I understand this cannot be undone').check();
+  await page.getByTestId('forget-passkey').click();
+  await expect(page.getByTestId('forget-note')).toContainText('Forgotten.');
+  await expect(first).toHaveCount(0);
+  await expect(chip(page)).toContainText('2 files wait');
+  expect(state.ownerApplied).toEqual([{ op: 'forget_file', blob: `blob:sha256:${ZIP_HASH}`, uses: [] }]);
+});
+
+test('a list that cannot be read says so, and can be asked again', async ({ page }) => {
+  const state = await start(page, { loose: { files: [row(ZIP_HASH, ['parts list.zip'])], total: 1, hidden: 0 } });
+  await expect(chip(page)).toBeVisible();
+  state.loose = null;
+  await chip(page).click();
+  const list = page.getByTestId('loose-files');
+  await expect(list.getByRole('alert')).toContainText('could not be loaded');
+  state.loose = { files: [], total: 0, hidden: 0 };
+  await list.getByRole('button', { name: 'Try again' }).click();
+  await expect(page.getByTestId('loose-empty')).toHaveText('There are no such files now.');
+});

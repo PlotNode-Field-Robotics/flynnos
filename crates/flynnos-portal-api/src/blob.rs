@@ -23,6 +23,10 @@
 //!   A client that takes no chunk for [`DOWNLOAD_STALL`] is cut off, so it
 //!   does not keep a slot.
 //!
+//! `GET /api/v1/owner/files/{hex}` is the same download for a file that is on
+//! no item ([`BlobSource::unattached`], FT-1554): same gate and headers, no
+//! query, never inline.
+//!
 //! **Size variants (Codex C1, FT-1028).** `?w=400` or `?w=1200` (the only
 //! query this route takes, see [`VARIANT_WIDTHS`]) asks for a picture scaled
 //! to that width, as a PNG, for the article reader's thumbnails and figures.
@@ -121,6 +125,13 @@ pub trait BlobSource: Send + Sync + 'static {
     /// The blob with this hash (the route has checked it is 64 lowercase hex
     /// digits), only if it is attached to an item the Portal may show.
     fn blob(&self, hex: &str) -> BlobAnswer;
+
+    /// The bytes of a stored file that is on no item, for the owner to look
+    /// at before forgetting it (`GET /api/v1/owner/files/<hash>`, FT-1554).
+    /// Always a download (`show` false); `NotFound` for every other hash.
+    fn unattached(&self, _hex: &str) -> BlobAnswer {
+        BlobAnswer::NotFound
+    }
 
     /// The picture with this hash scaled to `width` (one of
     /// [`VARIANT_WIDTHS`]), under the same rule as [`BlobSource::blob`]. A
@@ -305,19 +316,23 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
         return crate::gate::with_cookie(r, &access);
     };
-    let hex = req
-        .uri()
-        .path()
-        .strip_prefix("/api/v1/blob/")
-        .unwrap_or("")
-        .to_string();
+    let path = req.uri().path();
+    let loose = path.strip_prefix("/api/v1/owner/files/");
+    let (hex, loose) = match loose {
+        Some(h) => (h.to_string(), true),
+        None => {
+            let h = path.strip_prefix("/api/v1/blob/").unwrap_or("");
+            (h.to_string(), false)
+        }
+    };
     let r = if !hash_shape_ok(&hex) {
         reply(
             StatusCode::BAD_REQUEST,
             json!({"error": "bad_hash", "message": "a file id is 64 lowercase hex digits"}),
         )
     } else if let Some(q) = req.uri().query() {
-        match wanted(q) {
+        // a file on no item has no previews
+        match wanted(q).filter(|_| !loose) {
             None => reply(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "bad_query", "message": "the query is w=400 or w=1200, or page=N&w=400 or page=N&w=1200"}),
@@ -387,7 +402,14 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             }
         }
     } else {
-        match tokio::task::spawn_blocking(move || source.blob(&hex)).await {
+        let found = tokio::task::spawn_blocking(move || {
+            if loose {
+                source.unattached(&hex)
+            } else {
+                source.blob(&hex)
+            }
+        });
+        match found.await {
             Ok(BlobAnswer::Found(f)) => stream(f, permit, DOWNLOAD_STALL),
             Ok(BlobAnswer::NotFound) => reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
             Err(_) => reply(

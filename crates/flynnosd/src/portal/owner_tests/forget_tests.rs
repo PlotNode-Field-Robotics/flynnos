@@ -190,3 +190,143 @@ fn the_hidden_kinds_are_the_item_pages_own() {
         crate::portal_find::HIDDEN_KINDS
     );
 }
+
+fn listed(t: &Rig) -> Value {
+    let r = t.cmds.unattached_files(&t.stamp());
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.body
+}
+
+fn blobs_of(list: &Value) -> Vec<String> {
+    let rows = list["files"].as_array().unwrap();
+    rows.iter()
+        .map(|f| f["blob"].as_str().unwrap().replace("blob:sha256:", ""))
+        .collect()
+}
+
+/// FT-1554: the list holds what no live link, field or comment uses, and the
+/// Codex's `waiting` count is that list's.
+#[test]
+fn the_list_holds_the_files_on_no_item_and_codex_counts_the_same() {
+    use flynnos_portal_api::{BlobAnswer, BlobSource};
+    let (mut t, dir) = rig_with_files("loose");
+    let up = |t: &Rig, n: u32| stored(t, &format!("synthetic {n}"), &format!("k-loose-up-{n}"));
+    let [loose, removed, voided, bare, hidden, gone, said] =
+        [1, 2, 3, 4, 5, 6, 7].map(|n| up(&t, n));
+    let attach = |t: &Rig, id: &str, hash: &str, key: &str| {
+        as_agent(
+            t,
+            json!([{"op": "attach", "id": id, "filename": "synthetic.txt",
+                    "blob": format!("blob:sha256:{hash}")}]),
+            key,
+        );
+    };
+    let note = written(&t, "note", "k-loose-note");
+    attach(&t, &note, &removed, "k-loose-att-1");
+    let link = t
+        .cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| v.blob_attachments(&removed)[0].display());
+    as_agent(&t, json!([{"op": "detach", "link": link}]), "k-loose-det");
+    let dead = written(&t, "note", "k-loose-dead");
+    attach(&t, &dead, &voided, "k-loose-att-2");
+    as_agent(
+        &t,
+        json!([{"op": "void", "id": dead, "expected_version": version(&t, &dead),
+                "reason": "synthetic"}]),
+        "k-loose-void",
+    );
+    // bare hex, in capitals, inside a longer text
+    let body = format!("manifest: x {}", bare.to_ascii_uppercase());
+    as_agent(
+        &t,
+        json!([{"op": "create", "kind": "article",
+                "fields": {"title": "Synthetic manifest", "body": body}}]),
+        "k-loose-bare",
+    );
+    as_agent(
+        &t,
+        json!([{"op": "create", "kind": "person", "fields": {"full_name": "Synthetic Person"}}]),
+        "k-loose-person",
+    );
+    let who = t.cmds.core.tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "person").unwrap();
+        flynnos_items::ids::display(it.id)
+    });
+    attach(&t, &who, &hidden, "k-loose-att-3");
+    as_agent(
+        &t,
+        json!([{"op": "comment", "id": note, "body": format!("see blob:sha256:{said}")}]),
+        "k-loose-comment",
+    );
+    let (id, action) = planned(&t, forget_of(&t, &gone));
+    let proof = t.step_up(&action);
+    let r = t.apply(&proof, &id, "k-loose-forget");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let list = listed(&t);
+    let mut got = blobs_of(&list);
+    got.sort();
+    let mut want = vec![loose.clone(), removed.clone(), voided.clone()];
+    want.sort();
+    assert_eq!(got, want, "{list}");
+    assert_eq!(list["total"], 3, "{list}");
+    assert_eq!(list["hidden"], 1, "{list}");
+    // the one-pass finder and the per-file one agree
+    t.cmds.core.tron.reader().read(|v, _| {
+        let open: Vec<&str> = v.unused_blobs().iter().map(|(h, _)| *h).collect();
+        for hash in v.blobs.keys().filter(|h| v.forgotten_at(h).is_none()) {
+            let used = v.blob_uses(hash).iter().any(|u| u.live);
+            assert_eq!(!used, open.contains(&hash.as_str()), "{hash}");
+        }
+        assert_eq!(flynnos_codex::files::waiting(v).len(), 3);
+    });
+
+    // a download only, and only for a file in the list
+    let src = crate::portal_blob::StoreBlob::new(t.cmds.core.tron.reader(), dir.join("blobs"));
+    let BlobAnswer::Found(f) = src.unattached(&loose) else {
+        panic!("a file on no item cannot be looked at")
+    };
+    assert!(!f.show);
+    assert!(matches!(src.blob(&loose), BlobAnswer::NotFound));
+    for other in [&bare, &hidden, &gone, &said] {
+        assert!(
+            matches!(src.unattached(other), BlobAnswer::NotFound),
+            "{other}"
+        );
+    }
+
+    // taken off the person: listed, but neither named nor given out
+    let link = t
+        .cmds
+        .core
+        .tron
+        .reader()
+        .read(|v, _| v.blob_attachments(&hidden)[0].display());
+    as_agent(&t, json!([{"op": "detach", "link": link}]), "k-loose-det-2");
+    let list = listed(&t);
+    let row = list["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["blob"] == format!("blob:sha256:{hidden}"))
+        .unwrap()
+        .clone();
+    assert_eq!(row["name_hidden"], true, "{row}");
+    assert_eq!(row["names"], json!([]), "{row}");
+    assert!(matches!(src.unattached(&hidden), BlobAnswer::NotFound));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_is_not_shown_the_list() {
+    let (t, dir) = rig_with_files("list-who");
+    let agent = flynnos_auth::portal_session::AgentPrincipal::new("code").unwrap();
+    let r = t
+        .cmds
+        .unattached_files(&Stamp::new(WhoPrincipal::Agent(agent), None));
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let _ = std::fs::remove_dir_all(&dir);
+}

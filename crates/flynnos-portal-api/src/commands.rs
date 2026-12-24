@@ -49,6 +49,12 @@ pub trait Commands: Send + Sync + 'static {
         not_implemented()
     }
 
+    /// The stored files that are on no item (FT-1554), for a signed-in
+    /// person: no bytes. Read only.
+    fn unattached_files(&self, _who: &Stamp) -> CommandReply {
+        not_implemented()
+    }
+
     /// The action digest of plan `plan_id`, when this session made it for
     /// `passkey` and it is still held.
     fn owner_action(&self, _who: &Stamp, _passkey: &str, _plan_id: &str) -> Option<String> {
