@@ -160,6 +160,9 @@ pub type KoraScoreApply = Arc<
     dyn Fn(&str, &str, Option<u64>, &KoraCaller, i64) -> Result<Value, KoraRefusal> + Send + Sync,
 >;
 
+/// Whether an apply of Kora's used, or started to use, this agent's key.
+pub type KoraScoreKeyUsed = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// What the owner's configuration gives `brief` (the `[sextant]` section and
 /// the card key). The defaults make an absent section behave as specified.
 #[derive(Clone)]
@@ -220,6 +223,9 @@ pub struct BriefCfg {
     pub kora_score_plan: Option<KoraScorePlan>,
     /// `apply` of a Kora scoring plan (FT-1363).
     pub kora_score_apply: Option<KoraScoreApply>,
+    /// Whether Kora's scoring holds this (agent, idempotency_key): such a key
+    /// is not free for a write of the ledger.
+    pub kora_score_key_used: Option<KoraScoreKeyUsed>,
     /// The ticket (`FT-n`) where each applied Kora scoring plan leaves one
     /// comment (agent, session, door, plan digest, counts). Empty: none.
     pub kora_score_log: String,
@@ -261,6 +267,7 @@ impl Default for BriefCfg {
             kora_read: None,
             kora_score_plan: None,
             kora_score_apply: None,
+            kora_score_key_used: None,
             kora_score_log: String::new(),
             model_sent: Arc::default(),
             rules_sent: Arc::default(),

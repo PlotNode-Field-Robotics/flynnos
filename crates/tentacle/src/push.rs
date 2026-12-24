@@ -22,6 +22,16 @@
 //!   when the batch is already down to one item that one item is dropped
 //!   with a self-event and the pusher backs off (no hot loop); anything
 //!   else retries with backoff;
+//! * a Kora that cannot be reached, answers 502 or 504, or answers 503 as
+//!   her proxy or as `restarting`, is tried again at most
+//!   [`AWAY_MAX_WAIT_MS`] apart, spread so that devices do not all arrive
+//!   together, or after her `Retry-After`. A TLS failure and a 503 with
+//!   another error word of hers are not that. The log says nothing of an
+//!   outage until it has lasted [`AWAY_QUIET_MS`], or tries have failed for
+//!   [`AWAY_FLAP_MS`] of [`AWAY_WINDOW_MS`], then at most one line every
+//!   [`PUSH_LOG_REPEAT_MS`] (FT-1376);
+//! * a probe's `batch_id` names its item, so an item whose answer was lost
+//!   is not taken twice;
 //! * a clock refusal (`error: "clock_skew"`, or an older Kora's 400 about
 //!   `sent_ms`) keeps everything and retries with backoff. `sent_ms` is
 //!   stamped, and the batch signed, at every send, so a kept batch goes
@@ -42,7 +52,8 @@
 //!   [`MAX_ACT_IN_FLIGHT`] run at once ([`ActSlots`]); the rest are refused
 //!   with a self-event. Kora's reply carries none yet.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -66,6 +77,28 @@ pub use kora_core::batch::{
 pub const REFUSED_MAX_WAIT_MS: i64 = 60_000;
 /// How long to wait after a 429 without `Retry-After`.
 pub const TOO_MANY_WAIT_MS: i64 = 60_000;
+/// Longest wait between tries while Kora cannot be reached: she is used
+/// again within this much of being back, well inside the three heartbeats
+/// she waits before calling a device silent.
+pub const AWAY_MAX_WAIT_MS: i64 = 30_000;
+/// How long Kora cannot be reached before the log says so. A restart of
+/// ARCADE's service takes well under a minute (its unit allows 30 s to
+/// stop); Kora's own silence check is what catches a device that stays away.
+pub const AWAY_QUIET_MS: i64 = 120_000;
+/// And not before this many tries, so that one try before a laptop slept and
+/// one after it woke are not a long outage.
+const AWAY_MIN_TRIES: u64 = 3;
+/// A try this long (and what `Retry-After` asked) after a failed one starts
+/// the count again: the device slept, or had nothing to send.
+pub const AWAY_GAP_MS: i64 = 180_000;
+/// The log also speaks when tries have failed for this much of the last
+/// [`AWAY_WINDOW_MS`], though some between them worked. A restart is well
+/// under a minute, so one in ten minutes stays quiet.
+pub const AWAY_FLAP_MS: i64 = 180_000;
+/// The time [`AWAY_FLAP_MS`] is counted over.
+pub const AWAY_WINDOW_MS: i64 = 10 * 60_000;
+/// How the transport's words for a failed TLS begin: no outage.
+const TLS_WHY: &str = "TLS error";
 /// Most items of one shape parked with none of that shape delivered in
 /// between, before the shape is held. A few bad events in a row happen;
 /// more than this looks like a Kora and a Tentacle that do not agree on the
@@ -188,11 +221,43 @@ fn why(e: &ureq::Error) -> String {
         E::Timeout(_) => "timed out".into(),
         E::HostNotFound => "host not found".into(),
         E::ConnectionFailed => "connection failed".into(),
-        E::Io(e) => format!("network error ({:?})", e.kind()),
-        E::Tls(_) | E::Rustls(_) => "TLS error".into(),
+        E::Io(e) => io_why(e),
+        E::Tls(_) => TLS_WHY.into(),
+        E::Rustls(e) => tls_why(e),
         E::BodyExceedsLimit(_) => "reply too large".into(),
         _ => "request failed".into(),
     }
+}
+
+/// A failed handshake reaches ureq as an I/O error that wraps rustls's own
+/// (`complete_io`), so the certificate is looked for there.
+fn io_why(e: &std::io::Error) -> String {
+    match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
+        Some(tls) => tls_why(tls),
+        None if e.kind() == std::io::ErrorKind::InvalidData => TLS_WHY.into(),
+        None => format!("network error ({:?})", e.kind()),
+    }
+}
+
+/// In fixed words: rustls's own would name the hosts in the certificate.
+fn tls_why(e: &rustls::Error) -> String {
+    use rustls::CertificateError as C;
+    let what = match e {
+        rustls::Error::InvalidCertificate(c) => match c {
+            C::NotValidForName | C::NotValidForNameContext { .. } => {
+                "the certificate is for another name"
+            }
+            C::Expired | C::ExpiredContext { .. } => "the certificate has expired",
+            C::NotValidYet | C::NotValidYetContext { .. } => {
+                "the certificate is not valid yet (check this device's clock)"
+            }
+            C::UnknownIssuer => "the certificate's issuer is not trusted",
+            _ => "the certificate is not trusted",
+        },
+        rustls::Error::InvalidMessage(_) => "the answer is not TLS",
+        _ => return TLS_WHY.into(),
+    };
+    format!("{TLS_WHY}: {what}")
 }
 
 impl Transport for Https {
@@ -282,6 +347,31 @@ impl Backoff {
         self.until_ms = self.until_ms.min(now_ms + cap_ms);
     }
 
+    /// A try that found Kora away (FT-1376): at most [`AWAY_MAX_WAIT_MS`],
+    /// less up to a quarter chosen at random, so that devices waiting for
+    /// the same restart do not arrive together. Her `Retry-After` (or her
+    /// proxy's) is waited out instead, and up to a quarter more.
+    pub fn fail_away(&mut self, now_ms: i64, retry_after_s: Option<u64>) {
+        self.fail_capped(now_ms, AWAY_MAX_WAIT_MS);
+        let until = match retry_after_s {
+            Some(s) => {
+                // `Retry-After: 0` must not mean again at once
+                let wait = (i64::try_from(s.min(3600)).unwrap_or(3600) * 1000).max(self.min_ms);
+                now_ms + wait + spread(wait / 4)
+            }
+            None => self.until_ms - spread((self.until_ms - now_ms) / 4),
+        };
+        self.wait_until(now_ms, until);
+    }
+
+    /// The wait after a failed try.
+    fn after(&mut self, now_ms: i64, away: Option<Option<u64>>) {
+        match away {
+            Some(retry_after_s) => self.fail_away(now_ms, retry_after_s),
+            None => self.fail(now_ms),
+        }
+    }
+
     /// A success: back to normal.
     pub fn ok(&mut self) {
         self.cur_ms = 0;
@@ -295,6 +385,13 @@ impl Backoff {
     }
 }
 
+/// A random number from 0 to `span`: a new hasher is keyed at random.
+fn spread(span: i64) -> i64 {
+    let n = RandomState::new().hash_one(0u8);
+    let range = u64::try_from(span).unwrap_or(0).saturating_add(1);
+    i64::try_from(n % range).unwrap_or(0)
+}
+
 /// A failing push is written to the Tentacle's own log (stderr, so the
 /// journal) at most this often while the reason stays the same.
 pub const PUSH_LOG_REPEAT_MS: i64 = 10 * 60_000;
@@ -302,23 +399,123 @@ pub const PUSH_LOG_REPEAT_MS: i64 = 10 * 60_000;
 pub const PUSH_LOG_MIN_GAP_MS: i64 = 60_000;
 
 /// Which push outcomes go to the Tentacle's own log (FT-839): the first
-/// failure with its reason, a changed reason or a reminder while it keeps
-/// failing (rate limited, so a long outage does not flood the log), and
-/// the first success after failures.
+/// refusal with its reason, a changed reason or a reminder while it keeps
+/// being refused (rate limited), and the first success after a line. A Kora
+/// that is only away gets no line until it has lasted, or comes back too
+/// often, and then one at most every [`PUSH_LOG_REPEAT_MS`] (FT-1376). Items
+/// tried on their own have a log of their own, so that one which gets through
+/// does not hide a batch that never does.
 #[derive(Debug, Clone, Default)]
 pub struct PushLog {
     failing_since_ms: Option<i64>,
     failures: u64,
     last_line_ms: i64,
     last_why: String,
+    /// A line has been written since the last delivery.
+    said: bool,
+    /// That line was about an outage.
+    said_away: bool,
+    /// When the outage that is going on began, and its tries.
+    away_since_ms: Option<i64>,
+    away_tries: u64,
+    /// The last try, if it found Kora away: when, and the wait asked for.
+    away_last: Option<(i64, i64)>,
+    /// The time between such a try and the next one, of late: (from, to).
+    down: VecDeque<(i64, i64)>,
+    /// When the last line about an outage was written.
+    away_line_ms: Option<i64>,
 }
 
 impl PushLog {
+    /// Account the time since a try that found Kora away.
+    fn tried(&mut self, now_ms: i64) {
+        if let Some((then, asked)) = self.away_last.take() {
+            if (0..=AWAY_GAP_MS.saturating_add(asked)).contains(&now_ms.saturating_sub(then)) {
+                self.down.push_back((then, now_ms));
+            } else {
+                // asleep, or a clock that jumped: nothing is known of it
+                self.away_since_ms = None;
+                self.away_tries = 0;
+                self.failing_since_ms = None;
+                self.failures = 0;
+            }
+        }
+        let from = now_ms.saturating_sub(AWAY_WINDOW_MS);
+        while self.down.front().is_some_and(|d| d.1 <= from) {
+            self.down.pop_front();
+        }
+    }
+
+    /// Kora answered, so no outage is going on.
+    fn not_away(&mut self) {
+        self.away_since_ms = None;
+        self.away_tries = 0;
+    }
+
+    /// A try at `now_ms` that found Kora away; `asked_ms` is what
+    /// `Retry-After` asked for, or 0. A line once this has lasted
+    /// [`AWAY_QUIET_MS`], or has taken [`AWAY_FLAP_MS`] of the last ten
+    /// minutes.
+    pub fn failed_away(&mut self, now_ms: i64, why: &str, asked_ms: i64) -> Option<String> {
+        self.tried(now_ms);
+        self.failures += 1;
+        self.failing_since_ms.get_or_insert(now_ms);
+        let lasted = now_ms - *self.away_since_ms.get_or_insert(now_ms);
+        self.away_tries += 1;
+        self.away_last = Some((now_ms, asked_ms));
+        let from = now_ms.saturating_sub(AWAY_WINDOW_MS);
+        let down: i64 = self.down.iter().map(|d| d.1 - d.0.max(from)).sum();
+        let long = lasted >= AWAY_QUIET_MS && self.away_tries >= AWAY_MIN_TRIES;
+        let often = down >= AWAY_FLAP_MS;
+        let lately = self
+            .away_line_ms
+            .is_some_and(|t| (0..PUSH_LOG_REPEAT_MS).contains(&now_ms.saturating_sub(t)));
+        if !(long || often) || lately {
+            return None;
+        }
+        self.away_line_ms = Some(now_ms);
+        if !long {
+            return Some(format!(
+                "push to Kora keeps failing ({}s of the last {}s, though some tries work): {why}",
+                down / 1000,
+                AWAY_WINDOW_MS / 1000
+            ));
+        }
+        let still = if self.said && self.said_away {
+            "still failing"
+        } else {
+            "failed"
+        };
+        self.said = true;
+        self.said_away = true;
+        self.last_line_ms = now_ms;
+        self.last_why = why.to_string();
+        Some(format!(
+            "push to Kora {still} for {}s ({} tries): {why}",
+            lasted / 1000,
+            self.away_tries
+        ))
+    }
+
+    /// An answer at `now_ms` that delivered no items (heartbeats sent on
+    /// their own): ends an outage, not a refusal.
+    pub fn reached(&mut self, now_ms: i64) -> Option<String> {
+        if !self.said || self.said_away {
+            return self.delivered(now_ms);
+        }
+        self.tried(now_ms);
+        self.not_away();
+        None
+    }
+
     /// A failed try at `now_ms`: the line to log, if one is due.
     pub fn failed(&mut self, now_ms: i64, why: &str) -> Option<String> {
+        self.tried(now_ms);
+        self.not_away();
         self.failures += 1;
-        let Some(since) = self.failing_since_ms else {
-            self.failing_since_ms = Some(now_ms);
+        let since = *self.failing_since_ms.get_or_insert(now_ms);
+        if !self.said {
+            self.said = true;
             self.last_line_ms = now_ms;
             self.last_why = why.to_string();
             return Some(format!("push to Kora failed: {why}"));
@@ -329,7 +526,10 @@ impl PushLog {
             g => g,
         };
         let changed = why != self.last_why;
-        if (changed && gap >= PUSH_LOG_MIN_GAP_MS) || gap >= PUSH_LOG_REPEAT_MS {
+        // a refusal after an outage line is news at once
+        let soon = self.said_away || gap >= PUSH_LOG_MIN_GAP_MS;
+        if (changed && soon) || gap >= PUSH_LOG_REPEAT_MS {
+            self.said_away = false;
             self.last_line_ms = now_ms;
             self.last_why = why.to_string();
             return Some(format!(
@@ -341,17 +541,29 @@ impl PushLog {
         None
     }
 
-    /// A delivered batch at `now_ms`: a line when it follows failures.
+    /// A delivered batch at `now_ms`: a line when it follows one.
     pub fn delivered(&mut self, now_ms: i64) -> Option<String> {
-        let since = self.failing_since_ms.take()?;
-        let line = format!(
-            "push to Kora works again after {} failed tries over {}s",
-            self.failures,
-            now_ms.saturating_sub(since).max(0) / 1000
-        );
+        self.tried(now_ms);
+        self.not_away();
+        let since = match self.failing_since_ms.take() {
+            Some(since) => since,
+            None if self.said => now_ms,
+            None => return None,
+        };
+        let said = std::mem::take(&mut self.said);
+        self.said_away = false;
+        let line = if self.failures == 0 {
+            "push to Kora works again".to_string()
+        } else {
+            format!(
+                "push to Kora works again after {} failed tries over {}s",
+                self.failures,
+                now_ms.saturating_sub(since).max(0) / 1000
+            )
+        };
         self.failures = 0;
         self.last_why.clear();
-        Some(line)
+        said.then_some(line)
     }
 }
 
@@ -586,6 +798,10 @@ pub struct Pusher {
     hb_backoff: Backoff,
     /// Kora's 429: nothing at all is sent before this.
     slow: Backoff,
+    /// The last post found Kora away: its `Retry-After`, if it had one.
+    away: Option<Option<u64>>,
+    /// The last step's post was one item tried on its own.
+    probed: bool,
     /// Heartbeats waiting to go (the newest [`MAX_HEARTBEATS`]).
     pub heartbeats: Arc<Mutex<Vec<Heartbeat>>>,
 }
@@ -634,8 +850,27 @@ impl Pusher {
             max_backoff,
             hb_backoff: Backoff::new(Duration::from_millis(REFUSED_MAX_WAIT_MS.unsigned_abs())),
             slow: Backoff::new(max_backoff),
+            away: None,
+            probed: false,
             heartbeats: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Whether the last step's post found Kora away (not reached, 502 or
+    /// 504, or a 503 that is her restart or her proxy's).
+    pub fn away(&self) -> bool {
+        self.away.is_some()
+    }
+
+    /// What that answer's `Retry-After` asked for, or 0.
+    pub fn asked_ms(&self) -> i64 {
+        let s = self.away.flatten().unwrap_or(0).min(3600);
+        i64::try_from(s).unwrap_or(3600) * 1000
+    }
+
+    /// Whether the last step's post was one held or parked item on its own.
+    pub fn probed(&self) -> bool {
+        self.probed
     }
 
     /// Forget the batch being sent, after a panic in a step; the spool
@@ -789,11 +1024,15 @@ impl Pusher {
     }
 
     /// Sign a batch and post it.
-    fn send(&self, b: &Batch) -> Result<(Response, usize), String> {
+    fn send(&mut self, b: &Batch) -> Result<(Response, usize), String> {
         let (body, sig) = seal(b, &self.key)?;
         let headers = [("Kora-Key", self.key.public_hex()), ("Kora-Signature", sig)];
-        let resp = self.transport.post(BATCH_PATH, &body, &headers)?;
-        Ok((resp, body.len()))
+        let resp = self.transport.post(BATCH_PATH, &body, &headers);
+        self.away = match &resp {
+            Ok(r) => is_outage(r).then_some(r.retry_after_s),
+            Err(e) => (!e.starts_with(TLS_WHY)).then_some(None),
+        };
+        Ok((resp?, body.len()))
     }
 
     /// After a refusal: the queued heartbeats, on their own. `None` when
@@ -809,7 +1048,7 @@ impl Pusher {
             Ok((r, _)) => r,
             Err(e) => {
                 self.requeue_heartbeats(hbs);
-                self.hb_backoff.fail(now);
+                self.hb_backoff.after(now, self.away);
                 return Some(Step::Retry(e));
             }
         };
@@ -835,10 +1074,10 @@ impl Pusher {
                 self.requeue_heartbeats(hbs);
                 self.slow_down(now, resp.retry_after_s)
             }
-            s => {
+            _ => {
                 self.requeue_heartbeats(hbs);
-                self.hb_backoff.fail(now);
-                Step::Retry(format!("Kora answered HTTP {s} to a heartbeat"))
+                self.hb_backoff.after(now, self.away);
+                Step::Retry(format!("{} to a heartbeat", answered(&resp)))
             }
         })
     }
@@ -857,7 +1096,8 @@ impl Pusher {
 
     fn slow_down(&mut self, now: i64, retry_after_s: Option<u64>) -> Step {
         let wait = retry_after_s.map_or(TOO_MANY_WAIT_MS, |s| {
-            i64::try_from(s.min(3600)).unwrap_or(3600) * 1000
+            // never at once, whatever `Retry-After` says
+            (i64::try_from(s.min(3600)).unwrap_or(3600) * 1000).max(2000)
         });
         self.slow.wait_until(now, now + wait);
         self.backoff.wait_until(now, now + wait);
@@ -898,20 +1138,23 @@ impl Pusher {
                 }
                 probe.pick(&items).map(|seq| (name.to_string(), seq))
             })?;
-            let mut batch = self.batch_of(format!("p-{now}-{seq}"), now, Vec::new());
-            if !matches!(add_item(&mut batch, sp.get(seq)?), Added::Yes) {
+            let item = sp.get(seq)?;
+            let mut batch = self.batch_of(probe_id(item), now, Vec::new());
+            if !matches!(add_item(&mut batch, item), Added::Yes) {
                 // It does not parse: the same as in a batch.
                 let _ = sp.ack(&[seq]);
                 return None;
             }
             (name, seq, sp.is_parked(seq), batch)
         };
+        self.probed = true;
         let sent = self.send(&batch);
+        let away = self.away;
         let probe = self.probes.get_mut(&name)?;
         let resp = match sent {
             Ok((r, _)) => r,
             Err(e) => {
-                probe.wait.fail(now);
+                probe.wait.after(now, away);
                 return Some(Step::Retry(e));
             }
         };
@@ -958,15 +1201,17 @@ impl Pusher {
                     reply_why(reply)
                 ))
             }
-            s => {
-                probe.wait.fail(now);
-                Step::Retry(format!("Kora answered HTTP {s} to a {name} item"))
+            _ => {
+                probe.wait.after(now, away);
+                Step::Retry(format!("{} to a {name} item", answered(&resp)))
             }
         })
     }
 
     /// Send one batch (or wait). Self-events to record go to `events`.
     pub fn step(&mut self, spool: &Mutex<Spool>, now: i64, events: &mut Vec<Event>) -> Step {
+        self.away = None;
+        self.probed = false;
         if !self.slow.ready(now) {
             return Step::Waiting;
         }
@@ -1012,7 +1257,7 @@ impl Pusher {
         let (resp, sent_len) = match self.send(&p.batch) {
             Ok(x) => x,
             Err(e) => {
-                self.backoff.fail(now);
+                self.backoff.after(now, self.away);
                 return Step::Retry(e);
             }
         };
@@ -1130,9 +1375,9 @@ impl Pusher {
                 Step::Retry("batch too large; halving".into())
             }
             429 => self.slow_down(now, resp.retry_after_s),
-            s => {
-                self.backoff.fail(now);
-                Step::Retry(format!("Kora answered HTTP {s}"))
+            _ => {
+                self.backoff.after(now, self.away);
+                Step::Retry(answered(&resp))
             }
         }
     }
@@ -1216,6 +1461,52 @@ impl Pusher {
         }
         sp.set_shape(&name, shape);
         Step::Parked(why)
+    }
+}
+
+/// The `batch_id` of one item tried on its own: the same on every try, so
+/// that Kora takes it once even when her answer is lost (FT-1376). The
+/// number alone starts again after the spool has been empty, so what the
+/// item says is in it too.
+fn probe_id(it: &Item) -> String {
+    let body = it.body.to_string();
+    // FNV-1a: it must not change with the compiler, as std's hash may
+    let hash = body.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("p-{}-{hash:016x}", it.seq)
+}
+
+/// Whether an answer says Kora is away: her proxy's 502 or 504, or a 503
+/// that is not one of her own failures. A 503 with her error word, as when
+/// her store does not take the batch, is a refusal unless the word is
+/// `restarting`.
+fn is_outage(r: &Response) -> bool {
+    match r.status {
+        502 | 504 => true,
+        503 => serde_json::from_slice::<Reply>(&r.body)
+            .ok()
+            .and_then(|reply| reply.error)
+            .is_none_or(|e| e == "restarting"),
+        _ => false,
+    }
+}
+
+/// `Kora answered HTTP n`, with her error word on a 503.
+fn answered(r: &Response) -> String {
+    let word: String = serde_json::from_slice::<Reply>(&r.body)
+        .ok()
+        .and_then(|reply| reply.error)
+        .filter(|_| r.status == 503)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(32)
+        .collect();
+    if word.is_empty() {
+        format!("Kora answered HTTP {}", r.status)
+    } else {
+        format!("Kora answered HTTP {} ({word})", r.status)
     }
 }
 

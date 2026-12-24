@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{Kora, Reply};
@@ -31,6 +31,28 @@ pub const MAX_CONNS: usize = 8;
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a whole request may take to arrive.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+/// The longest a stop waits for the requests being taken (FT-1376). It
+/// waits only for those, so a stop with none is not slower.
+pub const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+/// What a request read after the stop was asked for is told to wait.
+pub const RESTARTING_RETRY_S: u64 = 5;
+
+/// What a stop waits for.
+#[derive(Default)]
+struct Drain {
+    stopping: AtomicBool,
+    /// Requests read and not yet answered.
+    taking: AtomicUsize,
+}
+
+/// One request being taken; dropping it (a panic too) ends that.
+struct Taking<'a>(&'a Drain);
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        self.0.taking.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// One request as read off the socket. Header names are lower case.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +190,7 @@ pub fn write_reply(s: &mut impl Write, r: &Reply) -> std::io::Result<()> {
     if !body.is_empty() {
         head.push_str("Content-Type: application/json\r\n");
     }
-    if r.status == 429
+    if matches!(r.status, 429 | 503)
         && let Some(s) = r
             .body
             .get("retry_after_s")
@@ -187,10 +209,20 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn handle(kora: &Kora, mut stream: TcpStream) {
+fn handle(kora: &Kora, mut stream: TcpStream, drain: &Drain) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-    let reply = match read_request(&mut stream, crate::batch::MAX_BODY) {
+    let req = read_request(&mut stream, crate::batch::MAX_BODY);
+    // counted before the flag is read: a stop sets the flag and then reads
+    // the count, so it waits for this request or this request sees the stop
+    drain.taking.fetch_add(1, Ordering::SeqCst);
+    let _taking = Taking(drain);
+    let reply = match req {
+        // nothing of it is taken: the sender keeps it and sends it again
+        Some(_) if drain.stopping.load(Ordering::SeqCst) => Reply {
+            status: 503,
+            body: serde_json::json!({"error": "restarting", "retry_after_s": RESTARTING_RETRY_S}),
+        },
         Some(req) => route(kora, &req, now_ms()),
         None => Reply {
             status: 404,
@@ -203,11 +235,18 @@ fn handle(kora: &Kora, mut stream: TcpStream) {
 
 /// Serve on `listener` until `stop(d)` (which sleeps up to `d`) says to
 /// stop. The listener must be bound to loopback by the caller.
+///
+/// A stop (FT-1376) closes the port, then waits up to [`DRAIN_LIMIT`] for
+/// the requests being taken to be saved and answered. One still arriving is
+/// not waited for: nothing of it has been taken, and if it does arrive it
+/// hears `503`. So a service stop never leaves a batch half taken; a kill or
+/// a power cut can, and then the batch is taken again (FT-1569).
 pub fn serve(listener: TcpListener, kora: Arc<Kora>, stop: impl Fn(Duration) -> bool) {
     if listener.set_nonblocking(true).is_err() {
         return;
     }
     let live = Arc::new(AtomicUsize::new(0));
+    let drain = Arc::new(Drain::default());
     while !stop(Duration::from_millis(100)) {
         while let Ok((stream, _)) = listener.accept() {
             if stream.set_nonblocking(false).is_err() {
@@ -219,15 +258,22 @@ pub fn serve(listener: TcpListener, kora: Arc<Kora>, stop: impl Fn(Duration) -> 
             }
             live.fetch_add(1, Ordering::SeqCst);
             let (k, l) = (Arc::clone(&kora), Arc::clone(&live));
+            let d = Arc::clone(&drain);
             let spawned = std::thread::Builder::new()
                 .name("kora-ingest-conn".into())
                 .spawn(move || {
-                    handle(&k, stream);
+                    handle(&k, stream, &d);
                     l.fetch_sub(1, Ordering::SeqCst);
                 });
             if spawned.is_err() {
                 live.fetch_sub(1, Ordering::SeqCst);
             }
         }
+    }
+    drain.stopping.store(true, Ordering::SeqCst);
+    drop(listener);
+    let asked = Instant::now();
+    while drain.taking.load(Ordering::SeqCst) > 0 && asked.elapsed() < DRAIN_LIMIT {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }

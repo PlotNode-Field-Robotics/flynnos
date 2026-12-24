@@ -938,7 +938,10 @@ fn after_a_restart_a_new_plan_has_a_new_id_and_key_and_a_used_key_stays_used() {
     assert!(kora.with_real(|e| e.marks().contains_key(&more[1])));
 }
 
-/// FT-1877: the server stopped between the marks and the saved result.
+/// FT-1877: the server stopped between the marks and the saved result. The
+/// state it leaves is taken from a real apply, held while it writes the marks
+/// (FT-1880): the marks file is a pipe nobody reads yet, so the key file read
+/// then holds what was saved before any mark.
 #[test]
 fn a_retry_after_a_cut_off_apply_says_it_cannot_tell() {
     let t = Tmp::new("cutoff");
@@ -947,15 +950,44 @@ fn a_retry_after_a_cut_off_apply_says_it_cannot_tell() {
     let row = add_rows(&kora, &base, "DV-13", "cut", &[1]).remove(0);
     let ops = json!([{"op": "kora_score", "target": row, "verdict": "right", "note": "n"}]);
     let plan = kora.score_plan(&ops, &who(), T0).unwrap();
-    apply(&kora, &plan, "k-cut-0001", T0 + 1).unwrap();
-    drop(kora);
+    let marks = t.path().join("kora/real/marks.jsonl");
+    let _ = std::fs::remove_file(&marks);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&marks)
+        .status()
+        .unwrap();
+    assert!(made.success());
     let file = t.path().join("kora/score_keys.json");
-    let mut saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    saved[0]["result"] = serde_json::Value::Null;
-    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let cut = std::thread::scope(|s| {
+        let call = s.spawn(|| apply(&kora, &plan, "k-cut-0001", T0 + 1));
+        let mut cut = None;
+        for _ in 0..1000 {
+            let saved = std::fs::read_to_string(&file).unwrap_or_default();
+            if saved.contains("k-cut-0001") {
+                cut = Some(saved);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let held = !call.is_finished();
+        assert!(held, "the apply was still writing its marks");
+        // read the marks, so that the call ends whatever was seen
+        std::io::copy(
+            &mut std::fs::File::open(&marks).unwrap(),
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        call.join().unwrap().unwrap();
+        cut.expect("the key is saved before the marks")
+    });
+    drop(kora);
+    std::fs::remove_file(&marks).unwrap();
+    std::fs::write(&file, cut).unwrap();
 
     let kora = open(t.path());
+    // the kernel is told, so no item write takes the key (FT-1880)
+    assert!(kora.score_key_used(&who().agent, "k-cut-0001"));
+    assert!(!kora.score_key_used(&who().agent, "k-cut-0002"));
     let r = apply(&kora, &plan, "k-cut-0001", T0 + 2).unwrap();
     assert_eq!(r["unknown"], true, "{r}");
     assert_eq!(r["in_progress"], false, "{r}");
@@ -1018,6 +1050,13 @@ fn a_damaged_key_file_is_kept_aside_and_said_in_health() {
         "{h}"
     );
     assert!(t.path().join("kora/score_keys.json.bad").exists());
+    // deleting the file clears it at once (FT-1880)
+    let aside = t.path().join("kora/score_keys.json.bad");
+    let bytes = std::fs::read(&aside).unwrap();
+    std::fs::remove_file(&aside).unwrap();
+    let h = kora.health_view(T0);
+    assert!(h["score_keys_error"].is_null(), "{h}");
+    std::fs::write(&aside, bytes).unwrap();
     drop(kora);
     // still said after the next restart
     let h = open(t.path()).health_view(T0);

@@ -559,6 +559,8 @@ pub fn brief_cfg(
             p.score_plan(ops, &score_caller(who), now)
                 .map_err(score_refusal)
         }));
+        let used = Arc::clone(k);
+        cfg.kora_score_key_used = Some(Arc::new(move |agent, key| used.score_key_used(agent, key)));
         let a = Arc::clone(k);
         cfg.kora_score_log = SCORE_LOG_TICKET.to_string();
         cfg.kora_score_apply = Some(Arc::new(move |plan, key, rows, who, now| {

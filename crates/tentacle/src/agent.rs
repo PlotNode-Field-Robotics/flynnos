@@ -653,6 +653,8 @@ fn spawn_pusher(
 
 fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop: &AtomicBool) {
     let mut plog = push::PushLog::default();
+    // items tried on their own: their success says nothing of the batches
+    let mut probe_log = push::PushLog::default();
     while !stop.load(Ordering::Relaxed) {
         let mut events = Vec::new();
         let now = now_ms();
@@ -664,7 +666,12 @@ fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop
             push::Step::Idle => std::thread::sleep(Duration::from_millis(500)),
             push::Step::Waiting => std::thread::sleep(Duration::from_millis(200)),
             push::Step::Delivered { orders, .. } => {
-                if let Some(line) = plog.delivered(now) {
+                let of = if ctx.pusher.probed() {
+                    &mut probe_log
+                } else {
+                    &mut plog
+                };
+                if let Some(line) = of.delivered(now) {
                     log(&line);
                 }
                 set_push_state(states, true, None);
@@ -673,14 +680,32 @@ fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop
                 }
             }
             push::Step::Retry(why) | push::Step::Dropped(why) | push::Step::Parked(why) => {
-                if let Some(line) = plog.failed(now, &why) {
+                let of = if ctx.pusher.probed() {
+                    &mut probe_log
+                } else {
+                    &mut plog
+                };
+                let line = if ctx.pusher.away() {
+                    of.failed_away(now, &why, ctx.pusher.asked_ms())
+                } else {
+                    of.failed(now, &why)
+                };
+                if let Some(line) = line {
                     log(&line);
                 }
                 set_push_state(states, false, Some(why));
             }
             // Each wait is long, so each one gets its line.
-            push::Step::ProbeRefused(why) => log(&why),
+            push::Step::ProbeRefused(why) => {
+                if let Some(line) = probe_log.delivered(now) {
+                    log(&line);
+                }
+                log(&why);
+            }
             push::Step::Heartbeat { orders } => {
+                if let Some(line) = plog.reached(now) {
+                    log(&line);
+                }
                 for order in orders.iter().take(16) {
                     handle_order(ctx, order, spool);
                 }

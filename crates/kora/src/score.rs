@@ -17,7 +17,12 @@
 //!   restart hands the same one out again, and the keys already applied are
 //!   kept in `score_keys.json`: the same key with the same plan answers the
 //!   first result again, with another plan it is refused, also after a
-//!   restart.
+//!   restart. The kernel asks too ([`Kora::score_key_used`]), so an item
+//!   write cannot take such a key, one of a cut-off apply included. The
+//!   limit (FT-1880): only the last 1000 keys applied are kept, and none
+//!   from before the file was added; a forgotten key is accepted again,
+//!   with a different plan too, and by an item write (unless the apply left
+//!   its comment in the ledger).
 //! * **Once per event.** The device and Kora each store a plan for the same
 //!   event. They are paired by device, playbook, the triggering event's
 //!   fingerprint and its own time (never by text alone) and count once.
@@ -817,7 +822,8 @@ struct Done {
 impl Book {
     /// The keys applied before this start. A missing file is an empty book;
     /// one that cannot be read is too, and the second value says so.
-    pub(crate) fn load(dir: &Path) -> (Book, Option<String>) {
+    /// With it, whether the unread file was moved aside.
+    pub(crate) fn load(dir: &Path) -> (Book, Option<(String, bool)>) {
         let mut book = Book::default();
         let path = dir.join(KEYS_FILE);
         let read = crate::files::read_capped(&path, 16 << 20)
@@ -833,11 +839,13 @@ impl Book {
         };
         let warning = warning.map(|e| {
             // kept aside, so the next save does not write over it
-            let aside = match std::fs::rename(&path, dir.join(KEYS_BAD_FILE)) {
-                Ok(()) => format!("; kept as {KEYS_BAD_FILE}"),
-                Err(_) => String::new(),
+            let kept = std::fs::rename(&path, dir.join(KEYS_BAD_FILE)).is_ok();
+            let aside = if kept {
+                format!("; kept as {KEYS_BAD_FILE} (delete it to clear this)")
+            } else {
+                String::new()
             };
-            format!("kora: {KEYS_FILE} not read: {e}{aside}")
+            (format!("kora: {KEYS_FILE} not read: {e}{aside}"), kept)
         });
         (book, warning)
     }
@@ -975,7 +983,40 @@ fn lock_book(m: &Mutex<Book>) -> std::sync::MutexGuard<'_, Book> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Says that a call is applying this (agent, key); dropping it, in a panic
+/// too, ends that. The reservation in [`Book::done`] stays: what such a call
+/// wrote cannot be told.
+struct Running<'a> {
+    book: &'a Mutex<Book>,
+    id: (String, String),
+}
+
+impl<'a> Running<'a> {
+    /// `book` is locked by the caller: nothing here locks it until the drop.
+    fn new(book: &'a Mutex<Book>, held: &mut Book, agent: &str, key: &str) -> Running<'a> {
+        let id = (agent.to_string(), key.to_string());
+        held.running.insert(id.clone());
+        Running { book, id }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        lock_book(self.book).running.remove(&self.id);
+    }
+}
+
 impl Kora {
+    /// Is `key` of `agent` one an apply of Kora's used, or started to use?
+    /// The kernel refuses it then (FT-1880): after a cut-off apply nothing
+    /// in the ledger says so.
+    pub fn score_key_used(&self, agent: &str, key: &str) -> bool {
+        lock_book(&self.score_plans)
+            .done
+            .iter()
+            .any(|d| d.agent == agent && d.key == key)
+    }
+
     /// `plan` with Kora scoring ops. Nothing is written: the answer says how
     /// many rows each op covers, and holds the plan for [`Kora::score_apply`].
     ///
@@ -1448,6 +1489,8 @@ impl Kora {
         caller: &Caller,
         now_ms: i64,
     ) -> Result<Value, Refusal> {
+        // declared first, so dropped after every lock below is released
+        let _running;
         let not_found = || {
             Refusal {
             code: "plan_not_found",
@@ -1524,7 +1567,7 @@ impl Kora {
             while book.done.len() > MAX_DONE {
                 book.done.pop_front();
             }
-            book.running.insert((caller.agent.clone(), key.to_string()));
+            _running = Running::new(&self.score_plans, &mut book, &caller.agent, key);
             // a key that cannot be saved is remembered until the next
             // restart, and the log says so
             if let Err(e) = book.save(&self.dir) {
@@ -1538,8 +1581,6 @@ impl Kora {
         // gives the reservation up: `wrote` says whether marks were stored
         let give_up = |wrote: u64| {
             let mut book = lock_book(&self.score_plans);
-            book.running
-                .remove(&(caller.agent.clone(), key.to_string()));
             if wrote == 0 {
                 book.unreserve(&caller.agent, key);
                 if let Err(e) = book.save(&self.dir) {
@@ -1702,8 +1743,6 @@ impl Kora {
                 "marked": written, "verdicts": verdicts},
         });
         let mut book = lock_book(&self.score_plans);
-        book.running
-            .remove(&(caller.agent.clone(), key.to_string()));
         if let Some(d) = book
             .done
             .iter_mut()
@@ -1718,5 +1757,25 @@ impl Kora {
             );
         }
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod running_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_during_an_apply_does_not_leave_the_key_being_applied() {
+        let book = Mutex::new(Book::default());
+        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _running = {
+                let mut held = lock_book(&book);
+                Running::new(&book, &mut held, "desk", "k-1")
+            };
+            assert_eq!(lock_book(&book).running.len(), 1);
+            panic!("in the middle of an apply");
+        }));
+        assert!(hit.is_err());
+        assert!(lock_book(&book).running.is_empty());
     }
 }
