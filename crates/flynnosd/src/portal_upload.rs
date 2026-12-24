@@ -145,3 +145,63 @@ where
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::store_path;
+    use crate::store::testutil::{forget, tmpdir};
+    use disc_store_file::{FileStore, Recovery, SyncPolicy};
+    use flynnos_platform::HomeZone;
+    use flynnos_tron::{Tron, TronConfig};
+    use std::path::Path;
+
+    fn boot(dir: &Path) -> StoreUpload<FileStore> {
+        let store =
+            FileStore::open(&store_path(dir), SyncPolicy::Always, Recovery::Refuse).unwrap();
+        let tron = Tron::boot(
+            store,
+            flynnos_mcp::default_plugins(&HomeZone::default()).unwrap(),
+            TronConfig::default(),
+            Arc::new(flynnos_items::store::ManualClock::new(1_800_000_000_000)),
+            Arc::new(flynnos_items::store::CounterRng::default()),
+        )
+        .unwrap();
+        let config = flynnos_mcp::Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: HomeZone::default(),
+        };
+        let uploads =
+            flynnos_mcp::blobs::Uploads::new(dir.join("blobs"), &[], None, 1 << 30).unwrap();
+        StoreUpload::new(Arc::new(
+            Core::new(Arc::new(tron), config).with_uploads(uploads),
+        ))
+    }
+
+    /// FT-1554: the Portal's upload route refuses a forgotten file too.
+    #[test]
+    fn a_forgotten_file_is_refused_at_the_portal() {
+        let dir = tmpdir("pupload-forgot");
+        let send = |up: &StoreUpload<FileStore>, key: &str| {
+            up.store_as(
+                "flynn",
+                "portal:s-test-1",
+                "a.txt",
+                b"synthetic words".to_vec(),
+                key,
+            )
+        };
+        let up = boot(&dir);
+        let r = send(&up, "key-up-forgot-1");
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let blob = r.body["blob"].as_str().unwrap().to_owned();
+        drop(up);
+        forget(&dir, blob.strip_prefix("blob:sha256:").unwrap(), 900_001);
+        let r = send(&boot(&dir), "key-up-forgot-2");
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+        assert_eq!(r.body["error"], "forgotten", "{}", r.body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

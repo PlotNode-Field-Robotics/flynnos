@@ -3088,6 +3088,14 @@ where
                 rows.push((b.seq, self.upload_row(b)));
             }
         }
+        for (_, row) in &mut rows {
+            let hash = row["blob"]
+                .as_str()
+                .and_then(|b| b.strip_prefix("blob:sha256:"));
+            if let Some(t) = hash.and_then(|h| v.forgotten_at(h)) {
+                row["forgotten"] = json!({"at": t});
+            }
+        }
         rows
     }
 
@@ -3119,7 +3127,11 @@ where
             rows.sort_by_key(|(s, _)| *s);
             let total = rows.len();
             let entries: Vec<Value> = rows.into_iter().take(limit).map(|(_, j)| j).collect();
-            Some(json!({"blob": format!("blob:sha256:{hash}"), "total": total, "shown": entries.len(), "entries": entries}))
+            let mut out = json!({"blob": format!("blob:sha256:{hash}"), "total": total, "shown": entries.len(), "entries": entries});
+            if let Some(t) = v.forgotten_at(hash) {
+                out["forgotten"] = json!({"at": t, "at_local": self.local(t)});
+            }
+            Some(out)
         });
         match out {
             Some(o) => read_ok(o),

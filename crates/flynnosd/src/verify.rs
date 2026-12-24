@@ -432,7 +432,7 @@ pub fn run(ctx: &Ctx) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::testutil::{fill, tmpdir};
+    use crate::store::testutil::{fill, forget, tmpdir};
     use disc::{Ctx as AppendCtx, Draft, append};
     use serde_json::json;
 
@@ -635,50 +635,15 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The record step 2 of FT-1554 will write; only tests write it now.
-    fn forget_blob(dir: &Path, hash: &str, stream: u64) {
-        let mut store = FileStore::open(
-            &store_path(dir),
-            disc_store_file::SyncPolicy::Always,
-            disc_store_file::Recovery::Refuse,
-        )
-        .unwrap();
-        let state = disc::load(&store, &Sha256Digest).unwrap();
-        let draft = Draft {
-            kind: kinds::BLOB_FORGOTTEN,
-            sv: 1,
-            stream,
-            sver: u32::try_from(state.stream_seqs(stream).len()).unwrap() + 1,
-            label: 1,
-            credential: false,
-            basis: None,
-            payload: serde_json::to_vec(&json!({
-                "m": {"rc": 1, "t": 1000, "agent": "owner", "session": "s"},
-                "e": "blob_forgotten", "hash": hash,
-            }))
-            .unwrap(),
-        };
-        let ctx = AppendCtx {
-            t_src: 5_000,
-            tsrc: 1,
-            ceiling: 4,
-            rules: [0; 32],
-            steps: 1,
-            signer: 0,
-        };
-        let next = append(&state, &[draft], &ctx, &Sha256Digest).unwrap();
-        disc::persist(&mut store, &state, &next).unwrap();
-    }
-
     #[test]
     fn a_forgotten_blob_must_be_gone_and_travels_with_an_export() {
         let dir = tmpdir("verify-forgot");
         fill(&dir, 1);
         let hash = add_blob(&dir, b"synthetic blob to forget");
         add_blob(&dir, b"synthetic blob to keep");
-        forget_blob(&dir, &hash, 900_001);
+        forget(&dir, &hash, 900_001);
         // a hash nothing ever stored is no problem
-        forget_blob(&dir, &"0".repeat(64), 900_002);
+        forget(&dir, &"0".repeat(64), 900_002);
 
         let r = verify(&dir, &[]);
         assert_eq!(r.exit_code(), 1);

@@ -112,7 +112,10 @@ fn doc(view: &View, it: &ItemState) -> Doc {
         add(&mut tf, &name, W_FILE);
         for v in vs {
             add(&mut tf, v.caption.as_deref().unwrap_or(""), W_FILE);
-            live.insert(v.blob.clone());
+            // a forgotten file's extracted text leaves the index too
+            if v.forgotten.is_none() {
+                live.insert(v.blob.clone());
+            }
         }
     }
     // an extract counts only while its file is still attached: when the
@@ -409,7 +412,11 @@ impl Query {
                     .any(|c| c["mark"].as_str() == Some(m) && MARKS.contains(&m.as_str()))
             })
             && self.pinned.is_none_or(|p| p == flag(it, "pinned"))
-            && (!self.has_file || !files::files(view, it.id).is_empty())
+            && (!self.has_file
+                || files::files(view, it.id)
+                    .values()
+                    .flatten()
+                    .any(|v| v.forgotten.is_none()))
             && self
                 .asset
                 .iter()

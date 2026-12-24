@@ -124,6 +124,12 @@ where
         files: &[procedure::ManifestFile],
         who: &Ident,
     ) -> Result<(), String> {
+        // before the remembered pass: a file can be forgotten after it
+        for f in files.iter().filter(|f| f.path != SKILL_FILE) {
+            if let Some(note) = self.forgotten_note(&f.sha256) {
+                return Err(format!("{}: {note}", f.path));
+            }
+        }
         let key = format!("files:{digest}");
         if passed(&key) {
             return Ok(());
@@ -308,7 +314,8 @@ where
             } else {
                 format!("file:{}", f.hex)
             };
-            if passed(&key) {
+            // a forgotten file goes on to the read, which says so
+            if self.forgotten_note(&f.hex).is_none() && passed(&key) {
                 continue;
             }
             let msg = match self.blob_bytes(&f.hex, who, cap) {
