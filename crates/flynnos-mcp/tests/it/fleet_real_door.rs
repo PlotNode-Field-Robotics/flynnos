@@ -51,6 +51,8 @@ fn question_id(f: &mut McpFlynn) -> String {
 #[test]
 fn a_leftover_question_is_read_and_retired_by_the_real_tools() {
     let d = scratch("retire");
+    // dropped last: stops the hub, then removes `d`
+    let _hubs = crate::hub::Hubs(d.join("disc.seg"));
     let data = d.join("disc.seg");
     let subject = format!("HA Tentacle app 0.1.8? [{NONCE}]");
     let id = {
@@ -116,7 +118,6 @@ fn a_leftover_question_is_read_and_retired_by_the_real_tools() {
         .retire_question("k-door-retire-2", &task, "retired by the updater: test")
         .unwrap_err();
     assert!(e.contains("not a question"), "{e}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

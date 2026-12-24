@@ -6,6 +6,7 @@
 //! ledger is touched. The narrow doors themselves are also checked in process.
 
 use crate::common::{agent, core_of, rich_schema};
+use crate::hub::Hubs;
 use flynnos_mcp::shortcut::Verb;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,25 +28,6 @@ fn spawn_alone(cmd: &mut Command) -> Child {
     static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     cmd.spawn().unwrap()
-}
-
-/// Stops the ledger service a test started, pass or fail.
-struct Hubs(PathBuf);
-
-impl Drop for Hubs {
-    fn drop(&mut self) {
-        let mut p = self.0.as_os_str().to_owned();
-        p.push(".mcp/hub.log");
-        let log = std::fs::read_to_string(PathBuf::from(p)).unwrap_or_default();
-        for pid in log
-            .lines()
-            .filter_map(|l| l.split("hub: pid ").nth(1))
-            .filter_map(|r| r.split_whitespace().next()?.parse::<i32>().ok())
-        {
-            // SAFETY: kill(2) on a pid a client of this test started.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
-    }
 }
 
 /// A plain MCP client of the ledger (the desk), to look at what the doors did.

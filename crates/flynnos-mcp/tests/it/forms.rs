@@ -30,7 +30,11 @@ impl Drop for Srv {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // Stop the hub now, not after its idle second: one that has redacted
+        // text holds the scrubber (about 50 MB), and several of them at once
+        // did not fit beside the memory hog of the virtual ARCADE (FT-46).
+        // The guard removes the folder once the hub is stopped.
+        drop(crate::hub::Hubs(self.dir.join("disc.seg")));
     }
 }
 

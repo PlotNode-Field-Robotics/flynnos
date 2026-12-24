@@ -546,10 +546,15 @@ fn the_daemon_serves_mcp_clients_on_the_ledger_socket() {
     let mut d = b.cmd(&["run"]).stderr(Stdio::null()).spawn().unwrap();
     let sock = b.data().join("disc.seg.mcp/sock");
     wait_for(|| sock.exists(), "the MCP socket");
-    assert_eq!(fs::metadata(&sock).unwrap().mode() & 0o777, 0o600);
     assert_eq!(
         fs::metadata(b.data().join("disc.seg.mcp")).unwrap().mode() & 0o777,
         0o700
+    );
+    // the socket exists from bind; its mode is set just after, inside the
+    // folder only this user can enter
+    wait_for(
+        || fs::metadata(&sock).unwrap().mode() & 0o777 == 0o600,
+        "the MCP socket at mode 0600",
     );
     // several clients at once, each with its own identity
     let handles: Vec<_> = (0..4)
