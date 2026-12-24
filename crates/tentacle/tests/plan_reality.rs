@@ -58,6 +58,15 @@ fn fake_systemctl(dir: &Path) -> String {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // started once here, without a limit: the first start of a new script
+    // can take longer than the probe's limit on a busy Mac (FT-1880). Just
+    // written, it may still be held open by another thread's fork.
+    for _ in 0..100 {
+        if std::process::Command::new(&p).output().is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     p.to_string_lossy().into_owned()
 }
 

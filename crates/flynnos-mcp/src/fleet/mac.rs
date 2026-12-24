@@ -422,21 +422,36 @@ pub(super) fn log_job_says(cx: &mut Ctx, d: &Dev, done: Option<i64>) -> Result<(
 }
 
 /// The log job after an update. `Err` only when it worked before the update
-/// and does not now: that is the update's fault. One that was already broken,
-/// or that the old version did not have, is ticketed and the new version is
-/// kept.
+/// and does not now: that is the update's fault. Else the new version is
+/// kept, with a ticket that says only what was established (FT-1880): a
+/// check that could not be asked is not a job that is broken.
 pub(super) fn log_job_after(cx: &mut Ctx, d: &Dev, done: Option<i64>) -> Result<(), String> {
     let Err(why) = log_job_says(cx, d, done) else {
         return Ok(());
     };
-    if cx.state.log_worked(&d.id) {
+    let before = cx.state.log_worked(&d.id);
+    if before == Some(true) {
         return Err(format!("{NOT_HEALTHY}: {why}"));
     }
+    let asked = !cx.blind;
     cx.blind = false;
     let v = cx.v.version;
-    let subject = clean(&format!("{}: the log job does not write", d.name), 80);
+    let title = if asked {
+        "the log job does not write"
+    } else {
+        "the log job could not be checked"
+    };
+    let subject = clean(&format!("{}: {title}", d.name), 80);
+    let then = match before {
+        Some(_) => {
+            "its log job was not writing before the update either (or there was none), so the update did not break it"
+        }
+        None => {
+            "whether its log job wrote before the update could not be checked, so it is not known whether the update broke it"
+        }
+    };
     let body = format!(
-        "Tentacle {v} was installed on {name} ({id}) and is kept: its log job was not writing before the update either (or there was none), so the update did not break it. Now: {why}. Look at `launchctl print system/org.flynnos.tentacle-oslog` and /var/log/org.flynnos.tentacle-oslog.err there. Parent: {epic}.",
+        "Tentacle {v} was installed on {name} ({id}) and is kept: {then}. Now: {why}. Look at `launchctl print system/org.flynnos.tentacle-oslog` and /var/log/org.flynnos.tentacle-oslog.err there. Parent: {epic}.",
         name = d.name,
         id = d.id,
         epic = cx.cfg.epic,
@@ -665,6 +680,8 @@ pub(super) fn settle(
     // the connection was lost and the new one runs: judge it by its health
     let mut why = why.to_owned();
     if code.is_none() && hl.active && hl.version == Some(cx.v.version) {
+        // the window opened before the install may be nearly over (FT-1880)
+        announce(cx, d, "macos");
         let mut health = check_health_for(cx, d, cx.v.version, None, false);
         if health.is_ok() {
             health = log_job_after(cx, d, None);
@@ -787,7 +804,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         repo: &cx.cfg.repo,
     });
     // forgotten first: an old answer must not stand for this update
-    if let Err(e) = cx.state.set_log_worked(&d.id, false) {
+    if let Err(e) = cx.state.set_log_worked(&d.id, None) {
         return Outcome::Unreachable(e);
     }
     if let Err(e) = cx.state.set_pending(
@@ -805,9 +822,13 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
     }
     announce(cx, d, "macos");
     // a log job that is broken already is not the update's doing (FT-1863)
-    let worked = log_job_says(cx, d, None).is_ok();
+    let worked = match log_job_says(cx, d, None) {
+        Ok(()) => Some(true),
+        Err(_) if cx.blind => None,
+        Err(_) => Some(false),
+    };
     cx.blind = false;
-    if worked && let Err(e) = cx.state.set_log_worked(&d.id, true) {
+    if let Err(e) = cx.state.set_log_worked(&d.id, worked) {
         cx.state.clear_pending(&d.id);
         return Outcome::Unreachable(e);
     }
@@ -896,6 +917,9 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         Some(w) => Some(w),
         None => {
             let done = cx.clock.now_ms();
+            // the checks get a window of their own: the one opened before the
+            // install can be shorter than both checks and it (FT-1880)
+            announce(cx, d, "macos");
             let mut health = super::rollout::check_health(cx, d, Some(started), false);
             if health.is_ok() {
                 health = log_job_after(cx, d, Some(done));

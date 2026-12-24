@@ -199,3 +199,31 @@ fn a_key_koras_marks_used_is_not_free_for_another_write() {
         assert_eq!(e["error"]["code"], "idempotency_key_reused", "{e}");
     }
 }
+
+/// FT-1880: an apply that was cut off left no comment in the ledger; Kora
+/// still holds its key, and no item write gets it.
+#[test]
+fn a_key_kora_holds_is_refused_for_an_item_write() {
+    let mut cfg = BriefCfg::default();
+    cfg.kora_score_key_used = Some(Arc::new(|agent, key| {
+        agent == "desk-a" && key == "k-kora-cut-0001"
+    }));
+    let c = core_of(rich_schema()).with_brief_cfg(cfg);
+    let ops = json!([{"op": "capture", "title": "a thing"}]);
+    let (e, err) = call(
+        &c,
+        &agent("desk-a"),
+        "apply",
+        json!({"ops": ops, "idempotency_key": "k-kora-cut-0001"}),
+    );
+    assert!(err, "{e}");
+    assert_eq!(e["error"]["code"], "idempotency_key_reused", "{e}");
+    // another agent's same words are its own key
+    let (a, err) = call(
+        &c,
+        &agent("desk-b"),
+        "apply",
+        json!({"ops": ops, "idempotency_key": "k-kora-cut-0001"}),
+    );
+    assert!(!err, "{a}");
+}

@@ -331,7 +331,7 @@ pub struct Kora {
     /// (FT-1363).
     score_plans: Mutex<score::Book>,
     /// Why the applied scoring keys could not be read at this start.
-    score_keys_error: Option<String>,
+    score_keys_error: Option<(String, bool)>,
     /// Devices the config names that there is no record of.
     config_errors: Vec<String>,
     /// Why the ingest listener is not listening (FT-1471).
@@ -592,7 +592,7 @@ impl Kora {
             log(Level::Warn, w);
         }
         let (score_plans, warning) = score::Book::load(dir);
-        if let Some(w) = &warning {
+        if let Some((w, _)) = &warning {
             log(Level::Warn, w);
         }
         let kora = Kora {

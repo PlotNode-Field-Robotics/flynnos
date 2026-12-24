@@ -332,24 +332,31 @@ impl State {
     }
 
     /// Did the Mac's log job work just before the last update started
-    /// (FT-1863)? Only then is one that does not work afterwards the
-    /// update's fault; with no record it is not.
-    pub fn set_log_worked(&self, dev: &str, worked: bool) -> Result<(), String> {
+    /// (FT-1863)? `None`: that could not be asked, or nothing is recorded
+    /// (FT-1880). Only one known to have worked makes one that does not work
+    /// afterwards the update's fault.
+    pub fn set_log_worked(&self, dev: &str, worked: Option<bool>) -> Result<(), String> {
         let f = self.dev_file("logworked", dev)?;
-        if worked {
-            put(&f, "1").map_err(|e| format!("log job record: {e}"))
-        } else {
-            match std::fs::remove_file(&f) {
+        match worked {
+            Some(w) => {
+                put(&f, if w { "1" } else { "0" }).map_err(|e| format!("log job record: {e}"))
+            }
+            None => match std::fs::remove_file(&f) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     Err(format!("log job record: {e}"))
                 }
                 _ => Ok(()),
-            }
+            },
         }
     }
 
-    pub fn log_worked(&self, dev: &str) -> bool {
-        self.dev_file("logworked", dev).is_ok_and(|f| there(&f))
+    pub fn log_worked(&self, dev: &str) -> Option<bool> {
+        let f = self.dev_file("logworked", dev).ok()?;
+        match std::fs::read_to_string(f).ok()?.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        }
     }
 
     /// Device ids that have an install started and not finished.

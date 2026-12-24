@@ -490,9 +490,13 @@ impl Engine {
     }
 
     /// At start: close the items of every device whose map no longer expects
-    /// them, or has no map. `kept`: devices whose map file is there and was
-    /// refused, which closes nothing.
+    /// them, or has no map, and forget the timers of a device with no map.
+    /// `kept`: devices whose map file is there and was refused, which closes
+    /// and forgets nothing.
     pub fn close_dropped_expected(&mut self, kept: &BTreeSet<String>, now_ms: i64) {
+        // no report of such a device would ever drop them (FT-1880)
+        self.watch
+            .retain(|d, _| self.maps.contains_key(d) || kept.contains(d));
         let devices: BTreeSet<String> = self
             .incidents
             .values()

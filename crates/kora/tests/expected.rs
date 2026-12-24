@@ -817,3 +817,24 @@ fn a_part_unknown_for_six_hours_is_said_in_health() {
     );
     assert!(b.rows().is_empty(), "{:?}", b.rows());
 }
+
+/// FT-1880: a map that is removed takes its saved timers with it; one that is
+/// only refused keeps them.
+#[test]
+fn a_removed_map_forgets_its_saved_timers() {
+    let b = Box_::new("unmapped");
+    b.run(T0, T0 + 6 * MIN, &web_down());
+    let state = b.tmp.path().join("kora/real/state.json");
+    let watched = || {
+        let v: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        v["watch"].get("DV-13").is_some()
+    };
+    let b = b.restart(T0 + 7 * MIN);
+    assert!(watched());
+    b.set_map("not a map [");
+    let b = b.restart(T0 + 8 * MIN);
+    assert!(watched(), "a refused map forgets nothing");
+    std::fs::remove_file(b.tmp.path().join("maps/DV-13.toml")).unwrap();
+    let _b = b.restart(T0 + 9 * MIN);
+    assert!(!watched());
+}

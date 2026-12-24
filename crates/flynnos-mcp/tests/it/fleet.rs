@@ -204,15 +204,16 @@ struct Node {
     kind: &'static str, // linux pikvm nixos ha mac
     arch: &'static str,
     off: bool,
-    broken: bool,          // the new version never becomes healthy
-    install_fails: bool,   // stops before tentacle.prev is refreshed
-    rw_fails: bool,        // a PiKVM that cannot make its root writable
-    ro_fails: bool,        // a PiKVM whose `ro` fails after an install
-    log_job_dead: bool,    // a Mac whose log job writes nothing with the new version
-    log_job_broken: bool,  // a Mac whose log job wrote nothing before the update either
+    broken: bool,                          // the new version never becomes healthy
+    install_fails: bool,                   // stops before tentacle.prev is refreshed
+    rw_fails: bool,                        // a PiKVM that cannot make its root writable
+    ro_fails: bool,                        // a PiKVM whose `ro` fails after an install
+    log_job_dead: bool, // a Mac whose log job writes nothing with the new version
+    log_job_broken: bool, // a Mac whose log job wrote nothing before the update either
+    log_job_unasked: Option<&'static str>, // no answer to the check at this version
     fail_after_prev: bool, // stops after tentacle.prev holds the old version
     drop_on_install: bool, // the binary is replaced, then the device goes off
-    break_conn: bool,      // the connection breaks, nothing is changed
+    break_conn: bool,   // the connection breaks, nothing is changed
     rollback_fails: bool,
     no_sudo: bool,          // a Mac whose login needs a password for admin rights
     on_battery: bool,       // a Mac that is not on mains power
@@ -275,6 +276,7 @@ impl Node {
             ro_fails: false,
             log_job_dead: false,
             log_job_broken: false,
+            log_job_unasked: None,
             fail_after_prev: false,
             drop_on_install: false,
             break_conn: false,
@@ -541,6 +543,9 @@ impl Fx {
         };
         let now = n.now.borrow().clone();
         if cmd.contains("FLEET_OSLOG") {
+            if n.log_job_unasked == Some(now.as_str()) {
+                return ok(String::new());
+            }
             return ok(if n.log_job_broken || (n.log_job_dead && now == "0.3.22") {
                 "FLEET_OSLOG=the log job writes nothing\n".into()
             } else {
@@ -3040,6 +3045,52 @@ fn a_log_job_that_was_broken_before_keeps_the_new_version() {
     assert!(at("FLEET_OSLOG") < at("shasum -a 256 -c --strict"));
 }
 
+/// FT-1880: a check that could not be asked is not a broken job. Nothing
+/// then says whose fault a silent job is, before or after the install.
+#[test]
+fn a_log_job_check_that_could_not_be_asked_is_not_called_broken() {
+    let mut fx = with_mac(|m| {
+        m.log_job_unasked = Some(MAC_OLD);
+        m.log_job_dead = true;
+    });
+    let (cfg, st, clk) = setup("mac-logjob-unasked");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+    assert!(!mac_rolled_back(&fx));
+    let body = |fx: &Fx, s: &str| {
+        fx.tickets
+            .iter()
+            .find(|t| t.1.starts_with(&format!("MAC: {s}\n")))
+            .unwrap_or_else(|| panic!("{:?}", fx.tickets))
+            .1
+            .clone()
+    };
+    let t = body(&fx, "the log job does not write");
+    assert!(
+        t.contains("not known whether the update broke it") && !t.contains("did not break it"),
+        "{t}"
+    );
+
+    // and the other way round: broken before, not asked after
+    let mut fx = with_mac(|m| {
+        m.log_job_broken = true;
+        m.log_job_unasked = Some("0.3.22");
+    });
+    let (cfg, st, clk) = setup("mac-logjob-unasked-after");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+    let t = body(&fx, "the log job could not be checked");
+    assert!(t.contains("did not break it"), "{t}");
+}
+
 /// The same where the install's result was lost and the Mac is judged by its
 /// health.
 #[test]
@@ -3979,7 +4030,8 @@ fn a_mac_update_has_a_window_and_a_held_mac_has_none() {
     let mut fx = with_mac(|_| {});
     let (cfg, st, clk) = setup("windows-mac");
     let _ = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
-    assert_eq!(said(&fx, "DV-7"), ["macos", "over"]);
+    // said again after the install, so that the checks are inside it
+    assert_eq!(said(&fx, "DV-7"), ["macos", "macos", "over"]);
     assert!(fx.touched("MAC", "f='/var/run/tentacle-planned'"));
 
     let mut fx = with_mac(|_| {});

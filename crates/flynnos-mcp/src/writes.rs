@@ -2176,6 +2176,19 @@ where
             if let Some(rc) = self.tron.key_used(&actor.agent, &kora) {
                 return self.reused(op, &key, rc);
             }
+            // an apply of Kora's that was cut off left no comment (FT-1880)
+            let held = self.brief_cfg.kora_score_key_used.as_ref();
+            if held.is_some_and(|used| used(&actor.agent, &key)) {
+                return write_refused(
+                    op,
+                    "idempotency_key_reused",
+                    format!(
+                        "idempotency_key {key:?} was already used to apply Kora marks; nothing was written. Use a new key."
+                    ),
+                    json!({}),
+                    json!({"repeat": "no"}),
+                );
+            }
         }
         if let Some(ops) = inline {
             let masked = self.check_placeholders(ops);
