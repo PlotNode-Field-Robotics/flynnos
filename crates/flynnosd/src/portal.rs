@@ -380,7 +380,12 @@ where
                 body: json!({"error": "conflict", "message": "a device changed since it was shown; look again"}),
             };
         }
-        done(tron.apply(&me, n, key), &tron.reader())
+        // judged once more under the lock that applies it: a part attached
+        // since the check above is not pinned (FT-1878)
+        done(
+            tron.apply_step_up(&me, n, key, proof.action()),
+            &tron.reader(),
+        )
     }
 
     /// The envelope's `reason` copied onto each op that takes one.

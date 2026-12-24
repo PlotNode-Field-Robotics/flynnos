@@ -1484,6 +1484,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         .map((i) => ({
           id: i.id, v: i.v, title: i.title, type: 'manual', area: 'generator', why: null, tags: i.tags ?? [],
           pinned: false, favorite: false, updated: i.updated, by: 'synthetic-agent', hero: null,
+          changed_since_pin: (state.detail[i.id] as { article?: { changed_since_pin?: string } } | undefined)?.article?.changed_since_pin ?? null,
           photos: 0, pdfs: 0, files: 0, claims: [], review: 'unchecked',
         }));
       const words = q.split(/\s+/).filter(Boolean);

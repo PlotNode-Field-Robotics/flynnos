@@ -200,6 +200,7 @@
         {#if snip}<span class="snip">{snip}</span>{/if}
         <span class="cmeta">
           {#if c.pinned}<span class="pinned" data-testid="codex-pinned">Pinned</span>{/if}
+          {#if c.changed_since_pin}<span data-testid="codex-changed-since-pin">changed since you pinned it, by {c.changed_since_pin}</span>{/if}
           {#each marks as m (m.m)}
             <span class="dot" data-mark={m.m} title={`${MARK[m.m].word}: ${m.n}`}><span class="sr">{MARK[m.m].word}</span>{m.n}</span>
           {/each}
