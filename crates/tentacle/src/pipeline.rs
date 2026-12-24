@@ -1057,11 +1057,11 @@ impl Pipeline {
                     };
                     self.conditions
                         .disk(&device, e.time_ms, d, self.s.disk_full_pct, &mut said);
-                    if !held {
-                        let of = zfs.from.as_deref().unwrap_or(key);
-                        self.conditions
-                            .disk_is_about(key, of, used_pct, self.s.disk_full_pct);
-                    }
+                    // also while a read-only dataset holds the report: the
+                    // figure may be of another one, which it is then about too
+                    let of = zfs.from.as_deref().unwrap_or(key);
+                    self.conditions
+                        .disk_is_about(key, of, used_pct, self.s.disk_full_pct);
                 }
             }
             _ => {}

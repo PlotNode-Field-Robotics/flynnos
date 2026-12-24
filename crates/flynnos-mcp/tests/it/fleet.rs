@@ -209,6 +209,7 @@ struct Node {
     rw_fails: bool,        // a PiKVM that cannot make its root writable
     ro_fails: bool,        // a PiKVM whose `ro` fails after an install
     log_job_dead: bool,    // a Mac whose log job writes nothing with the new version
+    log_job_broken: bool,  // a Mac whose log job wrote nothing before the update either
     fail_after_prev: bool, // stops after tentacle.prev holds the old version
     drop_on_install: bool, // the binary is replaced, then the device goes off
     break_conn: bool,      // the connection breaks, nothing is changed
@@ -273,6 +274,7 @@ impl Node {
             rw_fails: false,
             ro_fails: false,
             log_job_dead: false,
+            log_job_broken: false,
             fail_after_prev: false,
             drop_on_install: false,
             break_conn: false,
@@ -539,7 +541,7 @@ impl Fx {
         };
         let now = n.now.borrow().clone();
         if cmd.contains("FLEET_OSLOG") {
-            return ok(if n.log_job_dead && now == "0.3.22" {
+            return ok(if n.log_job_broken || (n.log_job_dead && now == "0.3.22") {
                 "FLEET_OSLOG=the log job writes nothing\n".into()
             } else {
                 "FLEET_OSLOG=ok\n".into()
@@ -3008,6 +3010,53 @@ fn a_mac_whose_log_job_writes_nothing_is_put_back() {
     };
     assert!(why.contains("the log job writes nothing"), "{why}");
     assert!(why.contains("restored"), "{why}");
+}
+
+/// FT-1863: a log job that was broken before the update (or a Mac without
+/// one) rolls nothing back and halts nothing.
+#[test]
+fn a_log_job_that_was_broken_before_keeps_the_new_version() {
+    let mut fx = with_mac(|m| m.log_job_broken = true);
+    let (cfg, st, clk) = setup("mac-logjob-before");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(!mac_rolled_back(&fx));
+    assert!(st.halted_mac(v(22)).is_none() && st.pending("DV-7").is_none());
+    assert!(
+        fx.tickets
+            .iter()
+            .any(|t| t.1.starts_with("MAC: the log job does not write")),
+        "{:?}",
+        fx.tickets
+    );
+    // asked before the install and after it
+    let cmds = fx.cmds("MAC");
+    let at = |w: &str| cmds.iter().position(|c| c.contains(w)).unwrap();
+    assert!(at("FLEET_OSLOG") < at("shasum -a 256 -c --strict"));
+}
+
+/// The same where the install's result was lost and the Mac is judged by its
+/// health.
+#[test]
+fn a_broken_log_job_does_not_undo_a_mac_whose_result_was_lost() {
+    let mut fx = with_mac(|m| {
+        m.log_job_broken = true;
+        m.lose_poll = true;
+    });
+    let (cfg, st, clk) = setup("mac-logjob-lost");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+    assert!(!mac_rolled_back(&fx));
+    assert!(st.halted_mac(v(22)).is_none());
 }
 
 fn mac_install_cmd(fx: &Fx) -> Option<String> {

@@ -264,7 +264,10 @@ const NO_ANSWER: &str = "the FlynnOS door did not answer";
 
 /// Did the door close, or not open? Anything else is an answer.
 fn door_gone(e: &str) -> bool {
-    e.starts_with("door closed") || e == "the door closed" || e.starts_with(NO_ANSWER)
+    e.starts_with("door closed")
+        || e == "the door closed"
+        || e.starts_with(NO_ANSWER)
+        || e.starts_with(crate::hub::LOST_CALL)
 }
 
 /// `f` again while the door is gone, for at most [`DOOR_PATIENCE`].
@@ -967,6 +970,9 @@ done
     #[test]
     fn a_refusal_is_not_asked_again() {
         assert!(!door_gone("the call was refused"));
+        // the joined client's own words for a restart under a call
+        let lost: Value = serde_json::from_str(&crate::hub::lost_call("1")).unwrap();
+        assert!(door_gone(lost["error"]["message"].as_str().unwrap()));
         let mut calls = 0;
         let r: Result<(), String> = patiently(|| {
             calls += 1;

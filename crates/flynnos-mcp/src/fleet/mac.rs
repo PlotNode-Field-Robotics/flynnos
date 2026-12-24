@@ -343,21 +343,23 @@ until sudo -n launchctl print system/org.flynnos.tentacle-oslog 2>/dev/null | gr
   sleep 5
 done
 look() { sudo -n stat -f '%m %z %i' "$F" 2>/dev/null || true; }
+# does the file differ from the look `$1`?
 changes() {
-  local was n=0
-  was=$(look)
+  local n=0
   while [ "$n" -lt 6 ]; do
     sleep 5
-    [ "$(look)" = "$was" ] || return 0
+    [ "$(look)" = "$1" ] || return 0
     n=$((n + 1))
   done
   return 1
 }
 read -r at size _ <<<"$(look)" || true
 if [ "${size:-0}" -gt 0 ] && [ $(($(date +%s) - ${at:-0})) -le @SINCE@ ]; then say ok; fi
-if changes; then say ok; fi
+if changes "$(look)"; then say ok; fi
+# looked at before the restart: the new start writes its line at once
+was=$(look)
 sudo -n launchctl kickstart -k system/org.flynnos.tentacle-oslog >/dev/null 2>&1 || say 'the log job could not be restarted'
-if changes; then say ok; fi
+if changes "$was"; then say ok; fi
 say 'the log job writes nothing'
 "#;
 
@@ -369,6 +371,23 @@ pub fn log_check(since_s: i64) -> String {
 
 pub fn log_check_with(env: &Env, since_s: i64) -> String {
     env.fill(LOG_CHECK).replace("@SINCE@", &since_s.to_string())
+}
+
+/// How a failed health check after an install begins.
+const NOT_HEALTHY: &str = "not healthy after the install";
+
+/// `why` with a further health check's answer, its lead not said twice.
+fn and_also(why: &str, more: &str) -> String {
+    let lead = format!("{NOT_HEALTHY}: ");
+    let more = match more.strip_prefix(&lead) {
+        Some(rest) if why.contains(NOT_HEALTHY) => rest,
+        _ => more,
+    };
+    if why.contains(more) {
+        why.to_owned()
+    } else {
+        format!("{why}; {more}")
+    }
 }
 
 /// Run [`log_check`]. `done`: when the install ended, if that is known. A
@@ -399,7 +418,32 @@ pub(super) fn log_job_says(cx: &mut Ctx, d: &Dev, done: Option<i64>) -> Result<(
             format!("device: {}", clean(&m, 100))
         }
     };
-    Err(format!("not healthy after the install: {why}"))
+    Err(why)
+}
+
+/// The log job after an update. `Err` only when it worked before the update
+/// and does not now: that is the update's fault. One that was already broken,
+/// or that the old version did not have, is ticketed and the new version is
+/// kept.
+pub(super) fn log_job_after(cx: &mut Ctx, d: &Dev, done: Option<i64>) -> Result<(), String> {
+    let Err(why) = log_job_says(cx, d, done) else {
+        return Ok(());
+    };
+    if cx.state.log_worked(&d.id) {
+        return Err(format!("{NOT_HEALTHY}: {why}"));
+    }
+    cx.blind = false;
+    let v = cx.v.version;
+    let subject = clean(&format!("{}: the log job does not write", d.name), 80);
+    let body = format!(
+        "Tentacle {v} was installed on {name} ({id}) and is kept: its log job was not writing before the update either (or there was none), so the update did not break it. Now: {why}. Look at `launchctl print system/org.flynnos.tentacle-oslog` and /var/log/org.flynnos.tentacle-oslog.err there. Parent: {epic}.",
+        name = d.name,
+        id = d.id,
+        epic = cx.cfg.epic,
+    );
+    let key = format!("tentacle-update-logjob-{v}-{}", d.id);
+    ticket_once(cx, &format!("logjob-{v}-{}", d.id), &key, &subject, &body);
+    Ok(())
 }
 
 pub fn install(i: &MacInstall) -> String {
@@ -623,7 +667,7 @@ pub(super) fn settle(
     if code.is_none() && hl.active && hl.version == Some(cx.v.version) {
         let mut health = check_health_for(cx, d, cx.v.version, None, false);
         if health.is_ok() {
-            health = log_job_says(cx, d, None);
+            health = log_job_after(cx, d, None);
         }
         match health {
             Ok(()) => {
@@ -632,7 +676,7 @@ pub(super) fn settle(
                 return Outcome::Updated(have.to_string());
             }
             Err(e) if cx.blind => return super::rollout::result_unknown(cx, &e),
-            Err(e) => why = format!("{why}; {e}"),
+            Err(e) => why = and_also(&why, &e),
         }
     }
     let note = restore(cx, d, have);
@@ -742,6 +786,10 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         install_sh_sha: &pin.install_sh,
         repo: &cx.cfg.repo,
     });
+    // forgotten first: an old answer must not stand for this update
+    if let Err(e) = cx.state.set_log_worked(&d.id, false) {
+        return Outcome::Unreachable(e);
+    }
     if let Err(e) = cx.state.set_pending(
         &d.id,
         &Pending {
@@ -756,6 +804,13 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
         return Outcome::Unreachable(format!("cannot record the install start: {e}"));
     }
     announce(cx, d, "macos");
+    // a log job that is broken already is not the update's doing (FT-1863)
+    let worked = log_job_says(cx, d, None).is_ok();
+    cx.blind = false;
+    if worked && let Err(e) = cx.state.set_log_worked(&d.id, true) {
+        cx.state.clear_pending(&d.id);
+        return Outcome::Unreachable(e);
+    }
     let started = cx.clock.now_ms();
     let res = run(
         cx,
@@ -843,7 +898,7 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
             let done = cx.clock.now_ms();
             let mut health = super::rollout::check_health(cx, d, Some(started), false);
             if health.is_ok() {
-                health = log_job_says(cx, d, Some(done));
+                health = log_job_after(cx, d, Some(done));
             }
             match health {
                 Ok(()) => None,
@@ -1096,17 +1151,17 @@ case "$n" in
            cp "${a[$((n - 2))]}" "${a[$((n - 1))]}" ;;
   stat) case "$*" in
           *oslog.ndjson*)
-            # the log job's file: one size per look while STUB_GROWS, or
-            # after the job was restarted while STUB_HEADER
-            if [ "${STUB_GROWS:-0}" = 1 ] || { [ "${STUB_HEADER:-0}" = 1 ] && [ -e "$STUB_ROOT/kicked" ]; }; then
-              echo x >> "$STUB_ROOT/grown"
-            fi
+            # the log job's file: one line more per look while STUB_GROWS
+            if [ "${STUB_GROWS:-0}" = 1 ]; then echo x >> "$STUB_ROOT/grown"; fi
             echo "${STUB_MTIME:-100} $(cat "$STUB_ROOT/grown" 2>/dev/null | wc -l | tr -d ' ') 7" ;;
           *) echo "${STUB_STAT:-0 755}" ;;
         esac ;;
   launchctl) case "$1" in
                print) echo "  state = ${STUB_JOB_STATE:-running}"; exit "${STUB_JOB_PRINT_EXIT:-0}" ;;
-               kickstart) touch "$STUB_ROOT/kicked"; exit "${STUB_KICK_EXIT:-0}" ;;
+               # the new start writes its line at once, before anything else
+               # can look (STUB_HEADER)
+               kickstart) if [ "${STUB_HEADER:-0}" = 1 ]; then echo x >> "$STUB_ROOT/grown"; fi
+                          exit "${STUB_KICK_EXIT:-0}" ;;
              esac ;;
   pgrep) c=$(cat "$STUB_ROOT/count" 2>/dev/null || echo 0)
          if [ "$c" -lt "${STUB_PGREP_RUNS:-0}" ]; then echo $((c + 1)) > "$STUB_ROOT/count"; exit 0; fi
@@ -1170,9 +1225,7 @@ exit 0
         let f = w.root.join("script.sh");
         std::fs::write(&f, script).unwrap();
         std::fs::write(&w.log, "").unwrap();
-        for f in ["grown", "kicked"] {
-            let _ = std::fs::remove_file(w.root.join(f));
-        }
+        let _ = std::fs::remove_file(w.root.join("grown"));
         let _ = std::fs::remove_file(w.root.join("count"));
         let _ = std::fs::remove_file(w.root.join("caf.pid"));
         let mut c = Command::new("bash");
@@ -1396,7 +1449,6 @@ exit 0
             let (rc, log) = run_sh(&w, &log_check_with(&w.env, since), vars);
             assert_eq!(rc, 0, "{log}");
             std::fs::write(w.root.join("grown"), seed).unwrap();
-            let _ = std::fs::remove_file(w.root.join("kicked"));
             std::fs::write(&w.log, "").unwrap();
             let out = Command::new("bash")
                 .arg(w.root.join("script.sh"))
@@ -1431,5 +1483,20 @@ exit 0
         assert_eq!(said, "FLEET_OSLOG=the log job writes nothing");
         let (said, _) = check(30, "", &[("STUB_JOB_STATE", "spawn scheduled")]);
         assert_eq!(said, "FLEET_OSLOG=the log job is not running");
+    }
+
+    #[test]
+    fn a_second_health_answer_does_not_repeat_the_lead() {
+        let why = "half done: not healthy after the install: no heartbeat";
+        let more = "not healthy after the install: the log job writes nothing";
+        assert_eq!(
+            and_also(why, more),
+            format!("{why}; the log job writes nothing")
+        );
+        assert_eq!(and_also("lost", more), format!("lost; {more}"));
+        assert_eq!(
+            and_also(why, "not healthy after the install: no heartbeat"),
+            why
+        );
     }
 }

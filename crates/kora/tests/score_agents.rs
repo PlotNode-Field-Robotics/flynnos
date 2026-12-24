@@ -937,3 +937,89 @@ fn after_a_restart_a_new_plan_has_a_new_id_and_key_and_a_used_key_stays_used() {
     assert!(done["replayed"] != true);
     assert!(kora.with_real(|e| e.marks().contains_key(&more[1])));
 }
+
+/// FT-1877: the server stopped between the marks and the saved result.
+#[test]
+fn a_retry_after_a_cut_off_apply_says_it_cannot_tell() {
+    let t = Tmp::new("cutoff");
+    let kora = with_rows(&t);
+    let base = kora_rows(&kora)[0].clone();
+    let row = add_rows(&kora, &base, "DV-13", "cut", &[1]).remove(0);
+    let ops = json!([{"op": "kora_score", "target": row, "verdict": "right", "note": "n"}]);
+    let plan = kora.score_plan(&ops, &who(), T0).unwrap();
+    apply(&kora, &plan, "k-cut-0001", T0 + 1).unwrap();
+    drop(kora);
+    let file = t.path().join("kora/score_keys.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved[0]["result"] = serde_json::Value::Null;
+    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let kora = open(t.path());
+    let r = apply(&kora, &plan, "k-cut-0001", T0 + 2).unwrap();
+    assert_eq!(r["unknown"], true, "{r}");
+    assert_eq!(r["in_progress"], false, "{r}");
+    assert!(
+        r["note"].as_str().unwrap().contains("cannot be told"),
+        "{r}"
+    );
+}
+
+#[test]
+fn two_calls_at_once_with_one_key_write_once() {
+    for round in 0..8 {
+        let t = Tmp::new("atonce");
+        let kora = with_rows(&t);
+        let base = kora_rows(&kora)[0].clone();
+        let more = add_rows(&kora, &base, "DV-13", "two", &[1, 2]);
+        let plan = |id: &str| {
+            let ops = json!([{"op": "kora_score", "target": id, "verdict": "right", "note": "n"}]);
+            kora.score_plan(&ops, &who(), T0).unwrap()
+        };
+        let plans = [plan(&more[0]), plan(&more[1])];
+        let gate = std::sync::Barrier::new(2);
+        let key = format!("k-once-{round:04}");
+        let done: Vec<_> = std::thread::scope(|s| {
+            let calls: Vec<_> = plans
+                .iter()
+                .map(|p| {
+                    s.spawn(|| {
+                        gate.wait();
+                        apply(&kora, p, &key, T0 + 1)
+                    })
+                })
+                .collect();
+            calls.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert_eq!(done.iter().filter(|r| r.is_ok()).count(), 1, "{done:?}");
+        assert!(
+            done.iter()
+                .any(|r| matches!(r, Err(e) if e.code == "idempotency_key_reused")),
+            "{done:?}"
+        );
+        let marked =
+            kora.with_real(|e| more.iter().filter(|id| e.marks().contains_key(*id)).count());
+        assert_eq!(marked, 1);
+    }
+}
+
+#[test]
+fn a_damaged_key_file_is_kept_aside_and_said_in_health() {
+    let t = Tmp::new("damaged");
+    drop(with_rows(&t));
+    std::fs::write(t.path().join("kora/score_keys.json"), "{not json").unwrap();
+    let kora = open(t.path());
+    let h = kora.health_view(T0);
+    assert!(
+        h["score_keys_error"]
+            .as_str()
+            .unwrap()
+            .contains("score_keys.json not read"),
+        "{h}"
+    );
+    assert!(t.path().join("kora/score_keys.json.bad").exists());
+    drop(kora);
+    // still said after the next restart
+    let h = open(t.path()).health_view(T0);
+    assert!(h["score_keys_error"].is_string(), "{h}");
+}

@@ -41,6 +41,8 @@ Proof is something to talk through with Flynn, never permission: going live is d
 - `not_supported`: Kora is off, or the op is mixed with item ops, or sent to `apply` without a plan.
 - `invalid_argument` also covers ops that cover the same row, and an `expect_rows` that is not the plan's `rows` (the plan stays for a retry).
 - `plan_not_found`, `plan_expired`: plan again.
+- A retry with the same `idempotency_key` gives the first result again (`replayed`). If the first call still runs, or the server stopped in the middle of it, the answer is `outcome: unknown` and says which: send it again a little later, or read the rows and plan again, with a new key, for what is not marked.
+- The limit of that memory: the last 1000 applied keys are kept, and none from before this was added. A retry with a key that is no longer remembered gets `plan_not_found` after a restart, which says only that this call wrote nothing; read the rows to see what the first one did. A key file that cannot be read is moved to `score_keys.json.bad` and shown in [@kora](../registry/kora.md) health.
 
 ## Example
 

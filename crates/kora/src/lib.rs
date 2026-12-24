@@ -330,6 +330,8 @@ pub struct Kora {
     /// Scoring plans an agent made over the MCP, waiting to be applied
     /// (FT-1363).
     score_plans: Mutex<score::Book>,
+    /// Why the applied scoring keys could not be read at this start.
+    score_keys_error: Option<String>,
     /// Devices the config names that there is no record of.
     config_errors: Vec<String>,
     /// Why the ingest listener is not listening (FT-1471).
@@ -590,8 +592,8 @@ impl Kora {
             log(Level::Warn, w);
         }
         let (score_plans, warning) = score::Book::load(dir);
-        if let Some(w) = warning {
-            log(Level::Warn, &w);
+        if let Some(w) = &warning {
+            log(Level::Warn, w);
         }
         let kora = Kora {
             cfg,
@@ -632,6 +634,7 @@ impl Kora {
             config_errors,
             ingest_off: Mutex::new(None),
             score_plans: Mutex::new(score_plans),
+            score_keys_error: warning,
         };
         Ok(kora)
     }

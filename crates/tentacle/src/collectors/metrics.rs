@@ -675,7 +675,12 @@ impl Metrics {
                 if m.read_only {
                     // not reported; if a report was about it before it
                     // turned read-only, it is not emptied either
-                    if fill >= close_below && fill > pool.used_pct() && held.len() < QUIET_MAX {
+                    // (never a snapshot: none was writable to be reported)
+                    if fill >= close_below
+                        && fill > pool.used_pct()
+                        && !m.source.contains('@')
+                        && held.len() < QUIET_MAX
+                    {
                         held.push(cut(&m.target, 400).to_string());
                     }
                 } else if fill > fullest.as_ref().map_or(pool.used_pct(), |f| f.0) {

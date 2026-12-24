@@ -364,10 +364,18 @@ impl Conditions {
     }
 
     /// Was the open report of `key` about one of these mounts (NUL between)?
-    pub fn disk_was_about(&self, key: &str, mounts: &str) -> bool {
-        self.disks
-            .get(&mount_id(key))
-            .is_some_and(|l| l.over && mounts.split('\0').any(|m| l.about.contains(&mount_id(m))))
+    /// A report from before this was recorded (an older state file) is taken
+    /// to be about all of them, and they are recorded.
+    pub fn disk_was_about(&mut self, key: &str, mounts: &str) -> bool {
+        let Some(l) = self.disks.get_mut(&mount_id(key)).filter(|l| l.over) else {
+            return false;
+        };
+        if l.about.is_empty() {
+            l.about
+                .extend(mounts.split('\0').take(MAX_ABOUT).map(mount_id));
+            return true;
+        }
+        mounts.split('\0').any(|m| l.about.contains(&mount_id(m)))
     }
 
     /// The figure just taken for `key` is that of the mount `of`.

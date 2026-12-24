@@ -125,6 +125,15 @@ where
             &Self::kora_caller(who, actor),
             now,
         ) {
+            // reserved and not answered: never "nothing was written"
+            Ok(data) if data["unknown"] == true => {
+                let running = data["in_progress"] == true;
+                let mws = json!({"shape": "write-result/0.2", "outcome": "unknown",
+                    "repeat": if running { "same_key" } else { "read_first" },
+                    "operation": op, "in_progress": running});
+                let text = data["note"].as_str().unwrap_or("Not known.").to_string();
+                write_done(mws, data, &text, true)
+            }
             Ok(mut data) => {
                 // one comment on the log ticket for the whole plan: who,
                 // from which session and door, which plan, how many, which

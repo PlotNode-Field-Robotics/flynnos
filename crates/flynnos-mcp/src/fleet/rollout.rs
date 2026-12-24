@@ -1530,7 +1530,7 @@ fn settle_pending(cx: &mut Ctx, d: &Dev, p: &Pending) -> Outcome {
     }
     let mut health = check_health_for(cx, d, p.target, None, false);
     if p.mac && health.is_ok() {
-        health = super::mac::log_job_says(cx, d, None);
+        health = super::mac::log_job_after(cx, d, None);
     }
     match health {
         Ok(()) => {
@@ -3680,9 +3680,11 @@ fn rollout_title(rep: &Report, v: Version) -> String {
         "nothing was overwritten",
         "RESTORE FAILED",
     ];
-    let not = rep.count(
-        |o| matches!(o, Outcome::Failed(w) if NOT_ROLLED_BACK.iter().any(|n| w.contains(n))),
-    );
+    // a restore that only left a part over (exit 72, 73) did go back
+    let not = rep.count(|o| {
+        matches!(o, Outcome::Failed(w) if !w.contains("the old program is back")
+            && NOT_ROLLED_BACK.iter().any(|n| w.contains(n)))
+    });
     let mut title = format!(
         "Tentacle {v} rollout: {} done, {} waiting, {} rolled back",
         rep.done(),
@@ -3913,5 +3915,30 @@ mod tests {
         ] {
             assert!(!looks_like_a_date(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_title_counts_a_partly_restored_device_as_rolled_back() {
+        let row = |w: &str| Row {
+            name: "a".into(),
+            outcome: Outcome::Failed(w.into()),
+        };
+        let rep = Report {
+            rows: vec![
+                row(
+                    "x; RESTORE FAILED (exit 72): y; the old program is back, the old log job is not",
+                ),
+                row(
+                    "x; RESTORE FAILED (exit 73): y; the old program is back, the Tentacle did not restart",
+                ),
+                row("x; RESTORE FAILED (exit 70): y; nothing was overwritten"),
+                row("x; nothing was changed on the device; no rollback"),
+            ],
+            ..Report::default()
+        };
+        assert!(
+            rollout_title(&rep, Version(0, 3, 9))
+                .ends_with("2 rolled back, 2 failed without a rollback")
+        );
     }
 }

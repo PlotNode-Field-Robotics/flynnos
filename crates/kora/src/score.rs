@@ -69,6 +69,8 @@ const MAX_PLANS: usize = 50;
 const MAX_DONE: usize = 1000;
 /// Where the finished keys are kept, in Kora's folder.
 const KEYS_FILE: &str = "score_keys.json";
+/// A [`KEYS_FILE`] that could not be read, moved aside.
+pub(crate) const KEYS_BAD_FILE: &str = "score_keys.json.bad";
 
 // ---------------------------------------------------------------- pairing
 
@@ -796,8 +798,11 @@ pub struct Book {
     /// Plans made since this start, for [`PlanRec::made`].
     made: u64,
     open: BTreeMap<u64, PlanRec>,
-    /// The keys applied, oldest first; also in [`KEYS_FILE`].
+    /// The keys applied, oldest first; also in [`KEYS_FILE`]. One whose
+    /// result is null is reserved: its marks were being written.
     done: VecDeque<Done>,
+    /// The (agent, key) pairs being applied by a call that still runs.
+    running: BTreeSet<(String, String)>,
 }
 
 /// One applied key: whose, for which plan, and the result it gave.
@@ -826,13 +831,26 @@ impl Book {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => Some(e.to_string()),
         };
-        let warning = warning.map(|e| format!("kora: {KEYS_FILE} not read: {e}"));
+        let warning = warning.map(|e| {
+            // kept aside, so the next save does not write over it
+            let aside = match std::fs::rename(&path, dir.join(KEYS_BAD_FILE)) {
+                Ok(()) => format!("; kept as {KEYS_BAD_FILE}"),
+                Err(_) => String::new(),
+            };
+            format!("kora: {KEYS_FILE} not read: {e}{aside}")
+        });
         (book, warning)
     }
 
     fn save(&self, dir: &Path) -> std::io::Result<()> {
         let bytes = serde_json::to_vec(&self.done).map_err(std::io::Error::other)?;
         crate::files::write_atomic(&dir.join(KEYS_FILE), &bytes)
+    }
+
+    /// Drop the reservation of a call that wrote nothing.
+    fn unreserve(&mut self, agent: &str, key: &str) {
+        self.done
+            .retain(|d| !(d.agent == agent && d.key == key && d.result.is_null()));
     }
 
     /// A plan number no restart hands out again: random, 48 bits, never 0.
@@ -1417,6 +1435,11 @@ impl Kora {
     /// the caller that made the plan can apply it; a retry under the same
     /// key gives the first result again, also after a restart, and the key
     /// with another plan is refused.
+    ///
+    /// The key is reserved before the marks are written. A retry that finds
+    /// it reserved answers `"unknown": true`: the first call still runs, or
+    /// ended without saying what it wrote. The last [`MAX_DONE`] keys are
+    /// remembered.
     pub fn score_apply(
         &self,
         plan_id: &str,
@@ -1428,7 +1451,7 @@ impl Kora {
         let not_found = || {
             Refusal {
             code: "plan_not_found",
-            message: "no such plan for you: it was never made, already used, or the server restarted; nothing was done".into(),
+            message: "no such plan for you: it was never made, already used, or the server restarted; this call wrote nothing".into(),
         }
         };
         let n = plan_id
@@ -1449,6 +1472,18 @@ impl Kora {
                             "idempotency_key {key:?} was already used for another plan; nothing was written. Use a new key."
                         ),
                     });
+                }
+                if d.result.is_null() {
+                    let running = book
+                        .running
+                        .contains(&(caller.agent.clone(), key.to_string()));
+                    let note = if running {
+                        "This plan is being applied right now by an earlier call with this key; this call wrote nothing. Send it again a little later, with the same key."
+                    } else {
+                        "An earlier call with this key started this plan and did not say how it ended, so it cannot be told what it wrote: all, some or none of the marks may be stored. This call wrote nothing. Read the rows (get @kora/would-haves, @kora/score) and, for what is not marked, plan again with a new key."
+                    };
+                    return Ok(json!({"unknown": true, "in_progress": running,
+                        "plan": plan_id, "note": note}));
                 }
                 let mut r = d.result.clone();
                 r["replayed"] = json!(true);
@@ -1478,7 +1513,42 @@ impl Kora {
                     message: "the plan expired; plan again. Nothing was done.".into(),
                 });
             }
+            // reserved under the same lock as the lookup, and saved before
+            // anything is written
+            book.done.push_back(Done {
+                agent: caller.agent.clone(),
+                key: key.to_string(),
+                plan: plan_id.to_string(),
+                result: Value::Null,
+            });
+            while book.done.len() > MAX_DONE {
+                book.done.pop_front();
+            }
+            book.running.insert((caller.agent.clone(), key.to_string()));
+            // a key that cannot be saved is remembered until the next
+            // restart, and the log says so
+            if let Err(e) = book.save(&self.dir) {
+                self.log(
+                    crate::Level::Warn,
+                    &format!("kora: {KEYS_FILE} not saved: {e}"),
+                );
+            }
             rec
+        };
+        // gives the reservation up: `wrote` says whether marks were stored
+        let give_up = |wrote: u64| {
+            let mut book = lock_book(&self.score_plans);
+            book.running
+                .remove(&(caller.agent.clone(), key.to_string()));
+            if wrote == 0 {
+                book.unreserve(&caller.agent, key);
+                if let Err(e) = book.save(&self.dir) {
+                    self.log(
+                        crate::Level::Warn,
+                        &format!("kora: {KEYS_FILE} not saved: {e}"),
+                    );
+                }
+            }
         };
         let by = crate::enrol_safe(&caller.agent, MAX_BY);
         let door = crate::enrol_safe(&caller.door, 16);
@@ -1510,6 +1580,8 @@ impl Kora {
         if day_marks + new_marks > MAX_MARKS_PER_AGENT_DAY
             || day_misses + new_misses > MAX_MISSES_PER_AGENT_DAY
         {
+            drop(g);
+            give_up(0);
             return Err(Refusal {
                 code: "too_many",
                 message: format!(
@@ -1600,11 +1672,16 @@ impl Kora {
             let n_batch = batch.len() as u64;
             let copy = batch.clone();
             if let Err(e) = eng.add_marks(batch) {
+                drop(g);
+                give_up(written);
+                let kept = if written == 0 {
+                    "nothing of this plan was kept in memory".to_string()
+                } else {
+                    format!("{written} mark(s) of the other store were stored")
+                };
                 return Err(Refusal {
                     code: "internal_error",
-                    message: format!(
-                        "could not store the marks: {e}; nothing of this plan was kept in memory. Plan again"
-                    ),
+                    message: format!("could not store the marks: {e}; {kept}. Plan again"),
                 });
             }
             written += n_batch;
@@ -1625,17 +1702,15 @@ impl Kora {
                 "marked": written, "verdicts": verdicts},
         });
         let mut book = lock_book(&self.score_plans);
-        book.done.push_back(Done {
-            agent: caller.agent.clone(),
-            key: key.to_string(),
-            plan: plan_id.to_string(),
-            result: res.clone(),
-        });
-        while book.done.len() > MAX_DONE {
-            book.done.pop_front();
+        book.running
+            .remove(&(caller.agent.clone(), key.to_string()));
+        if let Some(d) = book
+            .done
+            .iter_mut()
+            .find(|d| d.agent == caller.agent && d.key == key)
+        {
+            d.result = res.clone();
         }
-        // the marks are stored: a key that cannot be saved is remembered
-        // until the next restart, and the log says so
         if let Err(e) = book.save(&self.dir) {
             self.log(
                 crate::Level::Warn,
