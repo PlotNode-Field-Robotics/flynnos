@@ -223,7 +223,12 @@ fn hub_pids(ledger: &Path) -> Vec<i32> {
         .collect()
 }
 
-/// Stops every hub of a ledger when a test ends, pass or fail.
+/// Stops every hub of a ledger when a test ends, pass or fail, and then
+/// removes the ledger's folder. A test must not remove that folder itself:
+/// the hubs' pids are read from the log in it, and with the log gone nothing
+/// was stopped. Each hub left that way stayed up for its idle time, and one
+/// that has redacted text holds the scrubber (about 50 MB), so together they
+/// did not fit beside the memory hog of the virtual ARCADE (FT-46).
 pub(crate) struct Hubs(pub(crate) PathBuf);
 
 impl Drop for Hubs {
@@ -231,6 +236,9 @@ impl Drop for Hubs {
         for pid in hub_pids(&self.0) {
             // SAFETY: kill(2) on a pid this test's clients started.
             unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -299,7 +307,6 @@ fn many_clients_at_once_write_through_one_ledger_owner() {
     for c in clients {
         c.close();
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -349,7 +356,6 @@ fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
     for x in [a, b, c] {
         x.close();
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// R7 guard for FT-376: a client must outlive its hub dying, every time.
@@ -375,7 +381,6 @@ fn a_client_survives_its_owner_dying_repeatedly() {
             "client exited in round {round}"
         );
         a.close();
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -403,7 +408,6 @@ fn the_owner_outlives_its_first_client_and_leaves_when_idle() {
     let mut c = Client::start(&ledger, "gamma", 1);
     assert_eq!(c.total(), 1);
     c.close();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -438,7 +442,6 @@ fn a_ledger_held_by_a_non_sharing_process_is_a_clear_error() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("does not share it"), "{err}");
     assert!(start.elapsed() < Duration::from_secs(60));
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// What the desktop app does: one server for the main chat, then a pool of
@@ -483,7 +486,6 @@ fn an_app_starting_one_then_four_then_killing_the_first_still_writes_everywhere(
     for c in pool {
         c.close();
     }
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The shared service is configured by its own arguments only: a read-only
@@ -517,7 +519,6 @@ fn a_read_only_client_that_starts_the_service_does_not_make_it_read_only() {
     assert_eq!(hub_pids(&ledger).len(), 1);
     ro.close();
     rw.close();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Two windows with the same --agent and no --session are two sessions.
@@ -536,7 +537,6 @@ fn the_same_agent_in_two_windows_gets_two_sessions() {
     assert!(h.contains(&pa) && h.contains(&pb), "{h}");
     a.close();
     b.close();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// #255: a client started a hub on flynnosd's data dir while flynnosd was
@@ -587,7 +587,6 @@ fn flynnosd_takes_its_data_dir_over_from_a_hub_and_sessions_survive() {
     a.settle();
     assert_eq!(a.total(), 1);
     a.close();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A synthetic SSH key line's base64 blob (ed25519 shape, fixed bytes).
@@ -658,7 +657,6 @@ fn warn_mode_serves_the_listed_keys_agent_and_flags_the_mismatch() {
     assert!(b["actor"].get("key").is_none(), "{}", b["actor"]);
     c.close();
     l.close();
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Enforce mode refuses an unlisted key at the hello, and the client says why.
@@ -685,7 +683,6 @@ fn enforce_mode_refuses_an_unlisted_key_with_a_clear_message() {
         err.contains("refused this client") && err.contains("not listed"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Enforce refuses an SSH client that brings no key (no ExposeAuthInfo).
@@ -709,7 +706,6 @@ fn enforce_mode_refuses_an_ssh_client_without_a_key() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(err.contains("ExposeAuthInfo"), "{err}");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// `--join` only joins a running service: with none running it fails fast and

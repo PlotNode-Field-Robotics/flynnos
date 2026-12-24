@@ -33,8 +33,8 @@ impl Drop for Srv {
         // Stop the hub now, not after its idle second: one that has redacted
         // text holds the scrubber (about 50 MB), and several of them at once
         // did not fit beside the memory hog of the virtual ARCADE (FT-46).
+        // The guard removes the folder once the hub is stopped.
         drop(crate::hub::Hubs(self.dir.join("disc.seg")));
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

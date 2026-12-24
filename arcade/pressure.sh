@@ -5,9 +5,10 @@
 # (checked by the driver from the .res files).
 set -u
 LIMIT_KB=$((2048 * 1024))
-# Free must be more than one case may use (BUDGET_KB, 384 MB) plus the programs
-# it starts. With ~390 MB free the kernel killed the hog beside a 220 MB test
-# that was starting binaries (FT-46).
+# Free must be more than one case may use (BUDGET_KB, 384 MB per process) and
+# what it starts. With ~390 MB free there was no room (FT-46): flynnos-mcp's
+# `it` alone holds about 200 MB since the server redacts with the scrubber, and
+# each hub its tests have running about 50 MB more, several at a time.
 FREE_KB=$((450 * 1024))
 # 1 MB strings x 1500 ~ 1.5 GB held by awk, then it sleeps. The sleep must
 # outlast the cases (they took about 120 s on one cpu, and a hog that had simply
