@@ -20,7 +20,7 @@ use crate::Tron;
 use crate::principal::{Principal, Role};
 use flynnos_items::canon::hash_value;
 use flynnos_items::ids::display;
-use flynnos_items::model::{ATTACHMENT, View};
+use flynnos_items::model::{ATTACHMENT, View, utc_date};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::Problem;
 use flynnos_items::store::Failure;
@@ -52,6 +52,8 @@ pub struct Place {
     pub link: Option<String>,
     /// The JSON pointer of the field that names the hash.
     pub field: Option<String>,
+    /// `cm-n`, for a comment that names the hash.
+    pub comment: Option<String>,
     pub live: bool,
     /// The place as one line: what `uses` holds and the passkey approves.
     pub line: String,
@@ -62,8 +64,14 @@ pub struct Place {
 pub struct Report {
     pub size: u64,
     pub mime: String,
-    /// The names it is attached under, on the items that may be named.
+    /// The names it is attached under on the items that may be named, and,
+    /// unless a hidden item uses it, the names it was uploaded under.
     pub names: Vec<String>,
+    /// When the bytes were first sent, and by whom.
+    pub uploaded_at: i64,
+    pub uploaded_by: String,
+    /// Said when a hidden item uses the file, or no name is recorded.
+    pub name_note: Option<String>,
     pub places: Vec<Place>,
     /// Places on hidden kinds: a count, no names.
     pub hidden: usize,
@@ -104,9 +112,10 @@ pub fn report(view: &View, hash: &str) -> Option<Report> {
         let kind = item.map_or("", |i| i.kind.as_str()).to_owned();
         let id = display(u.item);
         let link = u.link.and_then(|no| view.links.get(no));
-        let how = match (&u.link, &u.field) {
-            (Some(no), _) => format!("{} LK-{no}", link.map_or(ATTACHMENT, |r| r.ty.as_str())),
-            (None, f) => format!("field {}", f.as_deref().unwrap_or("")),
+        let how = match (&u.link, &u.comment, &u.field) {
+            (Some(no), ..) => format!("{} LK-{no}", link.map_or(ATTACHMENT, |r| r.ty.as_str())),
+            (None, Some(no), _) => format!("comment cm-{no}"),
+            (None, None, f) => format!("field {}", f.as_deref().unwrap_or("")),
         };
         let line = format!("{id} {how}{}", if u.live { "" } else { " (removed)" });
         all.push(line.clone());
@@ -116,6 +125,7 @@ pub fn report(view: &View, hash: &str) -> Option<Report> {
             .is_some_and(|f| f.starts_with("/extracted/"));
         if let Some(it) = item
             && u.live
+            && u.comment.is_none()
             && it.closed.is_none()
             && matches!(it.kind.as_str(), "rule" | "procedure")
         {
@@ -147,15 +157,43 @@ pub fn report(view: &View, hash: &str) -> Option<Report> {
             kind,
             link: u.link.map(|no| format!("LK-{no}")),
             field: u.field,
+            comment: u.comment.map(|no| format!("cm-{no}")),
             live: u.live,
             line,
         });
     }
     all.sort();
+    // an upload's name may say what a hidden item is about
+    if hidden == 0 {
+        let key = format!("blob:sha256:{hash}");
+        names.extend(view.journal.values().filter_map(|j| {
+            let name = j.blob.get("names")?.get(&key)?.as_str()?;
+            Some(name.to_owned())
+        }));
+    }
+    let facts = format!(
+        "{}, {} bytes, uploaded {} (UTC) by {}",
+        blob.mime,
+        blob.size,
+        utc_date(blob.meta.t),
+        blob.meta.agent
+    );
+    let name_note = if hidden > 0 {
+        Some(format!(
+            "A hidden item uses this file, so its upload name is not shown. It is {facts}."
+        ))
+    } else {
+        names
+            .is_empty()
+            .then(|| format!("No name is recorded for this file. It is {facts}."))
+    };
     Some(Report {
         size: blob.size,
         mime: blob.mime.clone(),
         names: names.into_iter().collect(),
+        uploaded_at: blob.meta.t,
+        uploaded_by: blob.meta.agent.clone(),
+        name_note,
         places,
         hidden,
         blockers: needed.into_values().collect(),

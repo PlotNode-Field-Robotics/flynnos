@@ -13,7 +13,7 @@ use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
 use flynnos_tron::interim::forget::report;
 use flynnos_tron::{
-    OwnerProof, OwnerVerifier, Plugin, Plugins, Principal, RulePack, Tron, TronConfig,
+    Done, OwnerProof, OwnerVerifier, Plugin, Plugins, Principal, RulePack, Tron, TronConfig,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -494,11 +494,19 @@ fn a_forget_lists_every_use_and_its_pulled_out_text_is_shown_no_more() {
     }
     let sc = ok(&core, "get", json!({"ids": [id], "view": "full"}));
     assert!(sc.to_string().contains("heliotrope kept words"), "{sc}");
-    // a later write does not bring it back
-    drop(core);
-    let core = procedures(&dir);
-    let sc = ok(&core, "get", json!({"ids": [id], "view": "full"}));
-    assert!(!sc.to_string().contains("zebraquill"), "{sc}");
+    // a later write of the same words does not bring them back
+    let v = sc["items"][0]["v"].clone();
+    run_op(
+        &core,
+        json!({"op": "update", "id": id, "expected_version": v, "set": {"extracted": [
+            {"blob": gone, "text": "zebraquill marmalade"},
+            {"blob": kept, "text": "heliotrope kept words"}]}}),
+        "k-fg-again",
+    );
+    for view in ["full", "history"] {
+        let sc = ok(&core, "get", json!({"ids": [id], "view": view}));
+        assert!(!sc.to_string().contains("zebraquill"), "{sc}");
+    }
     drop(core);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -589,8 +597,17 @@ fn a_purge_cut_short_anywhere_is_finished_by_the_next_one() {
     assert_eq!(core.purge_forgotten(), Vec::<String>::new());
     assert!(!bytes_at(&dir, &a).exists() && !cached.exists());
 
-    // after the delete, before the wipe
+    // a finished purge is not run again: the cache made since stays
     fill();
+    assert_eq!(core.purge_forgotten(), Vec::<String>::new());
+    assert!(cached.exists());
+
+    // after the delete, before the wipe: nothing says the purge finished
+    let done = dir
+        .join("previews/forgotten")
+        .join(a.strip_prefix("blob:sha256:").unwrap())
+        .with_extension("done");
+    std::fs::remove_file(done).unwrap();
     assert_eq!(core.purge_forgotten(), Vec::<String>::new());
     assert!(!cached.exists());
 
@@ -657,6 +674,11 @@ fn a_preview_job_finishing_after_a_forget_drops_its_output() {
     );
     assert!(matches!(out, flynnos_preview::Outcome::Failed { .. }));
     cache.put(&id, "text/plain", None, &done()).unwrap();
+    // nothing was even made for it: not a folder of the deriver
+    std::fs::remove_dir_all(dir.join("previews")).unwrap();
+    cache.mark_forgotten(&id).unwrap();
+    cache.put(&id, "text/plain", None, &done()).unwrap();
+    assert_eq!(std::fs::read_dir(dir.join("previews")).unwrap().count(), 1);
     fn files(dir: &Path) -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir)
             .into_iter()
@@ -673,5 +695,124 @@ fn a_preview_job_finishing_after_a_forget_drops_its_output() {
     }
     let left = files(&dir.join("previews"));
     assert_eq!(left, [dir.join("previews/forgotten").join(id.hex())]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Old versions are rebuilt from a write's `before`: no diff, rollback or
+/// undo gives a forgotten file's text back.
+#[test]
+fn a_diff_rollback_or_undo_never_shows_forgotten_text() {
+    let dir = scratch("versions");
+    let core = procedures(&dir);
+    let gone = stored(&core, "synthetic edited scan", "k-fg-ver-up");
+    let made = run_op(
+        &core,
+        json!({"op": "create", "kind": "article", "fields": {"title": "Synthetic manual",
+            "type": "note", "extracted": [{"blob": gone, "text": "zebraquill marmalade"}]}}),
+        "k-fg-ver-art",
+    );
+    let id = made["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    let v = ok(&core, "get", json!({"ids": [id]}))["items"][0]["v"].clone();
+    let edit = run_op(
+        &core,
+        json!({"op": "update", "id": id, "expected_version": v, "set": {"title": "Edited",
+            "extracted": [{"blob": gone, "text": "quokka lantern"}]}}),
+        "k-fg-ver-edit",
+    );
+    let rc = edit["data"]["ledger"]["receipt"].clone();
+    commit_forget(&core, &gone, "k-fg-ver-forget");
+
+    let clean = |what: &str, sc: &Value| {
+        let text = sc.to_string();
+        assert!(!text.contains("zebraquill"), "{what}: {sc}");
+        assert!(!text.contains("quokka"), "{what}: {sc}");
+    };
+    let diff = format!("@codex/diff/{id}/1/2");
+    clean(
+        "diff",
+        &ok(&core, "get", json!({"ids": [diff], "view": "full"})),
+    );
+    let v = ok(&core, "get", json!({"ids": [id]}))["items"][0]["v"].clone();
+    for op in [
+        json!({"op": "rollback_article", "id": id, "to": 1, "expected_version": v}),
+        json!({"op": "undo", "receipt": rc}),
+    ] {
+        let (sc, _) = call(&core, "plan", json!({"ops": [op], "preview": "full"}));
+        clean("plan", &sc);
+    }
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the confirm names: the upload name of a file never attached, every
+/// comment naming it, and no upload name when a hidden item uses it.
+#[test]
+fn a_report_names_the_file_and_counts_hidden_uses() {
+    let dir = scratch("names");
+    let core = procedures(&dir);
+    let report_of = |blob: &str| {
+        let hash = blob.strip_prefix("blob:sha256:").unwrap();
+        core.tron.reader().read(|v, _| report(v, hash)).unwrap()
+    };
+    let blob = stored(&core, "synthetic never attached", "k-fg-name-up");
+    let r = report_of(&blob);
+    assert_eq!(r.names, ["a.txt"]);
+    assert_eq!((r.uploaded_by.as_str(), r.name_note), ("a", None));
+
+    let note = ok(
+        &core,
+        "apply",
+        json!({"ops": [{"op": "capture", "subject": "a note"}], "idempotency_key": "k-fg-name-note"}),
+    );
+    let note = note["data"]["created_ids"][0].as_str().unwrap().to_owned();
+    ok(
+        &core,
+        "apply",
+        json!({"ops": [{"op": "comment", "id": note, "body": format!("see {blob}")}],
+            "idempotency_key": "k-fg-name-cm"}),
+    );
+    let uses = report_of(&blob).uses();
+    assert!(
+        uses.len() == 1 && uses[0].starts_with(&format!("{note} comment cm-")),
+        "{uses:?}"
+    );
+
+    // a mark is a hidden kind: a count, and the upload name stays unsaid
+    let me = Principal::web_human("flynn", "portal:s-test-1");
+    let mark = json!([{"op": "create", "kind": "mark", "fields": {
+        "target": "gem:item-kind/bug", "style": "yellow", "quote": blob}}]);
+    assert!(matches!(
+        core.tron.apply_inline(&me, &mark, "k-fg-name-mark"),
+        Ok(Done::Applied(_))
+    ));
+    let r = report_of(&blob);
+    assert_eq!((r.hidden, r.places.len()), (1, 1));
+    assert_eq!(r.uses().last().map(String::as_str), Some("hidden 1"));
+    assert!(r.names.is_empty(), "{:?}", r.names);
+    assert!(
+        r.name_note.is_some_and(|n| n.contains("hidden item")),
+        "a note"
+    );
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An upload holding the blob store past the purge's wait: the retry deletes.
+#[test]
+fn a_purge_kept_out_of_the_store_is_retried() {
+    let dir = scratch("retry");
+    let core = boot(&dir);
+    let blob = stored(&core, "synthetic held", "k-fg-retry-up");
+    commit_forget(&core, &blob, "k-fg-retry-forget");
+    let held = flynnos_blobs::BlobStore::open(dir.join("blobs"), 1 << 20, 1 << 30).unwrap();
+    assert!(!core.purge_forgotten().is_empty());
+    assert!(bytes_at(&dir, &blob).is_file());
+    let wait = std::time::Duration::from_millis(100);
+    let retry = core.retry_purge(&[wait, wait], |_| {}).unwrap();
+    std::thread::sleep(wait * 3);
+    drop(held);
+    retry.join().unwrap();
+    assert!(!bytes_at(&dir, &blob).exists());
+    drop(core);
     let _ = std::fs::remove_dir_all(&dir);
 }

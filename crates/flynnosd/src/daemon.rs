@@ -4,6 +4,7 @@ use crate::commands::Ctx;
 use crate::config::Config;
 use crate::health::{self, Status};
 use crate::logging;
+use crate::portal::forget::{PURGE_RETRIES, log_purge};
 use crate::store;
 use disc_store_file::FileStore;
 use flynnos_items::store::{OsRng, SystemClock};
@@ -372,8 +373,11 @@ fn purge_forgotten(tron: &Tron<FileStore>, data: &std::path::Path) {
     let hashes: Vec<String> = tron
         .reader()
         .read(|v, _| v.forgotten.keys().cloned().collect());
-    for why in flynnos_mcp::blobs::purge_forgotten(&data.join("blobs"), &hashes) {
-        logging::error("purge incomplete", &[("why", &why)]);
+    let blobs = data.join("blobs");
+    let failed = flynnos_mcp::blobs::purge_forgotten(&blobs, &hashes);
+    failed.iter().for_each(|why| log_purge(why));
+    if !failed.is_empty() {
+        flynnos_mcp::blobs::retry_purge(blobs, hashes, &PURGE_RETRIES, log_purge);
     }
 }
 

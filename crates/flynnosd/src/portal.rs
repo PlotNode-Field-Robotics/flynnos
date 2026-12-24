@@ -54,7 +54,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// The owner's forget-a-file (FT-1554).
-mod forget;
+pub(crate) mod forget;
 
 /// How often the ledger head is looked at for the change stream.
 const WATCH_EVERY: Duration = Duration::from_millis(500);

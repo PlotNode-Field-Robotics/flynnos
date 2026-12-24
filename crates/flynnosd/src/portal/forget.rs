@@ -5,6 +5,19 @@
 
 use super::*;
 use flynnos_tron::interim::forget::{Report, report};
+use std::time::Duration;
+
+/// The waits before a purge that failed is tried again: an upload may hold
+/// the blob store longer than a purge waits for it.
+pub(crate) const PURGE_RETRIES: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
+
+pub(crate) fn log_purge(why: &str) {
+    logging::error("purge incomplete", &[("why", why)]);
+}
 
 /// What the confirm must say about pulled-out text.
 const HISTORY_NOTE: &str = "Text pulled out of this file into an article stops being shown, but stays in the permanent history.";
@@ -22,6 +35,9 @@ fn read_json(hash: &str, r: &Report) -> Value {
             if let Some(f) = &p.field {
                 j["field"] = json!(f);
             }
+            if let Some(c) = &p.comment {
+                j["comment"] = json!(c);
+            }
             j
         })
         .collect();
@@ -30,12 +46,16 @@ fn read_json(hash: &str, r: &Report) -> Value {
         "size": r.size,
         "mime": r.mime,
         "names": r.names,
+        "uploaded": {"at": r.uploaded_at, "by": r.uploaded_by},
         "uses": r.uses(),
         "places": places,
         "hidden": r.hidden,
         "blockers": r.blockers,
         "text_stays_in_history": r.extracted,
     });
+    if let Some(n) = &r.name_note {
+        j["name_note"] = json!(n);
+    }
     if r.extracted {
         j["note"] = json!(HISTORY_NOTE);
     }
@@ -96,7 +116,7 @@ where
 
     /// Commit, then delete. A delete that fails leaves the file forgotten
     /// (no read gives it out), is logged, shows in `verify` and is tried
-    /// again after the next forget and at every start.
+    /// again in the background, after the next forget and at every start.
     pub(super) fn forget_apply_as(&self, me: &Principal, n: u64, key: &str) -> CommandReply {
         let mut reply = done(
             self.core.tron.forget_apply(me, n, key),
@@ -106,6 +126,9 @@ where
             let failed = self.core.purge_forgotten();
             for why in &failed {
                 logging::error("purge incomplete", &[("why", why)]);
+            }
+            if !failed.is_empty() {
+                self.core.retry_purge(&PURGE_RETRIES, log_purge);
             }
             reply.body["purge_incomplete"] = json!(!failed.is_empty());
         }

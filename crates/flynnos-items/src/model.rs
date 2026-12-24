@@ -703,6 +703,8 @@ pub struct BlobUse {
     pub link: Option<u64>,
     /// The field that names the hash, as a JSON pointer, for any other use.
     pub field: Option<String>,
+    /// The comment's number (`cm-N`), for a comment that names the hash.
+    pub comment: Option<u64>,
     /// False once the link was removed or the item voided.
     pub live: bool,
 }
@@ -747,8 +749,10 @@ fn redact_event(ev: &mut Event, forgotten: &BTreeMap<String, Meta>) {
         Event::Created { fields, .. } => {
             redact_extracted(fields.get_mut("extracted"), forgotten);
         }
-        Event::Patched { set, .. } | Event::KindChanged { set, .. } => {
+        // `before` too: old versions, diffs and undo are rebuilt from it
+        Event::Patched { set, before, .. } | Event::KindChanged { set, before, .. } => {
             redact_extracted(set.get_mut("extracted"), forgotten);
+            redact_extracted(before.get_mut("extracted"), forgotten);
         }
         _ => {}
     }
@@ -853,7 +857,8 @@ impl View {
     /// Every place the file with this hash is used: each link to it, live or
     /// removed, and each item field that names the hash in any form (bare
     /// hex as a procedure's manifest has it, `blob:sha256:` as a reading or
-    /// an article has it, or inside a longer text).
+    /// an article has it, or inside a longer text), and each comment that
+    /// names it.
     pub fn blob_uses(&self, hash: &str) -> Vec<BlobUse> {
         let mut out = Vec::new();
         for r in self.links.records() {
@@ -868,6 +873,7 @@ impl View {
                 item,
                 link: Some(r.no),
                 field: None,
+                comment: None,
                 live: r.removed.is_none() && !voided,
             });
         }
@@ -880,8 +886,20 @@ impl View {
                 item: it.id,
                 link: None,
                 field: Some(field),
+                comment: None,
                 live: !it.voided,
             }));
+        }
+        for c in self.comments.values().flatten() {
+            if c.body.to_ascii_lowercase().contains(hash) {
+                out.push(BlobUse {
+                    item: c.item,
+                    link: None,
+                    field: None,
+                    comment: Some(c.no),
+                    live: !self.items.get(&c.item).is_some_and(|i| i.voided),
+                });
+            }
         }
         out
     }

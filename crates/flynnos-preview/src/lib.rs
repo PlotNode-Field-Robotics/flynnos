@@ -586,10 +586,36 @@ impl Cache {
         std::fs::symlink_metadata(self.forgotten_mark(blob)).is_ok()
     }
 
+    /// The record beside the mark that the purge of `blob` finished.
+    fn purged_record(&self, blob: &flynnos_blobs::BlobId) -> PathBuf {
+        self.forgotten_mark(blob).with_extension("done")
+    }
+
+    /// Did a purge of `blob` finish since it was last marked?
+    pub fn is_purged(&self, blob: &flynnos_blobs::BlobId) -> bool {
+        std::fs::symlink_metadata(self.purged_record(blob)).is_ok()
+    }
+
+    /// Record, on stable storage, that the purge of `blob` finished.
+    pub fn mark_purged(&self, blob: &flynnos_blobs::BlobId) -> std::io::Result<()> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.purged_record(blob))?
+            .sync_all()?;
+        File::open(self.dir.join(FORGOTTEN_DIR))?.sync_all()
+    }
+
     /// Mark `blob` as forgotten, before [`Cache::wipe`]: a job that finishes
-    /// after the wipe sees the mark and drops its output.
+    /// after the wipe sees the mark and drops its output. A record of an
+    /// earlier finished purge goes: this one has not finished.
     pub fn mark_forgotten(&self, blob: &flynnos_blobs::BlobId) -> std::io::Result<()> {
         make_private_dirs(&self.dir.join(FORGOTTEN_DIR))?;
+        match std::fs::remove_file(self.purged_record(blob)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -786,6 +812,10 @@ impl Cache {
         // a page that is not there (or any other viewer error) is answered,
         // not kept: the file's page count is checked before the worker runs
         if !matches!(job, Job::Preview) && o.kind() == "error" {
+            return Ok(());
+        }
+        // nothing of a forgotten file is written at all
+        if self.is_forgotten(blob) {
             return Ok(());
         }
         let p = self.path(&Self::key(blob, media, pdfium, job), job);
