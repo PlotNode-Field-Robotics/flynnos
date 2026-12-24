@@ -505,3 +505,75 @@ fn a_safety_rule_that_was_never_live_is_no_loss() {
     assert_eq!(field(&t, &r, "state"), json!("confirmed"));
     assert_eq!(gaps(&t), RuleGaps::default());
 }
+
+/// The record's own op, as an agent or the owner sends it.
+fn op_on(t: &Tron<Shared>, name: &str, r: &str) -> Value {
+    json!([{"op":name,"id":r,"expected_version":ver(t,r),"reason":"synthetic"}])
+}
+
+/// FT-1879: voiding or closing a rule an agent put back does not hide it;
+/// the owner doing so does.
+#[test]
+fn only_the_owner_removing_a_waiting_rule_quiets_it() {
+    for (name, code) in [("void", "RULE-W-11"), ("close", "RULE-W-12")] {
+        let t = boot();
+        let r = live(&t, code, "must");
+        ok(run(&t, &agent(), put_back(&t, &r)));
+        ok(run(&t, &agent(), op_on(&t, name, &r)));
+        let ids: Vec<String> = gaps(&t).waiting.into_iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![r], "{name} by an agent");
+
+        let t = boot();
+        let r = live(&t, code, "must");
+        ok(run(&t, &agent(), put_back(&t, &r)));
+        ok(run(&t, &owner(&t), op_on(&t, name, &r)));
+        assert_eq!(gaps(&t), RuleGaps::default(), "{name} by the owner");
+
+        // the owner took it out himself: what follows is not reported
+        let t = boot();
+        let r = live(&t, code, "must");
+        ok(run(&t, &owner(&t), put_back(&t, &r)));
+        ok(run(&t, &agent(), op_on(&t, name, &r)));
+        assert_eq!(gaps(&t), RuleGaps::default(), "{name} after the owner");
+    }
+}
+
+/// FT-1879: nothing an agent does to a rule it took out of force clears it
+/// (without the CLU rules, so every step is open to it).
+#[test]
+fn bypassed_no_later_edit_by_an_agent_quiets_a_waiting_rule() {
+    let t = boot_bypassed();
+    let r = live(&t, "RULE-S-11", "safety");
+    ok(run(&t, &agent(), put_back(&t, &r)));
+    let named = vec![WaitingRule {
+        id: r.clone(),
+        by: "claude".into(),
+        safety: true,
+    }];
+    assert_eq!(gaps(&t).waiting, named);
+    for (step, set, unset) in [
+        ("strength", json!({"strength":"should"}), json!([])),
+        ("no state", json!({}), json!(["state"])),
+        ("confirmed", json!({"state":"confirmed"}), json!([])),
+        (
+            "a hand-set hash",
+            json!({"confirmed_hash":"c-00000000"}),
+            json!([]),
+        ),
+        (
+            "retired",
+            json!({"state":"retired","retired_by":"F-070"}),
+            json!([]),
+        ),
+    ] {
+        ok(run(
+            &t,
+            &agent(),
+            json!([{"op":"update","id":r,"expected_version":ver(&t,&r),
+                "set":set,"unset":unset,"reason":"attack"}]),
+        ));
+        assert_eq!(gaps(&t).waiting, named, "after {step}");
+    }
+    ok(run(&t, &owner(&t), op_on(&t, "void", &r)));
+    assert!(gaps(&t).waiting.is_empty());
+}

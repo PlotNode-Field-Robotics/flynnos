@@ -24,7 +24,7 @@ use flynnos_sextant::footer::Safe;
 use flynnos_sextant::gate::GateMode;
 use flynnos_sextant::retract::{self, CheckState};
 use flynnos_sextant::rules::{
-    NoRules, RuleRow, RuleSource, RuleStrength, gather, rules_json, rules_v,
+    NoRules, RuleGaps, RuleRow, RuleSource, RuleStrength, gather, rules_json, rules_v,
 };
 use flynnos_sextant::{AckResult, Ordered, RClass, Resolved, Retraction};
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -229,7 +229,12 @@ pub struct BriefCfg {
     /// FT-442: session handle to the `rules_v` last sent in full (memory
     /// only: after a restart the rules are simply sent again).
     rules_sent: Arc<Mutex<HashMap<String, String>>>,
+    /// FT-1879: the rule gaps at the ledger head they were worked out for.
+    pub(crate) gaps_seen: Arc<Mutex<Option<GapsAt>>>,
 }
+
+/// The ledger head (`None`: empty) and the rule gaps there.
+pub(crate) type GapsAt = (Option<u64>, RuleGaps);
 
 impl Default for BriefCfg {
     fn default() -> Self {
@@ -259,6 +264,7 @@ impl Default for BriefCfg {
             kora_score_log: String::new(),
             model_sent: Arc::default(),
             rules_sent: Arc::default(),
+            gaps_seen: Arc::default(),
         }
     }
 }
@@ -1391,10 +1397,9 @@ where
                 .is_some_and(|h| *h == rv),
             _ => false,
         };
-        // FT-1879: with a rule altered or waiting, nobody is told "unchanged"
+        // FT-1879: with a rule altered, nobody is told "unchanged"
         let (missing, missing_line, _) = self.rule_gaps();
-        let held_back = |w: &&str| matches!(*w, "rule_altered" | "rule_waiting");
-        let rules_unchanged = !missing.iter().any(held_back)
+        let rules_unchanged = !missing.contains(&"rule_altered")
             && (session_has || req.rules_v.as_deref() == Some(rv.as_str()));
         o.push("rules_v", json!(rv));
         if rules_unchanged {

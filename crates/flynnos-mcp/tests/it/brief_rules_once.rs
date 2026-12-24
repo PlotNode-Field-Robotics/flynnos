@@ -287,7 +287,9 @@ fn parked_ready_work_never_falls_through_to_work_not_ready() {
 /// source on a ledger without their CLU rules (an agent can alter a rule).
 mod missing {
     use super::*;
+    use flynnos_sextant::rules::RuleGaps;
     use flynnos_tron::{Done, OwnerProof, OwnerVerifier, Plugins, Principal};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Verifier;
     impl OwnerVerifier for Verifier {
@@ -303,6 +305,10 @@ mod missing {
 
     impl Rig {
         fn new() -> Rig {
+            Rig::with(Arc::new(flynnos_records::RecordRules))
+        }
+
+        fn with(rules: Arc<dyn RuleSource + Send + Sync>) -> Rig {
             let clock = Arc::new(ManualClock::new(1_796_472_000_000));
             let zone = HomeZone::default();
             let z = zone.clone();
@@ -339,7 +345,7 @@ mod missing {
             )
             .unwrap();
             let mut cfg = BriefCfg::default();
-            cfg.rules = Arc::new(flynnos_records::RecordRules);
+            cfg.rules = rules;
             let core = Core::new(
                 tron.clone(),
                 Config {
@@ -512,8 +518,10 @@ mod missing {
         assert!(Rig::health(&b).1.contains(&"rule_waiting".to_owned()));
         assert_eq!(b["health"]["safe"], before["health"]["safe"]);
         assert!(!b["rules"].to_string().contains("synthetic altered"));
+        // the new rules_v is truthfully unchanged, and the line still comes
         let again = brief(&t.core, json!({"rules_v": b["rules_v"]}));
-        assert!(again.get("rules_note").is_none(), "{again}");
+        assert!(again.get("rules_note").is_some(), "{again}");
+        assert_eq!(Rig::health(&again).0, line);
         let small = brief(&t.core, json!({"budget": 500}));
         assert_eq!(small["health"]["rules_missing"], json!(line), "{small}");
         let s = brief(&t.core, json!({"mode":"session"}));
@@ -542,5 +550,32 @@ mod missing {
         assert!(line.starts_with("7 rules were in force"), "{line}");
         assert!(line.contains(" and 2 more."), "{line}");
         assert_eq!(line.matches("(changed by claude)").count(), 5, "{line}");
+    }
+
+    /// The records source, counting how often the gaps are worked out.
+    struct Counting(Arc<AtomicUsize>);
+
+    impl RuleSource for Counting {
+        fn rules(&self, view: &View) -> Vec<RuleRow> {
+            flynnos_records::RecordRules.rules(view)
+        }
+        fn gaps(&self, view: &View) -> RuleGaps {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            flynnos_records::RecordRules.gaps(view)
+        }
+    }
+
+    #[test]
+    fn the_gaps_are_worked_out_again_only_after_a_write() {
+        let worked = Arc::new(AtomicUsize::new(0));
+        let t = Rig::with(Arc::new(Counting(worked.clone())));
+        let r = t.live("RULE-W-01", "must");
+        brief(&t.core, json!({}));
+        brief(&t.core, json!({}));
+        assert_eq!(worked.load(Ordering::Relaxed), 1);
+        t.set(&r, put_back());
+        let b = brief(&t.core, json!({}));
+        assert_eq!(worked.load(Ordering::Relaxed), 2);
+        assert!(Rig::health(&b).0.starts_with(&r), "{b}");
     }
 }

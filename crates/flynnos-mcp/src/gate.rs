@@ -347,7 +347,20 @@ where
     /// codes, one plain line naming them (never their text), and whether it
     /// is a fault (`safe` is `no`) and not only a wait for the owner's yes.
     pub(crate) fn rule_gaps(&self) -> (Vec<&'static str>, Option<String>, bool) {
-        let gaps = self.store.read(|v, _| self.brief_cfg.rules.gaps(v));
+        // worked out once per ledger head: every footer asks
+        let gaps = self.store.read(|v, _| {
+            let head = v.any_entry.then_some(v.last_seq);
+            let cfg = &self.brief_cfg;
+            let mut seen = cfg.gaps_seen.lock().unwrap_or_else(|e| e.into_inner());
+            match &*seen {
+                Some((at, gaps)) if *at == head => gaps.clone(),
+                _ => {
+                    let gaps = cfg.rules.gaps(v);
+                    *seen = Some((head, gaps.clone()));
+                    gaps
+                }
+            }
+        });
         let (mut why, mut lines) = (Vec::new(), Vec::new());
         if !gaps.altered.is_empty() {
             why.push("rule_altered");

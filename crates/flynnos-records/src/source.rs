@@ -73,82 +73,77 @@ pub fn row_of(view: &View, it: &ItemState) -> Option<RuleRow> {
     .ok()
 }
 
-/// What a record's own history says about its time in force.
+/// What a rule's own history says about its time in force. In force: live,
+/// under a hash the owner wrote, neither voided nor closed.
 #[derive(Default)]
 struct Past<'a> {
     /// The owner wrote its `confirmed_hash` at some time.
     confirmed: bool,
-    /// It has been live, confirmed, as a safety rule.
+    /// It has been in force as a safety rule.
     held_safety: bool,
-    /// The last change of state took it from live to proposed and was not
-    /// the owner's: who, and whether it was a safety rule then.
-    moved_by: Option<(&'a str, bool)>,
+    /// Someone other than the owner took it out of force, and the owner has
+    /// not acted on it since: who, and whether it was a safety rule.
+    out_by: Option<(&'a str, bool)>,
 }
 
+/// One walk over the record's history. The owner acts on a rule by taking it
+/// out of force, changing its state, voiding or closing it; nothing anyone
+/// else does after taking it out clears that. (A kind change cannot leave the
+/// `RL` prefix, so a rule stays a rule.)
 fn past<'a>(view: &View, it: &'a ItemState) -> Past<'a> {
     let mut p = Past::default();
     let (mut state, mut strength) = (None::<&str>, None::<&str>);
-    let (mut live, mut safety) = (false, false);
+    let (mut owners_hash, mut voided, mut closed) = (false, false, false);
+    // `safety`: the strength the owner last confirmed
+    let (mut force, mut safety) = (false, false);
     for h in &it.history {
-        let (set, unset): (_, &[String]) = match &h.ev {
-            Event::Created { fields, .. } => (fields, &[]),
-            Event::Patched { set, unset, .. } => (set, unset),
-            _ => continue,
-        };
         let by_owner = view
             .journal
             .get(&h.meta.rc)
             .is_some_and(|j| clu::written_by_owner(&j.blob));
-        p.confirmed |= by_owner && set.contains_key("confirmed_hash");
         let was = state;
-        for (name, value) in [("state", &mut state), ("strength", &mut strength)] {
-            if let Some(v) = set.get(name) {
-                *value = v.as_str();
-            } else if unset.iter().any(|u| u == name) {
-                *value = None;
+        let mut removed = false;
+        match &h.ev {
+            Event::Created { fields: set, .. } | Event::Patched { set, .. } => {
+                let unset: &[String] = match &h.ev {
+                    Event::Patched { unset, .. } => unset,
+                    _ => &[],
+                };
+                for (name, value) in [("state", &mut state), ("strength", &mut strength)] {
+                    if let Some(v) = set.get(name) {
+                        *value = v.as_str();
+                    } else if unset.iter().any(|u| u == name) {
+                        *value = None;
+                    }
+                }
+                if set.contains_key("confirmed_hash") {
+                    owners_hash = by_owner;
+                    if by_owner {
+                        p.confirmed = true;
+                        safety = strength == Some("safety");
+                    }
+                } else if unset.iter().any(|u| u == "confirmed_hash") {
+                    owners_hash = false;
+                }
             }
+            Event::Voided {} => (voided, removed) = (true, true),
+            Event::Unvoided {} => voided = false,
+            Event::Closed { .. } => (closed, removed) = (true, true),
+            Event::Reopened { .. } => closed = false,
+            _ => continue,
         }
-        if state != was {
-            let back = live && matches!(state, None | Some("proposed"));
-            p.moved_by = (back && !by_owner).then_some((h.meta.agent.as_str(), safety));
-        }
-        live = state == Some("live") && p.confirmed;
-        if live {
-            safety = strength == Some("safety");
+        let now = state == Some("live") && owners_hash && !voided && !closed;
+        if now {
             p.held_safety |= safety;
+            p.out_by = None;
+        } else if by_owner && (force || removed || state != was) {
+            p.out_by = None;
+        } else if force {
+            p.out_by = Some((h.meta.agent.as_str(), safety));
         }
+        force = now;
     }
     p
-}
-
-/// A rule the owner has not taken away: neither voided nor closed.
-fn kept_rule(it: &ItemState) -> bool {
-    it.kind == RULE && !it.voided && it.closed.is_none()
-}
-
-/// A rule that should be in force and is not: confirmed once, not waiting as
-/// proposed or confirmed, not retired, and yet no row.
-fn altered(view: &View, it: &ItemState) -> bool {
-    kept_rule(it)
-        && it
-            .fields
-            .get("state")
-            .is_some_and(|s| !matches!(s.as_str(), Some("proposed" | "confirmed" | "retired")))
-        && past(view, it).confirmed
-        && row_of(view, it).is_none()
-}
-
-/// A rule someone other than the owner put back to proposed.
-fn waiting(view: &View, it: &ItemState) -> Option<WaitingRule> {
-    if !kept_rule(it) || !matches!(text(it, "state"), None | Some("proposed")) {
-        return None;
-    }
-    let (by, safety) = past(view, it).moved_by?;
-    Some(WaitingRule {
-        id: ids::display(it.id),
-        by: by.to_owned(),
-        safety,
-    })
 }
 
 impl RuleSource for RecordRules {
@@ -160,29 +155,34 @@ impl RuleSource for RecordRules {
     }
 
     fn gaps(&self, view: &View) -> RuleGaps {
-        // retired and voided ones count here: they have been in force
-        let held = view
-            .items
-            .values()
-            .any(|it| it.kind == RULE && past(view, it).held_safety);
-        let no_safety = held
-            && !view
-                .items
-                .values()
-                .any(|it| row_of(view, it).is_some_and(|r| r.strength() == RuleStrength::Safety));
-        RuleGaps {
-            altered: view
-                .items
-                .values()
-                .filter(|it| altered(view, it))
-                .map(|it| ids::display(it.id))
-                .collect(),
-            waiting: view
-                .items
-                .values()
-                .filter_map(|it| waiting(view, it))
-                .collect(),
-            no_safety,
+        let mut gaps = RuleGaps::default();
+        let (mut held, mut serving) = (false, false);
+        // one pass; retired and voided rules have been in force too
+        for it in view.items.values().filter(|it| it.kind == RULE) {
+            let past = past(view, it);
+            held |= past.held_safety;
+            if let Some(row) = row_of(view, it) {
+                serving |= row.strength() == RuleStrength::Safety;
+                continue;
+            }
+            // live or unreadable, though confirmed once
+            let altered = !it.voided
+                && it.closed.is_none()
+                && past.confirmed
+                && it.fields.get("state").is_some_and(|s| {
+                    !matches!(s.as_str(), Some("proposed" | "confirmed" | "retired"))
+                });
+            if altered {
+                gaps.altered.push(ids::display(it.id));
+            } else if let Some((by, safety)) = past.out_by {
+                gaps.waiting.push(WaitingRule {
+                    id: ids::display(it.id),
+                    by: by.to_owned(),
+                    safety,
+                });
+            }
         }
+        gaps.no_safety = held && !serving;
+        gaps
     }
 }
