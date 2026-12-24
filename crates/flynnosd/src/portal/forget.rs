@@ -111,6 +111,8 @@ where
                     "names": f.names,
                     "name_hidden": f.private,
                     "older": f.older,
+                    "never_used": f.never_used,
+                    "from": f.from.as_ref().map(|x| json!({"item": x.item, "removed_at": x.removed_at})),
                     "mime": f.mime,
                     "size": f.size,
                     "uploaded": {"at": f.uploaded_at, "by": f.uploaded_by},
@@ -119,7 +121,7 @@ where
             .collect();
         CommandReply {
             status: StatusCode::OK,
-            body: json!({"files": files, "total": u.total, "hidden": u.hidden}),
+            body: json!({"files": files, "total": u.total, "never": u.never, "hidden": u.hidden}),
         }
     }
 

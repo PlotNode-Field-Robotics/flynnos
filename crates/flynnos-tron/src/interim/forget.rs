@@ -20,7 +20,7 @@ use crate::Tron;
 use crate::principal::{Principal, Role};
 use flynnos_items::canon::hash_value;
 use flynnos_items::ids::display;
-use flynnos_items::model::{ATTACHMENT, View, utc_date};
+use flynnos_items::model::{ATTACHMENT, ItemState, View, id_of_ref, utc_date};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::Problem;
 use flynnos_items::store::Failure;
@@ -218,15 +218,64 @@ pub struct Loose {
     pub private: bool,
     /// The Codex articles an older version of which names it.
     pub older: Vec<String>,
+    /// It waits for a page ([`View::never_used_blobs`]).
+    pub never_used: bool,
+    /// What it was taken off, when that may be named.
+    pub from: Option<WasOn>,
+}
+
+/// Where a file that is now on nothing was last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasOn {
+    pub item: String,
+    /// When that item was removed (voided); `None`: the item is still there
+    /// and the file was taken off it.
+    pub removed_at: Option<i64>,
+}
+
+/// For each file in `of`, the item it was last on, never one of a hidden
+/// kind.
+fn was_on<'a>(view: &'a View, of: &BTreeSet<&'a str>) -> BTreeMap<&'a str, (i64, WasOn)> {
+    let mut out: BTreeMap<&str, (i64, WasOn)> = BTreeMap::new();
+    let named = |id: u64| {
+        view.items
+            .get(&id)
+            .filter(|i| !HIDDEN_KINDS.contains(&i.kind.as_str()))
+    };
+    // the use that ended last wins; `removed_at` only when voiding ended it
+    let mut note = |hash: &'a str, it: &ItemState, ended: i64| {
+        if of.contains(hash) && out.get(hash).is_none_or(|(was, _)| *was < ended) {
+            let removed_at = it.voided_at().filter(|t| *t <= ended);
+            let item = display(it.id);
+            out.insert(hash, (ended, WasOn { item, removed_at }));
+        }
+    };
+    for r in view.links.records() {
+        if let flynnos_links::Ref::Blob(h) = &r.to
+            && let Some((hash, _)) = view.blobs.get_key_value(h)
+            && let Some(it) = id_of_ref(&r.from).and_then(named)
+        {
+            let off = r.removed.as_ref().map_or(i64::MAX, |x| x.at);
+            note(hash, it, off.min(it.voided_at().unwrap_or(i64::MAX)));
+        }
+    }
+    for it in view.items.keys().copied().filter_map(named) {
+        for (hash, ended) in view.blob_ends(it) {
+            note(hash, it, ended);
+        }
+    }
+    out
 }
 
 /// The files on nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unattached {
-    /// Newest upload first.
+    /// Never used ones first, then the rest; newest upload first in each.
     pub files: Vec<Loose>,
     /// How many there are, also past the cap on `files`.
     pub total: usize,
+    /// How many of `total` no item ever held.
+    pub never: usize,
     /// Stored files that only hidden kinds use: a count, never listed.
     pub hidden: usize,
 }
@@ -250,8 +299,8 @@ pub fn older_versions(view: &View) -> BTreeMap<&str, Vec<String>> {
     out
 }
 
-/// [`View::unused_blobs`], newest first and at most `cap`, with what may
-/// be said of each.
+/// [`View::unused_blobs`], the never used first and then newest first, at
+/// most `cap`, with what may be said of each.
 pub fn unattached(view: &View, cap: usize) -> Unattached {
     let users = view.blob_users();
     let secret = |item: &u64| {
@@ -271,8 +320,11 @@ pub fn unattached(view: &View, cap: usize) -> Unattached {
         .count();
     let mut found = view.unused_blobs();
     let total = found.len();
-    found.sort_by_key(|(_, b)| std::cmp::Reverse((b.meta.t, b.no)));
+    let never: BTreeSet<&str> = view.never_used_blobs().iter().map(|(h, _)| *h).collect();
+    found.sort_by_key(|(h, b)| (!never.contains(h), std::cmp::Reverse((b.meta.t, b.no))));
     found.truncate(cap);
+    let removed = found.iter().map(|(h, _)| *h);
+    let mut from = was_on(view, &removed.filter(|h| !never.contains(h)).collect());
     let private = view.hidden_blobs();
     let mut older = older_versions(view);
     let mut names: BTreeMap<&str, BTreeSet<String>> = found
@@ -317,6 +369,8 @@ pub fn unattached(view: &View, cap: usize) -> Unattached {
                 uploaded_by: b.meta.agent.clone(),
                 private: said.is_none(),
                 older: older.remove(hash).unwrap_or_default(),
+                never_used: never.contains(hash),
+                from: from.remove(hash).map(|(_, f)| f),
                 names: said.unwrap_or_default().into_iter().collect(),
             }
         })
@@ -324,6 +378,7 @@ pub fn unattached(view: &View, cap: usize) -> Unattached {
     Unattached {
         files,
         total,
+        never: never.len(),
         hidden,
     }
 }

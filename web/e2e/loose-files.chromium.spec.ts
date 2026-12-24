@@ -10,7 +10,7 @@ test.use({ baseURL: 'http://localhost:4173' });
 const T0 = Date.UTC(2026, 11, 1, 12, 0, 0);
 
 const row = (hex: string, names: string[], name_hidden = false) => ({
-  blob: `blob:sha256:${hex}`, names, name_hidden, mime: 'application/zip', size: 2048, uploaded: { at: T0, by: 'desk-a' },
+  blob: `blob:sha256:${hex}`, names, name_hidden, never_used: true, from: null as { item: string; removed_at: number | null } | null, mime: 'application/zip', size: 2048, uploaded: { at: T0, by: 'desk-a' },
 });
 
 const stored: StoredFileMock = {
@@ -31,16 +31,21 @@ async function start(page: import('@playwright/test').Page, over: Parameters<typ
 }
 
 const chip = (page: import('@playwright/test').Page) => page.getByRole('button', { name: /files? waits? for a page/ });
+const taken = (hex: string, names: string[], item: string, removed_at: number | null) => ({
+  ...row(hex, names), never_used: false, from: { item, removed_at },
+});
 
 test('the chip opens the list, and a file is forgotten from its menu', async ({ page }) => {
   const state = await start(page, {
     storedFiles: { [ZIP_HASH]: stored },
-    loose: { files: [row(ZIP_HASH, ['parts list.zip']), row(PNG_HASH, []), row('c'.repeat(64), [], true)], total: 3, hidden: 2 },
+    loose: { files: [row(ZIP_HASH, ['parts list.zip']), row(PNG_HASH, []), row('c'.repeat(64), [], true)], total: 3, never: 3, hidden: 2 },
   });
   await expect(page.getByTestId('loose-files')).toHaveCount(0);
   await chip(page).click();
   const list = page.getByTestId('loose-files');
-  await expect(list).toContainText('These were uploaded and are not on any ticket or page. They stay until you forget them.');
+  await expect(list).toContainText('They stay until you forget them.');
+  await expect(list.getByRole('heading', { name: 'Never attached to anything (3)' })).toBeVisible();
+  await expect(list.getByTestId('loose-removed')).toHaveCount(0);
   await expect(list).toContainText('2 more files are used only by records that are not shown here.');
   const first = list.locator(`[data-loose="${ZIP_HASH}"]`);
   await expect(first).toContainText('parts list.zip');
@@ -64,13 +69,13 @@ test('the chip opens the list, and a file is forgotten from its menu', async ({ 
 });
 
 test('a list that cannot be read says so, and can be asked again', async ({ page }) => {
-  const state = await start(page, { loose: { files: [row(ZIP_HASH, ['parts list.zip'])], total: 1, hidden: 0 } });
+  const state = await start(page, { loose: { files: [row(ZIP_HASH, ['parts list.zip'])], total: 1, never: 1, hidden: 0 } });
   await expect(chip(page)).toBeVisible();
   state.loose = null;
   await chip(page).click();
   const list = page.getByTestId('loose-files');
   await expect(list.getByRole('alert')).toContainText('could not be loaded');
-  state.loose = { files: [], total: 0, hidden: 0 };
+  state.loose = { files: [], total: 0, never: 0, hidden: 0 };
   await list.getByRole('button', { name: 'Try again' }).click();
   await expect(page.getByTestId('loose-empty')).toHaveText('There are no such files now.');
 });
@@ -78,7 +83,7 @@ test('a list that cannot be read says so, and can be asked again', async ({ page
 test('after the last file is forgotten the list can still be closed', async ({ page }) => {
   await start(page, {
     storedFiles: { [ZIP_HASH]: stored },
-    loose: { files: [{ ...row(ZIP_HASH, ['parts list.zip']), older: ['CDX-1'] }], total: 1, hidden: 0 },
+    loose: { files: [{ ...row(ZIP_HASH, ['parts list.zip']), older: ['CDX-1'] }], total: 1, never: 1, hidden: 0 },
   });
   await chip(page).click();
   const list = page.getByTestId('loose-files');
@@ -92,4 +97,33 @@ test('after the last file is forgotten the list can still be closed', async ({ p
   await expect(page.getByTestId('loose-empty')).toBeVisible();
   await chip(page).click();
   await expect(list).toHaveCount(0);
+});
+
+test('files from removed things are their own group, each saying from what', async ({ page }) => {
+  await start(page, {
+    loose: { files: [row(ZIP_HASH, ['parts list.zip']), taken(PNG_HASH, ['old photo.png'], 'CDX-40', T0), taken('c'.repeat(64), ['note.txt'], 'FT-12', null)], total: 3, never: 1, hidden: 0 },
+  });
+  await expect(chip(page)).toContainText('1 file waits for a page');
+  await chip(page).click();
+  const list = page.getByTestId('loose-files');
+  await expect(list.getByRole('heading', { level: 3 })).toHaveText(['Never attached to anything (1)', 'From something that was removed (2)']);
+  await expect(list.getByTestId('loose-never').locator('li')).toHaveCount(1);
+  const removed = list.getByTestId('loose-removed');
+  await expect(removed.locator(`[data-loose="${PNG_HASH}"]`)).toContainText(/was on CDX-40, removed .*2026/);
+  await expect(removed.locator(`[data-loose="${'c'.repeat(64)}"]`)).toContainText('taken off FT-12');
+  expect(await list.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test('with only files from removed things the chip says so and opens them', async ({ page }) => {
+  await start(page, { loose: { files: [taken(PNG_HASH, ['old photo.png'], 'CDX-40', T0)], total: 1, never: 0, hidden: 0 } });
+  await expect(chip(page)).toHaveCount(0);
+  await page.getByRole('button', { name: '1 file from removed things' }).click();
+  await expect(page.getByTestId('loose-removed')).toContainText('old photo.png');
+  await expect(page.getByTestId('loose-never')).toHaveCount(0);
+});
+
+test('a group the cap left no room for says its files are not shown', async ({ page }) => {
+  await start(page, { loose: { files: [row(ZIP_HASH, ['parts list.zip'])], total: 2, never: 1, hidden: 0 } });
+  await chip(page).click();
+  await expect(page.getByTestId('loose-removed')).toContainText('These are not shown');
 });

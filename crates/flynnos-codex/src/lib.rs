@@ -165,12 +165,6 @@ fn landing(view: &View) -> Value {
         }
     }
     let waiting = files::waiting(view);
-    // a file a hidden record used is counted, and its hash is not offered
-    let hidden = view.hidden_blobs();
-    let offered = waiting.iter().filter(|(b, _)| {
-        b.strip_prefix("blob:sha256:")
-            .is_none_or(|h| !hidden.contains(h))
-    });
     let used_tags = tags::in_use(view);
     let mut top: Vec<(&String, &usize)> = used_tags.iter().collect();
     top.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -190,7 +184,7 @@ fn landing(view: &View) -> Value {
             "disputed": disputed.into_iter().take(20).collect::<Vec<_>>(),
             "unchecked_count": unchecked.len(),
             "unchecked": unchecked.into_iter().take(20).collect::<Vec<_>>(),
-            "waiting_files": offered.take(20).map(|(b, s)| json!({"blob": b, "size": s})).collect::<Vec<_>>(),
+            "waiting_files": waiting.iter().take(20).map(|(b, s)| json!({"blob": b, "size": s})).collect::<Vec<_>>(),
             "waiting_count": waiting.len(),
         },
         "read": "get {\"ids\":[\"CDX-3\"],\"fields\":[\"body\"]} reads a page's text; a summary names title, type, area and tags, with body_chars and this call",

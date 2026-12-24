@@ -119,9 +119,10 @@ pub fn files_json(view: &View, id: u64) -> Value {
 }
 
 /// Files waiting for an article (F-034: a file always comes with an
-/// article): [`View::unused_blobs`], the list the Portal shows.
+/// article): [`View::never_used_blobs`]. One taken off something is not
+/// waiting, so it is never offered to be put back (FT-1554).
 pub fn waiting(view: &View) -> Vec<(String, u64)> {
-    view.unused_blobs()
+    view.never_used_blobs()
         .into_iter()
         .map(|(h, b)| (format!("blob:sha256:{h}"), b.size))
         .collect()

@@ -507,6 +507,14 @@ pub struct ItemState {
 }
 
 impl ItemState {
+    /// When it was voided, if it is now.
+    pub fn voided_at(&self) -> Option<i64> {
+        let last = self.history.iter().rev();
+        let mut voids = last.filter(|h| matches!(h.ev, Event::Voided {}));
+        self.voided
+            .then(|| voids.next().map_or(self.updated.t, |h| h.meta.t))
+    }
+
     /// What every tool says about a voided item (FT-1061), one wording:
     /// "FT-3 was voided (rc-12): hidden, and no op changes it".
     pub fn voided_text(&self) -> String {
@@ -942,6 +950,7 @@ impl View {
 
     /// The stored files that no live link, field or comment uses: not empty
     /// and not forgotten. The one answer to "which files are on nothing".
+    /// [`View::never_used_blobs`] is the part of it that waits for a page.
     pub fn unused_blobs(&self) -> Vec<(&str, &BlobState)> {
         let users = self.blob_users();
         self.blobs
@@ -954,6 +963,54 @@ impl View {
             })
             .map(|(h, b)| (h.as_str(), b))
             .collect()
+    }
+
+    /// The part of [`View::unused_blobs`] that waits for a page: no link,
+    /// live or removed, and no current field or comment of any item names it,
+    /// voided items included. A file only an older version of a field names
+    /// is one of these, so no item's history is read here, except that of the
+    /// hidden kinds: their files never wait ([`View::hidden_blobs`]).
+    pub fn never_used_blobs(&self) -> Vec<(&str, &BlobState)> {
+        let users = self.blob_users();
+        let mut out: Vec<(&str, &BlobState)> = self
+            .blobs
+            .iter()
+            .filter(|(h, b)| b.size > 0 && self.forgotten_at(h).is_none())
+            .filter(|(h, _)| !users.contains_key(h.as_str()))
+            .map(|(h, b)| (h.as_str(), b))
+            .collect();
+        if !out.is_empty() {
+            let hidden = self.hidden_blobs();
+            out.retain(|(h, _)| !hidden.contains(h));
+        }
+        out
+    }
+
+    /// Each recorded file `it`'s fields or comments name or named, with when
+    /// that ended: the change that replaced the value or the voiding of `it`
+    /// ([`i64::MAX`] while it lasts). Links are not looked at. It reads the
+    /// item's history, so only the owner's list calls it.
+    pub fn blob_ends<'a>(&'a self, it: &'a ItemState) -> BTreeMap<&'a str, i64> {
+        let voided = it.voided_at().unwrap_or(i64::MAX);
+        let mut out: BTreeMap<&str, i64> = BTreeMap::new();
+        let mut end = |h, t: i64| {
+            let was = out.entry(h).or_insert(t);
+            *was = (*was).max(t.min(voided));
+        };
+        for h in &it.history {
+            if let Event::Patched { before, .. } | Event::KindChanged { before, .. } = &h.ev {
+                for v in before.values() {
+                    self.hashes_in(v, &mut |x| end(x, h.meta.t.min(voided)));
+                }
+            }
+        }
+        for v in it.fields.values() {
+            self.hashes_in(v, &mut |x| end(x, voided));
+        }
+        for c in self.comments.get(&it.id).into_iter().flatten() {
+            self.hashes_of(&c.body, &mut |x| end(x, voided));
+        }
+        out
     }
 
     /// Each recorded file that any version of `it`'s fields names.

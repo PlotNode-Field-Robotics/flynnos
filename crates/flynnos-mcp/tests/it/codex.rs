@@ -15,6 +15,7 @@ use std::sync::Arc;
 struct T {
     core: Core<MemStore>,
     dir: PathBuf,
+    clock: Arc<ManualClock>,
 }
 
 impl Drop for T {
@@ -66,7 +67,7 @@ fn boot_with(tag: &str, plugins: Plugins) -> T {
         )
         .unwrap(),
     );
-    T { core, dir }
+    T { core, dir, clock }
 }
 
 fn who() -> Ident {
@@ -414,8 +415,8 @@ fn files_are_listed_once_and_cut_before_the_body() {
     );
 }
 
-/// FT-963, FT-1554: a file an item names is not waiting for an article; a
-/// loose upload is, and so is one whose attachment was removed.
+/// FT-963, FT-1554: a file an item names is not waiting for an article, nor
+/// is one whose attachment was removed; a loose upload is.
 #[test]
 fn only_loose_uploads_wait_for_an_article() {
     let t = boot("wait963");
@@ -438,13 +439,102 @@ fn only_loose_uploads_wait_for_an_article() {
     let lk = get(&t, "CDX-1", "work")["attachments"][0]["lk"].clone();
     t.apply(json!([{"op":"detach","link":lk}]), "key-apply-963-02");
     let l = get(&t, "@codex", "full");
-    assert_eq!(l["fields"]["needs"]["waiting_count"], 2, "{l}");
+    assert_eq!(l["fields"]["needs"]["waiting_count"], 1, "{l}");
 }
 
-/// FT-1554: a file taken off a person record is counted as waiting, and its
-/// hash is not offered to whoever reads `@codex`.
+/// FT-1554: what a removed page held, by attachment or by a comment, is not
+/// waiting and is not offered to be put back; a file never used is, and so is
+/// one only an older version of a text names.
 #[test]
-fn a_file_taken_off_a_person_is_counted_and_not_offered() {
+fn a_removed_pages_files_are_not_offered_again() {
+    let t = boot("wait-voided");
+    let up = |byte: u8, key: &str| -> String {
+        let r = t.ok(
+            "upload",
+            json!({"files":[{"base64":b64(&[byte; 32]),"filename":"f.bin"}],"idempotency_key":key}),
+        );
+        r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned()
+    };
+    let attached = up(1, "key-up-void-001");
+    let said = up(2, "key-up-void-002");
+    let older = up(3, "key-up-void-003");
+    let never = up(4, "key-up-void-004");
+    t.apply(
+        json!([{"op":"create","kind":"article","as":"$a","fields":{"title":"Old page",
+            "body":format!("the manual is {older}")}},
+            {"op":"attach","id":"$a","blob":attached,"filename":"f.bin"}]),
+        "key-apply-void-1",
+    );
+    t.apply(
+        json!([{"op":"comment","id":"CDX-1","body":format!("see {said}")}]),
+        "key-apply-void-said",
+    );
+    let v = get(&t, "CDX-1", "work")["v"].clone();
+    t.apply(
+        json!([{"op":"update","id":"CDX-1","expected_version":v,"set":{"body":"no file now"}}]),
+        "key-apply-void-2",
+    );
+    let v = get(&t, "CDX-1", "work")["v"].clone();
+    t.apply(
+        json!([{"op":"void","id":"CDX-1","expected_version":v,"reason":"synthetic"}]),
+        "key-apply-void-3",
+    );
+    let l = get(&t, "@codex", "full");
+    let needs = &l["fields"]["needs"];
+    assert_eq!(needs["waiting_count"], 2, "{l}");
+    let offered = needs["waiting_files"].to_string();
+    assert!(offered.contains(&never), "{l}");
+    assert!(offered.contains(&older), "{l}");
+    for gone in [&attached, &said] {
+        assert!(!offered.contains(gone.as_str()), "{l}");
+    }
+}
+
+/// FT-1554: the list says what a file was last on by when each use ended,
+/// not by when an item it had left long before was removed.
+#[test]
+fn a_loose_file_was_on_what_it_left_last() {
+    let t = boot("wait-last");
+    let r = t.ok(
+        "upload",
+        json!({"files":[{"base64":b64(&[9; 32]),"filename":"f.bin"}],"idempotency_key":"key-up-last-001"}),
+    );
+    let blob = r["data"]["blobs"][0]["blob"].as_str().unwrap().to_owned();
+    t.apply(
+        json!([{"op":"create","kind":"article","as":"$a","fields":{"title":"First"}},
+            {"op":"attach","id":"$a","blob":blob,"filename":"f.bin"},
+            {"op":"create","kind":"article","as":"$b","fields":{"title":"Second"}},
+            {"op":"attach","id":"$b","blob":blob,"filename":"f.bin"}]),
+        "key-apply-last-1",
+    );
+    let off = |id: &str, key: &str| {
+        t.clock.advance(60_000);
+        let lk = get(&t, id, "work")["attachments"][0]["lk"].clone();
+        t.apply(json!([{"op":"detach","link":lk}]), key);
+    };
+    off("CDX-1", "key-apply-last-2");
+    off("CDX-2", "key-apply-last-3");
+    t.clock.advance(60_000);
+    let v = get(&t, "CDX-1", "work")["v"].clone();
+    t.apply(
+        json!([{"op":"void","id":"CDX-1","expected_version":v,"reason":"synthetic"}]),
+        "key-apply-last-4",
+    );
+    let from = t.core.store.read(|v, _| {
+        let u = flynnos_tron::interim::forget::unattached(v, 10);
+        u.files[0].from.clone().unwrap()
+    });
+    assert_eq!(
+        (from.item.as_str(), from.removed_at),
+        ("CDX-2", None),
+        "{blob}"
+    );
+}
+
+/// FT-1554: a file taken off a person record is neither counted as waiting
+/// nor offered to whoever reads `@codex`.
+#[test]
+fn a_file_taken_off_a_person_is_not_counted_or_offered() {
     // person records come with the full plugin set, not the Codex's alone
     let t = boot_with(
         "wait-hidden",
@@ -472,7 +562,7 @@ fn a_file_taken_off_a_person_is_counted_and_not_offered() {
     t.apply(json!([{"op":"detach","link":link}]), "key-apply-1554-2");
     let l = get(&t, "@codex", "full");
     let needs = &l["fields"]["needs"];
-    assert_eq!(needs["waiting_count"], 2, "{l}");
+    assert_eq!(needs["waiting_count"], 1, "{l}");
     let offered = needs["waiting_files"].to_string();
     assert!(offered.contains(&loose), "{l}");
     assert!(!offered.contains(&private), "{l}");
