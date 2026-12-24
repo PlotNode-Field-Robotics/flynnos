@@ -149,11 +149,22 @@ pub fn ready_machines(v: &View) -> Vec<Machine> {
 pub fn listed_at(v: &View, host: &str) -> Option<Machine> {
     let mut at = ready_items(v)
         .map(machine)
-        .filter(|m| m.addresses.iter().any(|a| a.eq_ignore_ascii_case(host)));
+        .filter(|m| m.addresses.iter().any(|a| same_host(a, host)));
     match (at.next(), at.next()) {
         (Some(m), None) => Some(m),
         _ => None,
     }
+}
+
+/// Two spellings of one host: letter case aside, and `localhost` is any
+/// loopback address, always the machine this service runs on.
+fn same_host(a: &str, b: &str) -> bool {
+    let here = |h: &str| {
+        h.eq_ignore_ascii_case("localhost")
+            || h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    };
+    a.eq_ignore_ascii_case(b) || (here(a) && here(b))
 }
 
 /// What device `id` (`DV-6`) runs, in its record's words.
@@ -1166,6 +1177,17 @@ mod tests {
             exit: None,
             limit_s: None,
         }
+    }
+
+    /// FT-1798: the watch list says 127.0.0.1 where the record says localhost.
+    #[test]
+    fn localhost_and_a_loopback_address_are_one_host() {
+        assert!(same_host("localhost", "127.0.0.1"));
+        assert!(same_host("::1", "LocalHost"));
+        assert!(same_host("Bench.local", "bench.local"));
+        assert!(!same_host("localhost", "bench.local"));
+        assert!(!same_host("localhost", "192.0.2.1"));
+        assert!(!same_host("192.0.2.1", "192.0.2.2"));
     }
 
     /// FT-899: another session's ended job is not yours; its running one
