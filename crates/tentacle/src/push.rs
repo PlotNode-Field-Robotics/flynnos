@@ -42,7 +42,8 @@
 //!   and source) are parked with none of that shape delivered in between,
 //!   the shape is held and its items are left out too. Now and then, one at
 //!   a time, a held or parked item is tried again. A parked one that Kora
-//!   takes unparks its shape;
+//!   takes unparks its shape. A hold ends when none of its items is left in
+//!   the spool (the cap dropped them);
 //! * after a refusal, heartbeats travel on their own, with their own
 //!   backoff, so they keep flowing whenever Kora takes them;
 //! * heartbeats taken for a batch go back in the queue if the batch cannot
@@ -1378,10 +1379,28 @@ impl Pusher {
         })
     }
 
+    /// A hold with nothing of its shape left in the spool (the cap dropped
+    /// it) has nothing to try, and would be said in every heartbeat for ever
+    /// (FT-1785). Its count of refusals stays, so one more holds it again.
+    fn release_empty_holds(&mut self, spool: &Mutex<Spool>) {
+        let Ok(mut sp) = spool.lock() else {
+            return;
+        };
+        for name in sp.held_shapes() {
+            if !sp.has_shape(&name) {
+                let mut shape = sp.shape(&name);
+                shape.held = false;
+                sp.set_shape(&name, shape);
+                self.probes.remove(&name);
+            }
+        }
+    }
+
     /// Send one batch (or wait). Self-events to record go to `events`.
     pub fn step(&mut self, spool: &Mutex<Spool>, now: i64, events: &mut Vec<Event>) -> Step {
         self.away = None;
         self.probed = false;
+        self.release_empty_holds(spool);
         if !self.slow.ready(now) {
             return Step::Waiting;
         }

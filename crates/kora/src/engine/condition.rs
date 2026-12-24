@@ -10,6 +10,15 @@
 //! a second way out: the Tentacle says a condition that lasts again once a
 //! day, and one that goes without that for [`UNHEARD_MS`] of the device's
 //! reporting time is closed as no longer reported.
+//!
+//! **Late messages (FT-1785).** A message Kora refused is kept by the device
+//! and sent again, maybe after newer ones about the same thing. Kora
+//! remembers the device time of the last one she took for each condition and
+//! drops an older one, so a late `cleared` closes nothing that started again
+//! and a late `over` opens nothing that is over. A clock that was set back
+//! is told apart by the batch's send time: when what was last heard is later
+//! than the time this batch was sent, on the same clock, the clock went
+//! back, and the message is taken and becomes the new mark.
 
 use super::*;
 use crate::model::Unheard;
@@ -17,6 +26,18 @@ use kora_core::planner::plan_key;
 
 /// The fingerprint prefix of a condition incident.
 pub(super) const PREFIX: &str = "cond:";
+/// Most conditions whose last message is remembered; the one heard longest
+/// ago goes first.
+const MAX_HEARD: usize = 4096;
+
+/// The last message taken about one condition: its time on the device's
+/// clock, and when Kora took it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Heard {
+    said_ms: i64,
+    at_ms: i64,
+}
+
 /// A condition not said for this much reporting time is over: the reminder
 /// is daily, so this is one and a half of them.
 const UNHEARD_MS: i64 = 36 * 3600 * 1000;
@@ -112,7 +133,7 @@ impl Engine {
         if e.source != Source::Packages || e.field("os") != Some("macos") {
             return;
         }
-        let over: Vec<String> = match e.field("sample") {
+        let mut over: Vec<String> = match e.field("sample") {
             Some("posture") => e
                 .fields
                 .iter()
@@ -130,6 +151,8 @@ impl Engine {
             }
             _ => return,
         };
+        // a sample that comes late says nothing about what was heard since
+        over.retain(|fingerprint| !self.came_late(fingerprint, e.time_ms, now_ms));
         for r in self.incidents.values_mut() {
             if r.is_open() && over.contains(&r.fingerprint) {
                 r.closed_ms = Some(now_ms);
@@ -137,6 +160,46 @@ impl Engine {
                 self.dirty.insert(r.id.clone());
             }
         }
+    }
+
+    /// The send time, on the device's clock, of the batch whose events are
+    /// processed next; None for what Kora says herself.
+    pub fn set_sent(&mut self, sent_ms: Option<i64>) {
+        self.sent_ms = sent_ms;
+    }
+
+    /// Is this message about `fingerprint` older than the last one taken
+    /// (see the module)? When it is not, it is remembered as the last.
+    fn came_late(&mut self, fingerprint: &str, time_ms: i64, now_ms: i64) -> bool {
+        let last = self.heard.get(fingerprint).map(|h| h.said_ms).or_else(|| {
+            // an incident from before this was remembered
+            self.incidents
+                .values()
+                .filter(|r| r.fingerprint == fingerprint)
+                .map(|r| r.last_ms)
+                .max()
+        });
+        if let (Some(last), Some(sent)) = (last, self.sent_ms)
+            && time_ms < last
+            && last <= sent
+        {
+            return true;
+        }
+        let heard = Heard {
+            said_ms: time_ms,
+            at_ms: now_ms,
+        };
+        self.heard.insert(fingerprint.to_string(), heard);
+        if self.heard.len() > MAX_HEARD
+            && let Some(oldest) = self
+                .heard
+                .iter()
+                .min_by_key(|(_, h)| h.at_ms)
+                .map(|(k, _)| k.clone())
+        {
+            self.heard.remove(&oldest);
+        }
+        false
     }
 
     /// The newest plan Kora made for this standing line within its
@@ -208,6 +271,9 @@ impl Engine {
     ) -> Outcome {
         let mut out = Outcome::default();
         let fingerprint = format!("{PREFIX}{}:{condition}:{subject}", e.device);
+        if self.came_late(&fingerprint, e.time_ms, now_ms) {
+            return out;
+        }
         let open = self
             .incidents
             .values()

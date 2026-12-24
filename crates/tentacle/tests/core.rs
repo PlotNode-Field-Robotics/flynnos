@@ -2917,3 +2917,27 @@ fn the_service_leaves_room_for_the_package_check() {
         assert!(nix.contains(line), "{line}");
     }
 }
+
+#[test]
+fn a_hold_ends_when_none_of_its_items_is_left_and_one_more_refusal_holds_again() {
+    let (mut p, _) = picky(|b| b.events.iter().any(|e| e.message.starts_with("bad ")));
+    let sp = spool_from(Source::Journal, Severity::Info, &numbered("bad", LIMIT));
+    run_pusher(&mut p, &sp, 1000, 600);
+    assert_eq!(sp.lock().unwrap().held_shapes(), ["event/journal"]);
+    // the held items leave the device's storage, and nothing new comes
+    {
+        let mut s = sp.lock().unwrap();
+        let gone: Vec<u64> = s
+            .peek(usize::MAX)
+            .iter()
+            .filter(|i| s.shape_of(i) == "event/journal")
+            .map(|i| i.seq)
+            .collect();
+        s.ack(&gone).unwrap();
+    }
+    p.step(&sp, 100_000_000, &mut Vec::new());
+    assert!(sp.lock().unwrap().held_shapes().is_empty());
+    put(&sp, Source::Journal, Severity::Info, "bad again");
+    run_pusher(&mut p, &sp, 200_000_000, 600);
+    assert_eq!(sp.lock().unwrap().held_shapes(), ["event/journal"]);
+}

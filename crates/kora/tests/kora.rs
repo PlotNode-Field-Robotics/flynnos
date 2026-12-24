@@ -3162,3 +3162,78 @@ fn a_collector_that_runs_again_ends_its_incident_and_its_plan() {
     said("b-3", t1 + 60_000, Severity::Error, stalled);
     assert_eq!((open_now(), plans()), (1, 2));
 }
+
+// ---- FT-1785: a condition message that comes late ----
+
+/// Post one disk message made at `made`, in a batch sent at `sent` on the
+/// device's clock and received at `now`.
+fn disk_said(kora: &Kora, k: &Ed25519KeyPair, state: &str, made: i64, sent: i64, now: i64) {
+    let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made).with_field("state", state);
+    let id = format!("b-{state}-{made}-{now}");
+    let b = batch_of("DV-13", &id, vec![e], vec![], sent);
+    assert_eq!(post(kora, k, &b, now).status, 200);
+}
+
+fn open_disks(kora: &Kora, now: i64) -> usize {
+    kora.incidents_view(true, REAL, 10, now)["incidents"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn a_late_cleared_closes_nothing_and_a_late_over_opens_nothing() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_said(&kora, &k, "over", at(0), at(0), at(0));
+    // the "cleared" of minute 10 is held back; it is over again at 20
+    disk_said(&kora, &k, "over", at(20), at(20), at(20));
+    disk_said(&kora, &k, "cleared", at(10), at(30), at(30));
+    assert_eq!(open_disks(&kora, at(30)), 1);
+    // the other way: over at 40 is held back, cleared at 50 gets through
+    disk_said(&kora, &k, "cleared", at(50), at(50), at(50));
+    disk_said(&kora, &k, "over", at(40), at(60), at(60));
+    assert_eq!(open_disks(&kora, at(60)), 0);
+}
+
+#[test]
+fn a_late_over_after_a_cleared_that_found_nothing_open_opens_nothing() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-first");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    disk_said(
+        &kora,
+        &k,
+        "cleared",
+        T0 + 10 * MIN,
+        T0 + 10 * MIN,
+        T0 + 10 * MIN,
+    );
+    // also after a restart of Kora
+    drop(kora);
+    let kora = open(t.path(), None);
+    disk_said(&kora, &k, "over", T0, T0 + 20 * MIN, T0 + 20 * MIN);
+    assert_eq!(open_disks(&kora, T0 + 20 * MIN), 0);
+}
+
+#[test]
+fn a_device_clock_set_back_is_still_heard() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-clock");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_said(&kora, &k, "over", at(60), at(60), at(60));
+    // the clock steps back 30 minutes: what it says from now on still counts
+    disk_said(&kora, &k, "cleared", at(31), at(31), at(61));
+    assert_eq!(open_disks(&kora, at(61)), 0);
+    disk_said(&kora, &k, "over", at(32), at(32), at(62));
+    assert_eq!(open_disks(&kora, at(62)), 1);
+    // and on the new clock what is late is still dropped
+    disk_said(&kora, &k, "cleared", at(31), at(33), at(63));
+    assert_eq!(open_disks(&kora, at(63)), 1);
+}

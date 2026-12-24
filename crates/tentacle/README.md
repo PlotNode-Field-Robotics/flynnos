@@ -201,9 +201,9 @@ suggested again.
   time the device was watched without a 15-minute hole counts, so **a laptop
   that sleeps nightly gets no report**. Disabled, masked, removed and one-off
   timers are not reported. If
-  `systemctl show` fails three times in a row, the collector is shown as
-  degraded, Kora holds a `timers_unread` incident until it works again (and
-  closes no silent job meanwhile), and it is tried hourly.
+  `systemctl show` fails three times in a row, Kora holds a `timers_unread`
+  incident until it works again (and closes no silent job meanwhile), and it
+  is tried hourly.
 
 Not covered: cron jobs, user-session timers, Macs and OpenRC; a job that had
 already stopped before the Tentacle first saw it; calendar rhythms such as

@@ -164,6 +164,9 @@ struct Saved {
     /// What each device's clock read lately ([`clock`]).
     #[serde(default)]
     clocks: BTreeMap<String, clock::ClockWatch>,
+    /// The last condition message taken (FT-1785).
+    #[serde(default)]
+    heard: BTreeMap<String, condition::Heard>,
     /// The unit files installed on each device (FT-1374).
     #[serde(default)]
     installed: DeviceUnits,
@@ -282,6 +285,10 @@ pub struct Engine {
     /// The tries counted for each problem ([`tries`]).
     tries: BTreeMap<String, tries::Tries>,
     clocks: BTreeMap<String, clock::ClockWatch>,
+    /// The last condition message taken, by fingerprint ([`condition`]).
+    heard: BTreeMap<String, condition::Heard>,
+    /// The send time of the batch being processed ([`Engine::set_sent`]).
+    sent_ms: Option<i64>,
     incidents: BTreeMap<String, IncidentRecord>,
     cross: BTreeMap<String, CrossTrack>,
     would_haves: VecDeque<StoredWouldHave>,
@@ -406,6 +413,7 @@ impl Engine {
         let mut rows = BTreeMap::new();
         let mut folded = Vec::new();
         let mut clocks = BTreeMap::new();
+        let mut heard = BTreeMap::new();
         let mut tries = BTreeMap::new();
         let mut installed = DeviceUnits::default();
         let mut watch = BTreeMap::new();
@@ -428,6 +436,7 @@ impl Engine {
             rows = saved.rows;
             folded = saved.folded;
             clocks = saved.clocks;
+            heard = saved.heard;
             tries = saved.tries;
             installed = saved.installed;
             watch = saved
@@ -489,6 +498,8 @@ impl Engine {
             folded,
             tries,
             clocks,
+            heard,
+            sent_ms: None,
             grouper: IncidentGrouper::new(cfg.window_ms),
             cfg,
             store,
@@ -2167,6 +2178,7 @@ impl Engine {
             folded: self.folded.clone(),
             tries: self.tries.clone(),
             clocks: self.clocks.clone(),
+            heard: self.heard.clone(),
             installed: self.installed.clone(),
             watch: self
                 .watch

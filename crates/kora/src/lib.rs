@@ -1023,6 +1023,8 @@ impl Kora {
         if !events.is_empty() || !b.would_haves.is_empty() {
             g.real.set_job_notes(jobs::read_all(&self.dir, now_ms));
         }
+        // FT-1785: what came late is told from what a clock set back stamps
+        g.real.set_sent(Some(b.sent_ms));
         for e in events {
             // a watcher saying that a device marked off on purpose cannot be
             // reached is not news: stored raw, goes no further. What else it
@@ -1041,6 +1043,7 @@ impl Kora {
                 }
             }
         }
+        g.real.set_sent(None);
         for w in &b.would_haves {
             g.real.take_tentacle_plan(w.clone(), now_ms);
         }
