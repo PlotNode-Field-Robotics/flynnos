@@ -3269,7 +3269,7 @@ fn disk_numbered(kora: &Kora, k: &Ed25519KeyPair, state: &str, order: &str, made
     let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made)
         .with_field("state", state)
         .with_field(kora_core::wire::FIELD_ORDER, order);
-    let id = format!("b-{order}-{now}");
+    let id = format!("b-{}-{now}", order.replace(':', "-"));
     let b = batch_of("DV-13", &id, vec![e], vec![], now);
     assert_eq!(post(kora, k, &b, now).status, 200);
 }
