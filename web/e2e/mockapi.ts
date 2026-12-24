@@ -130,6 +130,10 @@ export interface MockState {
   /** Owner plans waiting for a passkey answer, by plan id, and the ops applied that way. */
   ownerPlans: Map<string, Record<string, unknown>>;
   ownerApplied: Record<string, unknown>[];
+  /** Stored files POST /owner/file knows, by hex hash (FT-1554). */
+  storedFiles: Record<string, StoredFileMock>;
+  /** The next forget is done, but the server could not delete everything. */
+  purgeIncomplete?: boolean;
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
   /** The home time zone the security list names; absent, the device's zone is used. */
   timeZone?: string;
@@ -660,6 +664,20 @@ export function newRegistry() {
   };
 }
 
+export interface StoredFileMock {
+  size: number;
+  mime: string;
+  names: string[];
+  uploaded: { at: number; by: string };
+  name_note?: string;
+  uses: string[];
+  places: { item: string; kind: string; live: boolean; link?: string; field?: string; comment?: string }[];
+  hidden: number;
+  blockers: string[];
+  text_stays_in_history: boolean;
+  forgotten?: { at: number };
+}
+
 export function newState(over: Partial<MockState> = {}): MockState {
   return {
     signedIn: false,
@@ -1050,6 +1068,7 @@ export function newState(over: Partial<MockState> = {}): MockState {
     categories: null,
     ownerPlans: new Map(),
     ownerApplied: [],
+    storedFiles: {},
     marks: newMarks(),
     notes: [],
     loseAnswer: new Set(),
@@ -1271,6 +1290,18 @@ function captureProblem(b: Record<string, unknown>): string | null {
 /** What the browser's own client data says, so the mock can check it. */
 function clientData(s: string): { type: string; challenge: string; origin: string } {
   return JSON.parse(fromB64(s)) as { type: string; challenge: string; origin: string };
+}
+
+/** The file is forgotten: every item and article that lists it says so. */
+function forgetStored(state: MockState, hex: string) {
+  const forgotten = { at: T0 + 7_200_000 };
+  state.storedFiles[hex]!.forgotten = forgotten;
+  type Version = { blob: string; forgotten?: { at: number } };
+  type Detail = { attachments?: { hash: string; inline: boolean; forgotten?: { at: number } }[]; article?: { files: (Version & { older: Version[] })[] } };
+  for (const d of Object.values(state.detail as Record<string, Detail>)) {
+    for (const a of d.attachments ?? []) if (a.hash === hex) Object.assign(a, { forgotten, inline: false });
+    for (const v of (d.article?.files ?? []).flatMap((f) => [f, ...f.older])) if (v.blob === `blob:sha256:${hex}`) v.forgotten = forgotten;
+  }
 }
 
 /**
@@ -1990,11 +2021,28 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           categories: state.categories.map(({ archived, ...c }) => ({ ...c, hidden: archived === true || !live.has(c.code.split('.')[0]!) })),
         });
       }
+      // one stored file, before it is forgotten (FT-1554)
+      case 'POST /owner/file': {
+        if (await deny()) return;
+        const blob = String(body.blob);
+        const f = state.storedFiles[blob.replace('blob:sha256:', '')];
+        return f ? json(route, 200, { blob, ...f }) : json(route, 404, { error: 'not_found' });
+      }
       // the owner step-up: one op, a plan and a passkey request bound to it
       case 'POST /owner/begin': {
         if (await deny()) return;
         const env = body as unknown as { mode: string; ops: Record<string, unknown>[] };
         const op = env.ops[0]!;
+        if (op.op === 'forget_file') {
+          const f = state.storedFiles[String(op.blob).replace('blob:sha256:', '')];
+          if (!f) return json(route, 422, { error: 'not_found', problems: [{ message: 'no such stored file' }] });
+          if (f.forgotten) return json(route, 422, { error: 'illegal_state', problems: [{ message: 'that file is already forgotten' }] });
+          if (f.blockers.length) return json(route, 422, { error: 'illegal_state', problems: [{ message: `it cannot be forgotten: ${f.blockers.join('; ')}` }] });
+          if (JSON.stringify(op.uses) !== JSON.stringify(f.uses)) return json(route, 409, { error: 'conflict' });
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, op);
+          return json(route, 200, { ok: true, plan_id: id, step_up: requestOptions() });
+        }
         if (op.op === 'accept_device') {
           // the plan of an accept: the waiting record, and the older one when it is set up again
           const devs = (state.devices as { devices: { id: string; state: string }[] }).devices;
@@ -2052,6 +2100,15 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (!op) return json(route, 404, { error: 'plan_not_found' });
         if (checkAnswer(b.assertion, 'webauthn.get')) return json(route, 401, { error: 'failed' });
         state.ownerPlans.delete(b.plan_id);
+        if (op.op === 'forget_file') {
+          const hex = String(op.blob).replace('blob:sha256:', '');
+          const f = state.storedFiles[hex]!;
+          if (JSON.stringify(op.uses) !== JSON.stringify(f.uses)) return json(route, 409, { error: 'conflict' });
+          forgetStored(state, hex);
+          state.ownerApplied.push(op);
+          if (state.loseAnswer.delete('forget_file')) return route.abort();
+          return json(route, 200, { ok: true, applied: 1, purge_incomplete: state.purgeIncomplete === true });
+        }
         if (op.op === 'accept_device') {
           const body = state.devices as { devices: Record<string, unknown>[] };
           const at = body.devices.findIndex((d) => d.id === op.id);
