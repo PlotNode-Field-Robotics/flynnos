@@ -30,6 +30,7 @@
   import Lightbox from './Lightbox.svelte';
   import PdfViewer from './PdfViewer.svelte';
   import PhotoSheet from './PhotoSheet.svelte';
+  import PinArticle from './PinArticle.svelte';
   import { isPdf, pageHref, pageOf, pdfFor } from './pdfs';
   import Markdown from './Markdown.svelte';
   import Picture from './Picture.svelte';
@@ -56,6 +57,7 @@
     onreviewed,
     version = '',
     onedit,
+    pinnable = false,
   }: {
     article: ArticleView;
     id: string;
@@ -80,6 +82,8 @@
     version?: string;
     /** Open the edit view (Codex C9); absent, no Edit button is drawn. */
     onedit?: () => void;
+    /** Offer Pin / Unpin (the live item page only, never a kept or older copy). */
+    pinnable?: boolean;
   } = $props();
 
   const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
@@ -398,6 +402,7 @@
           </p>
           <div class="rv-do">
             <button type="button" class="btn btn-quiet" onclick={() => go('a-versions')}>History</button>
+            {#if pinnable}<PinArticle {article} {id} {title} {version} onchanged={onreviewed} />{/if}
             {#if r.state === 'unchecked'}
               <button
                 type="button"

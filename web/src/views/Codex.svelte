@@ -199,6 +199,7 @@
         <span class="ctitle">{c.title ?? c.id}</span>
         {#if snip}<span class="snip">{snip}</span>{/if}
         <span class="cmeta">
+          {#if c.pinned}<span class="pinned" data-testid="codex-pinned">Pinned</span>{/if}
           {#each marks as m (m.m)}
             <span class="dot" data-mark={m.m} title={`${MARK[m.m].word}: ${m.n}`}><span class="sr">{MARK[m.m].word}</span>{m.n}</span>
           {/each}
@@ -578,6 +579,11 @@
     border-radius: var(--radius);
     color: var(--text-dim);
     text-align: center;
+  }
+
+  .pinned {
+    color: var(--live);
+    font-weight: 600;
   }
 
   .cards {

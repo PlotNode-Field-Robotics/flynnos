@@ -151,8 +151,8 @@ impl Principal {
     /// route makes one, after the assertion for that action verified; no MCP
     /// or agent path does. TRON refuses every op outside
     /// [`crate::step_up::STEP_UP_OPS`] for it, so it is the owner for
-    /// confirming an asset, undoing an agent's change, and adding, hiding or
-    /// showing a top-level category, and nothing else.
+    /// the few things that module lists (confirming an asset, undoing an
+    /// agent's change, pinning an article and the rest), and nothing else.
     pub fn web_owner(
         agent: impl Into<String>,
         session: impl Into<String>,

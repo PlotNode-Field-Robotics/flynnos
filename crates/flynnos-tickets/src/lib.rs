@@ -233,7 +233,8 @@ fn handed_row(view: &View, it: &ItemState, prov: &str, now: i64) -> Value {
     r
 }
 
-/// The tag that puts a ticket on the 48 hour clock (FT-1126).
+/// The security tag (FT-1126): TK-018 keeps it, and a bug made with it gets
+/// a 48 hour due date.
 pub const SECURITY_TAG: &str = "security";
 const SECURITY_DUE_MS: i64 = 48 * 3_600_000;
 
@@ -684,7 +685,7 @@ impl Schema for TicketSchema {
                     "base_fields": ["subject*", "status", "category", "tags", "priority", "body", "origin_note", "start", "planned", "due", "waiting_on"],
                     "resolutions": kinds::RESOLUTIONS,
                     "priorities": kinds::PRIORITIES,
-                    "security_due": "any ticket created with the tag security and no due gets due 48 hours out (Bosun); the plan warns security_due_set",
+                    "security_due": "a bug created with the tag security and no due gets due 48 hours out (Bosun); the plan warns security_due_set; other kinds get no date",
                     "computed": computed::NAMES,
                     "lanes": computed::LANES,
                     "kinds": ks
@@ -809,8 +810,8 @@ impl Schema for TicketSchema {
                 .to_owned(),
         )
     }
-    /// FT-1126 (Bosun): a ticket tagged `security` made with no due date
-    /// gets one 48 hours out, and the plan says so.
+    /// FT-1126 (Bosun): a bug tagged `security` made with no due date gets
+    /// one 48 hours out, and the plan says so. Bugs only (F-102, FT-1657).
     fn fill_at(
         &self,
         kind: &KindSpec,
@@ -823,7 +824,7 @@ impl Schema for TicketSchema {
             .and_then(Value::as_array)
             .is_some_and(|t| t.iter().any(|x| x.as_str() == Some(SECURITY_TAG)));
         let has_due = fields.get("due").is_some_and(|d| !d.is_null());
-        if !tagged || has_due || kind.field("due").is_none() || kinds::def(&kind.name).is_none() {
+        if kind.name != "bug" || !tagged || has_due || kind.field("due").is_none() {
             return Vec::new();
         }
         let due = (self.day)(now + SECURITY_DUE_MS);
@@ -832,7 +833,7 @@ impl Schema for TicketSchema {
             format!("{path}/due"),
             "security_due_set",
             format!(
-                "Bosun: a security ticket needs a due date; set to {due} (48 h out). Change it if it is wrong"
+                "Bosun: a security bug needs a due date; set to {due} (48 h out). Change it if it is wrong"
             ),
         )]
     }

@@ -5,6 +5,11 @@
   "label": "Work",
   "hint": "Who is working on what, what waits on you",
   "component": "Work",
-  "under": "more",
-  "show": "refused"
+  "show": "refused",
+  "menu": {
+    "key": "work",
+    "icon": "work",
+    "group": "more",
+    "order": 10
+  }
 }

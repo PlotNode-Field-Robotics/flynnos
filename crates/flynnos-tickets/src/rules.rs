@@ -450,7 +450,8 @@ fn answered_question_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> 
 
 /// TK-018 (FT-1126, FT-1152, Bosun): a ticket tagged security does not go to
 /// backlog, and does not lose the security tag, unless the owner does it.
-/// Security follow-ups stay on the 48 hour clock. It judges the state after
+/// Security follow-ups stay out of the backlog (only bugs also get the 48
+/// hour due date, F-102). It judges the state after
 /// the batch against the state before, so it holds however the change
 /// arrives: a status update, a `tag`/`untag` op, a tags update, or tags and
 /// status changed in one update.
@@ -485,7 +486,7 @@ fn security_kept_by_non_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         return Some(Witness::at("tags"));
     }
     // a new ticket starts in backlog by default, so a create is not a move
-    // (its 48 hour due date, FT-1126, keeps it on the clock)
+    // (a security bug also gets its 48 hour due date, FT-1126)
     let before = before?;
     let to_backlog = group(a) == Some(Group::Backlog) && group(before) != Some(Group::Backlog);
     ((was_tagged || is_tagged) && to_backlog).then(|| Witness::at("status"))

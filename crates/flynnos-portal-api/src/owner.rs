@@ -9,7 +9,8 @@
 //! Both need a signed-in session (the cookie, never an agent token) and pass
 //! the same-origin guard of every write. Only a few actions plan at
 //! all: confirming an asset, undoing an agent's change, adding, hiding or
-//! showing a top-level ticket category and answering an open question with
+//! showing a top-level ticket category, pinning or unpinning a Codex article
+//! (FT-1557; the digest binds the article and the version shown) and answering an open question with
 //! one of its own choices (TRON's `step_up::STEP_UP_OPS`; the digest binds the
 //! question, the version read and the choice, FT-1262), and
 //! accepting a device that waits for Flynn's yes (`accept_device`, FT-747: the

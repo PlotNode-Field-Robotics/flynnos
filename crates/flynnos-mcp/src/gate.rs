@@ -43,6 +43,10 @@ pub(crate) struct CallNote {
     pub session: Option<String>,
     /// The gate's outcome for this call: only `Warn` and `Refuse` are kept.
     pub gate: Option<GateOutcome>,
+    /// The draft this call's `fix_draft` came from (FT-1643), and the ops
+    /// it expanded to, for the activity feed.
+    pub draft: Option<String>,
+    pub expanded: Option<(Vec<lightcycle::PlannedOp>, u32)>,
 }
 
 /// What a gated call touches, before it is resolved to ids.

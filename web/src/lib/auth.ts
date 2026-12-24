@@ -58,9 +58,10 @@ export class PlanDiffers extends Error {}
  * exactly this op, the passkey check is for that plan and nothing else, and
  * the plan is applied. The server refuses every op but its few. With `shown`
  * (the ids the person was told it changes), a plan for any other set throws
- * `PlanDiffers` before the passkey check.
+ * `PlanDiffers` before the passkey check. `recheck` runs after the plan is
+ * made and before the passkey check, and throws to stop it.
  */
-export async function asOwner(op: Record<string, unknown>, reason: string, shown?: string[]): Promise<void> {
+export async function asOwner(op: Record<string, unknown>, reason: string, shown?: string[], recheck?: () => Promise<void>): Promise<void> {
   needPasskeys();
   const env: CommandEnvelope = { v: 1, mode: 'plan', ops: [op], idempotency_key: newKey(), reason };
   const p = await postJson<{ plan_id: string; preview?: { op?: string; id?: string }[]; step_up: RequestOptionsReply }>('/owner/begin', env);
@@ -69,6 +70,7 @@ export async function asOwner(op: Record<string, unknown>, reason: string, shown
     const planned = (p.preview ?? []).filter((r) => r.op !== 'bulk').map((r) => r.id);
     if (planned.length !== shown.length || !shown.every((id) => planned.includes(id))) throw new PlanDiffers();
   }
+  await recheck?.();
   const out = await getAssertion(p.step_up);
   await confirmed(
     postJson('/owner/finish', {

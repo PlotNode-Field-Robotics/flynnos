@@ -49,6 +49,8 @@ Nothing is written and no `plan_id` is returned. `error.problems` lists every pr
 - `not_found`: an id in an op does not exist.
 - `not_permitted`: the connection has no agent name, or a narrow door does not allow `plan`.
 
+When the refused `ops` are more than about 600 bytes, `error.draft` (`id`, `ops` as a count, `expires_in_s`) says they are kept, and `legal_next` holds the call that sends only the corrections: one operation named `fix_draft`, alone in `ops`, with `draft` (the id) and `edits`. An edit is `{"at":"/ops/3/fields","set":{...}}` or `{"at":...,"unset":["key"]}`, `{"at":"/ops/3","drop":true}`, or `{"add":{op},"at":"/ops/3"}` (before that op; without `at`, at the end). Every `at` counts the ops as they were refused. In a `for_each`, edit `/ops/n/template/...` or set `values`. Send `claim` and `preview` again. The full ops then pass every check as if sent whole, and it is still all or nothing. A draft lives 10 minutes in memory, only for the session that sent it (4 per agent); a successful plan or a newer draft of it replaces it, a bad edit changes nothing, and `plan_not_found` means send the full ops.
+
 A problem a `where` or `targets` op hits on many items in the same words is listed once, with the other items under `same_for` and the total in `count`.
 
 ## Example

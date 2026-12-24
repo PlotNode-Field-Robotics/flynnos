@@ -465,7 +465,7 @@ where
             }
         }
 
-        let (r, note) = self.dispatch(name, args, who);
+        let (r, mut note) = self.dispatch(name, args, who);
 
         let sc = r.structured_content.as_ref();
         // the text mirror holds the whole result; its length is the size
@@ -486,7 +486,7 @@ where
         match name {
             "plan" => {
                 let plan_id = id_or_unknown(at("/plan_id"));
-                let (ops, more) = planned;
+                let (ops, more) = note.expanded.take().unwrap_or(planned);
                 let n = ops.len() as u64 + u64::from(more);
                 active.plan_ready(plan_id.clone(), ops, more);
                 active.finished(format!("{plan_id}, {n} ops"), result_bytes, false);

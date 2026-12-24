@@ -17,7 +17,7 @@ test('the menu lists the five main places in order, then the More group', async 
   await expect(main).toHaveCount(MAIN.length);
   for (const [i, name] of MAIN.entries()) await expect(main.nth(i)).toContainText(name);
   const more = nav.getByRole('list', { name: 'More' });
-  for (const name of ['Assets', 'GitHub', 'Recent changes', 'All screens']) {
+  for (const name of ['Work', 'Review', 'Assets', 'GitHub', 'Recent changes', 'All screens']) {
     await expect(more.getByRole('link', { name, exact: true })).toBeVisible();
   }
   // no generic Views entry (Tickets and Codex open it preset) and no "More" page entry (FT-541 audit)
@@ -30,6 +30,33 @@ test('the menu lists the five main places in order, then the More group', async 
   for (const link of await nav.getByRole('link').all()) {
     expect((await link.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
   }
+});
+
+// FT-1641
+test('Work and Review are in the menu, open their screens and light up there', async ({ page }) => {
+  await openShell(page);
+  for (const [name, url] of [
+    ['Work', /\/work$/],
+    ['Review', /\/review$/],
+  ] as const) {
+    await (await openMenu(page)).getByRole('link', { name, exact: true }).click();
+    await expect(page).toHaveURL(url);
+    await expect((await openMenu(page)).getByRole('link', { name, exact: true })).toHaveAttribute('aria-current', 'page');
+    if (phone(page.viewportSize()?.width ?? 0)) await page.keyboard.press('Escape');
+  }
+});
+
+// FT-1641: a menu order saved before these entries existed still gets them
+test('a saved menu order keeps its order and hidden entries, and gains Work and Review', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'flynnos.menu',
+      JSON.stringify({ v: 1, order: ['changes', 'assets', 'devices', 'guides', 'github', 'more'], hidden: ['assets'] }),
+    );
+  });
+  await openShell(page);
+  const more = (await openMenu(page)).getByRole('list', { name: 'More' });
+  await expect(more.getByRole('link')).toHaveText(['Recent changes', 'Devices', 'Guides', 'GitHub', 'All screens', 'Work', 'Review']);
 });
 
 test('Tickets, Codex, GEM and Notes open their screens', async ({ page }) => {

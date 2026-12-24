@@ -171,6 +171,28 @@ fn a_plan_and_apply_become_one_turn_with_ghost_ops_and_a_receipt() {
     assert_eq!(groups, [("items", 3), ("system", 1)]);
 }
 
+/// FT-1643: a `fix_draft` call shows the ops it stands for, not one op.
+#[test]
+fn a_fixed_draft_shows_the_expanded_ops() {
+    let c = core();
+    let mut ops: Vec<Value> = (0..10)
+        .map(|i| json!({"op":"create","kind":"asset","fields":{"name":format!("pump number {i}")}}))
+        .collect();
+    ops[3]["fields"]["name"] = json!("x".repeat(80));
+    let (sc, err) = call(&c, "plan", json!({ "ops": ops }));
+    assert!(err, "{sc}");
+    let (p, err) = call(
+        &c,
+        "plan",
+        json!({"ops":[{"op":"fix_draft","draft":sc["error"]["draft"]["id"],
+            "edits":[{"at":"/ops/3/fields","set":{"name":"pump"}}]}]}),
+    );
+    assert!(!err, "{p}");
+    let evs = c.activity.snapshot();
+    let turn = reconstruct(&evs, c.activity.turns()[0]);
+    assert_eq!(turn.plans[0].ops.len(), 10);
+}
+
 #[test]
 fn failures_end_with_their_code() {
     let c = core();

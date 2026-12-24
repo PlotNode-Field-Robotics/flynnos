@@ -9,7 +9,7 @@ spec_hash: 4ae8eb9efc16c19e
 
 Address: `/work`
 
-Work answers "where are we" without opening Claude. It lists open tickets in groups, so you can see in one look who has hold of what, what needs you, and what is stuck. It only reads: nothing here changes a ticket. It is not in the side menu; open All screens, then Work.
+Work answers "where are we" without opening Claude. It lists open tickets in groups, so you can see in one look who has hold of what, what needs you, and what is stuck. It only reads: nothing here changes a ticket. Open it from Work under More in the side menu.
 
 ## What you can do
 

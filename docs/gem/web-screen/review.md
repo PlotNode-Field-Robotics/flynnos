@@ -9,7 +9,7 @@ spec_hash: 237140c54fd66b7f
 
 Address: `/review`
 
-Review is a short stack of things an agent guessed or proposed and nobody has verified. Today these are unconfirmed assets, such as one an agent imported or guessed at. Routine agent writes never come here. You see one card at a time and decide. Open it from All screens, or press `g r`.
+Review is a short stack of things an agent guessed or proposed and nobody has verified. Today these are unconfirmed assets, such as one an agent imported or guessed at. Routine agent writes never come here. You see one card at a time and decide. Open it from Review under More in the side menu, or press `g r`.
 
 ## What you can do
 

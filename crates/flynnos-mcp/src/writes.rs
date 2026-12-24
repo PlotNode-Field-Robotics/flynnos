@@ -1750,6 +1750,8 @@ where
         note: &mut crate::gate::CallNote,
     ) -> CallToolResult {
         let op = "plan";
+        // FT-1643: a draft keeps the ops as sent, before any respelling
+        let sent = args;
         let actor = match self.writer(op, who, false) {
             Ok(a) => a,
             Err(r) => return r,
@@ -1816,7 +1818,12 @@ where
             .tron
             .plan(&self.principal(&actor), &args["ops"], presented.clone())
         {
-            Err(r) => self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor)),
+            Err(r) => {
+                let by = self.principal(&actor);
+                let r = self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor));
+                // FT-1643: the ops are kept, so only the fix is sent again
+                self.keep_draft(r, sent, by, note.draft.as_deref())
+            }
             Ok(out) => {
                 let (n, p) = (out.n, out.planned);
                 let targets = plan_targets(&p, &out.commented);
