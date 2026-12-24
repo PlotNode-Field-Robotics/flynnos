@@ -673,7 +673,12 @@ fn push_loop(ctx: &mut PushCtx, spool: &Arc<Mutex<Spool>>, states: &States, stop
                 }
             }
             push::Step::Retry(why) | push::Step::Dropped(why) | push::Step::Parked(why) => {
-                if let Some(line) = plog.failed(now, &why) {
+                let line = if ctx.pusher.away() {
+                    plog.failed_away(now, &why)
+                } else {
+                    plog.failed(now, &why)
+                };
+                if let Some(line) = line {
                     log(&line);
                 }
                 set_push_state(states, false, Some(why));
