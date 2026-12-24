@@ -115,6 +115,8 @@ pub const NEEDS_FLOOR: usize = 5;
 /// What upload by path means, the same on both doors (FT-902).
 pub const PATH_UPLOAD: &str = "upload by path (files on the box, not yours)";
 
+/// The last line of a `mode:"session"` brief (FT-1650).
+const SESSION_FULL: &str = "brief without mode, same session, for the full one; rules_v here names rules you only hold part of: do not send it";
 /// Characters per token the budget estimator assumes (same as tool-tokens.json).
 const CHARS_PER_TOKEN: f64 = 2.19;
 /// At most this many `ack` / `check` references are read from one call.
@@ -798,6 +800,10 @@ where
     }
 
     pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
+        // FT-1650: `mode` is checked against the schema ("session" only)
+        if args.get("mode").is_some() {
+            return self.session_brief(args, who, handle);
+        }
         let since = match args.get("since").and_then(Value::as_str) {
             None => None,
             Some(s) => match self.since_arg(s) {
@@ -878,6 +884,151 @@ where
         let mut r = CallToolResult::structured(value);
         r.content = vec![ContentBlock::text(text)];
         r
+    }
+
+    /// `brief {"mode":"session"}` (FT-1650): a session handle and the safety
+    /// rules, for a helper that needs no more.
+    ///
+    /// It is not an orient. It records no brief, shows no item and delivers no
+    /// retraction: the session's cursor, `last_brief_ms` and read log stay as
+    /// they were. So a session minted here is `stale_time` to the freshness
+    /// gate until a full brief, a session that was stale stays stale, and the
+    /// next full brief still reports everything this one did not show.
+    fn session_brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
+        // these would be dropped silently, and an ack must never seem done
+        let unused: Vec<ArgError> = ["since", "reconcile", "budget", "rules_v"]
+            .into_iter()
+            .filter(|k| args.get(*k).is_some())
+            .map(|k| ArgError {
+                argument: format!("/{k}"),
+                code: "invalid_argument",
+                message: "send it to a brief without mode".into(),
+            })
+            .collect();
+        if !unused.is_empty() {
+            return error(
+                "invalid_argument",
+                "mode \"session\" takes only session and focus".to_owned(),
+                json!({}),
+                &unused,
+            );
+        }
+        // a focused project's own safety rules apply too, so a focus that
+        // names nothing is refused (before a session is minted)
+        let asked = args
+            .get("focus")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty());
+        let focus = self.store.read(|v, _| {
+            asked
+                .and_then(|a| self.focus_hit(v, a))
+                .map(|it| id_str(self, v, it.id))
+        });
+        if let (Some(asked), None) = (asked, &focus) {
+            return error(
+                "invalid_argument",
+                format!("focus {asked:?} names no item or project"),
+                json!({}),
+                &[ArgError {
+                    argument: "/focus".into(),
+                    code: "invalid_argument",
+                    message: "send an item id or a project name, or leave focus out".into(),
+                }],
+            );
+        }
+        let agent = who.actor.as_ref().map(|a| a.agent.as_str());
+        let sx = self.sextant.as_ref();
+        let mut sid = None;
+        let mut replaced = false;
+        if let (Some(sx), Some(agent), Some(p)) = (sx, agent, self.principal_of(who))
+            && p.mints_session()
+        {
+            sid = Some(match sx.resolve(agent, handle) {
+                Resolved::Ok(s) => s.id,
+                other => {
+                    replaced = !matches!(other, Resolved::Missing);
+                    let conn = who.actor.as_ref().map_or("", |a| a.session.as_str());
+                    sx.mint_keyed(agent, who.door, conn, self.key_fp_for(who).as_deref())
+                        .id
+                }
+            });
+        }
+        let shown = match (sx, sid.as_deref()) {
+            (Some(sx), Some(sid)) => sx.shown(sid),
+            _ => BTreeMap::new(),
+        };
+        let open = match (sx, sid.as_deref()) {
+            (Some(sx), Some(sid)) => sx.open_retractions(sid),
+            _ => Vec::new(),
+        };
+        let (rules, computed, marker, now) = self.store.read(|v, now| {
+            let mut computed = retract::Computed::default();
+            if let Some(sid) = sid.as_deref() {
+                computed = retract::compute(sid, &shown, v);
+                self.procedure_retractions(sid, v, &mut computed);
+            }
+            let rules = self.rules_for(v, agent, focus.as_deref());
+            (rules, computed, head_marker(v), now)
+        });
+        // acks owed: what is open, plus what a full brief would deliver, so
+        // health says what a full brief's would. Nothing is delivered here.
+        let mut owed = open;
+        if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
+            let new = computed.retractions.into_iter();
+            owed.extend(new.filter(|r| sx.retraction(sid, &r.id).is_none()));
+        }
+        owed.retain(|r| r.class.ack_required());
+        let to_ack = owed.iter().map(|r| r.item).collect::<BTreeSet<_>>().len();
+        let (safe, mut why) = self.safe_state(who, &owed, replaced);
+        if replaced {
+            why.insert("session_replaced");
+        }
+
+        let mut o = Ordered::new();
+        o.push("v", json!(BRIEF_V));
+        o.push("rules_v", json!(rules_v(&rules)));
+        o.push("rules", rules_json(&safety_rules(&rules)));
+        o.push("marker", json!(marker_text(marker)));
+        o.push("session", json!(sid));
+        o.push("now_local", json!(self.local(now)));
+        if safe != Safe::Yes {
+            o.push("health", json!({"safe": safe.as_str(), "why": why}));
+        }
+        if to_ack > 0 {
+            o.push("retractions_to_ack", json!(to_ack));
+        }
+        o.push("full", json!(SESSION_FULL));
+        let mut r = CallToolResult::structured(Value::Object(o.to_map()));
+        r.content = vec![ContentBlock::text(o.to_text())];
+        r
+    }
+
+    /// The item a `focus` names: an id, or a title matched without case.
+    fn focus_hit<'a>(&self, v: &'a View, asked: &str) -> Option<&'a ItemState> {
+        // FT-1079: " ft-12 " names FT-12, as get reads it
+        let asked = asked.trim();
+        let schema = self.store.schema();
+        parse_id(&**schema, asked)
+            .or_else(|_| parse_id(&**schema, &asked.to_uppercase()))
+            .ok()
+            .and_then(|id| v.items.get(&id))
+            .filter(|it| !it.voided)
+            .or_else(|| {
+                let lower = asked.to_lowercase();
+                let named = |it: &&ItemState| {
+                    title_of(it)
+                        .as_str()
+                        .is_some_and(|t| t.to_lowercase() == lower)
+                };
+                v.items
+                    .values()
+                    .filter(|i| {
+                        !i.voided && (crate::overview::listed(&**schema, i) || i.kind == "project")
+                    })
+                    .filter(named)
+                    .min_by_key(|i| (i.kind != "project", i.id))
+            })
     }
 
     /// A brief for `who` without a tool call: the structured result and its
@@ -2436,27 +2587,7 @@ where
 
         // focus: an id, or a name matched case-insensitively
         let focus = req.focus.as_deref().map(|asked| {
-            // FT-1079: " ft-12 " names FT-12, as get reads it
-            let trimmed = asked.trim();
-            let hit = parse_id(&*schema, trimmed)
-                .or_else(|_| parse_id(&*schema, &trimmed.to_uppercase()))
-                .ok()
-                .and_then(|id| v.items.get(&id))
-                .filter(|it| !it.voided)
-                .or_else(|| {
-                    let lower = trimmed.to_lowercase();
-                    let named = |it: &&ItemState| {
-                        title_of(it)
-                            .as_str()
-                            .is_some_and(|t| t.to_lowercase() == lower)
-                    };
-                    v.items
-                        .values()
-                        .filter(|i| !i.voided && (listed(i) || i.kind == "project"))
-                        .filter(named)
-                        .min_by_key(|i| (i.kind != "project", i.id))
-                });
-            match hit {
+            match self.focus_hit(v, asked) {
                 None => (
                     json!({"id": null, "asked": asked, "found": false}),
                     Vec::new(),

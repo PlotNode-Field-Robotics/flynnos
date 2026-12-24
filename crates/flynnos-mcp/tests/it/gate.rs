@@ -7,7 +7,9 @@ use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::brief::BriefCfg;
 use flynnos_mcp::{Config, Core, Ident, tools};
 use flynnos_platform::HomeZone;
+use flynnos_sextant::card::{CardKey, Seed};
 use flynnos_sextant::gate::GateMode;
+use flynnos_sextant::rules::{OwnerToken, Provenance, RuleRow, RuleSource, RuleStrength};
 use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
 use flynnos_tron::{Plugins, Tron, TronConfig};
 use serde_json::{Value, json};
@@ -18,7 +20,39 @@ struct T {
     sx: Arc<Sextant>,
 }
 
+/// Two safety rules (one longer than any short form) and one other.
+struct Rules;
+
+const LONG_SAFETY: &str = "Never open the made-up test valve while the bench pump runs, \
+    and ask first before any step that cannot be undone on the practice rig.";
+
+impl RuleSource for Rules {
+    fn rules(&self, _view: &flynnos_items::View) -> Vec<RuleRow> {
+        let owner = Provenance::Owner(OwnerToken::mint());
+        let of = |id: &str, s: RuleStrength, scope: &str, text: &str| {
+            RuleRow::from_owner(&owner, id, s, scope, text, "F-1").expect("an owner rule builds")
+        };
+        let mk = |id: &str, s: RuleStrength, text: &str| of(id, s, "all", text);
+        vec![
+            mk("RL-1", RuleStrength::Safety, LONG_SAFETY),
+            mk("RL-2", RuleStrength::Safety, "Never touch the test pump."),
+            mk("RL-3", RuleStrength::Should, "Prefer short names."),
+            // FT-1's own, served only with that focus
+            of(
+                "RL-4",
+                RuleStrength::Safety,
+                "FT-1",
+                "Never run the toy saw.",
+            ),
+        ]
+    }
+}
+
 fn t(mode: GateMode) -> T {
+    t_with(mode, None)
+}
+
+fn t_with(mode: GateMode, key: Option<CardKey>) -> T {
     let clock = Arc::new(ManualClock::new(10_000_000));
     let tron = Tron::boot(
         MemStore::new(),
@@ -39,6 +73,8 @@ fn t(mode: GateMode) -> T {
     );
     let mut cfg = BriefCfg::default();
     cfg.gate = mode;
+    cfg.card_key = key.map(Arc::new);
+    cfg.rules = Arc::new(Rules);
     let core = Core::new(
         Arc::new(tron),
         Config {
@@ -197,6 +233,18 @@ fn the_orient_refusal_starts_with_one_line_to_act_on() {
 /// and desk A has the retraction delivered but not acknowledged. `before`
 /// runs for desk A ahead of the change. Returns desk A's session handle.
 fn unacked_safety(t: &T, a: &Ident, before: impl FnOnce(&str)) -> String {
+    let sid = changed_safety(t, a, before);
+    let brief = t
+        .raw("brief", json!({"session":sid}), a)
+        .structured_content
+        .unwrap();
+    assert_eq!(brief["retractions"][0]["item"], "FT-1", "{brief}");
+    assert_eq!(brief["retractions"][0]["class"], "safety", "{brief}");
+    sid
+}
+
+/// The same up to desk B's change: desk A has not been told yet.
+fn changed_safety(t: &T, a: &Ident, before: impl FnOnce(&str)) -> String {
     let session = |w: &Ident| {
         let b = t.raw("brief", json!({}), w).structured_content.unwrap();
         b["session"].as_str().unwrap().to_owned()
@@ -228,12 +276,6 @@ fn unacked_safety(t: &T, a: &Ident, before: impl FnOnce(&str)) -> String {
         json!([{"op":"update","id":"FT-1","expected_version":"v:1","set":{"title":"breaker 30A"}}]),
         "k-gate-0002",
     );
-    let brief = t
-        .raw("brief", json!({"session":sid}), a)
-        .structured_content
-        .unwrap();
-    assert_eq!(brief["retractions"][0]["item"], "FT-1", "{brief}");
-    assert_eq!(brief["retractions"][0]["class"], "safety", "{brief}");
     sid
 }
 
@@ -282,4 +324,176 @@ fn a_comments_only_plan_meets_the_gate_as_comment_does() {
         "apply",
         json!({"plan_id":plan_id,"session":sid,"idempotency_key":"k-gate-0005"}),
     );
+}
+
+fn session_brief(t: &T, w: &Ident, sid: Option<&str>) -> Value {
+    let mut args = json!({"mode":"session"});
+    if let Some(s) = sid {
+        args["session"] = json!(s);
+    }
+    let r = t.raw("brief", args, w);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    r.structured_content.unwrap()
+}
+
+fn comment(sid: &str, key: &str) -> Value {
+    json!({"id":"FT-1","body":"seen","session":sid,"idempotency_key":key})
+}
+
+/// FT-1650: a helper gets a handle and the safety rules, in full, and little
+/// else.
+#[test]
+fn a_session_brief_is_the_handle_and_the_safety_rules() {
+    let t = t(GateMode::Warn);
+    let a = who("desk-a");
+    let b = session_brief(&t, &a, None);
+    let keys: Vec<&str> = b.as_object().unwrap().keys().map(String::as_str).collect();
+    for k in &keys {
+        assert!(
+            [
+                "v",
+                "rules_v",
+                "rules",
+                "marker",
+                "session",
+                "now_local",
+                "health",
+                "full",
+                // FT-977: the footer, when it says something to act on
+                "_footer"
+            ]
+            .contains(k),
+            "{k}: {b}"
+        );
+    }
+    assert!(b["session"].as_str().unwrap().starts_with("s-"), "{b}");
+    let rules = b["rules"].to_string();
+    assert!(rules.contains(LONG_SAFETY), "{rules}");
+    assert!(rules.contains("Never touch the test pump."), "{rules}");
+    assert!(!rules.contains("RL-3"), "{rules}");
+    assert!(!rules.contains("RL-4"), "{rules}");
+    // no card key here, so not fine, and said
+    assert!(b["health"]["why"].to_string().contains("card_unsigned"));
+    // the same rules_v as the full brief names
+    let full = t.raw("brief", json!({}), &a).structured_content.unwrap();
+    assert_eq!(b["rules_v"], full["rules_v"]);
+    // everything but the rules stays small (2.19 characters a token)
+    let rest = b.to_string().len() - rules.len();
+    assert!(rest <= 600, "{rest} characters beside the rules: {b}");
+}
+
+#[test]
+fn an_unknown_mode_and_dropped_arguments_are_refused() {
+    let t = t(GateMode::Warn);
+    let a = who("desk-a");
+    for args in [
+        json!({"mode":"tiny"}),
+        json!({"mode":"session","since":"m:1"}),
+        json!({"mode":"session","budget":500}),
+        json!({"mode":"session","rules_v":"r-00000000"}),
+        json!({"mode":"session","reconcile":{"ack":["r:1:FT-1"]}}),
+    ] {
+        let r = t.raw("brief", args.clone(), &a);
+        assert_eq!(r.is_error, Some(true), "{args}");
+        let e = r.structured_content.unwrap();
+        assert_eq!(e["error"]["code"], "invalid_argument", "{e}");
+    }
+    let r = t.raw("brief", json!({"mode":"tiny"}), &a);
+    let e = r.structured_content.unwrap().to_string();
+    assert!(e.contains("must be one of"), "{e}");
+}
+
+/// It is not an orient: a session made by it has seen no changes, so the
+/// gate treats its writes as those of a session never briefed.
+#[test]
+fn a_session_brief_alone_does_not_pass_the_freshness_gate() {
+    let t = t(GateMode::Enforce);
+    let a = who("desk-a");
+    let sid = session_brief(&t, &a, None)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ops = json!([{"op":"create","kind":"task","fields":{"title":"x"}}]);
+    let args = json!({"ops":ops,"session":sid});
+    let r = t.raw("plan", args.clone(), &a).structured_content.unwrap();
+    assert_eq!(r["error"]["code"], "orient_required", "{r}");
+    assert_eq!(r["error"]["reasons"], json!(["stale_time"]), "{r}");
+    // the refusal carried the orient: the retry passes
+    let r = t.raw("plan", args, &a);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+}
+
+/// It moves no cursor, delivers no retraction and counts the acks owed.
+#[test]
+fn a_session_brief_leaves_what_the_session_has_not_been_shown() {
+    let t = t(GateMode::Enforce);
+    let a = who("desk-a");
+    let mut owed = Value::Null;
+    let sid = unacked_safety(&t, &a, |sid| {
+        owed = session_brief(&t, &a, Some(sid));
+    });
+    assert!(owed.get("retractions_to_ack").is_none(), "{owed}");
+    let before = t.sx.session(&sid).unwrap();
+    let b = session_brief(&t, &a, Some(&sid));
+    assert_eq!(b["session"], json!(sid));
+    assert_eq!(b["retractions_to_ack"], 1, "{b}");
+    let after = t.sx.session(&sid).unwrap();
+    assert_eq!(
+        (before.cursor, before.last_brief_ms, before.briefs),
+        (after.cursor, after.last_brief_ms, after.briefs)
+    );
+    // still owed, and the write on that item is still refused
+    refused_for_ack(&t, &a, "comment", comment(&sid, "k-gate-0004"));
+}
+
+/// An owed safety retraction no brief has delivered: health is what a full
+/// brief would say, and it stays undelivered.
+#[test]
+fn a_session_brief_reports_an_undelivered_retraction_and_does_not_deliver_it() {
+    let key = CardKey::from_seed(&Seed::from_bytes([7; 32])).unwrap();
+    let t = t_with(GateMode::Warn, Some(key));
+    let a = who("desk-a");
+    let sid = changed_safety(&t, &a, |sid| {
+        // signed card and nothing owed: fine, so no health
+        let b = session_brief(&t, &a, Some(sid));
+        assert!(b.get("health").is_none(), "{b}");
+    });
+    assert!(t.sx.open_retractions(&sid).is_empty());
+    let b = session_brief(&t, &a, Some(&sid));
+    assert_eq!(b["retractions_to_ack"], 1, "{b}");
+    assert_eq!(b["health"]["safe"], "no", "{b}");
+    assert!(b["health"]["why"].to_string().contains("ack_safety"), "{b}");
+    assert!(t.sx.open_retractions(&sid).is_empty());
+    let full = t
+        .raw("brief", json!({"session":sid}), &a)
+        .structured_content
+        .unwrap();
+    assert_eq!(full["health"]["safe"], b["health"]["safe"], "{full}");
+    assert_eq!(full["retractions"][0]["item"], "FT-1", "{full}");
+}
+
+/// A focus brings that item's own safety rules; a focus that names nothing
+/// is refused, so a typo cannot drop them.
+#[test]
+fn a_session_brief_focus_brings_its_safety_rules_or_is_refused() {
+    let t = t(GateMode::Warn);
+    let a = who("desk-a");
+    let args = json!({"ops":[{"op":"create","kind":"task","fields":{"title":"toy bench"}}]});
+    let p = t.raw("plan", args, &a).structured_content.unwrap();
+    let apply = json!({"plan_id":p["plan_id"],"idempotency_key":"k-gate-0005"});
+    let r = t.raw("apply", apply, &a);
+    assert_ne!(r.is_error, Some(true), "{:?}", r.structured_content);
+    for focus in [" ft-1 ", "Toy Bench"] {
+        let b = t
+            .raw("brief", json!({"mode":"session","focus":focus}), &a)
+            .structured_content
+            .unwrap();
+        assert!(b["rules"].to_string().contains("RL-4"), "{focus}: {b}");
+    }
+    let minted = t.sx.counters().minted;
+    let r = t.raw("brief", json!({"mode":"session","focus":"toy bnech"}), &a);
+    assert_eq!(r.is_error, Some(true));
+    let e = r.structured_content.unwrap();
+    assert_eq!(e["error"]["code"], "invalid_argument", "{e}");
+    assert_eq!(t.sx.counters().minted, minted);
 }

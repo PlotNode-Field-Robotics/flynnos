@@ -2,7 +2,7 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: 2ca83b13db0f3515
+spec_hash: e1d966a664212df8
 ---
 
 # brief
@@ -19,9 +19,16 @@ Every argument is optional. `brief {}` is a good first call.
 - `session`: the handle a `brief` gave you. Pass it on every call of every tool. Writes made with a good handle are stamped with it in the item history. A handle that is unknown or not yours is ignored, and the answer of any other tool then carries `session_warning` (code, the handle sent, the session the call was recorded under). A caller with none is served, but the freshness gate (below) notices. `get {"ids":["@sessions"]}` lists live sessions.
 - `focus`: an item id, or a project name (case does not matter). The answer adds `focus` and `focus_items`. A focus that does not resolve is not recorded for the session.
 - `budget`: about how many tokens you want, 500 to 50000. It is a target, not a ceiling: tokens are estimated and some parts are never cut, so an answer can come out larger. Lists are trimmed from the bottom and `cut` names what was dropped; `cut_read` then gives, for each cut part that has one, the call that reads it in full (such as `next` -> `find` with `ready: true`, `blocked` -> `find` with `blocked: true`, `devices.list` -> `get @devices`, `model` -> `get @kinds`). The reference lists go first (`devices.your_jobs`, `kora.top`, `devices.list`; their totals stay), then the work lists (including the `check_live` rows; its `total` stays); `focus_items` keeps its first five rows. With a budget you send, the work lists are filled first and the `model` text comes only if the whole answer still fits with nothing cut; otherwise `model` is a one-line pointer that says `get @kinds` reads it and names a budget that brings it with every list in full. With a `focus`, the budget must also hold the focus rows before the model text is sent. Without a budget, a default too small for the model text turns it into a pointer to `get @kinds`. A budget you send counts the rules too: if the answer still does not fit once the lists are cut, the safety rules come in full and every other rule comes in `rules_short` as its id and first 60 characters, `cut` names `rules`, and `rules_note` says which budget brings them all. No rule ever disappears entirely: at the smallest budgets `rules_short` holds the ids alone. Retractions are never cut either: every row that would come without a budget comes with one. When rows of `changes.recent` are cut, `changes.digest` lists the items that changed most (id and count, top 10), `changes.more` is `true`, and `cut_read` gives the call that reads them from `changes.next_since`; your next brief starts after them. Rules cut to `rules_short` are not counted as sent, so your next brief has them in full. When even the parts never cut are bigger than the budget, `over_budget` gives `tokens_est` and says which parts are the biggest. Without `budget` the rules are not counted.
+- `mode`: `"session"` gives a helper only a handle and the safety rules. Only `session` and `focus` go with it. See "A session-only brief".
 - `limit`: not in the tool's schema, but accepted: rows per list, 1 to 50, default 10.
 - `rules_v`: the `rules_v` of the full rules you still hold. If it is the current one, only the safety rules and a `rules_note` come back. If the rules changed, they all come again. Leave it out when you no longer have the rules, for example after your context was summarized.
 - `reconcile`: an object with `ack` (retraction ids to acknowledge, such as `"r:12:FT-3"`), `check` (beliefs written `FT-3@v:2`, to find out if they are still current) and `wake` (the bootstrap version you were given, `wake-1`).
+
+## A session-only brief
+
+`brief {"mode":"session"}` answers with `v`, `rules_v`, `rules` (the safety rules, always in full), `marker`, `session` and `now_local`; `health` only when `safe` is not `yes` (it says what a full brief would, counting retractions not yet delivered); `retractions_to_ack` (a count) only when the session owes an acknowledgement; and `full`, one line on how to get the rest. There is no `model`, `card`, work list or `cut`. It takes `session` and `focus` (that project's safety rules then come too). A `focus` that names no item or project is refused, and so are `since`, `reconcile`, `budget` and `rules_v`. The safety rules are never shortened, so the answer is as long as they are plus a little.
+
+It is not an orient. It moves no cursor, shows no item and delivers no retraction, so the next full `brief` still reports everything. A session made this way has never had a brief: the freshness gate treats its writes as `stale_time` (a warning in `warn` mode; one refusal, which carries a brief, in `enforce`). An older session is left exactly as fresh or stale as it was. Do not send this answer's `rules_v` to a full `brief`: you hold only the safety rules.
 
 ## What comes back
 

@@ -90,13 +90,14 @@ pub fn catalog() -> Vec<ToolDef> {
             title: "Orient: what changed, who holds what, what is blocked",
             description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. A brief without session mints a new one; send it with every call (or writes are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget aims tokens, rules too. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A marker like \"m:120\" from an earlier brief; omit for changes since your last one."},
+                "since":{"type":"string","description":"A marker like \"m:120\" from a brief; omit for changes since your last."},
                 "focus":{"type":"string"},
+                "mode":{"enum":["session"]},
                 "budget":{"type":"integer","minimum":500,"maximum":50000},
                 "rules_v":{"type":"string"},
                 "reconcile":{"type":"object","additionalProperties":false,"properties":{
                     "ack":{"type":"array","items":{"type":"string"}},
-                    "check":{"type":"array","items":{"type":"string","description":"An id at the version you read, like \"FT-12@v:3\"."},"description":"Items to compare with what you read: stale, current, unknown (no such id) or invalid (wrong shape)."},
+                    "check":{"type":"array","items":{"type":"string","description":"Id at the version read, like \"FT-12@v:3\"."},"description":"Compare with what you read: stale, current, unknown (no such id) or invalid (wrong shape)."},
                     "wake":{"type":"string","description":"The wake-contract version you hold, like \"wake-1\"."}}}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
