@@ -1164,51 +1164,235 @@ fn flynns_miss_on_an_incident_is_of_the_occurrence_it_is_in() {
     assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 2);
 }
 
-#[test]
-fn a_return_after_a_score_is_said_on_the_row_until_someone_looks() {
-    let t = Tmp::new("row-back");
+/// Score `target` through plan and apply, and give what apply said.
+fn applied(kora: &Kora, target: &str, verdict: &str, key: &str, now: i64) -> Value {
+    let ops = json!([{"op": "kora_score", "target": target, "verdict": verdict, "note": "n"}]);
+    let plan = kora.score_plan(&ops, &who(), now).unwrap();
+    apply(kora, &plan, key, now).unwrap()
+}
+
+fn disk_rows(kora: &Kora, unscored: bool) -> Vec<Value> {
+    kora.would_haves_view(&kora::views::WouldHaveQuery {
+        playbook: Some("disk_full".into()),
+        unscored,
+        ..Default::default()
+    })["would_haves"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn disk_score(kora: &Kora) -> Value {
+    kora.scorecard(REAL, 14)["playbooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["playbook"] == "disk_full")
+        .cloned()
+        .unwrap()
+}
+
+/// The scorecard's and the brief's `unscored` are one number.
+fn same_unscored(kora: &Kora, now: i64) {
+    assert_eq!(
+        kora.scorecard(REAL, 14)["totals"]["unscored"],
+        kora.brief_block(now)["unscored"]
+    );
+}
+
+/// One full disk, and its row's id.
+fn disk_row(t: &Tmp) -> (Kora, Ed25519KeyPair, String) {
     let kora = open(t.path());
     let k = enrol(&kora, "DV-13");
     disk(&kora, &k, "over", T0);
-    let rows = |unscored: bool| {
-        kora.would_haves_view(&kora::views::WouldHaveQuery {
-            playbook: Some("disk_full".into()),
-            unscored,
-            ..Default::default()
-        })["would_haves"]
-            .as_array()
-            .unwrap()
-            .clone()
-    };
-    let id = rows(false)[0]["id"].as_str().unwrap().to_string();
-    score(&kora, &id, "right", "k-row-1", T0 + MIN);
-    assert!(rows(true).is_empty());
-    assert!(rows(false)[0].get("returned_since_score").is_none());
-    let before = kora.scorecard(REAL, 14)["totals"].clone();
-    assert!(before.get("returned_since_score").is_none(), "{before}");
+    let id = disk_rows(&kora, false)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (kora, k, id)
+}
 
-    // it comes back within the plan's cooldown: no new row
-    disk(&kora, &k, "cleared", T0 + 10 * MIN);
-    disk(&kora, &k, "over", T0 + 20 * MIN);
-    assert_eq!(rows(false).len(), 1);
-    let back = rows(true);
+/// Cleared and back within the plan's cooldown: no new row.
+fn comes_back(kora: &Kora, k: &Ed25519KeyPair, at: i64) {
+    disk(kora, k, "cleared", at - MIN);
+    disk(kora, k, "over", at);
+    assert_eq!(disk_rows(kora, false).len(), 1);
+}
+
+fn flynn(kora: &Kora, id: &str, v: Verdict, now: i64) {
+    kora.mark(REAL, id, v, "n", "flynn (portal)", now).unwrap();
+}
+
+#[test]
+fn a_return_is_scored_beside_the_first_time_and_flynn_overrules_only_it() {
+    let t = Tmp::new("row-back");
+    let (kora, k, id) = disk_row(&t);
+    flynn(&kora, &id, Verdict::Agreed, T0 + MIN);
+    assert!(disk_rows(&kora, true).is_empty());
+    assert_eq!(disk_score(&kora)["would_haves"], 1);
+
+    comes_back(&kora, &k, T0 + 20 * MIN);
+    let back = disk_rows(&kora, true);
     assert_eq!(back.len(), 1, "{back:?}");
     assert_eq!(back[0]["returned_since_score"], 1);
-    assert_eq!(back[0]["score"]["verdict"], "agreed");
-    let now = kora.scorecard(REAL, 14)["totals"].clone();
-    assert_eq!(now["returned_since_score"], 1, "{now}");
-    assert_eq!(now["agreed"], before["agreed"]);
-    assert_eq!(now["unscored"], before["unscored"]);
+    assert!(back[0]["score"].is_null(), "{back:?}");
+    assert_eq!(back[0]["earlier_scores"][0]["who"], "flynn");
+    let s = disk_score(&kora);
+    assert_eq!(
+        (&s["would_haves"], &s["agreed"], &s["unscored"]),
+        (&json!(2), &json!(1), &json!(1))
+    );
+    assert_eq!(s["returned_since_score"], 1, "{s}");
 
-    // a `where` picks it up again, and the new mark ends it
+    // the agent's wrong is of the return: Flynn's right still counts
+    let new = applied(&kora, &id, "wrong", "k-back-1", T0 + 30 * MIN);
+    assert_eq!(new["counted"], 1, "{new}");
+    let s = disk_score(&kora);
+    assert_eq!(
+        (&s["agreed"], &s["wrong"], &s["unscored"]),
+        (&json!(1), &json!(1), &json!(0))
+    );
+    assert_eq!(s["by_agent"]["wrong"], 1);
+    let row = &disk_rows(&kora, false)[0];
+    assert_eq!(row["score"]["who"], "agent");
+    assert_eq!(row["earlier_scores"][0]["verdict"], "agreed");
+
+    // Flynn overrules that one only, and an agent after him changes neither
+    flynn(&kora, &id, Verdict::Noise, T0 + 40 * MIN);
+    let late = applied(&kora, &id, "wrong", "k-back-2", T0 + 41 * MIN);
+    assert_eq!(late["kept_as_history_only"], 1, "{late}");
+    let s = disk_score(&kora);
+    assert_eq!(
+        (&s["agreed"], &s["noise"], &s["wrong"]),
+        (&json!(1), &json!(1), &json!(0))
+    );
+    assert_eq!(s["would_haves"], 2);
+
+    // a second return: a third occurrence, the two before stay
+    comes_back(&kora, &k, T0 + 60 * MIN);
+    let s = disk_score(&kora);
+    assert_eq!(
+        (&s["would_haves"], &s["agreed"], &s["noise"]),
+        (&json!(3), &json!(1), &json!(1))
+    );
+}
+
+#[test]
+fn a_where_picks_up_a_row_that_came_back() {
+    let t = Tmp::new("row-where");
+    let (kora, k, id) = disk_row(&t);
+    score(&kora, &id, "right", "k-where-1", T0 + MIN);
+    comes_back(&kora, &k, T0 + 20 * MIN);
     let ops = json!([{"op": "kora_score", "where": {"playbook": "disk_full"},
         "verdict": "right", "note": "n"}]);
     let plan = kora.score_plan(&ops, &who(), T0 + 30 * MIN).unwrap();
     assert_eq!(plan["ops"][0]["rows"], 1, "{plan}");
     assert_eq!(plan["ops"][0]["rows_back_since_scored"], 1, "{plan}");
-    apply(&kora, &plan, "k-row-2", T0 + 30 * MIN).unwrap();
-    assert!(rows(true).is_empty());
-    assert!(rows(false)[0].get("returned_since_score").is_none());
+    apply(&kora, &plan, "k-where-2", T0 + 30 * MIN).unwrap();
+    assert!(disk_rows(&kora, true).is_empty());
+    assert_eq!(disk_score(&kora)["agreed"], 2);
+    same_unscored(&kora, T0 + 31 * MIN);
+}
+
+#[test]
+fn a_return_between_plan_and_apply_is_not_covered_unseen() {
+    let t = Tmp::new("row-race");
+    let (kora, k, id) = disk_row(&t);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    for (n, target, v) in [(1, &id, "right"), (2, &inc, "missed")] {
+        let ops = json!([{"op": "kora_score", "target": target, "verdict": v, "note": "n"}]);
+        let at = T0 + n * 20 * MIN;
+        let plan = kora.score_plan(&ops, &who(), at - 2 * MIN).unwrap();
+        comes_back(&kora, &k, at);
+        let e = apply(&kora, &plan, &format!("k-race-{n}"), at + MIN).unwrap_err();
+        assert_eq!(e.code, "conflict", "{}", e.message);
+        assert!(
+            e.message.contains("came back since the plan"),
+            "{}",
+            e.message
+        );
+        assert!(kora.with_real(|e| e.marks().is_empty()));
+    }
+}
+
+#[test]
+fn a_miss_flynn_taps_between_plan_and_apply_counts_once() {
+    let t = Tmp::new("miss-race");
+    let (kora, _, _) = disk_row(&t);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "kora_score", "target": inc, "verdict": "missed", "note": "n"}]);
+    let plan = kora.score_plan(&ops, &who(), T0 + MIN).unwrap();
+    flynn(&kora, &inc, Verdict::Missed, T0 + 2 * MIN);
+    apply(&kora, &plan, "k-miss-race", T0 + 3 * MIN).unwrap();
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 1);
+}
+
+/// Take `keys` out of every line of a store file, as one written before
+/// them would read.
+fn as_stored_before(path: &Path, keys: &[&str]) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let lines: String = text
+        .lines()
+        .map(|l| {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            for k in keys {
+                v.as_object_mut().unwrap().remove(*k);
+            }
+            format!("{v}\n")
+        })
+        .collect();
+    std::fs::write(path, lines).unwrap();
+}
+
+fn old_store(t: &Tmp) {
+    let dir = t.path().join("kora/real");
+    as_stored_before(
+        &dir.join("marks.jsonl"),
+        &["incident", "occurrence", "of_return_ms"],
+    );
+    as_stored_before(&dir.join("incidents.jsonl"), &["returned_ms"]);
+}
+
+#[test]
+fn a_whole_store_from_before_gives_the_same_totals() {
+    let t = Tmp::new("old-store");
+    let (kora, k, id) = disk_row(&t);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    // it came back before anything was marked
+    comes_back(&kora, &k, T0 + 20 * MIN);
+    flynn(&kora, &id, Verdict::Agreed, T0 + 21 * MIN);
+    score(&kora, &id, "wrong", "k-old-1", T0 + 22 * MIN);
+    score(&kora, &inc, "missed", "k-old-2", T0 + 23 * MIN);
+    let totals = |kora: &Kora| kora.scorecard(REAL, 14)["totals"].clone();
+    let before = totals(&kora);
+    assert_eq!(
+        (&before["agreed"], &before["wrong"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(before["missed"], 1);
+    drop(kora);
+    old_store(&t);
+    let kora = open(t.path());
+    assert_eq!(totals(&kora), before);
+    same_unscored(&kora, T0 + 30 * MIN);
+}
+
+#[test]
+fn a_miss_stored_before_of_an_incident_that_had_come_back_counts_once() {
+    let t = Tmp::new("old-miss");
+    let (kora, k, _) = disk_row(&t);
+    let inc = disk_incident(&kora, T0)["id"].as_str().unwrap().to_string();
+    // marked, then back: before, nothing said when a return was
+    flynn(&kora, &inc, Verdict::Missed, T0 + MIN);
+    comes_back(&kora, &k, T0 + 20 * MIN);
+    drop(kora);
+    old_store(&t);
+    let kora = open(t.path());
+    // seen again, no new return
+    disk(&kora, &k, "over", T0 + 30 * MIN);
+    assert_eq!(disk_incident(&kora, T0 + 30 * MIN)["reopens"], 1);
+    score(&kora, &inc, "missed", "k-oldm-2", T0 + 31 * MIN);
+    assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 1);
 }
 
 #[test]
