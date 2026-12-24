@@ -24,11 +24,12 @@
 //! and Kora's log says so.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 use kora_core::names::{SUFFIXES, TAG_LEN, clean_name, hidden_name, name_cost};
 use kora_core::reality::{MAX_UNITS, UnitReport};
+use kora_core::scrub::on_short_seat;
 use kora_core::wire::{MAX_FIELD_VALUE, MAX_ID, MAX_MESSAGE, safe_arg};
 use kora_core::{Event, Heartbeat, Scrubber, WouldHave};
 
@@ -39,6 +40,10 @@ const MAX_NAME_COST: usize = 20_000;
 /// The same for unit names written in text. Log lines are anyone's words, so
 /// they have their own share.
 const MAX_WORD_COST: usize = 5_000;
+
+/// Most scrubber runs handed over in one piece: a few milliseconds, so one
+/// batch does not hold the scrubbing thread.
+const TRIP_COST: usize = 256;
 
 /// Old names and what took their place.
 type Renames = Vec<(String, String)>;
@@ -63,6 +68,30 @@ pub(crate) struct Arrival<'a> {
     spent: Share,
     spent_words: Share,
     lists: &'a ListCache,
+}
+
+fn tag(key: &[u8], v: &str) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let t = ring::hmac::sign(&key, v.as_bytes());
+    crate::batch::hex(&t.as_ref()[..TAG_LEN / 2])
+}
+
+/// What the scrubber makes of the name `n`.
+fn judge_name(key: &[u8], n: &str) -> Judged {
+    let clean = clean_name(n, |v| tag(key, v));
+    let mut kept = Vec::new();
+    if clean.is_none() {
+        let suffix = SUFFIXES.iter().find(|s| n.ends_with(**s)).copied();
+        let stem = &n[..n.len() - suffix.map_or(0, str::len)];
+        if shieldable(stem) {
+            for v in [n, stem] {
+                if !v.is_empty() && Scrubber::new().clean(v) != v {
+                    kept.push(v.to_string());
+                }
+            }
+        }
+    }
+    Judged { clean, kept }
 }
 
 /// One share of the work for names.
@@ -112,9 +141,7 @@ impl<'a> Arrival<'a> {
     }
 
     fn tag(&self, v: &str) -> String {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.key);
-        let t = ring::hmac::sign(&key, v.as_bytes());
-        crate::batch::hex(&t.as_ref()[..TAG_LEN / 2])
+        tag(self.key, v)
     }
 
     /// What ran out in this batch, for the log.
@@ -127,36 +154,70 @@ impl<'a> Arrival<'a> {
         }
     }
 
-    /// Judge a name, or `None` when its share (`word`: found in text) is
-    /// spent.
-    fn try_judge(&self, n: &str, word: bool) -> Option<Judged> {
-        if let Some(j) = self.judged.borrow().get(n) {
-            return Some(j.clone());
-        }
+    /// Judge the names (`word`: found in text) not judged yet, as far as
+    /// their share goes: many to one hand-over, not a wait in the queue for
+    /// each scrubber run.
+    fn judge_all<'n>(&self, names: impl Iterator<Item = &'n str>, word: bool) {
         let (share, max) = if word {
             (&self.spent_words, MAX_WORD_COST)
         } else {
             (&self.spent, MAX_NAME_COST)
         };
-        if !share.take(name_cost(n), max) {
-            return None;
-        }
-        let clean = clean_name(n, |v| self.tag(v));
-        let mut kept = Vec::new();
-        if clean.is_none() {
-            let suffix = SUFFIXES.iter().find(|s| n.ends_with(**s)).copied();
-            let stem = &n[..n.len() - suffix.map_or(0, str::len)];
-            if shieldable(stem) {
-                for v in [n, stem] {
-                    if !v.is_empty() && Scrubber::new().clean(v) != v {
-                        kept.push(v.to_string());
-                    }
-                }
+        let mut piece: Vec<String> = Vec::new();
+        let mut taken: HashSet<&str> = HashSet::new();
+        let mut cost = 0;
+        for n in names {
+            if self.judged.borrow().contains_key(n) || taken.contains(n) {
+                continue;
+            }
+            let price = name_cost(n);
+            if !share.take(price, max) {
+                continue;
+            }
+            taken.insert(n);
+            piece.push(n.to_string());
+            cost += price;
+            if cost >= TRIP_COST {
+                self.hand_over(std::mem::take(&mut piece));
+                cost = 0;
             }
         }
-        let j = Judged { clean, kept };
-        self.judged.borrow_mut().insert(n.to_string(), j.clone());
-        Some(j)
+        if !piece.is_empty() {
+            self.hand_over(piece);
+        }
+    }
+
+    fn hand_over(&self, names: Vec<String>) {
+        let key = self.key.to_vec();
+        let judged = on_short_seat(move || {
+            names
+                .into_iter()
+                .map(|n| {
+                    let j = judge_name(&key, &n);
+                    (n, j)
+                })
+                .collect::<Vec<_>>()
+        });
+        self.judged.borrow_mut().extend(judged);
+    }
+
+    /// The unit and container names of a batch's events and suggestions,
+    /// judged together.
+    pub(crate) fn fields(&self, events: &[Event], would_haves: &[WouldHave]) {
+        let of_events = events.iter().flat_map(|e| [&e.unit, &e.container]);
+        let of_plans = would_haves
+            .iter()
+            .flat_map(|w| [&w.trigger.unit, &w.trigger.container]);
+        self.judge_all(
+            of_events.chain(of_plans).filter_map(|n| n.as_deref()),
+            false,
+        );
+    }
+
+    /// Judge a name, or `None` when its share is spent.
+    fn try_judge(&self, n: &str, word: bool) -> Option<Judged> {
+        self.judge_all(std::iter::once(n), word);
+        self.judged.borrow().get(n).cloned()
     }
 
     fn judge(&self, n: &str, word: bool) -> Judged {
@@ -255,6 +316,7 @@ impl<'a> Arrival<'a> {
         {
             return renames.clone();
         }
+        self.judge_all(names.iter().map(String::as_str), false);
         let mut renames = Vec::new();
         for n in names {
             let Some(j) = self.try_judge(n, false) else {
@@ -302,6 +364,15 @@ impl<'a> Arrival<'a> {
     /// e-mail address.
     fn unit_words(&self, t: &str, kept: &mut Vec<String>) -> String {
         let in_word = |c: char| c.is_ascii_alphanumeric() || "._-@:\\".contains(c);
+        let is_unit = |word: &str| {
+            (word.contains('@') || word.contains("\\x40"))
+                && SUFFIXES.iter().any(|s| word.ends_with(s))
+        };
+        let words = t
+            .split(|c| !in_word(c))
+            .map(|run| run.trim_end_matches(['.', ':']))
+            .filter(|w| w.len() <= MAX_ID && is_unit(w));
+        self.judge_all(words, true);
         let mut out = String::with_capacity(t.len());
         let mut rest = t;
         while !rest.is_empty() {
@@ -312,9 +383,7 @@ impl<'a> Arrival<'a> {
             let (run, after) = rest.split_at(end);
             rest = after;
             let word = run.trim_end_matches(['.', ':']);
-            let unit = (word.contains('@') || word.contains("\\x40"))
-                && SUFFIXES.iter().any(|s| word.ends_with(s));
-            if !unit {
+            if !is_unit(word) {
                 out.push_str(run);
                 continue;
             }

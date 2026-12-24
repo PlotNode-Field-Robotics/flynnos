@@ -393,50 +393,104 @@ pub fn cache_sets() -> usize {
 
 /// Let this thread scrub by itself, without handing its texts over. For the
 /// one thread of a program that scrubs all the time (the Tentacle's
-/// pipeline): it then costs what it did, and the process holds two sets of
-/// caches in place of one. Only the first thread to ask gets it.
+/// pipeline): it then costs what it did. Ask before anything scrubs: every
+/// other thread then shares one scrubbing thread, so the process still holds
+/// two sets of caches. Only the first thread to ask gets it.
 pub fn claim_scrub_thread() {
-    static CLAIMED: AtomicBool = AtomicBool::new(false);
     if !CLAIMED.swap(true, Ordering::Relaxed) {
         SEATED.set(true);
     }
 }
 
+static CLAIMED: AtomicBool = AtomicBool::new(false);
+
 type Job = Box<dyn FnOnce() + Send>;
 
-/// The thread that scrubs for every thread without a seat, one text at a
-/// time, or `None` if it could not be started.
-fn scrubbing_thread() -> Option<&'static Sender<Job>> {
-    static THREAD: OnceLock<Option<Sender<Job>>> = OnceLock::new();
-    THREAD
-        .get_or_init(|| {
-            let (jobs, queue) = channel::<Job>();
-            std::thread::Builder::new()
-                .name("scrub".into())
-                .stack_size(8 << 20)
-                .spawn(move || {
-                    SEATED.set(true);
-                    for job in queue {
-                        job();
-                    }
-                })
-                .ok()
-                .map(|_| jobs)
-        })
-        .as_ref()
+/// Texts up to this many bytes are short work, with a thread of its own, so
+/// that they never wait behind long ones.
+const SHORT_TEXT: usize = 1024;
+
+/// A scrubbing thread and its queue, started on first use.
+struct Lane {
+    name: &'static str,
+    jobs: OnceLock<Option<Sender<Job>>>,
+}
+
+static LONG: Lane = Lane {
+    name: "scrub",
+    jobs: OnceLock::new(),
+};
+static SHORT: Lane = Lane {
+    name: "scrub-short",
+    jobs: OnceLock::new(),
+};
+
+impl Lane {
+    /// The queue, or `None` if the thread could not be started.
+    fn jobs(&self) -> Option<&Sender<Job>> {
+        self.jobs
+            .get_or_init(|| {
+                let (jobs, queue) = channel::<Job>();
+                std::thread::Builder::new()
+                    .name(self.name.into())
+                    .stack_size(8 << 20)
+                    .spawn(move || {
+                        SEATED.set(true);
+                        for job in queue {
+                            job();
+                        }
+                    })
+                    .ok()
+                    .map(|_| jobs)
+            })
+            .as_ref()
+    }
+}
+
+thread_local! {
+    /// Times this thread has handed work over.
+    static TRIPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many times this thread has handed work to a scrubbing thread. For
+/// tests.
+#[doc(hidden)]
+pub fn trips() -> usize {
+    TRIPS.get()
+}
+
+/// Run many short scrubs (names) as one piece of short work: one wait in the
+/// queue for all of them. Keep `f` small (a few milliseconds).
+pub fn on_short_seat<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    seated(0, f)
+}
+
+/// Run `f` as long work. For tests.
+#[doc(hidden)]
+pub fn on_long_seat<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    seated(usize::MAX, f)
 }
 
 /// Run `f`, which searches with the patterns, on a seated thread: this one
-/// if it is, else the scrubbing thread. The `regex` crate keeps the caches
-/// of a search per thread (about 70 MB for one set of these patterns), so
-/// letting every thread search would cost a server hundreds of MB. A panic in
-/// `f` goes on in the caller, and the scrubbing thread lives on.
-fn seated<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    let jobs = match scrubbing_thread() {
-        Some(jobs) if !SEATED.get() => jobs,
-        // no thread to hand over to: scrubbing here beats not scrubbing
-        _ => return f(),
+/// if it is, else a scrubbing thread, the short or the long one by the `len`
+/// of the text. The `regex` crate keeps the caches of a search per thread
+/// (about 85 MB for one set of these patterns), so letting every thread
+/// search would cost a server hundreds of MB. A panic in `f` goes on in the
+/// caller, and the scrubbing thread lives on.
+fn seated<T: Send + 'static>(len: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+    if SEATED.get() {
+        return f();
+    }
+    let lane = if len <= SHORT_TEXT && !CLAIMED.load(Ordering::Relaxed) {
+        &SHORT
+    } else {
+        &LONG
     };
+    // no thread to hand over to: scrubbing here beats not scrubbing
+    let Some(jobs) = lane.jobs() else {
+        return f();
+    };
+    TRIPS.set(TRIPS.get() + 1);
     let (answer, result) = sync_channel(1);
     let job: Job = Box::new(move || {
         let _ = answer.send(catch_unwind(AssertUnwindSafe(f)));
@@ -1179,7 +1233,7 @@ impl Scrubber {
         let read = total.min(self.config.max_bytes.saturating_add(1));
         let input = input[..read].to_vec();
         let mut scrubber = std::mem::take(self);
-        let (scrubber, out) = seated(move || {
+        let (scrubber, out) = seated(read, move || {
             let out = catch_unwind(AssertUnwindSafe(|| scrubber.scrub_here(&input, total)));
             (scrubber, out)
         });
@@ -2224,8 +2278,61 @@ const PUNCT: [char; 12] = [',', ';', '.', ':', ')', ']', '}', '&', '|', '"', '\'
 /// every key it takes for a secret (`auth`, `credentials`, `session_id`,
 /// `accessToken`, ...), for a server log line (FT-1806).
 pub fn cut_secret_values(line: &str) -> String {
-    let line = line.to_string();
-    seated(move || cut_secret_values_here(&line))
+    cut_bounded(line, cut_secret_values_here)
+}
+
+/// Most bytes of one line the password rules read: a longer one is cut.
+const MAX_CUT_LINE: usize = 16 * 1024;
+
+/// Run `rules` over `line`, or over as much of its front as can be judged by
+/// itself; what is left off is `<secret>`.
+fn cut_bounded(line: &str, rules: fn(&str) -> String) -> String {
+    let front = bounded_front(line, MAX_CUT_LINE);
+    let cut = front.len() < line.len();
+    let front = front.to_string();
+    let mut out = seated(front.len(), move || rules(&front));
+    if cut {
+        out.push_str(" <secret>");
+    }
+    out
+}
+
+/// The front of `line` within `max` bytes that no value is cut in: it ends
+/// before a blank, and outside quotes (plain and escaped ones each pair up).
+fn bounded_front(line: &str, max: usize) -> &str {
+    if line.len() <= max {
+        return line;
+    }
+    let mut end = max;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut end = line[..end].rfind(char::is_whitespace).unwrap_or(0);
+    loop {
+        // per kind of quote, plain and escaped: the one left open
+        let mut open: [Option<usize>; 6] = [None; 6];
+        let mut slashes = 0usize;
+        for (at, c) in line[..end].char_indices() {
+            let kind = match c {
+                '"' => Some(0),
+                '\'' => Some(1),
+                '`' => Some(2),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let slot = &mut open[kind + 3 * (slashes % 2)];
+                *slot = match slot {
+                    Some(_) => None,
+                    None => Some(at - slashes % 2),
+                };
+            }
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+        }
+        match open.iter().flatten().min() {
+            Some(&at) => end = at,
+            None => return &line[..end],
+        }
+    }
 }
 
 fn cut_secret_values_here(line: &str) -> String {
@@ -2244,8 +2351,7 @@ fn cut_secret_values_here(line: &str) -> String {
 /// `<secret>` already there takes along what is glued to it. No address,
 /// e-mail or random-token rule runs.
 pub fn cut_password_values(line: &str) -> String {
-    let line = line.to_string();
-    seated(move || cut_password_values_here(&line))
+    cut_bounded(line, cut_password_values_here)
 }
 
 fn cut_password_values_here(line: &str) -> String {
@@ -5293,7 +5399,7 @@ pub fn looks_secret(tok: &str) -> bool {
         return judge(tok, true, true);
     }
     let tok = tok.to_string();
-    seated(move || judge(&tok, true, true))
+    seated(tok.len(), move || judge(&tok, true, true))
 }
 
 /// [`looks_secret`], with or without [`very_random`] (`wide`) and

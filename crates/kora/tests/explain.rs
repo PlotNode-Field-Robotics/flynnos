@@ -1150,3 +1150,46 @@ fn crafted_words_do_not_hide_real_names() {
     // bob's and amy's units, tagged and not hidden unread
     assert!(stored.matches("sync@<email>~").count() >= 2, "{stored}");
 }
+
+/// A big unit list is judged in a few hand-overs to the scrubbing thread, not
+/// one for each scrubber run.
+#[test]
+fn a_big_list_is_a_few_trips() {
+    let t = Tmp::new("trips");
+    let kora = open(t.path(), |_| {});
+    let k = tentacle();
+    assert_eq!(send(&kora, &k, "b-0", "hello").status, 403);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-13", &fp[..8], T0).unwrap();
+    let names: Vec<String> = (0..1000).map(|i| format!("job-{i}.service")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    let heartbeat = serde_json::from_value(serde_json::json!({
+        "v": 1, "device": "DV-13", "time_ms": T0, "seq": 1,
+        "tentacle_version": "0.3.0", "interval_ms": 60_000, "uptime_s": 100,
+        "spool_depth": 0, "spool_dropped": 0,
+        "units": {"digest": digest(&sorted), "names": sorted},
+    }))
+    .unwrap();
+    let b = Batch {
+        v: batch::BATCH_V,
+        device: "DV-13".into(),
+        batch_id: "b-1".into(),
+        sent_ms: T0,
+        events: Vec::new(),
+        heartbeats: vec![heartbeat],
+        would_haves: Vec::new(),
+    };
+    let body = serde_json::to_vec(&b).unwrap();
+    let before = kora_core::scrub::trips();
+    let reply = kora.ingest(
+        &batch::hex(k.public_key().as_ref()),
+        &batch::sign(&k, &body),
+        &body,
+        T0,
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let trips = kora_core::scrub::trips() - before;
+    assert!((1..60).contains(&trips), "{trips}");
+}

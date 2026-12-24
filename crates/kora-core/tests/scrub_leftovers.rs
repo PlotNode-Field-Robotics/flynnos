@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use kora_core::scrub::{Scrubber, cut_password_values};
+use kora_core::scrub::{Scrubber, cut_password_values, cut_secret_values};
 
 fn clean(line: &str) -> String {
     Scrubber::new().clean(line)
@@ -290,4 +290,31 @@ fn sixteen_kib_of_login_flags() {
 #[test]
 fn sixteen_kib_of_backslashes() {
     twenty_times(r#"\\\\\\" \\; -u \"a:b\\\" "#);
+}
+
+/// A line over the password rules' cap is cut where no value is half shown.
+#[test]
+fn a_very_long_line_is_cut_without_showing_half_a_value() {
+    let secret = ["Sup3r", "S3cret"].concat();
+    // each form starts just before the cap and ends after it
+    for form in [
+        format!("password=\"correct {secret} horse\""),
+        format!("password='{secret} {secret}'"),
+        format!("{{\\\"password\\\":\\\"two {secret} words\\\"}}"),
+        format!("https://user:{secret}{secret}@host.example/"),
+    ] {
+        for before in [8, 14, 20, 26, 32] {
+            let pad = "word ".repeat((16 * 1024 - before) / 5);
+            let line = format!("{pad}{form} {}", "tail ".repeat(50_000));
+            for out in [cut_password_values(&line), cut_secret_values(&line)] {
+                assert!(
+                    !out.contains("Sup3rS3"),
+                    "{form} {before}: {}",
+                    &out[out.len() - 80..]
+                );
+                assert!(out.len() < 17 * 1024, "{}", out.len());
+                assert!(out.ends_with("<secret>"), "{form}");
+            }
+        }
+    }
 }

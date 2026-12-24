@@ -1,8 +1,9 @@
-//! However many threads scrub, the pattern caches are made for one or two of
-//! them (each set is tens of MB). One test: the count is the process's.
+//! However many threads scrub, the pattern caches are made for two of them,
+//! the long and the short scrubbing thread (each set is tens of MB). One test:
+//! the count is the process's.
 
 use kora_core::scrub::{
-    Scrubber, cache_sets, claim_scrub_thread, cut_password_values, cut_secret_values, looks_secret,
+    Scrubber, cache_sets, cut_password_values, cut_secret_values, looks_secret,
 };
 
 fn lines() -> Vec<String> {
@@ -28,37 +29,18 @@ fn everything() -> Vec<String> {
 }
 
 #[test]
-fn many_threads_share_one_or_two_sets_of_caches() {
+fn many_threads_share_two_sets_of_caches() {
     let want = everything();
     assert!(want[0].contains("<secret>"), "{}", want[0]);
-    let at_once = |want: &[String]| {
-        std::thread::scope(|s| {
-            for _ in 0..16 {
-                s.spawn(|| assert_eq!(everything(), want));
-            }
-        });
-    };
-    at_once(&want);
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| assert_eq!(everything(), want));
+        }
+    });
     for _ in 0..16 {
         std::thread::scope(|s| {
             s.spawn(|| assert_eq!(everything(), want));
         });
     }
-    assert_eq!(cache_sets(), 1);
-    // the one thread that scrubs for itself
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            claim_scrub_thread();
-            assert_eq!(everything(), want);
-            // a second claim gets nothing
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    claim_scrub_thread();
-                    assert_eq!(everything(), want);
-                });
-            });
-        });
-    });
-    at_once(&want);
     assert_eq!(cache_sets(), 2);
 }

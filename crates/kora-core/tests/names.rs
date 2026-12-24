@@ -232,3 +232,15 @@ fn a_known_key_in_a_disk_path_goes() {
         assert!(!out.contains("AbCdEf"), "{name} -> {out}");
     }
 }
+
+/// The lenient rule for a disk path is for the templates made for one.
+#[test]
+fn only_disk_templates_keep_a_random_looking_path() {
+    let path = "dev-disk-by\\x2dlabel-QZRVK7fKw9pLm3Xz8R";
+    for template in ["systemd-fsck", "blockdev", "mdmon"] {
+        let name = format!("{template}@{path}.service");
+        assert_eq!(clean_name(&name, tag), None, "{name}");
+    }
+    let name = format!("sync@{path}.service");
+    assert!(clean_name(&name, tag).is_some(), "{name}");
+}

@@ -954,6 +954,7 @@ impl Kora {
         self.arrival_scrubs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let arrival = arrival::Arrival::new(&self.name_key, &self.name_lists);
+        arrival.fields(&b.events, &b.would_haves);
         for e in &mut b.events {
             arrival.event(e);
         }
@@ -1050,6 +1051,8 @@ impl Kora {
             t.1 = t.1.saturating_add(e.count);
         }
 
+        // said once Kora's lock is let go: logging scrubs too
+        let mut notes: Vec<(Level, String)> = Vec::new();
         g.real.set_tickets_live(self.act_mode());
         for (h, renamed) in b.heartbeats.iter().zip(&lists) {
             g.real.note_boot(&b.device, h.uptime_s, h.seq, now_ms);
@@ -1148,9 +1151,7 @@ impl Kora {
                 now_ms,
             );
             g.real.rename_units(&b.device, &[], &renamed.installed);
-            for line in taken.notes {
-                self.log(Level::Info, &line);
-            }
+            notes.extend(taken.notes.into_iter().map(|line| (Level::Info, line)));
             touched.extend(taken.touched);
         }
         // after the lines: what chrony said in this batch counts
@@ -1168,10 +1169,14 @@ impl Kora {
             Ok(()) => {
                 let _ = g.real.store.record_batch(now_ms, &seen_key);
             }
-            Err(e) => self.log(Level::Warn, &e),
+            Err(e) => notes.push((Level::Warn, e)),
         }
         g.seen_batches
             .insert(day, day - (BATCH_ID_DAYS - 1), seen_key);
+        drop(g);
+        for (level, line) in notes {
+            self.log(level, &line);
+        }
         Reply::new(
             200,
             json!({

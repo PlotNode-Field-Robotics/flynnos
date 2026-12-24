@@ -66,6 +66,15 @@ const PATH_TEMPLATES: &[&str] = &[
     "systemd-validatefs",
 ];
 
+/// Other templates made for a disk: a `/dev` path as their instance is one.
+const DISK_TEMPLATES: &[&str] = &[
+    "e2scrub",
+    "hdparm",
+    "lvm2-pvscan",
+    "mdadm-grow-continue",
+    "mdmon",
+];
+
 /// Display connectors, as in `card1-HDMI-A-1`.
 const CONNECTORS: &[&str] = &[
     "HDMI-A",
@@ -367,8 +376,8 @@ pub fn clean_name(name: &str, tag: impl FnOnce(&str) -> String) -> Option<String
     let clean = match stem.split_once('@') {
         Some((template, instance)) if !suffix.is_empty() => {
             let of_path = PATH_TEMPLATES.contains(&template)
-                || instance.starts_with("dev-disk-")
-                || instance.starts_with("dev-mapper-");
+                || (DISK_TEMPLATES.contains(&template)
+                    && (instance.starts_with("dev-disk-") || instance.starts_with("dev-mapper-")));
             match (
                 clean_part(template, path, hex, false),
                 clean_part(instance, path, hex || of_path, of_path),
