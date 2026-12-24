@@ -2129,12 +2129,19 @@ fn a_pikvm_unit_back_within_two_quiet_days_counts_up_and_later_is_new() {
     let query = format!("would-haves?playbook=kvmd_down&day={day}");
     let found = kora.mcp_view(&query, T0 + 31 * HOUR).unwrap();
     assert_eq!(found["total"], 2, "{found}");
-    // 49 quiet hours: a new row, unscored; the old one keeps its score
+    // 49 quiet hours: a new row, unscored; the old one keeps its score, as
+    // that of the time it was marked: its return at 30 hours is scored apart
+    // (FT-1402)
     kora.tick(T0 + 32 * HOUR, None);
     otg_restart(&kora, &k, 0, T0 + 79 * HOUR);
     let rows = listed(&kora, "kvmd_down");
     assert_eq!(rows.len(), 3, "{rows:?}");
-    assert!(!row_of(&rows, &id)["score"].is_null(), "{rows:?}");
+    let old = row_of(&rows, &id);
+    assert_eq!(old["earlier_scores"][0]["verdict"], "noise", "{old}");
+    assert_eq!(old["returned_since_score"], 1, "{old}");
+    assert!(old["score"].is_null(), "{old}");
+    let totals = kora.scorecard(REAL, 14)["totals"].clone();
+    assert_eq!(totals["noise"], 1, "{totals}");
     assert_ne!(rows[0]["id"], first["id"], "{rows:?}");
     assert!(rows[0]["score"].is_null(), "{rows:?}");
 }
