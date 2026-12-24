@@ -14,7 +14,7 @@
 #                (a 3 GB allocation must be OOM-killed)
 #             b  the soak: random DISC batches on a file store with reopen, torn
 #                tails and rollover (crates/disc-store-file/examples/soak.rs)
-#             c  memory pressure: the tests run beside a hog holding ~1.5 GB
+#             c  memory pressure: the tests run beside a hog holding ~1.65 GB
 #             d  kill -9 recovery: the soak is killed at random moments and the
 #                file must reopen, replay and verify (a process kill, not power loss)
 #   qemu    boot smoke: a Debian arm64 kernel in QEMU `virt` (software emulation)
