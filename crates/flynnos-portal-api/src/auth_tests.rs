@@ -26,6 +26,7 @@ const GATED: &[(&str, &str)] = &[
     ("POST", "/api/v1/upload"),
     ("POST", "/api/v1/owner/begin"),
     ("POST", "/api/v1/owner/finish"),
+    ("POST", "/api/v1/owner/file"),
     ("GET", "/api/v1/items"),
     ("POST", "/api/v1/auth/reauth/begin"),
     ("POST", "/api/v1/auth/reauth/finish"),

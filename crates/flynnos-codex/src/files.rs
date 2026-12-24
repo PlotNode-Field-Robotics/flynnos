@@ -1,8 +1,8 @@
 //! An article's files: `attachment` links from the article to a blob. The same
 //! filename again is a new version of that file; the newest is current.
 //! Large files keep [`KEEP_VERSIONS`]; older versions are `prunable` and the
-//! `prune_files` op detaches them. The bytes stay stored: nothing cleans the
-//! blob store up yet (FT-1554).
+//! `prune_files` op detaches them. The bytes stay stored: nothing is deleted
+//! automatically (F-104); only Flynn forgets a file (FT-1554).
 
 use crate::kinds::{KEEP_VERSIONS, LARGE_FILE};
 use flynnos_items::model::{ATTACHMENT, View};

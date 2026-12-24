@@ -759,6 +759,20 @@ where
         self.s.record_blobs(actor, stamp, blobs, journal)
     }
 
+    /// Append the record that says the file `hash` is forgotten (F-103), if
+    /// `check` still passes under the writer lock. The bytes are not touched
+    /// here: the caller deletes them only after this has been synced.
+    pub fn forget_blob(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        hash: &str,
+        check: impl FnOnce(&View) -> Result<(), Failure>,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        self.s.forget_blob(actor, stamp, hash, check, journal)
+    }
+
     /// Append one device-action record (docs/design/devices.md §5.2) with the
     /// engine's journal note, as one DISC batch. Returns its number (`DA-n`)
     /// with the commit.
@@ -1692,6 +1706,34 @@ where
         }
         let c = self.write_streams(&mut g, actor, stamp, now, evs, journal)?;
         Ok((existed, c))
+    }
+
+    /// See [`ItemWriter::forget_blob`].
+    pub fn forget_blob(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        hash: &str,
+        check: impl FnOnce(&View) -> Result<(), Failure>,
+        journal: Value,
+    ) -> Result<Committed, Failure> {
+        let mut g = self.lock();
+        let now = self.clock.now_ms();
+        check(&g.view)?;
+        let Some(no) = g.view.blobs.get(hash).map(|b| b.no) else {
+            return Err(Failure::new("not_found", "no such stored file"));
+        };
+        let ev = Event::BlobForgotten {
+            hash: hash.to_owned(),
+        };
+        self.write_streams(
+            &mut g,
+            actor,
+            stamp,
+            now,
+            vec![(BLOB_BASE + no, ev)],
+            journal,
+        )
     }
 
     /// Append one device-action record and the journal note (see

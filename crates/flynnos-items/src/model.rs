@@ -692,6 +692,72 @@ impl View {
     }
 }
 
+/// What stands where the text pulled out of a forgotten file was.
+pub const FORGOTTEN_TEXT: &str = "(the file was forgotten; its text is not shown)";
+
+/// One place a stored file is used ([`View::blob_uses`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobUse {
+    pub item: u64,
+    /// The link's number, for a link to the file (an attachment).
+    pub link: Option<u64>,
+    /// The field that names the hash, as a JSON pointer, for any other use.
+    pub field: Option<String>,
+    /// The comment's number (`cm-N`), for a comment that names the hash.
+    pub comment: Option<u64>,
+    /// False once the link was removed or the item voided.
+    pub live: bool,
+}
+
+/// Every string under `v` that holds `hash`, as JSON pointers.
+fn naming(v: &Value, hash: &str, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if s.to_ascii_lowercase().contains(hash) => out.push(at.to_owned()),
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                naming(x, hash, &format!("{at}/{i}"), out);
+            }
+        }
+        Value::Object(o) => {
+            for (k, x) in o {
+                naming(x, hash, &format!("{at}/{k}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replace the pulled-out text of every forgotten file in an `extracted`
+/// list. The ledger keeps the words; no read of this model gives them out.
+fn redact_extracted(extracted: Option<&mut Value>, forgotten: &BTreeMap<String, Meta>) {
+    let Some(Value::Array(list)) = extracted else {
+        return;
+    };
+    for e in list {
+        let gone = e["blob"]
+            .as_str()
+            .and_then(|b| b.strip_prefix("blob:sha256:"))
+            .is_some_and(|h| forgotten.contains_key(h));
+        if gone && let Some(t) = e.get_mut("text") {
+            *t = Value::String(FORGOTTEN_TEXT.to_owned());
+        }
+    }
+}
+
+fn redact_event(ev: &mut Event, forgotten: &BTreeMap<String, Meta>) {
+    match ev {
+        Event::Created { fields, .. } => {
+            redact_extracted(fields.get_mut("extracted"), forgotten);
+        }
+        // `before` too: old versions, diffs and undo are rebuilt from it
+        Event::Patched { set, before, .. } | Event::KindChanged { set, before, .. } => {
+            redact_extracted(set.get_mut("extracted"), forgotten);
+            redact_extracted(before.get_mut("extracted"), forgotten);
+        }
+        _ => {}
+    }
+}
+
 /// `YYYY-MM-DD` of a Unix time in milliseconds, UTC.
 pub fn utc_date(t_ms: i64) -> String {
     let z = t_ms.div_euclid(86_400_000) + 719_468;
@@ -786,6 +852,56 @@ impl View {
             .into_iter()
             .filter(|r| r.ty == ATTACHMENT)
             .collect()
+    }
+
+    /// Every place the file with this hash is used: each link to it, live or
+    /// removed, and each item field that names the hash in any form (bare
+    /// hex as a procedure's manifest has it, `blob:sha256:` as a reading or
+    /// an article has it, or inside a longer text), and each comment that
+    /// names it.
+    pub fn blob_uses(&self, hash: &str) -> Vec<BlobUse> {
+        let mut out = Vec::new();
+        for r in self.links.records() {
+            if !matches!(&r.to, Ref::Blob(h) if h == hash) {
+                continue;
+            }
+            let Some(item) = id_of_ref(&r.from) else {
+                continue;
+            };
+            let voided = self.items.get(&item).is_some_and(|i| i.voided);
+            out.push(BlobUse {
+                item,
+                link: Some(r.no),
+                field: None,
+                comment: None,
+                live: r.removed.is_none() && !voided,
+            });
+        }
+        for it in self.items.values() {
+            let mut at = Vec::new();
+            for (k, x) in &it.fields {
+                naming(x, hash, &format!("/{k}"), &mut at);
+            }
+            out.extend(at.into_iter().map(|field| BlobUse {
+                item: it.id,
+                link: None,
+                field: Some(field),
+                comment: None,
+                live: !it.voided,
+            }));
+        }
+        for c in self.comments.values().flatten() {
+            if c.body.to_ascii_lowercase().contains(hash) {
+                out.push(BlobUse {
+                    item: c.item,
+                    link: None,
+                    field: None,
+                    comment: Some(c.no),
+                    live: !self.items.get(&c.item).is_some_and(|i| i.voided),
+                });
+            }
+        }
+        out
     }
 
     /// Every recorded blob with no live attachment link, with the time its
@@ -1359,6 +1475,21 @@ impl Projection for ItemsProjection {
             // record names is kept too, and only refuses its upload
             Event::BlobForgotten { hash } => {
                 v.forgotten.entry(hash.clone()).or_insert(m);
+                for it in v.items.values_mut() {
+                    redact_extracted(it.fields.get_mut("extracted"), &v.forgotten);
+                    for h in &mut it.history {
+                        redact_event(&mut h.ev, &v.forgotten);
+                    }
+                }
+            }
+        }
+        // a later write cannot bring a forgotten file's text back into view
+        if !v.forgotten.is_empty()
+            && let Some(it) = v.items.get_mut(&id)
+        {
+            redact_extracted(it.fields.get_mut("extracted"), &v.forgotten);
+            if let Some(h) = it.history.last_mut() {
+                redact_event(&mut h.ev, &v.forgotten);
             }
         }
     }

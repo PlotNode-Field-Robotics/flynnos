@@ -93,6 +93,9 @@ pub struct Report {
     /// `(referenced, checked ok)` when the blob check ran.
     pub blobs: Option<(usize, usize)>,
     pub witnesses: Vec<(String, WitnessOutcome)>,
+    /// `sha256:<hex> (record seq n)` of every forgotten file: after a restore
+    /// of an older export these are the ones to forget again.
+    pub forgotten: Vec<String>,
     /// Every mismatch or check that could not run, one line each.
     pub problems: Vec<String>,
 }
@@ -148,6 +151,9 @@ impl Report {
                     let _ = writeln!(o, "witness {name}: FAILED");
                 }
             }
+        }
+        for f in &self.forgotten {
+            let _ = writeln!(o, "forgotten: {f}");
         }
         for p in &self.problems {
             let _ = writeln!(o, "problem: {p}");
@@ -310,6 +316,8 @@ fn check_blobs(data_dir: &Path, state: &State, r: &mut Report) {
     let mut left_behind = 0;
     for (hash, seq) in forgotten_blobs(state, r) {
         refs.remove(&hash);
+        r.forgotten
+            .push(format!("sha256:{hash} (record seq {seq})"));
         if let Err(why) = check_gone(&root, &hash) {
             left_behind += 1;
             r.problems
@@ -666,6 +674,44 @@ mod tests {
         let r = verify(&back, &[]);
         assert!(r.ok(), "{}", r.render());
         assert_eq!(r.blobs, Some((1, 1)));
+        fs::remove_dir_all(&out).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_export_after_a_purge_has_no_bytes_or_previews_of_the_file() {
+        let dir = tmpdir("verify-purged");
+        fill(&dir, 1);
+        let hash = add_blob(&dir, b"synthetic blob to purge");
+        let kept = add_blob(&dir, b"synthetic blob that stays");
+        forget(&dir, &hash, 900_001);
+        let cached = dir.join("previews/deriver-v1/ab");
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("abcd.json"), b"synthetic derived").unwrap();
+        let failed =
+            flynnos_mcp::blobs::purge_forgotten(&dir.join("blobs"), std::slice::from_ref(&hash));
+        assert_eq!(failed, Vec::<String>::new());
+        let r = verify(&dir, &[]);
+        assert!(r.ok(), "{}", r.render());
+        assert!(
+            r.render().contains(&format!("forgotten: sha256:{hash}")),
+            "{}",
+            r.render()
+        );
+        // a cache made after the purge does not travel either
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("abcd.json"), b"synthetic derived").unwrap();
+
+        let out = tmpdir("verify-purged-out");
+        let file = out.join("copy.fex");
+        crate::archive::export(&dir, &file).unwrap();
+        let back = out.join("back");
+        fs::create_dir_all(&back).unwrap();
+        crate::archive::extract(&file, &back).unwrap();
+        assert!(!back.join("previews").exists());
+        assert!(!blob_path(&back, &hash).exists());
+        assert!(blob_path(&back, &kept).is_file());
+        assert!(verify(&back, &[]).ok());
         fs::remove_dir_all(&out).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }

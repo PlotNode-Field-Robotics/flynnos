@@ -33,7 +33,8 @@ Use this when ARCADE's data is lost or damaged, when moving FlynnOS to a new box
    - make a new card key (`flynnosd sextant keygen`), move the imported `checkpoints` folder out of the data dir (keep it), and restart the service: the old checkpoints were signed by a key the backup does not hold, and until this is done `flynnosd verify` fails and the nightly `flynnosd export` writes nothing;
    - re-apply config from the last good generation (`flynnos rollback N` or `flynnos apply`; `docs/design/config.md`).
 8. **Check:** `get @system` and `brief` through MCP answer; a known ticket (for example the newest one in the export's day) exists; if you know the ledger head at backup time, it matches. PORTAL reconnects by itself.
-9. **Keep the old data dir** for a week, then remove it with Flynn's okay (it may hold writes newer than the backup; compare before discarding).
+9. **Forget the forgotten files again.** An export older than a forget brings the file's bytes back, and its history does not know it was forgotten. Take the newest ledger that can still be read (the old data dir, else the newest export imported into a scratch data dir) and run `flynnosd --data-dir <that dir> verify`: each `forgotten: sha256:...` line names one file. For each one the restored box does not list in its own `verify`, Flynn forgets it again from the Portal (only he can). Then delete the scratch dir.
+10. **Keep the old data dir** for a week, then remove it with Flynn's okay (it may hold writes newer than the backup; compare before discarding).
 
 ## What is lost
 

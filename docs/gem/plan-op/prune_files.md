@@ -15,7 +15,7 @@ Detaches the old versions of an article's large files. A file of 1 MiB or more k
 
 ## What comes back
 
-A `for_each` with one `detach` per prunable link. `get CDX-3` shows them as `prunable` in `computed.files`. Detaching frees no space: there is no cleanup yet, so the bytes stay in the store. Nothing prunes by itself.
+A `for_each` with one `detach` per prunable link. `get CDX-3` shows them as `prunable` in `computed.files`. Detaching frees no space: nothing is deleted automatically, so the bytes stay in the store. Nothing prunes by itself.
 
 Nothing to prune (no file has versions past the last 5) is not a failure: the op answers `no_change` as a warning and the rest of the plan runs.
 

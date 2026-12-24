@@ -6,12 +6,15 @@
 //! | `POST /api/v1/owner/begin` | a command envelope, mode `plan` | plan it as the owner on the web (a dry run), bind a passkey challenge to the plan's action digest, and return the plan, the digest and the WebAuthn request options |
 //! | `POST /api/v1/owner/finish` | `{plan_id, idempotency_key, assertion}` | check the passkey answer against that action and apply the plan |
 //!
-//! Both need a signed-in session (the cookie, never an agent token) and pass
+//! | `POST /api/v1/owner/file` | `{blob}` | read only, no passkey: what is known about one stored file before it is forgotten (FT-1554): names, size, every place it is used, what blocks it |
+//!
+//! All need a signed-in session (the cookie, never an agent token) and pass
 //! the same-origin guard of every write. Only a few actions plan at
 //! all: confirming an asset, undoing an agent's change, adding, hiding or
 //! showing a top-level ticket category, pinning or unpinning a Codex article
 //! (FT-1557; the digest binds the article and the version shown) and answering an open question with
-//! one of its own choices (TRON's `step_up::STEP_UP_OPS`; the digest binds the
+//! one of its own choices, forgetting one stored file (`forget_file`,
+//! FT-1554; the digest binds the hash and every use) (TRON's `step_up::STEP_UP_OPS`; the digest binds the
 //! question, the version read and the choice, FT-1262), and
 //! accepting a device that waits for Flynn's yes (`accept_device`, FT-747: the
 //! daemon turns it into TRON's one shared write, and the digest names the new
@@ -53,6 +56,38 @@ struct FinishBody {
     plan_id: String,
     idempotency_key: String,
     assertion: AssertionBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBody {
+    blob: String,
+}
+
+/// `POST /api/v1/owner/file`.
+pub(crate) async fn file(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return gated_unknown(State(s), req).await;
+    }
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let (parts, body) = req.into_parts();
+    let b: FileBody = match read_json(&parts.headers, body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if b.blob.len() != "blob:sha256:".len() + 64 {
+        return bad("bad_request");
+    }
+    let stamp = Stamp::new(Principal::Portal(access.principal.clone()), None);
+    let commands = Arc::clone(&s.commands);
+    let r = match blocking(move || commands.forget_read(&stamp, &b.blob)).await {
+        Some(done) => reply(done.status, done.body),
+        None => internal(),
+    };
+    with_cookie(r, &access)
 }
 
 /// Run a blocking runner call off the async threads.
