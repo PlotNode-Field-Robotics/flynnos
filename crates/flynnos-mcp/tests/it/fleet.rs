@@ -207,6 +207,9 @@ struct Node {
     broken: bool,          // the new version never becomes healthy
     install_fails: bool,   // stops before tentacle.prev is refreshed
     rw_fails: bool,        // a PiKVM that cannot make its root writable
+    ro_fails: bool,        // a PiKVM whose `ro` fails after an install
+    log_job_dead: bool,    // a Mac whose log job writes nothing with the new version
+    log_job_broken: bool,  // a Mac whose log job wrote nothing before the update either
     fail_after_prev: bool, // stops after tentacle.prev holds the old version
     drop_on_install: bool, // the binary is replaced, then the device goes off
     break_conn: bool,      // the connection breaks, nothing is changed
@@ -269,6 +272,9 @@ impl Node {
             broken: false,
             install_fails: false,
             rw_fails: false,
+            ro_fails: false,
+            log_job_dead: false,
+            log_job_broken: false,
             fail_after_prev: false,
             drop_on_install: false,
             break_conn: false,
@@ -426,7 +432,13 @@ impl Flynn for Fx {
             self.dead = true;
             return Err(RunErr::Other("the run was cut off".into()));
         }
-        let r = self.run_inner(dev, cmd, why, l);
+        let mut r = self.run_inner(dev, cmd, why, l);
+        if let Ok(o) = &mut r
+            && cmd.contains("sha256sum -c --strict")
+            && self.nodes.iter().any(|n| n.id == dev.id && n.ro_fails)
+        {
+            o.stderr.push_str("\nro failed: run ro by hand\n");
+        }
         if hit {
             self.dead = true;
             return Err(RunErr::Other("the run was cut off".into()));
@@ -528,6 +540,13 @@ impl Fx {
             })
         };
         let now = n.now.borrow().clone();
+        if cmd.contains("FLEET_OSLOG") {
+            return ok(if n.log_job_broken || (n.log_job_dead && now == "0.3.22") {
+                "FLEET_OSLOG=the log job writes nothing\n".into()
+            } else {
+                "FLEET_OSLOG=ok\n".into()
+            });
+        }
         if cmd.contains("FLEET_BUSY") {
             return ok(if n.install_busy {
                 "FLEET_BUSY\n".into()
@@ -1069,6 +1088,41 @@ fn a_pikvm_that_cannot_go_rw_fails_alone() {
     }
     assert_eq!(fx.tickets.len(), 1, "one ticket for both runs");
     assert!(fx.tickets[0].1.contains("goes on to the other devices"));
+    // nothing was changed, so nothing is counted as rolled back (FT-1863)
+    assert!(
+        fx.statuses[0].contains("0 rolled back, 1 failed without a rollback"),
+        "{}",
+        fx.statuses[0]
+    );
+}
+
+/// FT-1863: `ro` failing after an install is said; the install counts.
+#[test]
+fn a_pikvm_left_writable_is_reported() {
+    for fails_too in [false, true] {
+        let mut nodes = fleet();
+        nodes[0].kind = "pikvm";
+        nodes[0].ro_fails = true;
+        nodes[0].fail_after_prev = fails_too;
+        let mut fx = Fx::new(nodes);
+        let (cfg, st, clk) = setup(if fails_too { "ro-both" } else { "ro-only" });
+        let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+        match out(&r, "NUC") {
+            Outcome::Updated(_) => assert!(!fails_too, "{}", r.line()),
+            Outcome::Failed(why) => {
+                assert!(fails_too, "{why}");
+                assert!(why.contains("install.sh: boom"), "{why}");
+                assert!(why.contains("the disk stayed writable"), "{why}");
+            }
+            o => panic!("{o:?}"),
+        }
+        let said = fx
+            .tickets
+            .iter()
+            .filter(|t| t.1.starts_with("NUC: the disk stayed writable\n"))
+            .count();
+        assert_eq!(said, 1, "{:?}", fx.tickets);
+    }
 }
 
 #[test]
@@ -2269,6 +2323,12 @@ fn nixos_pins_builds_switches_and_commits_only_when_healthy() {
 
 // ---- review fixes: rollback only when it is safe ----
 
+/// Was the Mac sent the rollback script? (`kickstart -k` alone does not say
+/// so: the check of the log job may restart that job too.)
+fn mac_rolled_back(fx: &Fx) -> bool {
+    fx.touched("MAC", "no tentacle.prev to go back to")
+}
+
 fn rolled_back(fx: &Fx, name: &str) -> bool {
     fx.touched(name, LINUX_ROLLBACK)
 }
@@ -2939,6 +2999,66 @@ fn with_mac(f: impl FnOnce(&mut Node)) -> Fx {
     ])
 }
 
+/// FT-1863: the new version is up and heard, but the log job writes nothing.
+#[test]
+fn a_mac_whose_log_job_writes_nothing_is_put_back() {
+    let mut fx = with_mac(|m| m.log_job_dead = true);
+    let (cfg, st, clk) = setup("mac-logjob");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    let Outcome::Failed(why) = out(&r, "MAC") else {
+        panic!("{}", r.line())
+    };
+    assert!(why.contains("the log job writes nothing"), "{why}");
+    assert!(why.contains("restored"), "{why}");
+}
+
+/// FT-1863: a log job that was broken before the update (or a Mac without
+/// one) rolls nothing back and halts nothing.
+#[test]
+fn a_log_job_that_was_broken_before_keeps_the_new_version() {
+    let mut fx = with_mac(|m| m.log_job_broken = true);
+    let (cfg, st, clk) = setup("mac-logjob-before");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert_eq!(
+        out(&r, "MAC"),
+        Outcome::Updated(MAC_OLD.into()),
+        "{}",
+        r.line()
+    );
+    assert!(!mac_rolled_back(&fx));
+    assert!(st.halted_mac(v(22)).is_none() && st.pending("DV-7").is_none());
+    assert!(
+        fx.tickets
+            .iter()
+            .any(|t| t.1.starts_with("MAC: the log job does not write")),
+        "{:?}",
+        fx.tickets
+    );
+    // asked before the install and after it
+    let cmds = fx.cmds("MAC");
+    let at = |w: &str| cmds.iter().position(|c| c.contains(w)).unwrap();
+    assert!(at("FLEET_OSLOG") < at("shasum -a 256 -c --strict"));
+}
+
+/// The same where the install's result was lost and the Mac is judged by its
+/// health.
+#[test]
+fn a_broken_log_job_does_not_undo_a_mac_whose_result_was_lost() {
+    let mut fx = with_mac(|m| {
+        m.log_job_broken = true;
+        m.lose_poll = true;
+    });
+    let (cfg, st, clk) = setup("mac-logjob-lost");
+    let r = run_once(&cfg, &mut fx, &Gh::good(), &clk, &st);
+    assert!(
+        matches!(out(&r, "MAC"), Outcome::Updated(_)),
+        "{}",
+        r.line()
+    );
+    assert!(!mac_rolled_back(&fx));
+    assert!(st.halted_mac(v(22)).is_none());
+}
+
 fn mac_install_cmd(fx: &Fx) -> Option<String> {
     fx.cmds("MAC")
         .into_iter()
@@ -3016,7 +3136,7 @@ fn a_mac_that_went_bad_is_put_back_proven_ticketed_and_halts_only_the_macs() {
         .unwrap();
     assert!(t.1.contains("Only the Macs are halted") && t.1.contains("halted-mac-0.3.22"));
     assert!(!t.1.contains("rollout of 0.3.22 is halted"), "{}", t.1);
-    assert!(fx.touched("MAC", "launchctl kickstart -k system/org.flynnos.tentacle"));
+    assert!(mac_rolled_back(&fx));
     assert_eq!(*fx.nodes[1].now.borrow(), OLD, "the old program is back");
     assert!(
         fx.tickets
@@ -3097,7 +3217,7 @@ fn nothing_that_happens_before_the_switch_is_rolled_back_or_ticketed() {
         assert!(w.contains("nothing was changed"), "{case}: {w}");
         assert!(fx.tickets.is_empty(), "{case}: no ticket");
         assert!(!r.halted && r.failed() == 0, "{case}");
-        assert!(!fx.touched("MAC", "kickstart"), "{case}: no rollback");
+        assert!(!mac_rolled_back(&fx), "{case}: no rollback");
         assert!(
             st.halted_mac(flynnos_mcp::fleet::release::Version(0, 3, 22))
                 .is_none()
@@ -4977,7 +5097,7 @@ fn a_mac_whose_result_was_lost_but_is_healthy_is_not_restored() {
         "{}",
         r.line()
     );
-    assert!(!fx.touched("MAC", "kickstart -k"));
+    assert!(!mac_rolled_back(&fx));
     assert!(st.pending("DV-7").is_none() && st.halted_mac(v(22)).is_none());
 }
 
@@ -5014,7 +5134,7 @@ fn a_mac_left_half_done_is_settled_after_a_restart() {
             "{tag}: {}",
             r.line()
         );
-        assert!(!fx.touched("MAC", "kickstart -k"), "{tag}");
+        assert!(!mac_rolled_back(&fx), "{tag}");
         assert!(st.halted_mac(v(22)).is_none(), "{tag}");
     }
 }

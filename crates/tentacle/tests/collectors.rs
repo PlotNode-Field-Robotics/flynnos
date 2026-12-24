@@ -1254,6 +1254,42 @@ fn the_unified_log_tailer_reads_a_file_rotated_twice_past() {
     }
 }
 
+/// The job's own newsyslog and the hourly one rotate together while the
+/// Tentacle is down (FT-1863): the file it was reading is in `.1`, its
+/// unread end is read, then `.0`, then the current one.
+#[test]
+fn the_unified_log_tailer_reads_on_in_the_file_two_rotations_back() {
+    use std::time::Duration;
+    for restart in [false, true] {
+        let d = tail_dir(if restart { "back-down" } else { "back" });
+        let f = d.join("oslog.ndjson");
+        let (f0, f1) = (d.join("oslog.ndjson.0"), d.join("oslog.ndjson.1"));
+        let cur = d.join("oslog.cursor");
+        let open = || oslog::Tailer::new(f.clone(), Some(cur.clone())).with_settle(Duration::ZERO);
+        let mut t = open();
+        append(&f, b"one\n");
+        assert_eq!(t.pass().unwrap().lines, [b"one".to_vec()]);
+        t.commit();
+        append(&f, b"two\n");
+        std::fs::rename(&f, &f0).unwrap();
+        append(&f, b"three\n");
+        std::fs::rename(&f0, &f1).unwrap();
+        std::fs::rename(&f, &f0).unwrap();
+        append(&f, b"four\n");
+        if restart {
+            t = open();
+        }
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            got.extend(t.pass().unwrap().lines);
+            t.commit();
+        }
+        let want = [b"two".to_vec(), b"three".to_vec(), b"four".to_vec()];
+        assert_eq!(got, want, "{restart}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A file that was removed, not rotated: an older `.0` is not read again.
 #[test]
 fn the_unified_log_tailer_never_reads_an_older_rotated_file() {

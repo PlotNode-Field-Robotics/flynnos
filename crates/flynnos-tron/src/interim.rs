@@ -459,6 +459,16 @@ where
         self.interim.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The receipt `agent`'s `key` was first used for, when the kernel knows
+    /// the key: what a write outside the ledger (Kora's marks) checks, so one
+    /// key never stands for two requests (FT-1877).
+    pub fn key_used(&self, agent: &str, key: &str) -> Option<u64> {
+        self.im()
+            .keys
+            .get(&(agent.to_owned(), key.to_owned()))
+            .map(|(_, rc)| *rc)
+    }
+
     /// The claim (id and token) the plan `n` of `who` was made with, if any
     /// (FT-1062): `apply` with `release_after` releases that claim when the
     /// call names none. Read before the apply, which spends the plan.

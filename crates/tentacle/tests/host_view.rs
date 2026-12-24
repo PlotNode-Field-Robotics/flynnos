@@ -1183,6 +1183,129 @@ fn a_full_dataset_set_read_only_keeps_the_report_open() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+static KEPT_USED: AtomicU64 = AtomicU64::new(98);
+
+/// `old` and the snapshot are full whatever happens; all have the same room.
+fn full_read_only_beside(p: &Path) -> Result<FsStat, String> {
+    let data = KEPT_USED.load(Ordering::Relaxed);
+    let used = if p.ends_with("data") {
+        data
+    } else if p.ends_with("old") || p.ends_with("day") {
+        4000
+    } else {
+        0
+    };
+    Ok(FsStat {
+        total: used + 100 - data,
+        avail: 100 - data,
+        free: 100 - data,
+        inodes_free: 10,
+    })
+}
+
+#[test]
+fn a_mount_that_was_never_writable_holds_no_report_open() {
+    let d = tmp("ro-beside");
+    let table = tank_and_data("rw")
+        + "42 1 0:52 / /tank/old ro - zfs tank/old ro\n\
+           43 1 0:53 / /tank/.zfs/snapshot/day ro - zfs tank/data@day ro\n";
+    put(&d, "proc/self/mountinfo", &table);
+    let mut m = metrics(&d, || Ok("tank\t1000\t400\t600\n".into()))
+        .with_statvfs(full_read_only_beside)
+        .with_disk_limit(90.0);
+    let mut p = pipeline_at_90();
+    let said = disk_reports(&mut m, &mut p, 0..4);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("(in /tank/data)"), "{said:?}");
+    KEPT_USED.store(10, Ordering::Relaxed);
+    let said = disk_reports(&mut m, &mut p, 4..8);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/tank is back under"), "{said:?}");
+}
+
+/// FT-1863: a report open since before the state file recorded what it was
+/// about is kept by the read-only datasets found full then.
+#[test]
+fn a_report_from_an_older_state_file_is_about_what_is_held() {
+    let mut c = Conditions::default();
+    let mut out = Vec::new();
+    let full = |t: i64| {
+        (
+            t,
+            DiskSample {
+                mount: "/tank",
+                key: "/tank",
+                used_pct: 98.0,
+                read_only: false,
+                partial: false,
+                pool: true,
+                fullest: None,
+            },
+        )
+    };
+    // nothing is open: nothing is held
+    assert!(!c.disk_was_about("/tank", "/tank/data"));
+    for n in 0..3 {
+        let (t, d) = full(T0 + n * MIN5);
+        c.disk("DV-0", t, d, 90.0, &mut out);
+    }
+    assert_eq!(out.len(), 1);
+    assert!(c.disk_was_about("/tank", "/tank/data"));
+    // recorded: another mount that turns up later holds nothing
+    assert!(!c.disk_was_about("/tank", "/tank/other"));
+    assert!(c.disk_was_about("/tank", "/tank/other\0/tank/data"));
+}
+
+static TWO_A: AtomicU64 = AtomicU64::new(98);
+static TWO_B: AtomicU64 = AtomicU64::new(38);
+
+/// `a` and `b` of a pool, each with the same little room left.
+fn two_datasets(p: &Path) -> Result<FsStat, String> {
+    let used = if p.ends_with("a") {
+        TWO_A.load(Ordering::Relaxed)
+    } else if p.ends_with("b") {
+        TWO_B.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    Ok(FsStat {
+        total: used + 2,
+        avail: 2,
+        free: 2,
+        inodes_free: 10,
+    })
+}
+
+/// FT-1863: what is reported while a read-only dataset holds the report is
+/// recorded too, so it holds the report once it is read-only itself.
+#[test]
+fn a_dataset_reported_while_another_holds_is_held_later() {
+    let table = |a: &str, b: &str| {
+        format!(
+            "40 1 0:50 / /tank rw - zfs tank rw\n\
+             41 1 0:51 / /tank/a rw - zfs tank/a {a}\n\
+             42 1 0:52 / /tank/b rw - zfs tank/b {b}\n"
+        )
+    };
+    let d = tmp("ro-two");
+    put(&d, "proc/self/mountinfo", &table("rw", "rw"));
+    let mut m = metrics(&d, || Ok("tank\t1000\t400\t600\n".into()))
+        .with_statvfs(two_datasets)
+        .with_disk_limit(90.0);
+    let mut p = pipeline_at_90();
+    let said = disk_reports(&mut m, &mut p, 0..4);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("(in /tank/a)"), "{said:?}");
+    put(&d, "proc/self/mountinfo", &table("ro", "rw"));
+    let said = disk_reports(&mut m, &mut p, 4..8);
+    assert!(said.is_empty(), "{said:?}");
+    // `a` is cleaned up; `b`, now read-only, is still full
+    TWO_A.store(0, Ordering::Relaxed);
+    put(&d, "proc/self/mountinfo", &table("rw", "ro"));
+    let said = disk_reports(&mut m, &mut p, 8..12);
+    assert!(said.is_empty(), "{said:?}");
+}
+
 #[test]
 fn a_check_is_not_answered_no_when_df_of_the_siblings_did_not_run() {
     let d = tmp("probe-hang");

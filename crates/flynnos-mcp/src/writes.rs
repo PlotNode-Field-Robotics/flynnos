@@ -2168,6 +2168,15 @@ where
                 }],
             );
         }
+        // a key Kora's scoring spent is not free for another request (Kora's
+        // own retry of its plan is Kora's to answer)
+        let pid = args["plan_id"].as_str().unwrap_or("");
+        if inline.is_some() || !crate::kora_score::is_plan_id(pid) {
+            let kora = crate::kora_score::audit_key(&key);
+            if let Some(rc) = self.tron.key_used(&actor.agent, &kora) {
+                return self.reused(op, &key, rc);
+            }
+        }
         if let Some(ops) = inline {
             let masked = self.check_placeholders(ops);
             if !masked.is_empty() {
@@ -2186,7 +2195,6 @@ where
                 return self.apply_seen_inline(&actor, ops, &key);
             }
         }
-        let pid = args["plan_id"].as_str().unwrap_or("");
         if inline.is_none() && crate::kora_score::is_plan_id(pid) {
             return self.apply_kora_plan(pid, &key, args["expect_rows"].as_u64(), who, &actor);
         }

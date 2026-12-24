@@ -122,6 +122,9 @@ pub struct Install<'a> {
 /// [`PIKVM_RO`] says why.
 const PIKVM_RW: &str = r#"e=$(sudo -n "$(command -v rw)" 2>&1) || { rwfail=$(printf '%s\n' "$e" | { grep -v '^+' || true; } | tail -n 1); rwfail=${rwfail:-no reason given}; exit RW_EXIT; }"#;
 
+/// What the updater looks for: the disk stayed writable after a change.
+pub const RO_FAILED_LINE: &str = "ro failed: run ro by hand";
+
 /// PiKVM: read-only again, on every exit (it goes in an EXIT trap). Its own
 /// output is dropped, and a failed `rw` is said after it, so that the reason
 /// is the last line the updater reads.

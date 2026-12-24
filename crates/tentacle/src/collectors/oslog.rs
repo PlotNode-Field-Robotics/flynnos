@@ -71,6 +71,9 @@ pub const DEFAULT_CAP: u64 = 64 * 1024 * 1024;
 
 /// What newsyslog renames the file to (the newest old file).
 pub const ROTATED_SUFFIX: &str = ".0";
+/// The one before it, which newsyslog keeps as well: read when two
+/// rotations came before the reader got to the end of a file (FT-1863).
+pub const OLDER_SUFFIX: &str = ".1";
 
 /// How long the path must name a new file before the old one is read to
 /// its end and left: newsyslog makes the new file, then stops the old
@@ -529,6 +532,7 @@ pub fn open_checked(p: &Path) -> std::io::Result<Option<(File, u64)>> {
 pub struct Tailer {
     path: PathBuf,
     rotated: PathBuf,
+    older: PathBuf,
     cursor: Option<PathBuf>,
     settle: Duration,
     cur: Option<Current>,
@@ -556,11 +560,15 @@ impl Tailer {
     /// A tailer for `path` (rotated by root to `<path>.0`). `cursor`, when
     /// given, is where the position is saved between runs.
     pub fn new(path: PathBuf, cursor: Option<PathBuf>) -> Tailer {
-        let mut rotated = path.clone().into_os_string();
-        rotated.push(ROTATED_SUFFIX);
+        let beside = |suffix: &str| {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            PathBuf::from(p)
+        };
         Tailer {
+            rotated: beside(ROTATED_SUFFIX),
+            older: beside(OLDER_SUFFIX),
             path,
-            rotated: PathBuf::from(rotated),
             cursor,
             settle: SETTLE,
             cur: None,
@@ -613,22 +621,29 @@ impl Tailer {
         }
     }
 
-    /// Is `<path>.0` a file we never read: not `done` (the one read last),
-    /// and written no earlier than `since`? So it was rotated after `done`.
-    fn unread_rotated(&self, done: u64, since: Option<std::time::SystemTime>) -> bool {
-        let Ok(m) = self.rotated.symlink_metadata() else {
-            return false;
+    /// The file to read after `done`: the next newer one by name. When
+    /// `done` has no name left (rotated past), the oldest rotated file
+    /// written no earlier than `since`, else the file itself.
+    fn after(&self, done: u64, since: Option<std::time::SystemTime>) -> &PathBuf {
+        let chain = [&self.older, &self.rotated, &self.path];
+        if let Some(k) = chain.iter().position(|p| ino_at(p) == Some(done)) {
+            return chain
+                .into_iter()
+                .skip(k + 1)
+                .find(|p| ino_at(p).is_some())
+                .unwrap_or(&self.path);
+        }
+        let unread = |p: &&PathBuf| {
+            p.symlink_metadata()
+                .is_ok_and(|m| since.is_some_and(|s| m.modified().is_ok_and(|t| t >= s)))
         };
-        ino_at(&self.rotated) != Some(done)
-            && ino_at(&self.path) != Some(done)
-            && since.is_some_and(|s| m.modified().is_ok_and(|t| t >= s))
+        chain.into_iter().take(2).find(unread).unwrap_or(&self.path)
     }
 
-    /// Open the file to read: the rotated `<path>.0` when the saved
-    /// position is in it (we stopped before reaching its end), else the
-    /// file itself, at the saved offset when the saved inode is the same.
-    /// When the saved file is gone (rotated twice), a newer `<path>.0`
-    /// comes first.
+    /// Open the file to read: a rotated one when the saved position is in
+    /// it (we stopped before reaching its end), else the file itself, at
+    /// the saved offset when the saved inode is the same. When the saved
+    /// file is gone (rotated past), a newer rotated file comes first.
     fn open(&mut self) -> std::io::Result<bool> {
         // What was read may be ahead of what is saved.
         let saved = self.handed.or_else(|| self.load_cursor());
@@ -636,30 +651,18 @@ impl Tailer {
             Some((i, off)) if i == ino && off <= len => off,
             _ => 0,
         };
-        if let Some((s_ino, _)) = saved
-            && ino_at(&self.path) != Some(s_ino)
-            && ino_at(&self.rotated) == Some(s_ino)
-            && let Some((f, ino)) = open_checked(&self.rotated)?
-            && ino == s_ino
-        {
-            let len = f.metadata()?.len();
-            self.cur = Some(Current {
-                file: f,
-                ino,
-                offset: at(ino, len),
-                moved_at: None,
-            });
-            return Ok(true);
-        }
-        // When the position was saved: `.0` written since then is unread.
+        // When the position was saved: what was written since is unread.
         let saved_at = self
             .cursor
             .as_ref()
             .and_then(|c| c.metadata().ok())
             .and_then(|m| m.modified().ok());
         let first = match saved {
-            Some((s_ino, _)) if self.unread_rotated(s_ino, saved_at) => &self.rotated,
-            _ => &self.path,
+            Some((s_ino, _)) => [&self.path, &self.rotated, &self.older]
+                .into_iter()
+                .find(|p| ino_at(p) == Some(s_ino))
+                .unwrap_or_else(|| self.after(s_ino, saved_at)),
+            None => &self.path,
         };
         match open_checked(first)? {
             Some((f, ino)) => {
@@ -749,11 +752,7 @@ impl Tailer {
                         self.carry.clear();
                         self.cur = None;
                         // Open the next file now, so commit() saves it.
-                        let next = if self.unread_rotated(done, since) {
-                            &self.rotated
-                        } else {
-                            &self.path
-                        };
+                        let next = self.after(done, since);
                         if let Some((f, ino)) = open_checked(next)? {
                             self.cur = Some(Current {
                                 file: f,

@@ -14,7 +14,7 @@
 //!
 //! All of it is report only: nothing here changes the device.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kora_core::detect::{Finding, Silence, detector_template};
 use kora_core::{Event, Severity, Source};
@@ -77,6 +77,13 @@ const TIMER_GONE_LOOKS: u32 = 3;
 /// Most disks, and most timers, watched.
 const MAX_WATCHED: usize = 128;
 
+/// Most mounts one disk report remembers being about.
+const MAX_ABOUT: usize = 16;
+
+fn mount_id(mount: &str) -> String {
+    kora_core::hash::id("mnt-", &[mount])
+}
+
 /// One disk, or memory.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Level {
@@ -97,6 +104,11 @@ struct Level {
     /// Figures of a whole ZFS pool were seen for it (disks).
     #[serde(default)]
     pooled: bool,
+    /// The mounts (hashed) whose figures this report was about. A ZFS
+    /// dataset among them that is set read-only still keeps it open; any
+    /// other read-only mount does not (FT-1863).
+    #[serde(default)]
+    about: BTreeSet<String>,
 }
 
 /// One watched timer.
@@ -240,6 +252,11 @@ impl Conditions {
         while self.disks.len() > MAX_WATCHED {
             self.disks.pop_last();
         }
+        for l in self.disks.values_mut() {
+            while l.about.len() > MAX_ABOUT {
+                l.about.pop_last();
+            }
+        }
         while self.jobs.len() > MAX_WATCHED {
             if let Some((k, _)) = self.jobs.pop_last() {
                 self.rhythm.forget(&k);
@@ -268,7 +285,7 @@ impl Conditions {
         if t != self.disk_round_ms {
             self.new_disk_round(device, t, out);
         }
-        let key = kora_core::hash::id("mnt-", &[key]);
+        let key = mount_id(key);
         if !self.disks.contains_key(&key) && self.disks.len() >= MAX_WATCHED {
             return;
         }
@@ -346,6 +363,35 @@ impl Conditions {
         }
     }
 
+    /// Was the open report of `key` about one of these mounts (NUL between)?
+    /// A report from before this was recorded (an older state file) is taken
+    /// to be about all of them, and they are recorded.
+    pub fn disk_was_about(&mut self, key: &str, mounts: &str) -> bool {
+        let Some(l) = self.disks.get_mut(&mount_id(key)).filter(|l| l.over) else {
+            return false;
+        };
+        if l.about.is_empty() {
+            l.about
+                .extend(mounts.split('\0').take(MAX_ABOUT).map(mount_id));
+            return true;
+        }
+        mounts.split('\0').any(|m| l.about.contains(&mount_id(m)))
+    }
+
+    /// The figure just taken for `key` is that of the mount `of`.
+    pub fn disk_is_about(&mut self, key: &str, of: &str, used_pct: f64, limit: f64) {
+        let Some(l) = self.disks.get_mut(&mount_id(key)) else {
+            return;
+        };
+        if used_pct >= limit - DISK_CLEAR_MARGIN_PCT {
+            if l.about.len() < MAX_ABOUT {
+                l.about.insert(mount_id(of));
+            }
+        } else if !l.over {
+            l.about.clear();
+        }
+    }
+
     /// A figure for a mount that has no sample of its own in this round (a
     /// ZFS dataset beside its pool): only for one already watched.
     pub fn disk_if_known(
@@ -357,7 +403,7 @@ impl Conditions {
         limit: f64,
         out: &mut Vec<Said>,
     ) {
-        let Some(l) = self.disks.get(&kora_core::hash::id("mnt-", &[key])) else {
+        let Some(l) = self.disks.get(&mount_id(key)) else {
             return;
         };
         let subject = l.subject.clone();

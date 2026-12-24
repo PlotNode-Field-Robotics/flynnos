@@ -134,3 +134,68 @@ fn without_kora_the_ops_say_so() {
     );
     assert!(err, "{e}");
 }
+
+#[test]
+fn a_key_never_stands_for_both_an_item_write_and_koras_marks() {
+    let seen: Seen = Seen::default();
+    let c = core(&seen);
+    let who = agent("desk-a");
+    let capture = json!([{"op": "capture", "title": "a thing"}]);
+    let (a, err) = call(
+        &c,
+        &who,
+        "apply",
+        json!({"ops": capture, "idempotency_key": "k-kora-both-0001"}),
+    );
+    assert!(!err, "{a}");
+    // the kernel's key is not Kora's to take
+    let (e, err) = call(
+        &c,
+        &who,
+        "apply",
+        json!({"plan_id": "pl-k1", "expect_rows": 3, "idempotency_key": "k-kora-both-0001"}),
+    );
+    assert!(err, "{e}");
+    assert_eq!(e["error"]["code"], "idempotency_key_reused", "{e}");
+    assert!(seen.lock().unwrap().is_empty(), "Kora was not asked");
+}
+
+/// The other direction: a key Kora's marks were applied under is refused for
+/// an item write and for a seen marker.
+#[test]
+fn a_key_koras_marks_used_is_not_free_for_another_write() {
+    let seen: Seen = Seen::default();
+    let c = core(&seen);
+    let who = agent("desk-a");
+    // the log ticket (FT-1) must exist for the kernel to hold the key
+    let (a, err) = call(
+        &c,
+        &who,
+        "apply",
+        json!({"ops": [{"op": "capture", "title": "Kora log"}], "idempotency_key": "k-kora-other-0001"}),
+    );
+    assert!(!err, "{a}");
+    let (p, err) = call(&c, &who, "plan", json!({"ops": ops()}));
+    assert!(!err, "{p}");
+    let (a, err) = call(
+        &c,
+        &who,
+        "apply",
+        json!({"plan_id": p["plan_id"], "expect_rows": 3, "idempotency_key": "k-kora-other-0002"}),
+    );
+    assert!(!err, "{a}");
+    assert_eq!(a["data"]["ledger_comment"]["written"], true, "{a}");
+    for ops in [
+        json!([{"op": "capture", "title": "another"}]),
+        json!([{"op": "mark_seen", "ids": ["FT-1"]}]),
+    ] {
+        let (e, err) = call(
+            &c,
+            &who,
+            "apply",
+            json!({"ops": ops, "idempotency_key": "k-kora-other-0002"}),
+        );
+        assert!(err, "{e}");
+        assert_eq!(e["error"]["code"], "idempotency_key_reused", "{e}");
+    }
+}
