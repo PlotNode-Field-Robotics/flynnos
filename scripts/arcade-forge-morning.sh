@@ -60,6 +60,8 @@
 #   FORGE_GH_TOKEN_FILE  a file holding a read-only GitHub token. Default: the
 #                     update's own token, handed over by systemd as the credential
 #                     gh-token ($CREDENTIALS_DIRECTORY/gh-token): no new token.
+#   FORGE_JOIN_WAIT   how many seconds a FlynnOS service that restarts is waited
+#                     for, default 300 (the unit stops a run after 10 minutes)
 #   STATE_DIR         default /var/lib/flynnos-forge
 #   GH                the program (default gh)
 # The token is only passed as a file name; nothing here prints it.
@@ -75,6 +77,7 @@ STATE_DIR=${STATE_DIR:-/var/lib/flynnos-forge}
 AGENT=forge
 PARENT=FT-812
 RPC_TIMEOUT=${RPC_TIMEOUT:-60}
+JOIN_WAIT=${FORGE_JOIN_WAIT:-300}
 LOG="$STATE_DIR/forge-morning.log"
 MAX_JSON=262144
 SU_BODY_MAX=3900     # the status update body is built to at most this many characters (the door refuses over 4000)
@@ -97,6 +100,7 @@ command -v jq > /dev/null || die "jq is required (apt install jq)"
 [[ "$DAILY_HOUR" =~ ^[0-9]{1,2}$ ]] || die "FORGE_DAILY_HOUR must be a number 0 to 23"
 [[ "$LOCAL_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "bad local date"
 [[ "$LOCAL_HOUR" =~ ^[0-9]{1,2}$ ]] || die "bad local hour"
+[[ "$JOIN_WAIT" =~ ^[0-9]{1,3}$ ]] || die "FORGE_JOIN_WAIT must be a number of seconds, 0 to 999"
 mkdir -p "$STATE_DIR" || die "cannot make $STATE_DIR"
 exec 9> "$STATE_DIR/forge-morning.lock"
 flock -n 9 || { journal "another run holds the lock"; exit 0; }
@@ -207,8 +211,14 @@ hash16() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 
 # 3. the FlynnOS door: one stdio session for the whole run
 [ -x "$MCP" ] || die "no flynnos-mcp at $MCP"
+# A restart of the service (an update) is waited out (FT-1630). A flynnos-mcp
+# older than --join-wait refuses the flag, so it is asked first.
+join=(--join)
+case "$("$MCP" --help < /dev/null 2> /dev/null)" in
+  *--join-wait*) join+=(--join-wait "$JOIN_WAIT"); RPC_TIMEOUT=$((RPC_TIMEOUT + 10#$JOIN_WAIT)) ;;
+esac
 coproc MCPC { exec "$MCP" --data "$DATA" --agent "$AGENT" --read-only false \
-  --allow-tools find,plan,apply --allow-ops create,comment --join 2> "$work/mcp.err"; }
+  --allow-tools find,plan,apply --allow-ops create,comment "${join[@]}" 2> "$work/mcp.err"; }
 MCP_PID=${MCPC_PID:-}
 rpc_id=0
 REPLY=""
@@ -248,7 +258,19 @@ refusal() { # what: "plan" or "apply"; leaves the text in LAST_ERR, one journal 
   pr=$(problems)
   journal "$1 refused: $(safeN 120 <<< "$LAST_ERR")${pr:+ | problems: $pr}"
 }
-write() { # idempotency-key ops-json: plan then apply; a refusal's text is left in LAST_ERR
+# A restart of the service loses a plan that is not applied yet, and may lose an
+# answer. Once more then, under the same key, so nothing is written twice: "key
+# reused" on that second try means that the first one was written.
+write() { # idempotency-key ops-json
+  write_once "$@" && return 0
+  case "$LAST_ERR" in
+    *"service restarted while this call was in flight"* | *"a plan it made itself on this connection"*) ;;
+    *) return 1 ;;
+  esac
+  journal "the service restarted during a write; trying it once more"
+  write_once "$@" || [[ "$LAST_ERR" == *idempotency_key_reused* ]]
+}
+write_once() { # idempotency-key ops-json: plan then apply; a refusal's text is left in LAST_ERR
   local pid
   LAST_ERR=""
   # A plan of only comments is refused by the door (comments are never locked and

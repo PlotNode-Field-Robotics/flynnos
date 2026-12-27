@@ -46,6 +46,10 @@ STUB
 # op but create and comment; an apply with a key it has seen changes nothing.
 cat > "$w/stub/flynnos-mcp" << 'STUB'
 #!/usr/bin/env bash
+if [ "$*" = --help ]; then
+  if [ -f "$FAKE_DB/old" ]; then echo 'flynnos-mcp [--join]'; else echo 'flynnos-mcp [--join [--join-wait SECS]]'; fi
+  exit 0
+fi
 echo "$*" >> "$FAKE_DB/args"
 mkdir -p "$FAKE_DB/tickets" "$FAKE_DB/su" "$FAKE_DB/plans" "$FAKE_DB/keys" "$FAKE_DB/comments"
 reply() { jq -nc --argjson id "$1" --argjson s "$2" \
@@ -108,6 +112,11 @@ while IFS= read -r line; do
           reply "$id" "{\"plan_id\":\"pl-$n\"}" ;;
         apply)
           p=$(jq -r '.plan_id // ""' <<< "$args"); k=$(jq -r '.idempotency_key' <<< "$args")
+          # the service restarted between plan and apply: the plan is gone, nothing is written
+          if [ -f "$FAKE_DB/lose_plan" ]; then
+            rm "$FAKE_DB/lose_plan"
+            refuse "$id" "this door applies only a plan it made itself on this connection; plan the ops first; nothing was done"; continue
+          fi
           if [ -z "$p" ]; then # comments straight to apply, as the real door takes them
             [ "$(jq -r 'all(.ops[]; .op == "comment")' <<< "$args")" = true ] || { refuse "$id" "apply needs a plan_id"; continue; }
             n=$(($(ls "$FAKE_DB/plans" | wc -l) + 1)); jq -c '.ops' <<< "$args" > "$FAKE_DB/plans/pl-$n"; p=pl-$n
@@ -129,6 +138,12 @@ while IFS= read -r line; do
               comment) jq -r '.id + " " + .body' <<< "$op" >> "$FAKE_DB/comments/log" ;;
             esac
           done < <(jq -c '.[]' "$FAKE_DB/plans/$p")
+          # the service restarts after the write: its answer is lost, the key is spent
+          if [ -f "$FAKE_DB/lose_apply" ]; then
+            rm "$FAKE_DB/lose_apply"; echo "$k" >> "$FAKE_DB/reused"
+            jq -nc --argjson id "$id" '{jsonrpc: "2.0", id: $id, error: {code: -32603, message: "the FlynnOS ledger service restarted while this call was in flight; it is not known if it was written"}}'
+            continue
+          fi
           reply "$id" '{"outcome":"applied"}' ;;
         *) refuse "$id" "not_permitted: $name" ;;
       esac ;;
@@ -185,6 +200,8 @@ jq -e '.kind == "task"' "$(grep -l 'bravo-key' "$w/db"/tickets/*.json | head -n 
 # the door is the narrow one, as the agent forge, joining a running service
 grep -q -- '--agent forge' "$w/db/args" || no "the door is not the forge agent"
 grep -q -- '--allow-tools find,plan,apply --allow-ops create,comment --join' "$w/db/args" || no "the door is not narrow"
+# a long job waits for a service that restarts (FT-1630)
+grep -q -- '--join --join-wait 300$' "$w/db/args" || no "the door does not wait for a restart"
 ! grep -q 'owner\|--human' "$w/db/args" || no "the door must never be the owner"
 # the token reached gh, the day is done, the journal line is there
 ! grep -q 'gh: no GH_TOKEN' "$w/calls" || no "gh ran without a token"
@@ -747,5 +764,27 @@ grep -q 'status update FAILED' <<< "$out" && grep -q 'WARNING: the status update
 rm "$w/db/refuse"
 TODAY=2027-03-09 run > /dev/null 2>&1 || no "both failing: the retry should succeed"
 [ -f "$w/state/done-$(rid_of 2027-03-09)" ] || no "both failing: the retry did not finish"
+
+# FT-1630: a restart of the service in the middle of a write. The answer lost after
+# the write, or the plan lost before it: tried once more, one ticket, no failure.
+# (the day's status update is already made, so the write hit is the ticket's)
+note 2027-03-10 '["alpha-key"]' '[]'
+TODAY=2027-03-10 run > /dev/null 2>&1 || no "restart: the first run should succeed"
+for what in lose_apply lose_plan; do
+  rm -f "$w/state/done-$(rid_of 2027-03-10)"
+  note 2027-03-10 '["alpha-key"]' "[$(find_of "restart-$what" new)]"
+  before=$(tickets)
+  : > "$w/db/$what"
+  out=$(TODAY=2027-03-10 run 2>&1); rc=$?
+  [ ! -f "$w/db/$what" ] || no "$what: the restart was not met"
+  [ "$rc" -eq 0 ] || no "$what: should succeed (rc $rc): $out"
+  [ "$(tickets)" -eq "$((before + 1))" ] || no "$what: one ticket expected"
+  grep -q 'trying it once more' <<< "$out" || no "$what: the second try is not in the journal"
+done
+# a flynnos-mcp older than --join-wait is not given the flag
+: > "$w/db/old"
+rm -f "$w/state/done-$(rid_of 2027-03-10)"
+TODAY=2027-03-10 run > /dev/null 2>&1 || no "an older flynnos-mcp should still work"
+tail -n 1 "$w/db/args" | grep -q -- '--join$' || no "an older flynnos-mcp was given --join-wait"
 
 exit "$fail"

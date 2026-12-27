@@ -257,10 +257,25 @@ Use: `--join` | only join a ledger service that is already running; never start 
 
 For a client that must never be the one to start the shared ledger service. It needs `--data` and cannot be used with `--hub`, `--http` or `--shortcut`.
 
-It looks for the running service for a moment. If none answers, it says so in one line and exits with a failure. It creates no run folder, lock or log file, and it does not start anything. When the app closes its input, it exits. `gem` uses it to read Flynn's notes.
+It looks for the running service for a moment (longer with `--join-wait`). If none answers, it says so in one line and exits with a failure. It creates no run folder, lock or log file, and it does not start anything. When the app closes its input, it exits. `gem` uses it to read Flynn's notes.
 
 ```
 flynnos-mcp --data /var/lib/flynnos/disc.seg --read-only true --allow-tools get --join
+```
+
+### --join-wait
+<!-- gem: cli/flynnos-mcp --join-wait | 0bada67126f7cbaa -->
+
+Use: `--join-wait` SECS: with --join, how long to wait for a service that is away, at the start and in the middle; default 0, only a moment
+
+For a long job, such as an import, that should outlive an update of FlynnOS. It needs `--join`. Give it a number of seconds, up to 86400 (a day); 900 (15 minutes) suits most long jobs. Without it, or with 0, a missing service is an error at once, which is right for anything a person waits for.
+
+When the service is away, at the start or in the middle, it says so once on stderr and tries again with a short, growing pause. When the service is back it says that once, greets it again and carries on. The time limit starts anew each time the service goes away. At the limit it answers every open call with an error, says in one line what happened and what to do, and exits with a failure. A service that refuses this client is not waited for.
+
+A call whose answer was lost is sent again only if that cannot write twice: a read, or a write that carries an `idempotency_key`. Any other write gets the error `it is not known if it was written`, and the next call goes through as usual. The same goes for `apply` of a `plan_id` on a door with `--allow-tools`, which takes only plans of its own connection: plan again and apply under the same key. A plan made before the restart and not applied yet is gone; plan again.
+
+```
+flynnos-mcp --data /var/lib/flynnos/disc.seg --agent importer --join --join-wait 900
 ```
 
 ### --blobs

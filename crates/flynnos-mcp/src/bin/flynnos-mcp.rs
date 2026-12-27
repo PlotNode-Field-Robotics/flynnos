@@ -376,6 +376,7 @@ fn client_options(o: &Opts, ledger: std::path::PathBuf) -> flynnos_mcp::hub::Cli
             start: None,
             patience: std::time::Duration::from_millis(300),
             join_only: true,
+            join_wait: o.join_wait.map(std::time::Duration::from_secs),
         };
     }
     let exe = std::env::current_exe().unwrap_or_else(|e| {
@@ -418,6 +419,7 @@ fn client_options(o: &Opts, ledger: std::path::PathBuf) -> flynnos_mcp::hub::Cli
         start: Some((exe, args)),
         patience: std::time::Duration::from_secs(30),
         join_only: false,
+        join_wait: None,
     }
 }
 
