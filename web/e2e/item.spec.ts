@@ -1040,7 +1040,9 @@ test('arrow keys and a typed letter in the Status list close nothing', async ({ 
   await main.getByRole('button', { name: 'Edit Status' }).click();
   const pick = main.getByRole('combobox', { name: 'Status' });
   await pick.press('ArrowDown');
+  await pick.press('Enter');
   await pick.press('c');
+  await pick.press('Enter');
   await pick.press('Escape');
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);
   expect(state.commands).toEqual([]);

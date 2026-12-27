@@ -144,3 +144,15 @@ test('your words stay on the page when the question was closed before they were 
   await expect(page.getByTestId('unsent-words').getByRole('textbox')).toHaveValue('A third synthetic way');
   expect(state.ownerApplied).toEqual([]);
 });
+
+test('an answer whose reply was lost, but which landed, is shown as recorded', async ({ page }) => {
+  const state = await enrolled(page);
+  state.loseAnswer.add('answer');
+  const card = page.getByTestId('question-card');
+  await card.getByRole('button', { name: 'Something else…' }).click();
+  await card.getByRole('textbox').fill('A third synthetic way');
+  await card.getByTestId('answer-passkey').click();
+  const kept = page.getByTestId('unsent-words');
+  await expect(kept.getByRole('heading')).toHaveText('Your words · recorded as the answer');
+  await expect(kept).not.toContainText('not sent');
+});

@@ -168,6 +168,8 @@
   let answerNote = $state<{ id: string; state: 'saved' | 'failed' | 'hint'; text: string } | null>(null);
   /** His own words for a question (FT-1940), kept per question. */
   let ownWords = $state<Record<string, string>>({});
+  /** Questions whose answer got no clear reply: the words may have been recorded. */
+  let lostAnswer = $state<Record<string, boolean>>({});
   let answerCard = $state<HTMLElement | null>(null);
   /** The answer just written on this page, kept to show the success state once the card is answered. */
   let answeredNow = $state<{ id: string; choice: string } | null>(null);
@@ -188,6 +190,19 @@
   const answerText = $derived(pickedI !== null ? choiceList[pickedI]! : ownOpen && ownText.trim() ? ownText : null);
   const doneHere = $derived(item && answeredNow && answeredNow.id === item.id ? answeredNow : null);
   const qNote = $derived(item && answerNote && answerNote.id === item.id ? answerNote : null);
+  /** What became of words still in the box of a question that no longer waits: never "not sent" when they may be on record. */
+  const wordsFate = $derived.by((): 'recorded' | 'other' | 'unknown' | 'unsent' => {
+    const got = body.find((f) => f.name === 'answer')?.value;
+    if (got === ownText) return 'recorded';
+    if (got !== undefined) return 'other';
+    return item && lostAnswer[item.id] ? 'unknown' : 'unsent';
+  });
+  const FATE = {
+    recorded: 'Your words · recorded as the answer',
+    other: 'Your words · not the recorded answer',
+    unknown: 'Your words · not known if they were saved',
+    unsent: 'Your words · not sent',
+  };
   const inCard = (name: string) => asking && (name === 'choices' || name === 'recommendation');
   // the grid: every set field but the heading, the description and what the card shows
   const props = $derived(body.filter((f) => f.name !== 'body' && !inCard(f.name)));
@@ -432,6 +447,12 @@
     }
   }
 
+  /** Enter on a pick list never submits its form: only a button confirms (FT-1940). */
+  function pickKeys(e: KeyboardEvent) {
+    if (e.key === 'Enter') e.preventDefault();
+    else keys(e);
+  }
+
   /** Read the item again and show it. Null when the read failed. */
   async function reload(id: string): Promise<ItemResponse | null> {
     try {
@@ -569,6 +590,11 @@
       await reload(id);
     } catch (err) {
       answerNote = { id, state: 'failed', text: sayAnswer(err) };
+      // no clear reply: it may be written, so read the question again
+      if (err instanceof Unconfirmed) {
+        lostAnswer[id] = true;
+        await reload(id);
+      }
       // a changed question: show it as it is now
       if (err instanceof ApiFailure && (err.status === 409 || err.code === 'conflict')) await reload(id);
     } finally {
@@ -956,7 +982,7 @@
         id="edit-{e.name}"
         value={e.draft}
         disabled={saving}
-        onkeydown={keys}
+        onkeydown={pickKeys}
         onchange={(ev) => {
           if (editing) editing.draft = ev.currentTarget.value;
           picked();
@@ -1393,10 +1419,10 @@
 
       <!-- words he wrote for a question that was closed or changed before they were sent: never lost -->
       {#if !asking && !doneHere && ownText}
-        <section class="qcard" aria-label="Your words, not sent" data-testid="unsent-words">
-          <h2>Your words · not sent</h2>
-          {#if qNote}<p class="note bad" role="alert">{qNote.text}</p>{/if}
-          <textarea aria-label="Your unsent words" rows="3" readonly value={ownText}></textarea>
+        <section class="qcard" aria-label="Your words" data-testid="unsent-words">
+          <h2>{FATE[wordsFate]}</h2>
+          {#if qNote && wordsFate !== 'recorded'}<p class="note bad" role="alert">{qNote.text}</p>{/if}
+          <textarea aria-label="The words you wrote" rows="3" readonly value={ownText}></textarea>
         </section>
       {/if}
 
