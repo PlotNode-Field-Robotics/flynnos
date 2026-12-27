@@ -222,12 +222,12 @@ export function statusGroup(kind: string, status: string | null): StatusGroup | 
  * crosses that line: into a finished status is a `close`, out of it a
  * `reopen`. From done to canceled or back it is `recut`, a reopen and a close
  * in one plan, or the old resolution would stay. The server picks the
- * resolution from the status. A kind whose statuses this page does not know is
- * a plain update.
+ * resolution from the status. A move this page knows neither end of is a plain
+ * update; a finished ticket is never updated out of its status.
  */
 export function statusMove(item: IndexItem, status: string): 'close' | 'reopen' | 'recut' | 'update' {
   const to = statusGroup(item.kind, status);
-  if (to === null) return 'update';
+  if (to === null && statusGroup(item.kind, item.status) === null) return 'update';
   const was = CLOSED.has(item.status ?? '');
   if (CLOSED.has(status) !== was) return was ? 'reopen' : 'close';
   return was && statusGroup(item.kind, item.status) !== to ? 'recut' : 'update';

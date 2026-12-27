@@ -235,6 +235,30 @@ test('a finished status closes tickets and an open one reopens them', async ({ p
   await expect(dlg.locator('[data-bulk-summary]')).toContainText('Reopen 1 ticket as open.');
 });
 
+test('after a bulk close the next preview waits for the rows to be read again', async ({ page }) => {
+  const state = await openShell(page, '/views?kind=task&view=table', { items: [task(1, 'open')], head: 10 });
+  const bar = page.getByRole('group', { name: 'Edit the picked rows' });
+  const dlg = page.getByRole('dialog', { name: 'Preview of the change' });
+  const choose = async (status: string) => {
+    await pick(page, 'FT-1').check();
+    await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+    await bar.getByRole('combobox', { name: 'Set to' }).selectOption(status);
+  };
+  await choose('done');
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  let release = () => {};
+  state.indexGate = new Promise<void>((r) => (release = r));
+  await dlg.getByRole('button', { name: 'Apply to 1 item' }).click();
+  await expect(page.locator('[data-bulk-done]')).toContainText('Applied to 1 item');
+  await choose('doing');
+  await expect(bar.locator('[data-bulk-refreshing]')).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Preview changes' })).toBeDisabled();
+  state.indexGate = null;
+  release();
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  await expect(dlg.locator('[data-bulk-summary]')).toContainText('Reopen 1 ticket as doing.');
+});
+
 test('a question with no answer is left out of a bulk close and named', async ({ page }) => {
   const registry = newRegistry();
   const base = registry.kinds.find((k) => k.name === 'task')!;

@@ -30,6 +30,8 @@
   let pending = $state<Plan | null>(null);
   /** What the pending plan was asked to do, as it was then: the picks and rows may move under an open preview. */
   let asked = $state({ field: '', value: '', count: 0, closing: 0, reopening: 0, recut: 0, questions: [] as string[] });
+  /** A write's rows are still being read again: the picks hold old status and versions until then. */
+  let refreshing = $state(false);
   let skipped = $state(0);
   let error = $state('');
   let done = $state<{ receipt: string; count: number; undone: boolean } | null>(null);
@@ -51,7 +53,7 @@
   }
 
   async function preview() {
-    if (!fieldDef || value === '' || targets.length === 0) return;
+    if (!fieldDef || value === '' || targets.length === 0 || refreshing) return;
     phase = 'planning';
     error = '';
     done = null;
@@ -86,7 +88,7 @@
       pending = null;
       phase = 'idle';
       onclear();
-      await onchanged();
+      await reread();
     } catch (e) {
       error = explain(e);
       // not known whether it was written: the preview stays, and confirming again sends the same apply
@@ -96,6 +98,15 @@
       }
       pending = null;
       phase = 'idle';
+    }
+  }
+
+  async function reread() {
+    refreshing = true;
+    try {
+      await onchanged();
+    } finally {
+      refreshing = false;
     }
   }
 
@@ -111,7 +122,7 @@
       await undo(done.receipt);
       done = { ...done, undone: true };
       error = '';
-      await onchanged();
+      await reread();
     } catch (e) {
       error = explain(e);
     }
@@ -155,7 +166,8 @@
       {#if questions.length > 0}
         <span class="note" data-bulk-questions>Left out (answer or drop each question on its own page): {questions.map((i) => i.id).join(', ')}</span>
       {/if}
-      <button class="btn" type="button" disabled={!fieldDef || value === '' || targets.length === 0 || busy} onclick={() => void preview()}>
+      {#if refreshing}<span class="note" role="status" data-bulk-refreshing>Reading the rows again</span>{/if}
+      <button class="btn" type="button" disabled={!fieldDef || value === '' || targets.length === 0 || busy || refreshing} onclick={() => void preview()}>
         Preview changes
       </button>
     {/if}

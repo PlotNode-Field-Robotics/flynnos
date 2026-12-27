@@ -850,6 +850,8 @@
   }
 
   async function move(item: IndexItem, status: string) {
+    // the last move is not read back yet: this row's status and version are old
+    if (moving.has(item.id)) return;
     if (!editable(item)) {
       moveError = `${item.id} can't be edited: it has no version. Nothing was written.`;
       return;
