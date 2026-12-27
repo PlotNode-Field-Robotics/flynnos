@@ -108,8 +108,8 @@ test('a question with choices takes your own words too', async ({ page }) => {
 test('Status > Answered and Close lead to the answer card and send nothing', async ({ page }) => {
   const state = await plainQuestion(page);
   const card = page.getByTestId('question-card');
-  await page.getByRole('button', { name: 'Edit Status' }).click();
-  await page.getByRole('combobox', { name: 'Status' }).selectOption('answered');
+  await page.getByTestId('fields').getByRole('button', { name: 'Edit Status' }).click();
+  await page.getByTestId('fields').getByRole('combobox', { name: 'Status' }).selectOption('answered');
   await expect(card.getByRole('textbox')).toBeFocused();
   await expect(card.getByTestId('answer-note')).toHaveText('To mark this answered, answer it here. Nothing was sent.');
   await page.getByTestId('close-toggle').click();
@@ -120,8 +120,8 @@ test('Status > Answered and Close lead to the answer card and send nothing', asy
 
 test('Dropped asks for your reason, then closes the question with it', async ({ page }) => {
   const state = await plainQuestion(page);
-  await page.getByRole('button', { name: 'Edit Status' }).click();
-  await page.getByRole('combobox', { name: 'Status' }).selectOption('dropped');
+  await page.getByTestId('fields').getByRole('button', { name: 'Edit Status' }).click();
+  await page.getByTestId('fields').getByRole('combobox', { name: 'Status' }).selectOption('dropped');
   const close = page.getByRole('button', { name: 'Close as Dropped' });
   await expect(close).toBeDisabled();
   expect(state.commands).toEqual([]);

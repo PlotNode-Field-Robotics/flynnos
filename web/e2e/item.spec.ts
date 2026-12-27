@@ -1047,3 +1047,25 @@ test('arrow keys and a typed letter in the Status list close nothing', async ({ 
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);
   expect(state.commands).toEqual([]);
 });
+
+test('done to canceled reopens and closes again in one plan, after the confirm', async ({ page }) => {
+  const registry = newRegistry();
+  const status = registry.kinds.find((k) => k.name === 'task')!.fields.find((f) => f.name === 'status')!;
+  status.options = ['open', 'done', 'canceled'];
+  const state = await openShell(page, '/i/FT-1', { registry });
+  const main = itemArea(page);
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  await main.getByRole('combobox', { name: 'Status' }).selectOption('done');
+  await main.getByRole('button', { name: 'Close as Done' }).click();
+  await expect(page.getByTestId('closed-chip')).toBeVisible();
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  await main.getByRole('combobox', { name: 'Status' }).selectOption('canceled');
+  await expect(main.getByTestId('close-confirm')).toHaveText('Change to Canceled?');
+  await main.getByRole('button', { name: 'Change to Canceled' }).click();
+  await expect(main.locator('[data-field="status"]')).toHaveText('Canceled');
+  const plans = state.commands.filter((c) => c.mode === 'plan');
+  expect(plans.at(-1)!.ops).toEqual([
+    { op: 'reopen', id: 'FT-1', expected_version: 'v:3' },
+    { op: 'close', status: 'canceled', id: 'FT-1', expected_version: 'v:3' },
+  ]);
+});

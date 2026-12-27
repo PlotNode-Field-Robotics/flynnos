@@ -65,7 +65,8 @@
   import { blocks, MAX_BLOCKS } from '../lib/markdown';
   import { addAll, dropZone, MAX_FILE_MB, pick, takeHeld, type Picked } from '../lib/upload';
   import { syncIndex } from '../lib/localIndex.svelte';
-  import { CLOSED } from '../lib/tickets';
+  import { applyOnce } from '../lib/bulk';
+  import { CLOSED, statusGroup } from '../lib/tickets';
   import { answerQuestion, MAX_ANSWER, sayAnswer } from '../lib/questionAnswer';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { homeOf, hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
@@ -513,14 +514,16 @@
         return;
       }
     }
-    const op = statusOp(item, e) ?? updateOp(id, e.v, e.name, editorOf(e), e.draft, e.before);
-    if (!op) {
+    const recut = recutOps(item, e);
+    const op = recut ? null : (statusOp(item, e) ?? updateOp(id, e.v, e.name, editorOf(e), e.draft, e.before));
+    const ops = recut ?? (op ? [op] : null);
+    if (!ops) {
       editing = null;
       return;
     }
     note = { where: e.name, state: 'saving', text: 'Saving' };
     try {
-      await saveOp(op, `edited ${e.name} on the ticket page`);
+      await applyOnce(ops, `edited ${e.name} on the ticket page`);
       void syncIndex();
       if (!still(id)) return;
       const fresh = await reload(id);
@@ -554,6 +557,18 @@
         if (err instanceof Unconfirmed) await reload(id);
       }
     }
+  }
+
+  /**
+   * From one finished group to the other (done, canceled): a reopen and a close
+   * in one plan, or the old resolution would stay (FT-1940). Else null.
+   */
+  function recutOps(it: ItemResponse, e: Editing): Record<string, unknown>[] | null {
+    if (e.name !== 'status' || !it.closed || !CLOSED.has(e.draft)) return null;
+    const to = statusGroup(it.kind, e.draft);
+    if (to === null || statusGroup(it.kind, e.before) === to) return null;
+    const at = { id: it.id, expected_version: e.v };
+    return [{ op: 'reopen', ...at }, { op: 'close', status: e.draft, ...at }];
   }
 
   /** A status in or out of the finished ones moves by close or reopen, never by update (rule TK-001). */
