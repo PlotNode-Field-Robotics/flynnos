@@ -3,8 +3,8 @@
   // place it is used, then takes a tick and a fresh passkey check. The server
   // checks the uses shown here again; if they changed, nothing is deleted.
   import { ApiFailure, Unconfirmed } from './api';
-  import { asOwner, sayError } from './auth';
-  import { readFile, type FileReport } from './forget';
+  import { asOwner } from './auth';
+  import { forgetRefusal, readFile, type FileReport } from './forget';
   import { forgottenText, sizeText } from './item';
   import { itemHref } from './router.svelte';
   import Sheet from './Sheet.svelte';
@@ -78,24 +78,12 @@
         onchanged();
         await read();
       } else {
-        note = why(e);
+        note = forgetRefusal(e);
         // the server's answer may be about something new: show what is so now
         if (e instanceof ApiFailure && (e.status === 409 || e.status === 422)) await read();
       }
     }
     busy = false;
-  }
-
-  function why(e: unknown): string {
-    if (e instanceof ApiFailure) {
-      if (e.code === 'sign_in_required') return 'You are signed out. Nothing was forgotten.';
-      if (e.code === 'reauth_required') return 'This Portal session was not opened with a passkey. Sign out, sign in with Face ID / Touch ID, then try again.';
-      if (e.status !== 401 && e.status !== 429) {
-        const reason = e.problems.join(' ') || e.detail || `error ${e.status}`;
-        return `FlynnOS refused: ${reason}. Nothing was forgotten.`;
-      }
-    }
-    return sayError(e);
   }
 </script>
 
