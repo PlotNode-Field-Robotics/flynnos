@@ -693,12 +693,19 @@ mod tests {
     }
 
     /// Work out a template of the form `{{ 'A' if value_json.k == 'X' else 'B' }}`
-    /// (any number of conditions) for one state, as Home Assistant would.
+    /// (any number of conditions) or `{{ value_json.k | default('B') }}` (text
+    /// values only) for one state, as Home Assistant would.
     fn render(template: &str, state: &Value) -> String {
         let body = template
             .strip_prefix("{{ ")
             .and_then(|t| t.strip_suffix(" }}"))
             .unwrap();
+        if let Some((var, fallback)) = body.split_once(" | default(") {
+            let key = var.strip_prefix("value_json.").unwrap();
+            let fallback = fallback.strip_suffix(')').unwrap().trim_matches('\'');
+            let value = state.get(key).and_then(Value::as_str);
+            return value.unwrap_or(fallback).to_string();
+        }
         for part in body.split(" else ") {
             let Some((out, cond)) = part.split_once(" if ") else {
                 return part.trim_matches('\'').to_string();
@@ -735,6 +742,33 @@ mod tests {
         assert_eq!(shown(1), "ON");
         assert_eq!(shown(0), "OFF");
         assert_eq!(shown(7), "None");
+    }
+
+    #[test]
+    fn fault_and_warning_read_ok_with_no_bits_set() {
+        use crate::decode::Snapshot;
+        let m = msgs(Policy::default());
+        // What Home Assistant gets for each register word; "None" is unknown.
+        for (key, bit, name) in [
+            ("fault", 6, "Output over load"),
+            ("warning", 10, "Overload"),
+        ] {
+            let topic = format!("homeassistant/sensor/eg4_inverter_1/{key}/config");
+            let t = find(&m, &topic)["value_template"].as_str().unwrap();
+            let shown = |word: Option<u32>| {
+                let snap = Snapshot {
+                    faults: word,
+                    warnings: word,
+                    ..Default::default()
+                };
+                render(t, &snap.to_json())
+            };
+            assert_eq!(shown(Some(0)), "OK");
+            assert_eq!(shown(Some(1 << bit)), name);
+            // Not read, or only a bit that has no name: never a made-up OK.
+            assert_eq!(shown(None), "None");
+            assert_eq!(shown(Some(1 << 31)), "None");
+        }
     }
 
     #[test]
