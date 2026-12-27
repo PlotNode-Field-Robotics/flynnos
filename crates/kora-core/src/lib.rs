@@ -65,6 +65,8 @@ pub mod playbook;
 pub mod policy;
 pub mod reality;
 pub mod scrub;
+#[doc(hidden)]
+pub mod scrub_old;
 pub mod wire;
 
 pub use batch::Batch;
