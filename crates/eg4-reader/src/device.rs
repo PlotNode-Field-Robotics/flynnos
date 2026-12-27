@@ -427,7 +427,11 @@ impl<T: Transport, S: Sink> Poller<T, S> {
     pub fn handle_queued(&mut self, (key, payload, received): &Command, now: Instant) {
         let age = received.age(now);
         if age > MAX_COMMAND_AGE {
-            let why = format!("stale, received {} s ago", age.as_secs());
+            let why = if age == Duration::MAX {
+                "stale, its age is not known (the clock cannot be read)".into()
+            } else {
+                format!("stale, received {} s ago", age.as_secs())
+            };
             refuse_command(&self.cfg.name, key, payload, &why);
             return;
         }

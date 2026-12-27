@@ -7,6 +7,9 @@
 //! two. On Linux a clock that cannot be read makes the age unbounded, so the
 //! command is refused. Elsewhere (bench use; the add-on is Linux) only
 //! `Instant` is used.
+//!
+//! The age starts when this program reads the message. A command that waited in
+//! the broker or in an unread MQTT socket is stamped then, so it looks fresh.
 
 use std::time::Duration;
 

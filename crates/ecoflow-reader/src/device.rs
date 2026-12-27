@@ -461,6 +461,9 @@ impl<S: Sink> Engine<S> {
         let age = clock::age(mono, c.boot, boot_time());
         let why = match c.refused {
             Some(why) => why.to_string(),
+            None if age == Duration::MAX => {
+                "stale, its age is not known (the clock cannot be read)".into()
+            }
             None if age > MAX_COMMAND_AGE => format!("stale, received {} s ago", age.as_secs()),
             None => return self.command(&c.key, &c.payload, now, "mqtt"),
         };
@@ -549,11 +552,24 @@ pub fn run_link<S: Read + Write, K: Sink>(
     stop: &AtomicBool,
     stale: Duration,
 ) -> LinkEnd {
+    run_link_on(engine, stream, cmds, generation, stop, stale, boot_time)
+}
+
+/// [`run_link`] with the boot clock chosen by the caller.
+fn run_link_on<S: Read + Write, K: Sink>(
+    engine: &mut Engine<K>,
+    stream: &mut S,
+    cmds: &Receiver<Command>,
+    generation: &AtomicU64,
+    stop: &AtomicBool,
+    stale: Duration,
+    boot: impl Fn() -> Option<Duration>,
+) -> LinkEnd {
     // Commands that piled up while the link was down are old: drop them.
     engine.drop_queued(cmds, "queued while the unit was away");
     let mut reader = FrameReader::new();
     let mut buf = [0u8; 4096];
-    let mut last_turn = (Instant::now(), boot_time());
+    let mut last_turn = (Instant::now(), boot());
     loop {
         if stop.load(Ordering::Relaxed) {
             return LinkEnd::Stop;
@@ -562,9 +578,15 @@ pub fn run_link<S: Read + Write, K: Sink>(
         // A turn takes a fraction of a second. After a suspend or a long stall,
         // what is still queued for the unit is too old: give the link up, which
         // throws it away.
-        let turn = (Instant::now(), boot_time());
+        let turn = (Instant::now(), boot());
         let gap = turn.0.saturating_duration_since(last_turn.0);
-        if clock::age(gap, last_turn.1, turn.1) > MAX_COMMAND_AGE {
+        // Without the boot clock `Instant` alone has to do here: reading must
+        // go on. A command is still refused when its age is not known.
+        let gap = match (last_turn.1, turn.1) {
+            (Some(_), Some(_)) => clock::age(gap, last_turn.1, turn.1),
+            _ => gap,
+        };
+        if gap > MAX_COMMAND_AGE {
             return LinkEnd::Stale;
         }
         last_turn = turn;
@@ -1214,6 +1236,76 @@ mod tests {
             Duration::from_secs(60),
         );
         assert_eq!(end, LinkEnd::Stale);
+    }
+
+    /// Pushes the fixture frames on the first read with a command behind them,
+    /// then asks the link to stop.
+    #[cfg(target_os = "linux")]
+    struct Pushes<'a> {
+        tx: std::sync::mpsc::Sender<Command>,
+        stop: &'a AtomicBool,
+        written: Vec<u8>,
+    }
+    #[cfg(target_os = "linux")]
+    impl Read for Pushes<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let bytes: Vec<u8> = include_str!("../tests/fixtures/delta_pro_frames.txt")
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+                .flat_map(|l| crate::frame::from_hex(l.split_once(' ').unwrap().1).unwrap())
+                .collect();
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            let mut c = ac_off();
+            c.boot = None;
+            self.tx.send(c).unwrap();
+            self.stop.store(true, Ordering::Relaxed);
+            Ok(bytes.len())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    impl Write for Pushes<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_clock_refuses_commands_but_not_reading() {
+        let (mut e, _) = engine(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let mut s = Pushes {
+            tx,
+            stop: &stop,
+            written: Vec::new(),
+        };
+        let end = run_link_on(
+            &mut e,
+            &mut s,
+            &rx,
+            &AtomicU64::new(0),
+            &stop,
+            Duration::from_secs(20),
+            || None,
+        );
+        assert_eq!(end, LinkEnd::Stop);
+        assert!(e.is_online());
+        let frame = encode(4, 32, 66, &[0, 255, 255, 255, 255, 255, 255]);
+        assert!(
+            !s.written
+                .windows(frame.len())
+                .any(|w| w == frame.as_slice())
+        );
+        assert!(
+            e.last_write().contains("age is not known"),
+            "{}",
+            e.last_write()
+        );
     }
 
     /// A quiet link that records what is written. On the first read it queues
