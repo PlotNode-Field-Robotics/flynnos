@@ -1494,6 +1494,9 @@ impl Scrubber {
         // standing anywhere else on the line goes too (FT-1340, FT-1352).
         let mut seen: Vec<String> = Vec::new();
         let mut extra: Vec<String> = Vec::new();
+        // Values longer than what a pattern took, apart from `seen` so that
+        // they use up none of its places.
+        let mut long: Vec<String> = Vec::new();
 
         // The value of a secret flag first, before a rule that takes the
         // flag's name for a value (`Basic --auth-token x`) hides it
@@ -1760,8 +1763,8 @@ impl Scrubber {
 
         // 6. secret key = value pairs (keep the key), then `--flag value`.
         let mut n = 0u32;
-        let named = names_behind(&s);
-        s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
+        let named = names_behind(&s, false, |_| false);
+        s = cut_keys(p, &s, &mut n, &mut seen, &mut extra, &mut long);
         s = cut_flags(p, &s, &mut n, &mut seen);
         // `mysql -pVALUE`: the value goes after a password-taking command,
         // or anywhere when it looks like a password rather than a compiler
@@ -1818,7 +1821,7 @@ impl Scrubber {
                 .unwrap_or(s.len() - val.end());
             remember(&mut seen, val.as_str());
             if rest > 0 {
-                remember(&mut seen, &s[val.start()..val.end() + rest]);
+                remember(&mut long, &s[val.start()..val.end() + rest]);
             }
             Scan::ReplaceTo(
                 format!("{}<secret>", &c[0][..val.start() - m.start()]),
@@ -1827,7 +1830,7 @@ impl Scrubber {
         });
         red.add("key_value", n);
         // The same value again elsewhere on the line.
-        let again = forget_seen(&mut s, &mut seen);
+        let again = forget_seen(&mut s, &mut long) + forget_seen(&mut s, &mut seen);
         red.add("key_value", again);
 
         // A token with characters no address has, in front of `@host` with no
@@ -2071,12 +2074,19 @@ impl Scrubber {
         // only ever removes more.
         if depth == 0 {
             let mut n = 0u32;
-            s = cut_carried(s, late_carry, &mut n);
+            // A carried value goes after the last pass has read the line:
+            // cut first, it takes the name of the pair that pass needs.
+            let (tail, value) = match late_carry {
+                Some(Carry::LateValue) => (None, late_carry),
+                other => (other, None),
+            };
+            s = cut_carried(s, tail, &mut n);
             s = cut_rest(p, s, extra, &mut n, true);
-            red.add("key_value", n);
             if self.carry.is_none() && truncated_bytes == 0 {
                 self.carry = ends_in_password(&s);
             }
+            s = cut_carried(s, value, &mut n);
+            red.add("key_value", n);
         }
 
         // What stood behind a name that was cut for a secret (FT-1943),
@@ -2376,10 +2386,10 @@ pub fn cut_secret_values(line: &str) -> String {
 
 fn cut_secret_values_here(line: &str) -> String {
     let p = patterns();
-    let (mut seen, mut extra, mut n) = (Vec::new(), Vec::new(), 0);
-    let named = names_behind(line);
+    let (mut seen, mut extra, mut long, mut n) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    let named = names_behind(line, false, |_| false);
     let s = cut_flags(p, line, &mut n, &mut seen);
-    let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
+    let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra, &mut long);
     let s = cut_password_values_here(&s);
     cut_behind_names(s, named, &mut n)
 }
@@ -2401,7 +2411,7 @@ fn cut_password_values_here(line: &str) -> String {
     let (mut seen, mut n) = (Vec::new(), 0);
     let s = cut_flags(p, line, &mut n, &mut seen);
     let s = cut_rest(p, s, seen, &mut n, false);
-    cut_behind_names(s, names_behind(line), &mut n)
+    cut_behind_names(s, names_behind(line, false, |_| false), &mut n)
 }
 
 /// The last pass: what the other rules leave of a password or a cookie. An
@@ -2910,6 +2920,7 @@ fn cut_keys(
     n: &mut u32,
     seen: &mut Vec<String>,
     extra: &mut Vec<String>,
+    long: &mut Vec<String>,
 ) -> String {
     scan(&p.key_value, s, |c| {
         let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
@@ -2965,7 +2976,7 @@ fn cut_keys(
         // too: a copy elsewhere on the line must not lose only its front.
         let whole = whole_value(s, val.start(), val.end());
         if whole.len() > val.len() {
-            remember(seen, unquote(whole));
+            remember(long, unquote(whole));
         }
         // For the last pass: a copy without the punctuation that came
         // with it.
@@ -3879,19 +3890,21 @@ fn names_next_pair(s: &str, start: usize, end: usize) -> u8 {
     }
 }
 
-/// The most [`names_next_pair`] finds behind a secret key on the line, where
-/// the rules do not take the pair whole. They take such a name for the
+/// The most [`names_next_pair`] finds behind a secret key on the line (or
+/// one `also` knows); with `whole`, also where the rules take the pair whole.
+/// They take such a name for the
 /// secret, as they should for `"open-secret": denied`, so what stands behind
 /// it has to go as well ([`cut_behind_names`]).
-fn names_behind(line: &str) -> u8 {
+fn names_behind(line: &str, whole: bool, also: fn(&str) -> bool) -> u8 {
     let pairs = &patterns().key_value;
     let (mut found, mut from) = (0, 0);
     while let Some(c) = pairs.captures_at(line, from) {
         let (Some(key), Some(val)) = (c.get(1), c.get(3)) else {
             break;
         };
-        if (secret_name(key.as_str()) || password_name(key.as_str()))
-            && nested_end(line, val.as_str(), val.end()).is_none()
+        let key = key.as_str();
+        if (secret_name(key) || password_name(key) || also(key))
+            && (whole || nested_end(line, val.as_str(), val.end()).is_none())
         {
             found = found.max(names_next_pair(line, val.start(), val.end()));
         }
@@ -3934,6 +3947,9 @@ fn cut_behind_names(s: String, named: u8, n: &mut u32) -> String {
             continue;
         };
         let rest = &s[value..];
+        if rest.starts_with('<') {
+            continue;
+        }
         let len = rest
             .find(|c: char| match quote {
                 Some(q) => c == q || c == '\n' || c == '\r',
@@ -3941,7 +3957,7 @@ fn cut_behind_names(s: String, named: u8, n: &mut u32) -> String {
             })
             .unwrap_or(rest.len());
         let end = value + rest[..len].trim_end_matches('\\').len();
-        if end > value && !rest.starts_with('<') {
+        if end > value {
             out.push_str(&s[copied..value]);
             out.push_str(MARK);
             copied = end;
@@ -3958,8 +3974,14 @@ fn cut_behind_names(s: String, named: u8, n: &mut u32) -> String {
 /// For a redactor with key rules of its own (the server's): `masked` is what
 /// it made of `line`, hidden text marked `mark`. Where a key's value on
 /// `line` is the name of the pair behind it, that pair's value goes too.
-pub fn mask_behind_names<'a>(line: &str, masked: Cow<'a, str>, mark: &str) -> Cow<'a, str> {
-    let named = names_behind(line);
+/// `also` knows the redactor's own secret keys.
+pub fn mask_behind_names<'a>(
+    line: &str,
+    masked: Cow<'a, str>,
+    mark: &str,
+    also: fn(&str) -> bool,
+) -> Cow<'a, str> {
+    let named = names_behind(line, true, also);
     if named == 0 {
         return masked;
     }

@@ -511,7 +511,7 @@ pub fn redact_pairs(line: &str) -> String {
     } else {
         cut
     };
-    mask_behind_names(line, Cow::Owned(out), MASK).into_owned()
+    mask_behind_names(line, Cow::Owned(out), MASK, |_| false).into_owned()
 }
 
 /// The rules of [`redact_pairs`] that are this plugin's own.
@@ -1151,6 +1151,55 @@ mod tests {
             ssh: None,
             settings: m,
         }
+    }
+
+    /// Every variant of a label in front of a key, as `kora-core` runs them.
+    #[test]
+    fn no_label_in_front_of_a_key_shows_its_value() {
+        let v = ["plover", "Nqy5", "-juniper!"].concat();
+        let words = [
+            "token",
+            "secret",
+            "credentials",
+            "password",
+            "auth",
+            "cookie",
+            "api_key",
+        ];
+        let names = [
+            "user_token",
+            "x-api-key",
+            "secret_key",
+            "password",
+            "clientSecret",
+            "DBPASSWORD",
+            "pw",
+            "db_pass",
+            "psk",
+        ];
+        let quotes = [("\"", "\""), ("'", "'"), ("\\\"", "\\\""), ("", "")];
+        let mut shown = Vec::new();
+        for word in words {
+            for name in names {
+                for (open, close) in quotes {
+                    for sep in [": ", " = ", "=", ":"] {
+                        for end in [close, ""] {
+                            let line =
+                                format!("bad {word}: {open}{name}{close}{sep}{open}{v}{end}");
+                            if redact_pairs(&line).contains("Nqy5") {
+                                shown.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            shown.is_empty(),
+            "{} shown, first: {:?}",
+            shown.len(),
+            &shown[..shown.len().min(12)]
+        );
     }
 
     /// A label in front of a key: the value behind the key goes too

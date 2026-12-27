@@ -912,9 +912,17 @@ fn redact<'a>(keys: &mut Redactor, writer: &str, s: &'a str) -> Cow<'a, str> {
             block = None;
         }
         let r = match &keyed {
-            Cow::Borrowed(line) => mask_behind_names(line, shared_rules(line_redact(line)), MASK),
+            Cow::Borrowed(line) => {
+                mask_behind_names(line, shared_rules(line_redact(line)), MASK, is_secret_key)
+            }
             Cow::Owned(hidden) => Cow::Owned(
-                mask_behind_names(hidden, shared_rules(line_redact(hidden)), MASK).into_owned(),
+                mask_behind_names(
+                    hidden,
+                    shared_rules(line_redact(hidden)),
+                    MASK,
+                    is_secret_key,
+                )
+                .into_owned(),
             ),
         };
         if matches!(r, Cow::Owned(_)) {
@@ -936,11 +944,74 @@ fn redact<'a>(keys: &mut Redactor, writer: &str, s: &'a str) -> Cow<'a, str> {
 mod tests {
     use super::*;
 
+    /// Every variant of a label in front of a key, as `kora-core` runs them.
+    #[test]
+    fn no_label_in_front_of_a_key_shows_its_value() {
+        let v = ["plover", "Nqy5", "-juniper!"].concat();
+        let words = [
+            "token",
+            "secret",
+            "credentials",
+            "password",
+            "auth",
+            "cookie",
+            "api_key",
+            "signature",
+            "jwt",
+            "bearer",
+            "session_key",
+        ];
+        let names = [
+            "user_token",
+            "x-api-key",
+            "secret_key",
+            "password",
+            "clientSecret",
+            "DBPASSWORD",
+            "pw",
+            "db_pass",
+            "psk",
+        ];
+        let quotes = [("\"", "\""), ("'", "'"), ("\\\"", "\\\""), ("", "")];
+        let mut shown = Vec::new();
+        for word in words {
+            for name in names {
+                for (open, close) in quotes {
+                    for sep in [": ", " = ", "=", ":"] {
+                        for end in [close, ""] {
+                            let line =
+                                format!("bad {word}: {open}{name}{close}{sep}{open}{v}{end}");
+                            if redact_message(&line).contains("Nqy5") {
+                                shown.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            shown.is_empty(),
+            "{} shown, first: {:?}",
+            shown.len(),
+            &shown[..shown.len().min(12)]
+        );
+    }
+
     /// A label in front of a key: the value behind the key goes too
     /// (FT-1943).
     #[test]
     fn a_label_in_front_of_a_key_still_masks_the_keys_value() {
         let v = ["plover", "Nqy5", "-juniper!"].concat();
+        for line in [
+            format!("unescaped secret: password = \"{v}\""),
+            format!("unescaped secret: password = '{v}"),
+            format!("secret: pw: \"{v}\""),
+            format!("token: api_key = \"{v}\""),
+            format!("signature: password = {v}"),
+        ] {
+            let out = redact_message(&line).into_owned();
+            assert!(!out.contains("Nqy5"), "{out} ({line})");
+        }
         for (line, want) in [
             (
                 format!("unescaped secret: password = {v}"),
