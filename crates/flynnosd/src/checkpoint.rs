@@ -9,12 +9,15 @@
 //! - The daemon writes it as the service agent `sextant` through the normal
 //!   plan and apply path, with a reason on the op. The record is never changed
 //!   afterwards (RC-014).
+//! * It is filed under a project when [`crate::filing`] can tell which
+//!   (FT-1677).
 //! - It is idempotent two ways. The apply key is `cp-<session>-<to_m>`, so a
 //!   rerun with the same history is refused as a repeat. And the builder looks
 //!   for a checkpoint of the same session that already covers its last write
 //!   (a mechanical one, or one the session wrote itself), so a restart that
 //!   forgot the key index still writes nothing twice.
 
+use crate::filing::Filing;
 use crate::logging;
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, ItemState, View, id_of_ref};
@@ -51,6 +54,8 @@ const OPEN_LOOP: &str = "open_loop";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Draft {
     pub session: String,
+    /// The project it is filed under, when the items say (`PJ-n`).
+    pub project: Option<String>,
     pub summary: String,
     pub done: Vec<String>,
     pub decided: Vec<String>,
@@ -76,6 +81,9 @@ impl Draft {
             "session": self.session,
             "by_kind": "mechanical",
         });
+        if let Some(p) = &self.project {
+            fields["project"] = json!(p);
+        }
         for (k, v) in [
             ("done", &self.done),
             ("decided", &self.decided),
@@ -350,6 +358,7 @@ pub fn draft(view: &View, sid: &str) -> Option<Draft> {
 
     Some(Draft {
         session: sid.to_owned(),
+        project: None,
         summary: format!("mechanical: {n_writes} writes, {} items", touched.len()),
         done: cap(done),
         decided: cap(decided_ids),
@@ -419,7 +428,16 @@ where
                 continue;
             }
             let reader = self.tron.reader();
-            let Some(d) = reader.read(|v, _| draft(v, &s.id)) else {
+            let schema = reader.schema().clone();
+            let filed = reader.read(|v, _| {
+                let mut d = draft(v, &s.id)?;
+                let lines = [&d.done, &d.decided, &d.next, &d.blocked, &d.loops];
+                let lines = lines.into_iter().flatten().map(String::as_str);
+                let p = Filing::writing(v, &*schema).file(lines, &s.id, d.from_m, d.to_m);
+                d.project = p.map(display);
+                Some(d)
+            });
+            let Some(d) = filed else {
                 out.covered += 1;
                 self.seen.insert(s.id.clone(), s.last_call_ms);
                 continue;

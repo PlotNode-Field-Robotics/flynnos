@@ -17,7 +17,8 @@ Checkpoints and open loops shows where each project stands and what is still owe
 - **Read the open loops.** Under "Open loops, oldest first", each shows its id, its text, "Open" and how long, and who owes it ("Owed by Flynn", "Owed by" an agent, or "No owner named"). A loop about a step or stage also has an "About" link to that item. If there are more than listed, it says "And N more, newer than these."
 - **Open a record.** The project name, the checkpoint id and every loop open that record's page.
 - **Follow what a loop names.** A ticket id, decision id or web address in a loop's text is a link of its own.
-- **Find the rest.** The last group, No project, holds the checkpoint and loops that name no project.
+- **How a record finds its project.** One that names a project keeps it. A checkpoint that names none goes to the project that more than half of everything it names, and its session wrote, belongs to; anything with no known project counts against. An item belongs to a project when it sits under it, a step of the project tracks it, or the project has the same name as its category's area (FlynnOS tickets and a project called FlynnOS). Older records are shown this way too, without being changed, and stay there after the project is closed.
+- **Find the rest.** The last group, No project, holds the checkpoints and loops whose project cannot be told.
 - **Check how fresh it is.** A line says how many open loops there are and how long ago the page read them. It reads again every minute while you look, and when something changes.
 
 Text in a field marked sensitive is left out, person records are never shown, and a loop about a person is left out whole. A line that contains a person's id is dropped. A person named in plain words cannot be caught, so keep names out of loop and checkpoint text.

@@ -22,6 +22,7 @@ pub mod config;
 pub mod custody;
 pub mod daemon;
 pub mod devices;
+mod filing;
 pub mod gem;
 pub mod grants;
 pub mod ha_export;
