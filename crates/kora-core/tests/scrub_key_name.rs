@@ -680,3 +680,17 @@ fn only_shown_by(out: &str, main: &str) {
         left = &left[at.unwrap_or(0) + piece.len()..];
     }
 }
+
+/// What a line tells the next one is what main's told it: told more, the
+/// third line lost its key and showed its value.
+#[test]
+fn a_second_pass_tells_the_next_line_nothing_new() {
+    let got = run(&[
+        "error: sid quiet0word psk':  = y pw': ",
+        "pw\" = \" failedsecret-key=quiet1word ",
+        "db_pass':quiet2word\": badauth\": \" cookie : quiet3word",
+    ]);
+    // main's second and third lines
+    only_shown_by(&got[1], "<secret>\" = \" failedsecret-key=quiet1word ");
+    only_shown_by(&got[2], "db_pass':<secret>\": badauth\": \"<secret>");
+}

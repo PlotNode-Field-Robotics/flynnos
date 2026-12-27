@@ -1026,6 +1026,8 @@ enum Carry {
     /// every other rule has read the next line.
     LateValue,
     LateTail,
+    /// [`Carry::LateValue`] for a name the line ended on (FT-1943).
+    NamedValue,
 }
 
 /// What a scan callback decides about one match.
@@ -1327,7 +1329,9 @@ impl Scrubber {
         // The rest of a secret cut at the end of the line before.
         let mut late_carry = None;
         match self.carry.take() {
-            Some(c @ (Carry::LateValue | Carry::LateTail)) => late_carry = Some(c),
+            Some(c @ (Carry::LateValue | Carry::LateTail | Carry::NamedValue)) => {
+                late_carry = Some(c)
+            }
             Some(Carry::Value) => {
                 if let Some(c) = p.carry_head.captures(&s)
                     && let (Some(lead), Some(head)) = (c.get(1), c.get(2))
@@ -2079,21 +2083,29 @@ impl Scrubber {
             // needs. Some pairs are only read once it is gone, so the pass
             // then runs again.
             let (tail, value) = match late_carry {
-                Some(Carry::LateValue) => (None, late_carry),
+                Some(Carry::LateValue | Carry::NamedValue) => (None, Some(Carry::LateValue)),
                 other => (other, None),
             };
             s = cut_carried(s, tail, &mut n);
-            let again = value.map(|_| extra.clone());
+            let again = value.map(|_| (s.clone(), extra.clone()));
             s = cut_rest(p, s, extra, &mut n, true);
+            // The next line is told what it was told before: judged, for a
+            // [`Carry::LateValue`], on this line with its value cut first.
+            // Anything more would be cut there first, and may take a key.
+            let before = again
+                .as_ref()
+                .filter(|_| late_carry == Some(Carry::LateValue))
+                .map(|(raw, extra)| {
+                    let mut unused = 0;
+                    let raw = cut_carried(raw.clone(), value, &mut unused);
+                    cut_rest(p, raw, extra.clone(), &mut unused, true)
+                });
             if self.carry.is_none() && truncated_bytes == 0 {
-                self.carry = ends_in_password(&s);
+                self.carry = ends_in_password(before.as_deref().unwrap_or(&s));
             }
-            if let Some(extra) = again {
+            if let Some((_, extra)) = again {
                 s = cut_carried(s, value, &mut n);
                 s = cut_rest(p, s, extra, &mut n, true);
-                if self.carry.is_none() && truncated_bytes == 0 {
-                    self.carry = ends_in_password(&s);
-                }
             }
             red.add("key_value", n);
         }
@@ -2111,7 +2123,7 @@ impl Scrubber {
                     && value_behind(&s, at).is_some_and(|(value, _)| value == s.len())
             });
             if open && depth == 0 && truncated_bytes == 0 && self.carry.is_none() {
-                self.carry = Some(Carry::LateValue);
+                self.carry = Some(Carry::NamedValue);
             }
         }
         s = cut_touching(s, &mut n);
