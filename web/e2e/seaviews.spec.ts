@@ -1,5 +1,5 @@
 import { expect, openShell, test } from './fixtures';
-import type { MockItem } from './mockapi';
+import { newRegistry, type MockItem } from './mockapi';
 
 // Portal stage 5, Sea views (FT-273): the board, smart filters, saved views
 // and bulk edit with a preview. The server is the mock in mockapi.ts; every
@@ -60,6 +60,7 @@ test('moving a card plans, then applies, and the card ends up in the new column'
 test('a move the server refuses says so and the card stays where it was', async ({ page }) => {
   const state = await openShell(page, '/views?kind=task&view=board', { items: items(), head: 10 });
   state.planRefuse = { status: 409, error: 'conflict' };
+  page.once('dialog', (d) => void d.accept());
   await page.getByRole('combobox', { name: 'Move FT-3 to' }).selectOption('done');
   await expect(page.locator('[data-move-error]')).toContainText('Nothing was written');
   await expect(lane(page, 'open').locator('[data-card="FT-3"]')).toBeVisible();
@@ -199,6 +200,55 @@ test('pick all picks the shown rows, and clear picks empties the bar', async ({ 
   await expect(page.locator('[data-bulk-count]')).toHaveText('2 picked');
   await page.getByRole('button', { name: 'Clear picks' }).click();
   await expect(page.locator('[data-bulk]')).toHaveCount(0);
+});
+
+// ---- finished statuses close and reopen (FT-1940) ----
+
+test('a finished status closes tickets and an open one reopens them', async ({ page }) => {
+  const state = await openShell(page, '/views?kind=task&view=board', { items: [task(1, 'open'), task(3, 'open')], head: 10 });
+  // a cancelled confirm writes nothing
+  page.once('dialog', (d) => void d.dismiss());
+  await page.getByRole('combobox', { name: 'Move FT-1 to' }).selectOption('done');
+  await expect(page.getByRole('combobox', { name: 'Move FT-1 to' })).toHaveValue('open');
+  expect(state.commands).toEqual([]);
+
+  await page.getByRole('group', { name: 'Layout' }).getByRole('button', { name: 'Table' }).click();
+  await pick(page, 'FT-1').check();
+  await pick(page, 'FT-3').check();
+  const bar = page.getByRole('group', { name: 'Edit the picked rows' });
+  await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+  await bar.getByRole('combobox', { name: 'Set to' }).selectOption('done');
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  const dlg = page.getByRole('dialog', { name: 'Preview of the change' });
+  await expect(dlg.locator('[data-bulk-summary]')).toContainText('Close 2 tickets as done.');
+  await dlg.getByRole('button', { name: 'Apply to 2 items' }).click();
+  await expect(page.locator('[data-bulk-done]')).toContainText('Applied to 2 items');
+  expect(state.commands[0]!.ops).toEqual([
+    { op: 'close', id: 'FT-1', status: 'done', expected_version: 'v:1' },
+    { op: 'close', id: 'FT-3', status: 'done', expected_version: 'v:1' },
+  ]);
+
+  await pick(page, 'FT-1').check();
+  await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+  await bar.getByRole('combobox', { name: 'Set to' }).selectOption('open');
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  await expect(dlg.locator('[data-bulk-summary]')).toContainText('Reopen 1 ticket as open.');
+});
+
+test('a question with no answer is left out of a bulk close and named', async ({ page }) => {
+  const registry = newRegistry();
+  const base = registry.kinds.find((k) => k.name === 'task')!;
+  registry.kinds.push({ ...base, name: 'question', label: 'Questions', singular: 'question', fields: [{ name: 'status', type: 'select', required: false, options: ['open', 'asked', 'answered', 'dropped'] }] });
+  const question = (n: number, status: string): MockItem => ({ ...task(n, status), kind: 'question' });
+  const state = await openShell(page, '/views?kind=question&view=table', { registry, items: [question(8, 'open'), question(9, 'asked')], head: 10 });
+  await pick(page, 'FT-8').check();
+  await pick(page, 'FT-9').check();
+  const bar = page.getByRole('group', { name: 'Edit the picked rows' });
+  await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+  await bar.getByRole('combobox', { name: 'Set to' }).selectOption('dropped');
+  await expect(bar.locator('[data-bulk-questions]')).toContainText('FT-8, FT-9');
+  await expect(bar.getByRole('button', { name: 'Preview changes' })).toBeDisabled();
+  expect(state.commands).toEqual([]);
 });
 
 // ---- smart filters ----
@@ -349,7 +399,7 @@ test('the new controls are at least 44 px', async ({ page }) => {
 
 test('a bulk edit whose answer was a 502 keeps its preview, and applying again writes once', async ({ page }) => {
   const state = await openShell(page, '/views?kind=task&view=table', { items: items(), head: 10, loseAnswerAs: 502 });
-  state.loseAnswer.add('update');
+  state.loseAnswer.add('close');
   await pick(page, 'FT-1').check();
   const bar = page.getByRole('group', { name: 'Edit the picked rows' });
   await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');

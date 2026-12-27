@@ -1252,3 +1252,11 @@ test('an epic made in the pane is marked and scrolled to in the list', async ({ 
   await expect(head).toBeInViewport();
   await expect(page.locator('[data-group-empty="FT-130"]')).toHaveText('No tickets yet');
 });
+
+test('a ticket moved to Done on the board is closed, after a confirm', async ({ page }) => {
+  const state = await openLayouts(page, '/views?kind=task&layout=board');
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('combobox', { name: 'Move FT-31 to' }).selectOption('done');
+  await expect.poll(() => state.commands.map((c) => c.mode)).toEqual(['plan', 'apply']);
+  expect(state.commands[0]!.ops).toEqual([{ op: 'close', id: 'FT-31', status: 'done', expected_version: 'v:1' }]);
+});

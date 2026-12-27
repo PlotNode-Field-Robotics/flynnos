@@ -75,7 +75,7 @@
   import SavedViews from '../lib/SavedViews.svelte';
   import Sheet from '../lib/Sheet.svelte';
   import { Unconfirmed } from '../lib/api';
-  import { apply, editable, explain, plan, setOp } from '../lib/bulk';
+  import { apply, editable, explain, plan } from '../lib/bulk';
   import { categories, liveCodes, loadCategories } from '../lib/categories.svelte';
   import { fetchSmart, fetchSmartList, type SmartDef, type SmartRun } from '../lib/smart';
   import Timeline from '../lib/Timeline.svelte';
@@ -132,6 +132,9 @@
     type LaneId,
     type StatusGroup,
     type TicketFilter,
+      needsItsPage,
+    statusMove,
+    statusOp,
   } from '../lib/tickets';
   import KindIcon, { TICKET_KINDS, kindWord } from '../lib/KindIcon.svelte';
   import TicketBoard from '../lib/TicketBoard.svelte';
@@ -851,11 +854,18 @@
       moveError = `${item.id} can't be edited: it has no version. Nothing was written.`;
       return;
     }
+    if (needsItsPage(item, status)) {
+      moveError = `${item.id} is a question: answer it or drop it on its own page. Nothing was written.`;
+      return;
+    }
+    // closing or reopening is asked first: a drop or one key in the list is easy to do by mistake
+    const how = statusMove(item, status);
+    if (how !== 'update' && !confirm(`${how === 'close' ? 'Close' : 'Reopen'} 1 ticket (${item.id}) as ${statusWord(status)}?`)) return;
     moving.add(item.id);
     moveError = '';
     const why = `move ${item.id} to ${status} on the board`;
     try {
-      const p = await plan([setOp(item, 'status', status)], why);
+      const p = await plan([statusOp(item, status)], why);
       await apply(p.planId, why);
       await refresh();
     } catch (e) {

@@ -1988,7 +1988,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           if (d) applyToDetail(d, op, state.registry);
           const it = state.items.find((x) => x.id === op.id);
           if (!it) continue;
-          for (const [field, to] of Object.entries((op.set ?? {}) as Record<string, string>)) {
+          // a close or a reopen names the status it lands in
+          const moved = (op.op === 'close' || op.op === 'reopen') && op.status ? { status: String(op.status) } : {};
+          for (const [field, to] of Object.entries({ ...((op.set ?? {}) as Record<string, string>), ...moved })) {
             was.push({ id: it.id, field, was: (it as unknown as Record<string, unknown>)[field] });
             (it as unknown as Record<string, unknown>)[field] = to;
           }

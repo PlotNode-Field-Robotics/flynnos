@@ -15,10 +15,14 @@ const rows: MockItem[] = [
 test('dragging a card into a column plans and applies the move', async ({ page }) => {
   const state = await openShell(page, '/views?kind=task&view=board', { items: rows, head: 10 });
   await expect(page.locator('[data-lane="open"] [data-card="FT-1"]')).toBeVisible();
+  page.once('dialog', (d) => {
+    expect(d.message()).toBe('Close 1 ticket (FT-1) as done?');
+    void d.accept();
+  });
   await page.locator('[data-card="FT-1"]').dragTo(page.locator('[data-lane="done"]'));
   await expect(page.locator('[data-lane="done"] [data-card="FT-1"]')).toBeVisible();
   expect(state.commands.map((c) => c.mode)).toEqual(['plan', 'apply']);
-  expect(state.commands[0]!.ops).toEqual([{ op: 'update', id: 'FT-1', set: { status: 'done' }, expected_version: 'v:1' }]);
+  expect(state.commands[0]!.ops).toEqual([{ op: 'close', id: 'FT-1', status: 'done', expected_version: 'v:1' }]);
 });
 
 test('dropping a card on its own column does nothing', async ({ page }) => {

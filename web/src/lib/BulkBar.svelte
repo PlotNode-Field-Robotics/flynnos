@@ -9,6 +9,7 @@
   import { apply, editable, explain, MAX_BULK, plan, PlanGone, setOp, undo, type Plan } from './bulk';
   import type { IndexItem } from './localIndex.svelte';
   import type { KindDef } from './registry';
+  import { needsItsPage, statusMove, statusOp, statusWord } from './tickets';
   import Sheet from './Sheet.svelte';
 
   interface Props {
@@ -35,7 +36,13 @@
   const options = $derived(fieldDef?.options ?? []);
   // an item that already has the value would make the whole plan refuse ("changes nothing"), so it is left out
   const noVersion = $derived(items.filter((i) => !editable(i)));
-  const targets = $derived(items.filter((i) => editable(i) && !(field === 'status' && i.status === value)));
+  // open questions a status cannot be set on from here (FT-1940): named, never sent
+  const questions = $derived(field === 'status' && value !== '' ? items.filter((i) => editable(i) && needsItsPage(i, value)) : []);
+  const targets = $derived(items.filter((i) => editable(i) && !(field === 'status' && (i.status === value || needsItsPage(i, value)))));
+  const moves = $derived(field === 'status' ? targets.map((i) => statusMove(i, value)) : []);
+  const closing = $derived(moves.filter((m) => m === 'close').length);
+  const reopening = $derived(moves.filter((m) => m === 'reopen').length);
+  const tickets = (n: number) => `${n} ${n === 1 ? 'ticket' : 'tickets'}`;
   const reason = $derived(`bulk edit from Views: set ${field} to ${value}`);
 
   function pickField(name: string) {
@@ -51,10 +58,10 @@
     done = null;
     try {
       pending = await plan(
-        targets.map((i) => setOp(i, field, value)),
+        targets.map((i) => (field === 'status' ? statusOp(i, value) : setOp(i, field, value))),
         reason,
       );
-      skipped = items.length - noVersion.length - targets.length;
+      skipped = items.length - noVersion.length - questions.length - targets.length;
       phase = 'preview';
     } catch (e) {
       error = explain(e);
@@ -138,6 +145,9 @@
       {#if noVersion.length > 0}
         <span class="note" data-bulk-noversion>Can't edit (no version): {noVersion.map((i) => i.id).join(', ')}</span>
       {/if}
+      {#if questions.length > 0}
+        <span class="note" data-bulk-questions>Left out (answer or drop each question on its own page): {questions.map((i) => i.id).join(', ')}</span>
+      {/if}
       <button class="btn" type="button" disabled={!fieldDef || value === '' || targets.length === 0 || busy} onclick={() => void preview()}>
         Preview changes
       </button>
@@ -163,9 +173,17 @@
 <Sheet open={phase === 'preview' || phase === 'applying'} title="Preview of the change" onclose={cancel}>
   {#if pending}
     <p class="sum" data-bulk-summary>
-      Set {field} to {value} on {pending.rows.length || targets.length}
-      {(pending.rows.length || targets.length) === 1 ? 'item' : 'items'}. Nothing is written until you apply.
+      {#if closing || reopening}
+        {#if closing}Close {tickets(closing)} as {statusWord(value)}.{/if}
+        {#if reopening}Reopen {tickets(reopening)} as {statusWord(value)}.{/if}
+        {#if targets.length > closing + reopening}Set status to {statusWord(value)} on {tickets(targets.length - closing - reopening)}.{/if}
+      {:else}
+        Set {field} to {value} on {pending.rows.length || targets.length}
+        {(pending.rows.length || targets.length) === 1 ? 'item' : 'items'}.
+      {/if}
+      Nothing is written until you apply.
     </p>
+    {#if questions.length > 0}<p class="note">Left out, a question with no answer: {questions.map((i) => i.id).join(', ')}.</p>{/if}
     {#if skipped > 0}<p class="note">{skipped} already {skipped === 1 ? 'has' : 'have'} this value and {skipped === 1 ? 'is' : 'are'} left out.</p>{/if}
     <ul class="rows" aria-label="What changes">
       {#each pending.rows as r (r.id)}
