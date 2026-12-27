@@ -99,6 +99,8 @@ One key for the Claude plugin that [flynnos-pin](../command/flynnos-pin.md) buil
 
 This key used to be in `[copy]`, the settings of the nightly copy, which is gone. A `[copy]` section left in your file is skipped: `flynnos check` and `flynnos apply` go on and print a note that you can delete it.
 
+After going back to an older build, `flynnos check` and `flynnos apply` refuse `[plugin]` as an unknown key: remove the section, or go forward again. `flynnosd` itself is not affected.
+
 ```toml
 [plugin]
 plugin_connector_url = "https://mcp.example.com/mcp"

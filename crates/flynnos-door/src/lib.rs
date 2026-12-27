@@ -256,4 +256,100 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
+
+    #[test]
+    fn base64_decodes_known_values() {
+        for (s, want) in [
+            ("", &b""[..]),
+            ("Zg==", b"f"),
+            ("Zg", b"f"),
+            ("Zm8=", b"fo"),
+            ("Zm9v", b"foo"),
+            ("Zm9vYmFy", b"foobar"),
+            ("AP8KDQ==", &[0, 255, 10, 13]),
+            ("+/+/", &[0xfb, 0xff, 0xbf]),
+        ] {
+            assert_eq!(base64_decode(s).as_deref(), Some(want), "{s}");
+        }
+        assert!(base64_decode("a*b").is_none());
+        assert!(base64_decode("Zm9v\n").is_none());
+    }
+
+    /// A server that answers from a fixed script. Before each answer it writes
+    /// what a client must skip: a line that is no JSON, a request of its own
+    /// with the same id, and an answer to another id.
+    fn scripted() -> LineRpc {
+        let (req_r, req_w) = std::io::pipe().unwrap();
+        let (resp_r, mut out) = std::io::pipe().unwrap();
+        std::thread::spawn(move || {
+            let mut greeted = false;
+            for line in BufReader::new(req_r).lines() {
+                let Ok(line) = line else { break };
+                let m: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = m.get("id").cloned() else {
+                    greeted |= m["method"] == "notifications/initialized";
+                    continue;
+                };
+                let p = &m["params"];
+                let answer = match (m["method"].as_str().unwrap(), p["name"].as_str()) {
+                    ("initialize", _) => json!({"result": {"serverInfo": {"name": "t"}}}),
+                    ("tools/call", Some("find")) => json!({"result": {
+                        "structuredContent": {"greeted": greeted, "echo": p["arguments"]},
+                        "isError": false}}),
+                    ("tools/call", Some("text")) => json!({"result": {
+                        "content": [{"type": "text", "text": "{\"code\":\"not_found\"}"}],
+                        "isError": true}}),
+                    ("tools/call", Some("hang_up")) => break,
+                    // always the bytes of "abc", whatever was asked for
+                    ("resources/read", _) => json!({"result": {"contents": [{"blob": "YWJj"}]}}),
+                    _ => json!({"error": {"code": -32601, "message": "private words"}}),
+                };
+                let mut answer = answer;
+                answer["jsonrpc"] = json!("2.0");
+                answer["id"] = id.clone();
+                writeln!(out, "not json").unwrap();
+                writeln!(out, "{}", json!({"id": id, "method": "ping"})).unwrap();
+                writeln!(out, "{}", json!({"id": 9999, "result": {}})).unwrap();
+                writeln!(out, "{answer}").unwrap();
+            }
+        });
+        LineRpc::connect(resp_r, req_w, Duration::from_secs(20)).unwrap()
+    }
+
+    #[test]
+    fn line_rpc_speaks_to_a_server_over_pipes() {
+        let mut rpc = scripted();
+        let r = rpc.call("find", json!({"queries": [1]})).unwrap();
+        assert!(!r.is_error);
+        assert_eq!(
+            r.body,
+            json!({"greeted": true, "echo": {"queries": [1]}}),
+            "the handshake is finished and the arguments arrive as sent"
+        );
+        // a reply with text only, and a tool error
+        let r = rpc.call("text", json!({})).unwrap();
+        assert!(r.is_error);
+        assert_eq!(r.body["code"], "not_found");
+        // a refusal never carries the server's words
+        let e = rpc.call("other", json!({})).unwrap_err();
+        assert_eq!(e, DoorError::Protocol("the server refused the request"));
+        assert_eq!(
+            rpc.call("hang_up", json!({})).unwrap_err(),
+            DoorError::Closed
+        );
+    }
+
+    #[test]
+    fn a_stored_file_is_checked_against_its_hash() {
+        let mut rpc = scripted();
+        assert_eq!(rpc.read_blob(&sha_hex(b"abc")).unwrap(), b"abc");
+        assert_eq!(
+            rpc.read_blob(&sha_hex(b"abd")).unwrap_err(),
+            DoorError::Protocol("blob bytes do not match their hash")
+        );
+        assert_eq!(
+            rpc.read_blob("ABC").unwrap_err(),
+            DoorError::Protocol("not a blob hash")
+        );
+    }
 }
