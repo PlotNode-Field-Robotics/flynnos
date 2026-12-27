@@ -24,7 +24,7 @@
   import FileMore from '../lib/FileMore.svelte';
   import ForgetFile from '../lib/ForgetFile.svelte';
   import { isCodexArticle, keepArticle, keptGeneration } from '../lib/offlineArticles';
-  import { untrack } from 'svelte';
+  import { untrack, tick } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import Article from '../lib/Article.svelte';
@@ -65,7 +65,8 @@
   import { blocks, MAX_BLOCKS } from '../lib/markdown';
   import { addAll, dropZone, MAX_FILE_MB, pick, takeHeld, type Picked } from '../lib/upload';
   import { syncIndex } from '../lib/localIndex.svelte';
-  import { answerQuestion, sayAnswer } from '../lib/questionAnswer';
+  import { CLOSED } from '../lib/tickets';
+  import { answerQuestion, MAX_ANSWER, sayAnswer } from '../lib/questionAnswer';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { homeOf, hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -164,7 +165,10 @@
   /** The passkey check is open. */
   let answering = $state(false);
   /** The plain line about the last answer try, for the question it was on. */
-  let answerNote = $state<{ id: string; state: 'saved' | 'failed'; text: string } | null>(null);
+  let answerNote = $state<{ id: string; state: 'saved' | 'failed' | 'hint'; text: string } | null>(null);
+  /** His own words for a question (FT-1940), kept per question. */
+  let ownWords = $state<{ id: string; text: string } | null>(null);
+  let answerCard = $state<HTMLElement | null>(null);
   /** The answer just written on this page, kept to show the success state once the card is answered. */
   let answeredNow = $state<{ id: string; choice: string } | null>(null);
 
@@ -176,7 +180,12 @@
     return typeof v === 'string' && v ? [v] : [];
   });
   const recommend = $derived(body.find((f) => f.name === 'recommendation'));
-  const pickedI = $derived(item && choicePick && choicePick.id === item.id && choicePick.i < choiceList.length ? choicePick.i : null);
+  const pickedI = $derived(item && choicePick && choicePick.id === item.id && choicePick.i >= 0 && choicePick.i < choiceList.length ? choicePick.i : null);
+  /** The text box is open: always without choices, else after "Something else…" (place -1). */
+  const ownOpen = $derived(!choiceList.length || (!!item && choicePick?.id === item.id && choicePick.i === -1));
+  const ownText = $derived(item && ownWords?.id === item.id ? ownWords.text : '');
+  /** Exactly what the passkey would sign, or null. */
+  const answerText = $derived(pickedI !== null ? choiceList[pickedI]! : ownOpen && ownText.trim() ? ownText : null);
   const doneHere = $derived(item && answeredNow && answeredNow.id === item.id ? answeredNow : null);
   const qNote = $derived(item && answerNote && answerNote.id === item.id ? answerNote : null);
   const inCard = (name: string) => asking && (name === 'choices' || name === 'recommendation');
@@ -459,7 +468,20 @@
     }
     const id = item.id;
     const statusBefore = currentOf(item, 'status');
-    const op = updateOp(id, e.v, e.name, editorOf(e), e.draft, e.before);
+    // statuses the server is sure to refuse for an open question are not sent (FT-1940)
+    if (e.name === 'status' && asking && e.draft !== e.before) {
+      if (e.draft === 'answered') {
+        editing = null;
+        void toAnswerCard('To mark this answered, answer it here. Nothing was sent.');
+        return;
+      }
+      if (e.draft === 'asked') {
+        editing = null;
+        note = { where: e.name, state: 'failed', text: 'A question becomes Asked only when it is asked of you. Nothing was sent.' };
+        return;
+      }
+    }
+    const op = statusOp(item, e) ?? updateOp(id, e.v, e.name, editorOf(e), e.draft, e.before);
     if (!op) {
       editing = null;
       return;
@@ -502,10 +524,28 @@
     }
   }
 
+  /** A status in or out of the finished ones moves by close or reopen, never by update (rule TK-001). */
+  function statusOp(it: ItemResponse, e: Editing): Record<string, unknown> | null {
+    if (e.name !== 'status' || !e.draft || e.draft === e.before || CLOSED.has(e.draft) === !!it.closed) return null;
+    const op = { op: it.closed ? 'reopen' : 'close', id: it.id, expected_version: e.v, status: e.draft };
+    // a question closed with no answer needs a reason (rule TK-016)
+    return it.kind === 'question' && !it.closed ? { ...op, reason: 'dropped from the ticket page' } : op;
+  }
+
+  /** Bring the answer card to view, with one plain line in it. */
+  async function toAnswerCard(text: string) {
+    if (!item) return;
+    note = null;
+    answerNote = { id: item.id, state: 'hint', text };
+    await tick();
+    answerCard?.scrollIntoView({ block: 'center' });
+    (answerCard?.querySelector('textarea') ?? answerCard)?.focus({ preventScroll: true });
+  }
+
   async function answerWithPasskey() {
-    if (!item || answering || pickedI === null) return;
+    if (!item || answering || answerText === null) return;
     const id = item.id;
-    const choice = choiceList[pickedI]!;
+    const choice = answerText;
     answering = true;
     answerNote = null;
     try {
@@ -513,6 +553,7 @@
       void syncIndex();
       answeredNow = { id, choice };
       choicePick = null;
+      ownWords = null;
       answerNote = { id, state: 'saved', text: 'Answered. Saved with your passkey.' };
       await reload(id);
     } catch (err) {
@@ -528,6 +569,12 @@
     if (!item || saving) return;
     const id = item.id;
     const closing = !item.closed;
+    // closing an open question as done is the owner's answer (rule TK-015)
+    if (asking) {
+      editing = null;
+      void toAnswerCard('To close this question, answer it here, or set Status to Dropped. Nothing was sent.');
+      return;
+    }
     const op = { op: closing ? 'close' : 'reopen', id, expected_version: item.v };
     editing = null;
     copied = false;
@@ -1248,11 +1295,11 @@
       {#if doneHere}
         <section class="qcard answered" aria-labelledby="h-q" data-testid="question-card" data-state="answered">
           <h2 id="h-q">Question · answered</h2>
-          <p class="gave" data-testid="answer-given"><b>{doneHere.choice}</b></p>
+          <p class="gave" data-testid="answer-given"><b class="words">{doneHere.choice}</b></p>
           <p class="by" role="status" data-testid="answer-note">Answered by you, with your passkey.</p>
         </section>
-      {:else if asking && (choiceList.length || recommend)}
-        <section class="qcard" aria-labelledby="h-q" data-testid="question-card">
+      {:else if asking}
+        <section class="qcard" aria-labelledby="h-q" data-testid="question-card" tabindex="-1" bind:this={answerCard}>
           <h2 id="h-q">Question · your answer needed</h2>
           {#if choiceList.length}
             <ol class="choices">
@@ -1272,21 +1319,46 @@
                 </li>
               {/each}
             </ol>
+            <button
+              class="pick other"
+              type="button"
+              aria-pressed={ownOpen}
+              disabled={answering}
+              onclick={() => {
+                if (item) choicePick = { id: item.id, i: -1 };
+                answerNote = null;
+              }}>Something else…</button
+            >
           {/if}
           {#if recommend}
             <p class="rec" data-testid="recommendation"><b>AI recommends</b> · {@render plain(recommend, fieldText(recommend))}</p>
           {/if}
-          {#if pickedI !== null}
-            <p class="your" data-testid="your-pick">Your answer: <b>{choiceList[pickedI]}</b></p>
-          {:else if choiceList.length}
+          {#if ownOpen}
+            <label class="sr-only" for="own-answer">Your answer in your own words</label>
+            <textarea
+              id="own-answer"
+              rows="3"
+              maxlength={MAX_ANSWER}
+              placeholder="Your answer, in your own words"
+              autocapitalize="sentences"
+              disabled={answering}
+              value={ownText}
+              oninput={(ev) => {
+                if (item) ownWords = { id: item.id, text: ev.currentTarget.value };
+                answerNote = null;
+              }}></textarea>
+          {/if}
+          {#if answerText !== null}
+            <p class="your" data-testid="your-pick">Your answer: <b class="words">{answerText}</b></p>
+          {:else if choiceList.length && !ownOpen}
             <p class="your hint" data-testid="your-pick">Pick an answer first.</p>
           {/if}
           <!-- answering a question is owner-only (RL-56): one passkey check for exactly this answer -->
           <button
             class="passkey"
             type="button"
-            disabled={pickedI === null || answering || !choiceList.length}
-            title={pickedI === null ? 'Pick an answer first' : undefined}
+            disabled={answerText === null || answering}
+            title={answerText === null ? (ownOpen ? 'Write an answer first' : 'Pick an answer first') : undefined}
             onclick={() => void answerWithPasskey()}
             data-testid="answer-passkey">{answering ? 'Waiting for your passkey…' : 'Answer with Face ID / Touch ID'}</button
           >
@@ -1828,6 +1900,21 @@
   .your {
     margin: 2px 0;
     font-size: var(--fs-s);
+  }
+
+  .words {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .pick.other {
+    align-self: flex-start;
+    margin-left: 0;
+  }
+
+  .qcard textarea {
+    width: 100%;
+    box-sizing: border-box;
   }
 
   .your.hint {

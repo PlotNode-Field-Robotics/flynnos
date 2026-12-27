@@ -1011,3 +1011,20 @@ test('the long text of a loop record has its ids as links (FT-1677)', async ({ p
   await page.goto('/i/OL-9');
   await expect(page.locator('[data-field="body"]').getByRole('link', { name: 'FT-2' })).toHaveAttribute('href', '/i/FT-2');
 });
+
+// FT-1940: an update to a finished status is refused (rule TK-001), so the pick closes or reopens
+test('a finished status closes the ticket, and an open one reopens it', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const main = itemArea(page);
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  await main.getByRole('combobox', { name: 'Status' }).selectOption('done');
+  await expect(page.getByTestId('save-note')).toHaveText('Saved.');
+  await expect(page.getByTestId('closed-chip')).toBeVisible();
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  await main.getByRole('combobox', { name: 'Status' }).selectOption('doing');
+  await expect(page.getByTestId('closed-chip')).toHaveCount(0);
+  expect(planned(state.commands)).toEqual([
+    { op: 'close', id: 'FT-1', expected_version: 'v:2', status: 'done' },
+    { op: 'reopen', id: 'FT-1', expected_version: 'v:3', status: 'doing' },
+  ]);
+});

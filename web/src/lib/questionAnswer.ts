@@ -1,16 +1,19 @@
 // Answering a question (FT-1262). Only the owner writes an answer (RL-56), so
 // the Portal asks for a fresh passkey check (Face ID / Touch ID) bound to this
-// question, the version shown and the choice picked, through the owner
-// step-up (lib/auth.ts asOwner). The server refuses any other answer text.
+// question, the version shown and the exact answer text (a choice or his own
+// words, FT-1940), through the owner step-up (lib/auth.ts asOwner).
 
 import { ApiFailure, Unconfirmed } from './api';
 import { asOwner, sayError } from './auth';
 
 const WHY = 'Flynn answered a question in the Portal';
 
-/** Answer `id` (shown at `version`) with exactly one of its own choices. */
-export function answerQuestion(id: string, version: string, choice: string): Promise<void> {
-  return asOwner({ op: 'answer', id, expected_version: version, answer: choice }, WHY);
+/** The longest answer the server takes (the question kind's `answer` field). */
+export const MAX_ANSWER = 8192;
+
+/** Answer `id` (shown at `version`) with exactly this text. */
+export function answerQuestion(id: string, version: string, text: string): Promise<void> {
+  return asOwner({ op: 'answer', id, expected_version: version, answer: text }, WHY);
 }
 
 /** What went wrong, in plain words. Always says nothing was answered unless it cannot know. */

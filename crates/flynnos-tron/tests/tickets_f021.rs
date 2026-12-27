@@ -1630,16 +1630,40 @@ fn a_step_up_answers_a_question_with_one_of_its_choices_as_the_owner_on_the_web(
 }
 
 #[test]
-fn a_step_up_refuses_an_answer_that_is_not_one_of_the_choices() {
+fn a_step_up_refuses_a_blank_answer_and_one_past_the_cap() {
     let (t, _) = mem();
     seed_question(&t);
     let v = version(&t, 2);
-    for a in ["gold", "Approve", "approve ", "", "approve, and delete it"] {
+    for a in ["", "   ", "\n\t"] {
         let r = refused(&t, &step_up(), answer_op(2, v, a));
         assert_eq!(r.problems[0].code, "not_permitted", "{a:?}");
         assert_eq!(r.problems[0].path, "/ops/0/answer", "{a:?}");
     }
+    refused(&t, &step_up(), answer_op(2, v, &"x".repeat(8 * 1024 + 1)));
     assert!(fields(&t, 2).get("answer").is_none(), "nothing was written");
+}
+
+#[test]
+fn a_step_up_answers_in_the_owners_own_words_and_nobody_else_does() {
+    let (t, _) = mem();
+    seed_question(&t);
+    let v = version(&t, 2);
+    let words = "Neither: wait a week.\nThen ask me again ";
+    let r = refused(&t, &agent(), answer_op(2, v, words));
+    assert_eq!(r.problems[0].code, "not_permitted");
+    // a version that was not the one shown
+    let r = refused(&t, &step_up(), answer_op(2, v + 1, words));
+    assert_eq!(r.problems[0].code, "conflict");
+    let named =
+        |a: &str| flynnos_tron::step_up::action_digest("portal:s-1", 1, &answer_op(2, v, a), "p");
+    assert_ne!(
+        named(words),
+        named(words.trim()),
+        "the exact text is signed"
+    );
+    run(&t, &step_up(), answer_op(2, v, words), "su-words");
+    assert_eq!(fields(&t, 2)["answer"], words);
+    assert_eq!(fields(&t, 2)["status"], "answered");
 }
 
 #[test]
