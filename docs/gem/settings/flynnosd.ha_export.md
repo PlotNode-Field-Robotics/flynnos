@@ -149,29 +149,29 @@ It names one systemd service that installs the latest signed FlynnOS build, for 
 
 Pressing Install sends one fixed message, `INSTALL`, on `<topic_prefix>/update/install`. That is the only message FlynnOS listens for, and it controls no device. Any other topic or text (even `install` in lower case), a retained message and a redelivered one are ignored without a trace. A press when no newer build is known does nothing, and so does a second press within ten minutes of the first. A real press runs `systemctl start --no-block <unit>` and nothing else. The unit should run your update script, which installs only the latest signed build and checks it.
 
-The name must end in `.service`, use only letters, digits and `- _ . @`, and not start with `-`. The user the service runs as must be allowed to start that one unit (for example with a polkit rule); that is set up on the box, not here. Turning the setting off removes the update entity from Home Assistant at the next start.
+The name must end in `.service`, use only letters, digits and `- _ . @`, and not start with `-`. The user the service runs as must be allowed to start that one unit; that is set up on the box, not here. It takes a polkit rule that lets user `flynnos` do `start` on that unit only (action `org.freedesktop.systemd1.manage-units`). `sudo` cannot work, since the service may not gain privileges. Without the rule a press starts nothing, and the service log says so. A broker that is not on ARCADE itself also has to be in `[ssh] allow_addresses`, followed by `sudo flynnosd install`, or the service unit blocks it. Turning the setting off removes the update entity from Home Assistant at the next start.
 
 ```toml
 [ha_export]
 install_unit = "flynnos-update.service"
-latest_file = "/var/lib/flynnos/arcade-latest"
+latest_file = "/usr/local/share/flynnos/arcade-latest"
 ```
 
 ### ha_export.latest_file
-<!-- gem: config-key/flynnosd.ha_export.latest_file | 4ebe56126ae257f4 -->
+<!-- gem: config-key/flynnosd.ha_export.latest_file | f7c9dcae9bef6b0d -->
 
-Value: absolute path, default none; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)
+Value: absolute path, default /usr/local/share/flynnos/arcade-latest when install_unit is set; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)
 
-The absolute path of a small file that names the newest signed FlynnOS build, so the update entity can show installed against latest. It needs `install_unit`; on its own it is refused. The default is none.
+The absolute path of a small file that names the newest signed FlynnOS build, so the update entity can show installed against latest. It needs `install_unit`; on its own it is refused. With `install_unit` set the default is `/usr/local/share/flynnos/arcade-latest`, the file `scripts/arcade-update.sh` writes, so you rarely set this.
 
-The file holds one line in the same form the update script leaves for the installed build: a commit hash and the build time as a Unix timestamp, like `abc1234def 1700000000`. Only the first seven characters of the hash are shown. Whatever checks for the newest signed build writes it; FlynnOS only reads it.
+The file holds one line in the same form the update script leaves for the installed build: a commit hash and the build time as a Unix timestamp, like `abc1234def 1700000000`. Only the first seven characters of the hash are shown. FlynnOS only reads it. The update script writes it once it has downloaded and verified a newer build, before installing, so a build that is held or has to be tried again stays offered. When a newer build is on the failed list, the script writes the installed build instead, with the failed hash as a third word: nothing is offered, and the entity's release summary names the failed build. The new script reaches ARCADE only when you copy it there by hand (`deploy/arcade-update/README.md`).
 
 With no file, or one that cannot be read, the latest build is unknown: the entity says so, offers no Install, and never claims to be up to date on a guess. A build that is not newer than the installed one (by build time) is not offered either.
 
 ```toml
 [ha_export]
 install_unit = "flynnos-update.service"
-latest_file = "/var/lib/flynnos/arcade-latest"
+latest_file = "/usr/local/share/flynnos/arcade-latest"
 ```
 
 ## See also

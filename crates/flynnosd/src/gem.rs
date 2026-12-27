@@ -504,7 +504,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "ha_export.latest_file",
-        "absolute path, default none; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)",
+        "absolute path, default /usr/local/share/flynnos/arcade-latest when install_unit is set; a file holding `<short sha> <build epoch>` of the newest signed build, so Home Assistant can show installed against latest (needs install_unit)",
     ),
     (
         "ci_mqtt.enabled",

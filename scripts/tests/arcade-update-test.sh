@@ -1115,5 +1115,62 @@ is_old "pin moved"
 says "pin moved" "installed $x/host/flynnos-arcade-update differs from build bbbbbbb"
 says "pin moved" 'not the pinned build'
 
+# FT-1630: the newest build the updater would accept, for Home Assistant
+offers() { # $1 = case, $2 = the line arcade-latest must hold ("" = no file)
+  [ "$(cat "$x/state/arcade-latest" 2> /dev/null)" = "$2" ] || no "$1: arcade-latest holds '$(cat "$x/state/arcade-latest" 2> /dev/null)', not '$2'"
+}
+new="bbbbbbb 1700000000"
+old_bad="aaaaaaa 1600000000 bbbbbbb"
+release bbbbbbb 2 ok
+box ok
+up || no "latest: exit $? $(cat "$x/out" "$x/err")"
+offers "latest, installed" "$new"
+[ "$(stat -c %a "$x/state/arcade-latest")" = 644 ] || no "latest: not world readable"
+[ ! -e "$x/state/arcade-latest.new" ] || no "latest: the temporary file was left"
+inode=$(stat -c %i "$x/state/arcade-latest")
+up || no "latest, nothing new: exit $?"
+[ "$(stat -c %i "$x/state/arcade-latest")" = "$inode" ] || no "latest, nothing new: written again"
+[ ! -s "$x/out" ] || no "latest, nothing new: not quiet: $(cat "$x/out")"
+rm "$x/state/arcade-latest"
+up || no "latest, file gone: exit $?"
+offers "latest, up to date" "$new"
+# held: the disk is full before anything is replaced
+box ok
+up FAIL='install -m 0755 */.flynnos-copy.new' && no "latest, held: exit 0"
+offers "latest, held" "$new"
+# failed for now (another try to come): still offered
+MCP_NEW=dead release bbbbbbb 2 ok
+box ok
+up && no "latest, soft fail: exit 0"
+offers "latest, soft fail" "$new"
+# rolled back for good: the next run takes the offer back and names the build
+release bbbbbbb 2 sick
+box ok
+rm -f "$x/state/arcade-failed"
+up && no "latest, rolled back: exit 0"
+offers "latest, rolled back" "$new"
+up || no "latest, after the rollback: exit $? $(cat "$x/out")"
+offers "latest, listed build" "$old_bad"
+# refused: never offered
+release bbbbbbb 2 ok
+box ok
+up ATTEST_ERR='verifying with issuer "sigstore.dev"' && no "latest, refused: exit 0"
+offers "latest, refused" ""
+up || no "latest, after the refusal: exit $?"
+offers "latest, refused and listed" "$old_bad"
+# not verified yet: not offered
+box ok
+up ATTEST_ERR='HTTP 503: unavailable' && no "latest, unchecked: exit 0"
+offers "latest, unchecked" ""
+# the file cannot be written: the update goes on as ever
+box ok
+up FAIL='tee */arcade-latest.new' || no "latest, write fails: exit $? $(cat "$x/out" "$x/err")"
+is_new "latest, write fails"
+box ok
+mkdir "$x/state/arcade-latest"
+up || no "latest, not writable: exit $? $(cat "$x/out" "$x/err")"
+is_new "latest, not writable"
+up || no "latest, not writable, up to date: exit $?"
+
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"

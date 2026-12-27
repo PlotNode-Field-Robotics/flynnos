@@ -415,7 +415,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # discovery_prefix = \"homeassistant\"
 # portal_url = \"https://portal.example.test/\"   # optional: the device page links here
 # install_unit = \"flynnos-update.service\"   # optional: turns on HA's Install button (the one inbound command)
-# latest_file = \"/var/lib/flynnos/arcade-latest\"   # optional: \"<sha> <epoch>\" of the newest signed build
+# latest_file = \"/usr/local/share/flynnos/arcade-latest\"   # default with install_unit: the newest signed build
 
 # Publish live CI to Home Assistant over MQTT: per watched repository the queue
 # depth, the running jobs (name and runner label), and each workflow's colour

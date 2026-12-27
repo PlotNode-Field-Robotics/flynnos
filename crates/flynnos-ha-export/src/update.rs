@@ -20,9 +20,11 @@
 //! Flynn's own press needs no approval (F-065.1).
 //!
 //! "Installed" is the short sha in the update script's stamp; "latest" is
-//! the same stamp format in `[ha_export] latest_file`, written by whatever
-//! checks for the newest signed build. No file: latest is unknown and the
-//! entity says so (it never claims "up to date" on a guess).
+//! the same stamp format in `[ha_export] latest_file`, which the script
+//! writes. No file: latest is unknown and the entity says so (it never claims
+//! "up to date" on a guess). A newer build that failed is not the latest: the
+//! script writes the installed build there with the failed one as a third
+//! word, and the entity's release summary names it.
 
 use crate::collect::parse_stamp;
 use crate::config::HaExport;
@@ -116,11 +118,18 @@ impl Build {
     }
 }
 
+/// The newer build the latest file says has failed: its third word.
+pub fn rejected_in(text: &str) -> Option<String> {
+    parse_stamp(text.split_whitespace().nth(2)?).1
+}
+
 /// Installed against latest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub installed: Build,
     pub latest: Build,
+    /// A newer build that failed here and is not offered.
+    pub rejected: Option<String>,
 }
 
 impl UpdateInfo {
@@ -144,6 +153,11 @@ impl UpdateInfo {
     pub fn json(&self) -> Value {
         let mut m = Map::new();
         m.insert("title".into(), json!("FlynnOS"));
+        // always sent, empty too: Home Assistant keeps a key that is left out
+        let summary = self.rejected.as_ref().map_or_else(String::new, |s| {
+            format!("Build {s} failed on ARCADE and is not offered.")
+        });
+        m.insert("release_summary".into(), json!(summary));
         if let Some(s) = &self.installed.sha {
             m.insert("installed_version".into(), json!(s));
         }
@@ -428,6 +442,7 @@ mod tests {
         let info = |i: Build, l: Build| UpdateInfo {
             installed: i,
             latest: l,
+            rejected: None,
         };
         assert!(info(build("aaaaaaa", 10), build("bbbbbbb", 20)).available());
         assert!(!info(build("aaaaaaa", 10), build("aaaaaaa", 10)).available());
@@ -449,6 +464,7 @@ mod tests {
         let j = UpdateInfo {
             installed: build("abc1234", 10),
             latest: Build::default(),
+            rejected: None,
         }
         .json();
         assert_eq!(j["installed_version"], "abc1234");
@@ -458,9 +474,28 @@ mod tests {
         let j = UpdateInfo {
             installed: build("abc1234", 10),
             latest: build("def5678", 20),
+            rejected: None,
         }
         .json();
         assert_eq!(j["latest_version"], "def5678");
+    }
+
+    #[test]
+    fn a_failed_build_is_named_and_not_offered() {
+        let text = "abc1234 10 def5678 \n";
+        let info = UpdateInfo {
+            installed: build("abc1234", 10),
+            latest: Build::parse(text),
+            rejected: rejected_in(text),
+        };
+        assert!(!info.available());
+        assert_eq!(info.json()["latest_version"], "abc1234");
+        assert_eq!(
+            info.json()["release_summary"],
+            "Build def5678 failed on ARCADE and is not offered."
+        );
+        assert_eq!(rejected_in("abc1234 10\n"), None);
+        assert_eq!(UpdateInfo::default().json()["release_summary"], "");
     }
 
     #[test]
