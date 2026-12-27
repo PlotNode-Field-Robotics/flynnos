@@ -5,6 +5,7 @@
 //! tentacle pubkey [--config PATH]        print the device public key and its fingerprint (makes it on first use)
 //! tentacle check-config [--config PATH]  check the config and exit
 //! tentacle keygen --out PATH             write a new device key to PATH (0600, never replaces one)
+//! tentacle docker-proxy                  the read-only Docker proxy (Linux, started by its socket)
 //! tentacle --version
 //! ```
 //!
@@ -30,6 +31,7 @@ const USAGE: &str = "usage: tentacle [--config PATH] [--mode warn|observe] [--ou
        tentacle pubkey [--config PATH]
        tentacle check-config [--config PATH]
        tentacle keygen --out PATH
+       tentacle docker-proxy
        tentacle --version";
 
 fn fail(msg: &str, code: i32) -> ! {
@@ -43,6 +45,16 @@ fn main() {
     let mut mode: Option<RunMode> = None;
     let mut out: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1).peekable();
+    // Its own service under its own user: no config, key or state.
+    if args.peek().is_some_and(|a| a == "docker-proxy") {
+        if args.nth(1).is_some() {
+            fail(&format!("docker-proxy takes no arguments\n{USAGE}"), 2);
+        }
+        if let Err(e) = tentacle::docker_proxy::run() {
+            fail(&e, 1);
+        }
+        return;
+    }
     if let Some(first) = args.peek()
         && (first == "pubkey" || first == "check-config" || first == "keygen" || first == "run")
     {

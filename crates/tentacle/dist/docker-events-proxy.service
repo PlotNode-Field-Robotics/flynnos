@@ -1,0 +1,54 @@
+# The read-only Docker proxy (FT-1391), started by docker-events-proxy.socket.
+#
+# Its user is in the docker group, which is root-equivalent: it is the one
+# thing between the Tentacle and Docker (crates/tentacle/src/docker_proxy.rs).
+# Make the user first:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin docker-events-proxy
+
+[Unit]
+Description=Read-only Docker proxy for the Tentacle
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle
+Requires=docker-events-proxy.socket
+After=docker-events-proxy.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tentacle docker-proxy
+
+User=docker-events-proxy
+SupplementaryGroups=docker
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=32
+CPUQuota=20%

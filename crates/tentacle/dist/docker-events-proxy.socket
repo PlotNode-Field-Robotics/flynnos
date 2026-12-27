@@ -1,0 +1,19 @@
+# The read-only Docker proxy's socket (FT-1391). Ships disabled; see the
+# README ("The Docker collector and its read-only proxy") to install it.
+#
+# Only root and the tentacle group can connect. Nothing here needs Docker to
+# be there or running, and nothing of the Tentacle's depends on this unit.
+
+[Unit]
+Description=Read-only Docker proxy socket for the Tentacle
+Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle
+
+[Socket]
+ListenStream=/run/docker-events-proxy.sock
+SocketUser=root
+SocketGroup=tentacle
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -545,6 +545,16 @@ pub const RESTART_PAUSE: Duration = Duration::from_secs(5);
 /// The longest one.
 const MAX_RESTART_PAUSE: Duration = Duration::from_secs(300);
 
+/// The pause before a failed collector runs again: one that had run for the
+/// longest pause or more was working, so it starts over from the first.
+pub fn pause_after(pause: Duration, ran: Duration, first_pause: Duration) -> Duration {
+    if ran >= MAX_RESTART_PAUSE {
+        first_pause
+    } else {
+        pause
+    }
+}
+
 /// Run `body` until it returns. A panic in it is caught (FT-1582): `panicked`
 /// is told, and after a growing pause `body` runs again.
 pub fn keep_running<S>(
@@ -590,8 +600,11 @@ pub fn spawn_with(
                 first_pause,
                 |(c, sink)| {
                     let mut pause = first_pause;
-                    while let Err(e) = c.run(sink) {
+                    loop {
+                        let began = Instant::now();
+                        let Err(e) = c.run(sink) else { break };
                         note_failure(sink, &e);
+                        pause = pause_after(pause, began.elapsed(), first_pause);
                         if !sink.sleep(pause) {
                             return;
                         }

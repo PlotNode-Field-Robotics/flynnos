@@ -348,7 +348,7 @@ const ROOT: &str = "";
 const PROGRAMS: &str = "usr/local/bin/tentacle usr/libexec/tentacle-act";
 const ACT: &str = "usr/libexec/tentacle-act";
 /// The units it replaces, and the one only a PiKVM has.
-const UNITS: &str = "etc/systemd/system/tentacle.service etc/systemd/system/tentacle-act@.service etc/systemd/system/tentacle-act.socket";
+const UNITS: &str = "etc/systemd/system/tentacle.service etc/systemd/system/tentacle-act@.service etc/systemd/system/tentacle-act.socket etc/systemd/system/docker-events-proxy.socket etc/systemd/system/docker-events-proxy.service";
 const PIKVM_DROPIN: &str = "etc/systemd/system/tentacle.service.d/pikvm.conf";
 
 fn units(pikvm: bool) -> String {

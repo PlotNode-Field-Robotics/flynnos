@@ -376,10 +376,9 @@ collector_cfg!(
 collector_cfg!(
     /// Docker events over the unix socket. Off by default: membership of
     /// the `docker` group is root-equivalent. To turn it on, point
-    /// `socket` at a read-only Docker socket proxy that allows only
-    /// `GET /events` and `GET /containers/json` (and give the Tentacle access to
-    /// that socket only),
-    /// rather than adding the Tentacle to the `docker` group.
+    /// `socket` at the read-only proxy's, `/run/docker-events-proxy.sock`
+    /// ([`crate::docker_proxy`]), rather than adding the Tentacle to the
+    /// `docker` group.
     DockerCfg (on: false) {
         /// The socket.
         socket: String = "/var/run/docker.sock".into(),

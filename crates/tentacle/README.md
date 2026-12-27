@@ -500,6 +500,60 @@ collector's own socket, once a minute, only when that collector is on. A
 socket proxy has to allow that as well as `GET /events`, or containers stay
 unknown.
 
+### The Docker collector and its read-only proxy (FT-1391)
+
+The `docker` group is as good as root, so the Tentacle is never in it.
+`tentacle docker-proxy` is: a second service, under its own user
+`docker-events-proxy`, listening on `/run/docker-events-proxy.sock` (root and
+the `tentacle` group). It answers three requests and no others: `GET /events`,
+`GET /containers/json?all=1` and `GET /containers/{name}/json`. It writes its
+own requests to Docker (only the checked name comes from the caller) and
+writes each answer anew:
+
+| answer | what comes back |
+|---|---|
+| list | name, state, health mark |
+| one container | `State.Status`, `State.Health.Status` (no environment, labels, mounts or health log) |
+| event | type, action, name, exit code, signal, image, time |
+
+Off unless installed. On a systemd Linux device with Docker, from the
+release's `dist/` folder:
+
+```sh
+getent group docker tentacle   # both must be there
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin docker-events-proxy
+sudo install -m 0644 docker-events-proxy.socket docker-events-proxy.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now docker-events-proxy.socket
+```
+
+Then set this in `/etc/tentacle/tentacle.toml` and `sudo systemctl restart
+tentacle`:
+
+```toml
+[collectors.docker]
+enabled = true
+socket = "/run/docker-events-proxy.sock"
+```
+
+Undo: set `enabled = false` and restart the Tentacle, then
+
+```sh
+sudo systemctl disable --now docker-events-proxy.socket
+sudo systemctl stop docker-events-proxy.service
+cd /etc/systemd/system && sudo rm -f docker-events-proxy.socket* docker-events-proxy.service*
+sudo systemctl daemon-reload
+sudo userdel docker-events-proxy
+```
+
+An update replaces the `tentacle` program; the running proxy sees that within
+30 seconds and exits, and the Tentacle's next connection starts the new one.
+While Docker is down the proxy answers 502 and the collector tries again,
+waiting up to five minutes between tries; events of that gap are not replayed.
+If the socket unit has failed (say the `docker` group was missing), fix the
+cause, then `sudo systemctl reset-failed 'docker-events-proxy*'` and
+`sudo systemctl restart docker-events-proxy.socket`.
+
 The list of what should run is in the device's dependency map on the server
 (`dist/expected.map.toml` is an example): `expect = "running"` or `"off"`.
 Kora records an `expected_missing` would-have when an item expected running
