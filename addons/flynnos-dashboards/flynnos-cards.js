@@ -16,7 +16,7 @@
  * FlynnOS status export entities (arcade_flynnos_*: HA builds the id from the
  * device name "ARCADE FlynnOS") are picked up when present and never required.
  */
-const VERSION = '0.3.5';
+const VERSION = '0.3.8';
 const BASE = (() => { try { return new URL('.', import.meta.url).href; } catch (e) { return '/local/flynnos/'; } })();
 
 /* ---------- icons (same set as the approved mockups) ---------- */
@@ -1161,12 +1161,53 @@ ${g(c.cpu, 'CPU', { unit: '%', sub: 'Glances' })}${g(c.temp, 'TEMP', { kind: 'te
 reg('flynnos-vitals', VitalsCard, 'ARCADE vitals: CPU, temperature, memory, disk gauges and service list');
 
 /* ================= flynnos-status-tile ================= */
+/* 'Last seen' is when the device was last heard from. An entity's last_updated stands still while its state
+   does not change (and the browser never gets a newer last_reported), so a device that is up is judged by the
+   newest change of any available entity of the device. Older than SEEN_FRESH proves nothing: show a dash. */
+const SEEN_FRESH = 15 * 60e3;
+const heard = (s) => s.state === 'on' || (s.state !== 'off' && !gone(s));
+/* every entity of the listed entities' devices; without a registry entry, those sharing the id up to its last '_' */
+function deviceIds(h, list) {
+  const reg = h.entities || {}; const devs = new Set(); const pre = [];
+  for (const e of list) { const d = reg[e] && reg[e].device_id; if (d) devs.add(d); else { const o = e.slice(e.indexOf('.') + 1); const i = o.lastIndexOf('_'); if (i > 0) pre.push(o.slice(0, i + 1)); } }
+  const out = new Set(list);
+  if (devs.size) for (const k in reg) if (devs.has(reg[k].device_id)) out.add(k);
+  if (pre.length) for (const k in h.states) { const o = k.slice(k.indexOf('.') + 1); if (pre.some((p) => o.startsWith(p))) out.add(k); }
+  return [...out];
+}
+/* the time a down device stopped: the first point after the last good one, over the tile's own entities
+   (history plus the live state). Null when no good state is on record. */
+function lastGood(h, list, raw) {
+  let best = null;
+  for (const e of list) {
+    const a = pts(raw[e]); const s = S(h, e);
+    if (s) a.push({ t: Math.max(Date.parse(s.last_changed || s.last_updated), a.length ? a[a.length - 1].t : 0), v: s.state });
+    let i = a.length - 1; while (i >= 0 && !heard({ state: a[i].v })) i--;
+    if (i >= 0 && i + 1 < a.length) best = Math.max(best || 0, a[i + 1].t);
+  }
+  return best;
+}
 class StatusTile extends FO {
   static defaults = { icon: 'server', hours: 24 };
   list(h, c) { if (c.autodiscover === 'packs') return packIds(h, c).map((p) => pkId(p, 'soc')); return (c.entities || (c.entity ? [c.entity] : [])); }
   all(c) { return c.tiles ? c.tiles.map((t) => ({ ...StatusTile.defaults, ...t })) : [c]; }
   ids(h, c) { return this.all(c).flatMap((t) => this.list(h, t).concat(t.metric ? [t.metric.entity] : [], t.updating_entity ? [t.updating_entity] : [], t.degraded_if || [], t.mesh ? Object.keys(h.states).filter((k) => /topology$/.test(k)) : [])); }
-  sigx(h, c) { return this.all(c).some((t) => t.mesh) ? netSig(h, c) : ''; }
+  sigx(h, c) { return (this.all(c).some((t) => t.mesh) ? netSig(h, c) : '') + this.all(c).map((t, i) => '|' + this.seenUp(h, t, i, this.list(h, t))).join(''); }
+  /* the device's entity list is kept until the registry, the tile's list or (no registry) a minute changes it */
+  seenIds(h, key, list) {
+    const c = this._dev || (this._dev = []); const k = list.join(); const e = c[key]; const now = Date.now();
+    if (e && e.k === k && e.reg === h.entities && now - e.t < 60000) return e.v;
+    return (c[key] = { k, reg: h.entities, t: now, v: deviceIds(h, list) }).v;
+  }
+  /* 'Last seen' for a tile that is up; '' when it is down (history answers that, see tile) */
+  seenUp(h, c, key, list) {
+    if (c.placeholder || !list.some((e) => S(h, e) && heard(S(h, e)))) return '';
+    if (c.icon === 'ha') return h.connected === false ? '—' : 'now'; /* Home Assistant is what serves this page */
+    let t = 0;
+    for (const e of this.seenIds(h, key, list)) { const s = S(h, e); if (!gone(s)) { const u = Date.parse(s.last_updated || s.last_changed); if (u > t) t = u; } }
+    const age = Date.now() - t;
+    return !t || age > SEEN_FRESH ? '—' : age < 90e3 ? 'now' : ago(t);
+  }
   render(h, c) { const ts = this.all(c); if (!c.tiles) return this.tile(h, c, 0); return `<div class="tgrid">${ts.map((t, i) => this.tile(h, t, i)).join('')}</div>`; }
   static css = `.tgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}.tile{display:flex;flex-direction:column;gap:12px}.hd{display:flex;align-items:center;gap:12px}.hd .ic{width:36px;height:36px;border:1px solid var(--line);display:grid;place-items:center;color:var(--cyan);background:rgba(57,230,240,.04);flex:none}
 .hd h3{font:600 17px var(--display);letter-spacing:.08em}.hd small{display:block;font:500 9.5px var(--mono);letter-spacing:.14em;color:var(--mute);text-transform:uppercase}
@@ -1184,20 +1225,22 @@ class StatusTile extends FO {
     const deg = (c.degraded_if || []).some((e) => (S(h, e) || {}).state === 'on') || (c.mesh === 'eero' && !!(eeroHealth(h) || { bad: [] }).bad.length);
     const state = updating ? 'updating' : nok === 0 ? 'down' : nok < list.length || deg ? 'degraded' : 'up';
     const lab = { up: 'UP', degraded: 'DEGRADED', down: 'DOWN', updating: 'UPDATING' }[state]; const dc = { up: '', degraded: 'warn', down: 'bad', updating: 'upd' }[state];
-    const ses = list.map((e) => S(h, e)).filter(Boolean); const lu = ses.length ? Math.max(...ses.map((s) => new Date(s.last_updated || s.last_changed || 0).getTime())) : null;
+    const ses = list.map((e) => S(h, e)).filter(Boolean);
     const lc = ses.length ? Math.max(...ses.map((s) => new Date(s.last_changed || 0).getTime())) : null;
     const ms = c.metric ? S(h, c.metric.entity) : null; const mv = ms && !gone(ms) ? parseFloat(ms.state) : null;
     const t1 = Date.now(); const t0 = t1 - c.hours * 3600000; const n = 96;
     /* HA writes a row only on change, so a quiet-but-healthy sensor must stay "up". A sensor goes grey only after its
        current state has not been reported for 2 h (last_reported); an unavailable state is a row of its own. */
     const stale = (e, now = Date.now()) => { const st = S(h, e); const lr = st ? Date.parse(st.last_reported || st.last_updated || '') : NaN; return /^sensor\./.test(e) && Number.isFinite(lr) && now - lr > 2 * 3600e3 ? lr + 2 * 3600e3 : null; };
-    const data = this.need('h' + key, async () => { const r = await history(h, list.slice(0, 8), t0, t1); return list.slice(0, 8).map((e) => { const o = resample(withTail(pts(r[e]), S(h, e)), t0, t1, n); const cut = stale(e); if (cut != null) o.forEach((x, k) => { if (t0 + k * (t1 - t0) / n > cut) o[k] = null; }); return o; }); }, 300000);
+    const data = this.need('h' + key, async () => { const r = await history(h, list.slice(0, 8), t0, t1); const slots = list.slice(0, 8).map((e) => { const o = resample(withTail(pts(r[e]), S(h, e)), t0, t1, n); const cut = stale(e); if (cut != null) o.forEach((x, k) => { if (t0 + k * (t1 - t0) / n > cut) o[k] = null; }); return o; }); return { slots, raw: r }; }, 300000);
     let bar = ''; let upPct = null;
-    if (data) { let okc = 0; let tot = 0; for (let k = 0; k < n; k++) { const v = data.map((a) => a[k]); if (v.every((x) => x == null)) { bar += '<i></i>'; continue; } const good = v.filter((x) => x != null).map((x) => (x === 'on' ? true : x === 'off' ? false : !(x === 'unavailable' || x === 'unknown'))); const g = good.filter(Boolean).length; tot++; if (g === good.length) { okc++; bar += '<i class="ok"></i>'; } else if (g > 0) { okc += g / good.length; bar += '<i class="part"></i>'; } else bar += '<i class="bad"></i>'; } upPct = tot ? okc / tot * 100 : null; }
+    if (data) { let okc = 0; let tot = 0; for (let k = 0; k < n; k++) { const v = data.slots.map((a) => a[k]); if (v.every((x) => x == null)) { bar += '<i></i>'; continue; } const good = v.filter((x) => x != null).map((x) => (x === 'on' ? true : x === 'off' ? false : !(x === 'unavailable' || x === 'unknown'))); const g = good.filter(Boolean).length; tot++; if (g === good.length) { okc++; bar += '<i class="ok"></i>'; } else if (g > 0) { okc += g / good.length; bar += '<i class="part"></i>'; } else bar += '<i class="bad"></i>'; } upPct = tot ? okc / tot * 100 : null; }
     else bar = '<i></i>'.repeat(n);
+    let seen = this.seenUp(h, c, key, list);
+    if (!seen) { const t = data ? lastGood(h, list.slice(0, 8), data.raw) : null; seen = t ? ago(t) : '—'; }
     return `<section class="panel ${state}"><div class="tile"><div class="hd"><div class="ic">${ico(c.icon)}</div><div><h3>${esc(c.name)}</h3><small>${esc(c.sub || '')}</small></div><span class="st ${state === 'up' ? 'c-cyan' : state === 'degraded' ? 'c-amber' : state === 'down' ? 'c-danger' : ''}" style="${state === 'updating' ? 'color:#8aa8ff' : ''}"><span class="dot sm ${dc}"></span>${lab}</span></div>
 <div class="cells3"><div><span class="lbl sm">${c.metric ? esc(c.metric.label) : state === 'up' ? 'Up for' : 'In state'}</span><span class="num ${(c.metric ? mv : lc) == null ? 'na' : ''}">${c.metric ? (mv == null ? '—' : esc(c.metric.format === 'power' ? pw(mv).join(' ') : f(mv, c.metric.dp || 0) + ' ' + (c.metric.unit || ''))) : lc ? ago(lc) : '—'}</span></div>
-<div><span class="lbl sm">Last seen</span><span class="num ${lu ? '' : 'na'}">${lu ? ago(lu) : '—'}</span></div><div><span class="lbl sm">24 h up</span><span class="num ${upPct == null ? 'na' : ''}">${upPct == null ? '—' : upPct.toFixed(upPct >= 99.95 ? 0 : 1) + '%'}</span></div></div>
+<div><span class="lbl sm">Last seen</span><span class="num seen ${seen === '—' ? 'na' : ''}">${seen}</span></div><div><span class="lbl sm">24 h up</span><span class="num ${upPct == null ? 'na' : ''}">${upPct == null ? '—' : upPct.toFixed(upPct >= 99.95 ? 0 : 1) + '%'}</span></div></div>
 <div class="slots" role="img" aria-label="24 hour availability">${bar}</div><div class="ax"><span>24 h ago</span><span>12 h</span><span>now</span></div><div class="det">${esc(c.detail || '')}</div></div></section>`;
   }
   getGridOptions() { return { columns: 6 }; }
@@ -1216,7 +1259,7 @@ class StatCard extends FO {
     let val = null; let unit = c.unit || ''; let sub = c.sub || ''; let wait = false;
     if (c.source) {
       const m = netModel(h, c);
-      if (c.source === 'wan') { const w = S(h, WAN_ID); const e = eeroHealth(h); val = gone(w) ? null : w.state === 'on' ? (e && e.bad.length ? 'Degraded' : 'Online') : 'Down'; sub = w ? (w.state === 'on' && e && e.bad.length ? `WAN up · ${e.bad.length} eero node${e.bad.length > 1 ? 's' : ''} not online` : gone(w) ? 'eero WAN sensor not reporting' : 'eero gateway WAN status') : 'no WAN entity'; }
+      if (c.source === 'wan') { const w = S(h, WAN_ID); val = gone(w) ? 'Unknown' : w.state === 'on' ? 'Online' : 'Down'; sub = w ? (gone(w) ? 'eero WAN sensor not reporting' : 'eero gateway WAN status') : 'no WAN entity'; }
       else if (!m.live) { wait = true; sub = 'eero reader not running yet'; }
       else if (c.source === 'clients') { const nb = new Set(m.nodes.filter((n) => !n.ok).map((n) => n.id)); const on = m.clients.filter((x) => !nb.has(x.hub)).length; val = on; unit = `/ ${m.clients.length}`; sub = nb.size ? `${m.clients.length - on} last seen on offline eeros` : `${m.nodes.length} eero nodes`; }
       else if (c.source === 'weak') { const w = m.clients.filter((x) => x.sig != null && x.sig <= -70); val = w.length; sub = '≤ −70 dBm'; }
