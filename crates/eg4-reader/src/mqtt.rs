@@ -8,6 +8,7 @@
 //! broker connection is up. Anything that still cannot be sent is counted and
 //! reported at WARN in a rate-limited summary, and shown on a diagnostic sensor.
 
+use crate::clock::Stamp;
 use crate::config::MqttCfg;
 use crate::device::Sink;
 use crate::discovery::{BRIDGE_STATUS, Topics};
@@ -208,7 +209,7 @@ impl ResumeGate {
 
 /// A command for one device: the setting key, the payload text and when it was
 /// received, so that one that waited too long is refused, not run late.
-pub type Command = (String, String, Instant);
+pub type Command = (String, String, Stamp);
 
 /// Wait after a connection error before the client tries again.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -259,7 +260,7 @@ fn listen<E: std::fmt::Display>(
                 }
                 for (t, tx) in routes {
                     if let Some(key) = t.command_key(&p.topic) {
-                        let _ = tx.send((key.to_string(), body.clone(), Instant::now()));
+                        let _ = tx.send((key.to_string(), body.clone(), Stamp::now()));
                     }
                 }
             }

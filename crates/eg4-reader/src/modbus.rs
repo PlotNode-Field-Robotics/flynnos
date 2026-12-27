@@ -7,6 +7,7 @@
 //! `allowed = true`, and [`Client`] passes its `allow_writes` option. No other
 //! function (05, 0F, 17, ...) can be built at all.
 
+use crate::clock::Stamp;
 use crate::crc::crc16;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -391,7 +392,7 @@ impl<T: Transport> Client<T> {
         &mut self,
         reg: u16,
         value: u16,
-        not_after: Option<Instant>,
+        not_after: Option<Stamp>,
     ) -> Result<(), Error> {
         self.maybe_written = false;
         let req: Vec<u8> = match self.opts.write_fn {
@@ -429,11 +430,11 @@ impl<T: Transport> Client<T> {
         Err(last)
     }
 
-    fn write_once(&mut self, req: &[u8], not_after: Option<Instant>) -> Result<(), Error> {
+    fn write_once(&mut self, req: &[u8], not_after: Option<Stamp>) -> Result<(), Error> {
         self.transport.discard_input()?;
         self.transport.ready_to_write()?;
         // Right before the send: nothing that takes time may come in between.
-        if not_after.is_some_and(|t| Instant::now() > t) {
+        if not_after.is_some_and(|t| t.passed()) {
             return Err(Error::Expired {
                 sent: self.maybe_written,
             });
@@ -682,7 +683,7 @@ mod tests {
         };
         // No reply: the retry would come 300 ms later, past the deadline.
         let mut c = Client::new(Mock::new(vec![]), opts);
-        let not_after = Instant::now() + Duration::from_millis(200);
+        let not_after = Stamp::now() + Duration::from_millis(200);
         assert_eq!(
             c.write_register_by(335, 600, Some(not_after)),
             Err(Error::Expired { sent: true })
@@ -690,7 +691,7 @@ mod tests {
         assert_eq!(c.into_transport().written.len(), 1);
         // Already too old: not sent at all.
         let mut c = Client::new(Mock::new(vec![]), writer());
-        let past = Instant::now();
+        let past = Stamp::now();
         std::thread::sleep(Duration::from_millis(2));
         assert_eq!(
             c.write_register_by(335, 600, Some(past)),
@@ -704,7 +705,7 @@ mod tests {
         let mut mock = Mock::new(vec![]);
         mock.busy = Duration::from_millis(100);
         let mut c = Client::new(mock, writer());
-        let not_after = Instant::now() + Duration::from_millis(50);
+        let not_after = Stamp::now() + Duration::from_millis(50);
         assert_eq!(
             c.write_register_by(335, 600, Some(not_after)),
             Err(Error::Expired { sent: false })

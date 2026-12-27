@@ -17,6 +17,10 @@ path = "src/main.rs"
 rumqttc = { version = "0.25", default-features = false }
 # Options (options.json from Home Assistant) and the MQTT JSON payloads.
 serde_json = "1"
+# Socket options std does not offer on stable (SO_LINGER, TCP_USER_TIMEOUT),
+# so that a command not yet delivered dies with the link, with no unsafe code.
+# Already built here: rumqttc's tokio uses it. "all" is for TCP_USER_TIMEOUT.
+socket2 = { version = "0.6", features = ["all"] }
 
 # Fake unit for the Home Assistant test bench; never run against a real device.
 [[bin]]

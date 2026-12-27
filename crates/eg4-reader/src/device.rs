@@ -2,6 +2,7 @@
 //! transport and the MQTT sink so it is tested with mocks. Never panics: every
 //! read error becomes a health change and a retry on the next cycle.
 
+use crate::clock::Stamp;
 use crate::config::DeviceCfg;
 use crate::decode::{self, Snapshot};
 use crate::discovery::{self, DeviceInfo, Options, Topics};
@@ -424,9 +425,13 @@ impl<T: Transport, S: Sink> Poller<T, S> {
     /// Run one command from the queue, unless it is older than
     /// [`MAX_COMMAND_AGE`].
     pub fn handle_queued(&mut self, (key, payload, received): &Command, now: Instant) {
-        let age = now.saturating_duration_since(*received);
+        let age = received.age(now);
         if age > MAX_COMMAND_AGE {
-            let why = format!("stale, received {} s ago", age.as_secs());
+            let why = if age == Duration::MAX {
+                "stale, its age is not known (the clock cannot be read)".into()
+            } else {
+                format!("stale, received {} s ago", age.as_secs())
+            };
             refuse_command(&self.cfg.name, key, payload, &why);
             return;
         }
@@ -439,7 +444,7 @@ impl<T: Transport, S: Sink> Poller<T, S> {
         self.run_command(key, payload, None);
     }
 
-    fn run_command(&mut self, key: &str, payload: &str, not_after: Option<Instant>) {
+    fn run_command(&mut self, key: &str, payload: &str, not_after: Option<Stamp>) {
         let Some(reg) = registers::by_key(key) else {
             log::warn(&format!(
                 "{}: command for unknown setting `{key}` ignored",
@@ -941,8 +946,24 @@ mod tests {
         let t0 = Instant::now();
         let late = t0 + MAX_COMMAND_AGE + Duration::from_millis(1);
         let mut p = poller(vec![], policy);
-        p.handle_queued(&("eq_time".into(), "30".into(), t0), late);
-        p.handle_queued(&("remote_switch".into(), "OFF".into(), t0), late);
+        p.handle_queued(&("eq_time".into(), "30".into(), t0.into()), late);
+        p.handle_queued(&("remote_switch".into(), "OFF".into(), t0.into()), late);
+        assert!(p.client.into_transport().written.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_from_before_a_suspend_is_not_run() {
+        if crate::clock::boot_time().is_some_and(|t| t <= MAX_COMMAND_AGE) {
+            return; // the host started seconds ago
+        }
+        let policy = Policy {
+            allow_writes: true,
+            allow_power_control: false,
+        };
+        let mut p = poller(vec![], policy);
+        let cmd = ("eq_time".into(), "30".into(), Stamp::before_suspend());
+        p.handle_queued(&cmd, Instant::now());
         assert!(p.client.into_transport().written.is_empty());
     }
 
@@ -957,7 +978,7 @@ mod tests {
         let received = Instant::now()
             .checked_sub(MAX_COMMAND_AGE + Duration::from_secs(1))
             .unwrap();
-        p.handle_queued(&("eq_time".into(), "30".into(), received), received);
+        p.handle_queued(&("eq_time".into(), "30".into(), received.into()), received);
         let written = p.client.into_transport().written;
         assert_eq!(written.len(), 1, "the old value was read, nothing written");
     }
@@ -988,7 +1009,10 @@ mod tests {
         let replies = vec![reply(1, 3, &[10]), write.clone(), reply(1, 3, &[30])];
         let mut p = poller(replies, policy);
         let t0 = Instant::now();
-        p.handle_queued(&("eq_time".into(), "30".into(), t0), t0 + MAX_COMMAND_AGE);
+        p.handle_queued(
+            &("eq_time".into(), "30".into(), t0.into()),
+            t0 + MAX_COMMAND_AGE,
+        );
         assert_eq!(p.settings.get(&335), Some(&30));
         let written = p.client.into_transport().written;
         assert_eq!(written.len(), 3, "read, write, read back");

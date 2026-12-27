@@ -8,6 +8,7 @@
 //! threads (the MQTT client already runs its own), a tokio runtime would be
 //! a large dependency for no gain.
 
+use crate::clock::{self, boot_time};
 use crate::config::Config;
 use crate::controls::{self, Plan};
 use crate::discovery::{BRIDGE_STATUS, Topics, extra_messages, link_messages, main_messages};
@@ -42,6 +43,8 @@ pub struct Command {
     pub payload: String,
     /// When it arrived.
     pub received: Instant,
+    /// The same moment on the clock that counts suspend (see [`clock`]).
+    pub boot: Option<Duration>,
     /// Why it must never run (retained, redelivered and so on). It is still
     /// handed to the engine, so that the refusal is logged and shown.
     pub refused: Option<&'static str>,
@@ -54,6 +57,7 @@ impl Command {
             key: key.into(),
             payload: payload.into(),
             received: Instant::now(),
+            boot: boot_time(),
             refused: None,
         }
     }
@@ -146,8 +150,10 @@ impl<S: Sink> Engine<S> {
         self.sink.publish(&l, "ON", true);
     }
 
-    /// The frame `command` returned was written to the socket in full. Until
-    /// this is called the write counts as not sent.
+    /// The frame `command` returned was written to the socket in full: it is in
+    /// the kernel's buffer, which is not to say the unit has it. The write stays
+    /// pending until the unit's report confirms it. Until this is called it
+    /// counts as not sent.
     pub fn written(&mut self) {
         let Some(p) = self.pending.last_mut() else {
             return;
@@ -155,7 +161,7 @@ impl<S: Sink> Engine<S> {
         p.written = true;
         if p.plan.link_drop {
             log::warn(&format!(
-                "write sent control={} value={} source={}: POWER OFF sent, everything on the outputs loses power",
+                "write sent control={} value={} source={}: POWER OFF sent, not yet confirmed; if the unit gets it, everything on the outputs loses power",
                 p.plan.key, p.plan.shown, p.source
             ));
         } else {
@@ -451,9 +457,13 @@ impl<S: Sink> Engine<S> {
     /// not to run or is older than [`MAX_COMMAND_AGE`]. Returns the frame to
     /// send at once.
     pub fn handle_queued(&mut self, c: &Command, now: Instant) -> Option<Vec<u8>> {
-        let age = now.saturating_duration_since(c.received);
+        let mono = now.saturating_duration_since(c.received);
+        let age = clock::age(mono, c.boot, boot_time());
         let why = match c.refused {
             Some(why) => why.to_string(),
+            None if age == Duration::MAX => {
+                "stale, its age is not known (the clock cannot be read)".into()
+            }
             None if age > MAX_COMMAND_AGE => format!("stale, received {} s ago", age.as_secs()),
             None => return self.command(&c.key, &c.payload, now, "mqtt"),
         };
@@ -542,15 +552,45 @@ pub fn run_link<S: Read + Write, K: Sink>(
     stop: &AtomicBool,
     stale: Duration,
 ) -> LinkEnd {
+    run_link_on(engine, stream, cmds, generation, stop, stale, boot_time)
+}
+
+/// [`run_link`] with the boot clock chosen by the caller.
+fn run_link_on<S: Read + Write, K: Sink>(
+    engine: &mut Engine<K>,
+    stream: &mut S,
+    cmds: &Receiver<Command>,
+    generation: &AtomicU64,
+    stop: &AtomicBool,
+    stale: Duration,
+    boot: impl Fn() -> Option<Duration>,
+) -> LinkEnd {
     // Commands that piled up while the link was down are old: drop them.
     engine.drop_queued(cmds, "queued while the unit was away");
     let mut reader = FrameReader::new();
     let mut buf = [0u8; 4096];
+    let mut last_turn = (Instant::now(), boot());
     loop {
         if stop.load(Ordering::Relaxed) {
             return LinkEnd::Stop;
         }
-        match stream.read(&mut buf) {
+        let read = stream.read(&mut buf);
+        // A turn takes a fraction of a second. After a suspend or a long stall,
+        // what is still queued for the unit is too old: give the link up, which
+        // throws it away.
+        let turn = (Instant::now(), boot());
+        let gap = turn.0.saturating_duration_since(last_turn.0);
+        // Without the boot clock `Instant` alone has to do here: reading must
+        // go on. A command is still refused when its age is not known.
+        let gap = match (last_turn.1, turn.1) {
+            (Some(_), Some(_)) => clock::age(gap, last_turn.1, turn.1),
+            _ => gap,
+        };
+        if gap > MAX_COMMAND_AGE {
+            return LinkEnd::Stale;
+        }
+        last_turn = turn;
+        match read {
             Ok(0) => return LinkEnd::Closed,
             Ok(n) => {
                 reader.push(&buf[..n]);
@@ -559,11 +599,10 @@ pub fn run_link<S: Read + Write, K: Sink>(
                     engine.on_frame(&f, now);
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
+            // Not `TimedOut`: an idle read is `WouldBlock`, while `TimedOut` is
+            // the kernel giving the connection up. Read on, and the next read
+            // is an end of stream, which would confirm a power off.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
             Err(e) => return LinkEnd::Io(e.kind().to_string()),
         }
         let now = Instant::now();
@@ -601,7 +640,28 @@ pub fn open(host: &str, port: u16) -> Result<TcpStream, String> {
     s.set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     let _ = s.set_nodelay(true);
+    die_with_the_link(&s).map_err(|e| format!("cannot set up the socket: {}", e.kind()))?;
     Ok(s)
+}
+
+/// A command the unit has not acknowledged must not reach it late.
+///
+/// Linger 0: however the socket is closed (link given up, or the process
+/// ending or killed) it is reset, and bytes still queued are thrown away.
+/// `TCP_USER_TIMEOUT` (Linux): the kernel itself gives the connection up when
+/// data stays unacknowledged, or cannot be sent, for [`MAX_COMMAND_AGE`].
+///
+/// What can still arrive: a frame already on the air or in a queue below TCP;
+/// one the unit's own network stack has and its program has not read; one TCP
+/// resends before the timeout runs out (it runs from the send, so up to about
+/// twice [`MAX_COMMAND_AGE`] after the command was received); and one resent
+/// by the kernel right after a suspend, before this program runs again.
+fn die_with_the_link(s: &TcpStream) -> std::io::Result<()> {
+    let sock = socket2::SockRef::from(s);
+    sock.set_linger(Some(Duration::ZERO))?;
+    #[cfg(target_os = "linux")]
+    sock.set_tcp_user_timeout(Some(MAX_COMMAND_AGE))?;
+    Ok(())
 }
 
 /// Connect, run, reconnect with backoff (2 s doubling to 60 s) until `stop`.
@@ -629,6 +689,8 @@ pub fn serve<K: Sink>(
                     stop,
                     cfg.stale_timeout,
                 );
+                // Reset at once: what the unit has not got is thrown away.
+                drop(stream);
                 // First, so that the outcome of a write still waiting is what
                 // "Last write" ends up showing.
                 engine.drop_queued(cmds, "the link to the unit was lost");
@@ -1106,6 +1168,146 @@ mod tests {
         }
     }
 
+    /// A link the kernel gave up: the read fails with "timed out" once, and
+    /// the next one is an end of stream.
+    struct TimedOutLink(bool);
+    impl Read for TimedOutLink {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                Ok(0)
+            } else {
+                Err(ErrorKind::TimedOut.into())
+            }
+        }
+    }
+    impl Write for TimedOutLink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_connection_that_timed_out_is_not_read_as_the_unit_closing_it() {
+        let (mut e, _) = engine(true);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let end = run_link(
+            &mut e,
+            &mut TimedOutLink(false),
+            &rx,
+            &AtomicU64::new(0),
+            &AtomicBool::new(false),
+            Duration::from_secs(20),
+        );
+        assert!(matches!(end, LinkEnd::Io(_)), "{end:?}");
+    }
+
+    /// A read that returns only after the loop has stood still too long.
+    struct Stalled(std::sync::mpsc::Sender<Command>);
+    impl Read for Stalled {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(MAX_COMMAND_AGE + Duration::from_millis(100));
+            self.0.send(Command::new("ac_out", "OFF")).unwrap();
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for Stalled {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("nothing may be sent after a stall");
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stalled_loop_gives_the_link_up_before_sending_anything() {
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let end = run_link(
+            &mut e,
+            &mut Stalled(tx),
+            &rx,
+            &AtomicU64::new(0),
+            &AtomicBool::new(false),
+            Duration::from_secs(60),
+        );
+        assert_eq!(end, LinkEnd::Stale);
+    }
+
+    /// Pushes the fixture frames on the first read with a command behind them,
+    /// then asks the link to stop.
+    #[cfg(target_os = "linux")]
+    struct Pushes<'a> {
+        tx: std::sync::mpsc::Sender<Command>,
+        stop: &'a AtomicBool,
+        written: Vec<u8>,
+    }
+    #[cfg(target_os = "linux")]
+    impl Read for Pushes<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let bytes: Vec<u8> = include_str!("../tests/fixtures/delta_pro_frames.txt")
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+                .flat_map(|l| crate::frame::from_hex(l.split_once(' ').unwrap().1).unwrap())
+                .collect();
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            let mut c = ac_off();
+            c.boot = None;
+            self.tx.send(c).unwrap();
+            self.stop.store(true, Ordering::Relaxed);
+            Ok(bytes.len())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    impl Write for Pushes<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_clock_refuses_commands_but_not_reading() {
+        let (mut e, _) = engine(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let mut s = Pushes {
+            tx,
+            stop: &stop,
+            written: Vec::new(),
+        };
+        let end = run_link_on(
+            &mut e,
+            &mut s,
+            &rx,
+            &AtomicU64::new(0),
+            &stop,
+            Duration::from_secs(20),
+            || None,
+        );
+        assert_eq!(end, LinkEnd::Stop);
+        assert!(e.is_online());
+        let frame = encode(4, 32, 66, &[0, 255, 255, 255, 255, 255, 255]);
+        assert!(
+            !s.written
+                .windows(frame.len())
+                .any(|w| w == frame.as_slice())
+        );
+        assert!(
+            e.last_write().contains("age is not known"),
+            "{}",
+            e.last_write()
+        );
+    }
+
     /// A quiet link that records what is written. On the first read it queues
     /// `arrives`, then it asks the link to stop.
     struct Quiet<'a> {
@@ -1201,6 +1403,21 @@ mod tests {
         let (sent, last) = link_sends(true, vec![], vec![retained]);
         assert_eq!(sent, 0);
         assert_eq!(last, "ac_out OFF: refused, retained");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_from_before_a_suspend_is_not_sent() {
+        // As after an hour asleep: `Instant` says just received, the boot clock
+        // does not.
+        let mut old = ac_off();
+        old.boot = Some(Duration::ZERO);
+        if boot_time().is_some_and(|t| t <= MAX_COMMAND_AGE) {
+            return; // the host started seconds ago
+        }
+        let (sent, last) = link_sends(true, vec![], vec![old]);
+        assert_eq!(sent, 0);
+        assert!(last.contains("refused, stale"), "{last}");
     }
 
     #[test]
