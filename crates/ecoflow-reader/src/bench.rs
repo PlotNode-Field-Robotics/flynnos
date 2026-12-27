@@ -138,12 +138,12 @@ pub fn write_once<S: Read + Write>(
     ))
 }
 
-/// After a power-off command was written: confirmed when the unit closes the
-/// link; unknown when the link fails or the unit goes silent for the second half
-/// of `timeout`; a MISMATCH if it keeps reporting.
+/// After a power-off command was written: unknown when the link closes or fails,
+/// or the unit goes silent for the second half of `timeout`; a MISMATCH if it
+/// keeps reporting. Never confirmed: nothing the unit sends says that it is off.
 fn power_off_result<S: Read>(
     s: &mut S,
-    mut out: String,
+    out: String,
     sent: Instant,
     timeout: Duration,
 ) -> Result<String, String> {
@@ -153,11 +153,10 @@ fn power_off_result<S: Read>(
     while sent.elapsed() < timeout {
         match s.read(&mut buf) {
             Ok(0) => {
-                out.push_str(&format!(
-                    "power off confirmed: the unit closed the link after {} ms\n",
+                return Err(format!(
+                    "{out}UNKNOWN: power off sent, not confirmed: the link closed after {} ms, which does not prove that the unit is off; check the unit",
                     sent.elapsed().as_millis()
                 ));
-                return Ok(out);
             }
             Ok(n) => r.push(&buf[..n]),
             // `TimedOut` is the kernel giving the connection up, not idleness.
@@ -236,14 +235,15 @@ mod tests {
     }
 
     #[test]
-    fn power_off_dry_run_sends_nothing_and_a_closed_link_confirms_it() {
+    fn power_off_dry_run_sends_nothing_and_a_closed_link_does_not_confirm_it() {
         let mut r = Replay(Cursor::new(stream()), Vec::new());
         let out = write_once(&mut r, "power_off", "PRESS", false, Duration::from_secs(2)).unwrap();
         assert!(out.contains("dry run"));
         assert!(r.1.is_empty());
         let mut r = Replay(Cursor::new(stream()), Vec::new());
-        let out = write_once(&mut r, "power_off", "PRESS", true, Duration::from_secs(2)).unwrap();
-        assert!(out.contains("power off confirmed"), "{out}");
+        let e = write_once(&mut r, "power_off", "PRESS", true, Duration::from_secs(2))
+            .expect_err("a closed link confirms nothing");
+        assert!(e.contains("not confirmed: the link closed"), "{e}");
         assert_eq!(&r.1[12..16], &[0x20, 2, 32, 41]);
         let mut r = Replay(Cursor::new(stream()), Vec::new());
         assert!(write_once(&mut r, "power_off", "ON", true, Duration::from_secs(2)).is_err());

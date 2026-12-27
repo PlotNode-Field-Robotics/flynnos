@@ -26,8 +26,8 @@ ecoflow-reader --write power_off=PRESS --host ADDRESS --yes --allow-writes  # sw
 ```
 
 Writes go one at a time. Power off (2/32/41) is a button: it takes only `PRESS`
-and is confirmed only when the unit closes the link after the command was sent;
-a failed link or silence is reported as not confirmed. Factory reset is not in
+and is never confirmed: a closed link, a failed link and silence are all reported
+as not confirmed, and a unit that reports again as still on. Factory reset is not in
 the code.
 
 The service (what the add-on runs) is `ecoflow-reader --config /data/options.json`
