@@ -83,6 +83,48 @@ with sync_playwright() as p:
         for flag in ('wangone', 'wanmissing'):
             drawn, = texts('network', flag, 'flynnos-network-map svg text')
             expect(f'map draws {flag} as unknown', 'WAN UNKNOWN' in drawn and 'WAN DOWN' not in drawn, drawn)
+        # the WAN tile speaks only about the WAN; the mesh warning stays in the header and notices (FT-1941)
+        for view, flag, want in (('network', 'red', 'Online'), ('network', 'wangone', 'Unknown'), ('network', 'wanmissing', 'Unknown')):
+            tiles, = texts(view, flag, 'flynnos-stat .st:has(.lbl:text-is("WAN"))')
+            expect(f'WAN tile {flag}', want in tiles and 'Degraded' not in tiles and 'eero node' not in tiles, tiles)
+        chips, notes = texts('overview', 'red', 'flynnos-header .chips', 'flynnos-notices .n b')
+        expect('mesh warning stays', 'DEGRADED' in chips and 'eero Node C is offline' in notes, (chips, notes))
+        # 'Last seen' is when the device was last heard from, not when its Up entity last moved (FT-1941)
+        pg = b.new_page()
+        pg.on('pageerror', lambda e: errors.append(f'last seen: pageerror: {e}'))
+        pg.goto(f'http://127.0.0.1:{port}/addons/flynnos-dashboards/test/harness.html?view=overview')
+        pg.wait_for_function('window.__ready===true', timeout=15000)
+        pg.evaluate("""() => {
+          const now = Date.now(); const at = (ms) => new Date(now - ms).toISOString(); const D = 4 * 86400e3; const H = 2 * 3600e3;
+          const st = (state, age) => ({ state, attributes: {}, last_changed: at(age), last_updated: at(age) });
+          const up = 'binary_sensor.eg4_1_up';
+          const mk = (states, { entities, connected, history = [] } = {}) => ({ states, entities, connected, config: {}, locale: {},
+            callWS: async (m) => Object.fromEntries(m.entity_ids.map((id) => [id, history.map(([s, age]) => ({ s, lu: (now - age) / 1000 }))])) });
+          const card = (cfg, hass) => { const e = document.createElement('flynnos-status-tile'); e.setConfig({ name: 'T', entity: up, ...cfg }); document.body.appendChild(e); e.hass = hass; return e; };
+          const reg = { [up]: { device_id: 'd1' }, 'sensor.other_name_power': { device_id: 'd1' } };
+          /* history is cached by entity list, so each down case has its own id */
+          const down = (id, cur, history) => card({ entity: id }, mk({ [id]: cur }, { history }));
+          const dead = st('unavailable', 60e3);
+          window.__ls = {
+            registry: card({}, mk({ [up]: st('on', D), 'sensor.other_name_power': st('5', 4e3) }, { entities: reg })),
+            prefix: card({}, mk({ [up]: st('on', D), 'sensor.eg4_1_pv_power': st('5', 300e3) })),
+            quiet: card({}, mk({ [up]: st('on', D), 'sensor.eg4_1_pv_power': st('5', H) })),
+            unavailableSibling: card({}, mk({ [up]: st('on', D), 'sensor.eg4_1_pv_power': st('unavailable', 4e3) })),
+            downKnown: down('binary_sensor.one_up', dead, [['on', D], ['unavailable', H]]),
+            offKnown: down('binary_sensor.two_up', st('off', H), [['on', D], ['off', H]]),
+            downUnknown: down('binary_sensor.three_up', dead, [['unavailable', D]]),
+            ha: card({ icon: 'ha', entity: 'sensor.sun_next_dawn' }, mk({ 'sensor.sun_next_dawn': st('x', D) }, { connected: true })),
+            haOffline: card({ icon: 'ha', entity: 'sensor.sun_next_dawn' }, mk({ 'sensor.sun_next_dawn': st('x', D) }, { connected: false })),
+            later: card({}, mk({ [up]: st('on', D) })),
+          };
+          /* a sibling reporting must repaint the tile although the Up entity did not change */
+          window.__ls.later.hass = mk({ [up]: window.__ls.later.hass.states[up], 'sensor.eg4_1_pv_power': st('7', 1e3) });
+        }""")
+        pg.wait_for_timeout(2500)  # cards paint at most every 2 s
+        got = pg.evaluate("() => Object.fromEntries(Object.entries(window.__ls).map(([k, e]) => [k, e.shadowRoot.querySelector('.seen').textContent]))")
+        want = {'registry': 'now', 'prefix': '5 m', 'quiet': '—', 'unavailableSibling': '—', 'downKnown': '2 h', 'offKnown': '2 h', 'downUnknown': '—', 'ha': 'now', 'haOffline': '—', 'later': 'now'}
+        expect('last seen', got == want, got)
+        pg.close()
         head, notes = texts('overview', 'fo=stale', 'flynnos-header h1', 'flynnos-notices .n b')
         expect('stale backup raises a notice', 'Everything is running.' not in head and 'sea backup stale' in notes, (head, notes))
         expect('healthy problem flags raise none', 'flynnosd problem' not in notes and 'Something is down' not in notes, notes)
