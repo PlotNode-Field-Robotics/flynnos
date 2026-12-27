@@ -29,8 +29,9 @@ pub const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 /// trust the file a killed dockerd leaves behind, so the process is asked
 /// after with signal 0, which answers for another user's process even where
 /// `ProtectProc=` hides it from `/proc`. A pid taken over by something else
-/// would pass. dockerd removes the file only as it exits, so a question asked
-/// while it is still stopping its containers can bring it back.
+/// would pass. This is the second line of defence: dockerd removes the file
+/// only as it exits, and it is the proxy's units that stop before dockerd does
+/// (`PartOf=` and `After=docker.service`) that cover the stop itself.
 pub const DOCKER_PIDFILE: &str = "/run/docker.pid";
 
 /// What is asked of Docker for `/events`: containers only, and only the

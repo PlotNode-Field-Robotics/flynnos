@@ -1,12 +1,34 @@
 # The read-only Docker proxy's socket (FT-1391). Ships disabled; see the
 # README ("The Docker collector and its read-only proxy") to install it.
 #
-# Only root and the tentacle group can connect. Nothing here needs Docker to
-# be there or running, and nothing of the Tentacle's depends on this unit.
+# Only root and the tentacle group can connect. Nothing of the Tentacle's
+# depends on this unit.
+#
+# It goes down and comes back with Docker. systemd may hold Docker's own
+# socket, so a request made while dockerd is stopping would wait there and
+# start it again:
+#   PartOf=            a stop or restart of docker.service (a crash restart
+#                      too) is passed on to this unit and the service
+#   After=             ...and, stopping being the reverse of starting, both are
+#                      gone before dockerd is told to stop
+#   WantedBy= (below)  starting Docker starts this socket again, at boot too
+# Never Requires=, BindsTo= or Wants= on Docker: those would start it.
+#
+# DefaultDependencies=no: by default a socket is Before=sockets.target.
+# docker.service is After=basic.target, which is After=sockets.target, so with
+# After=docker.service that is an ordering cycle. The other defaults of a
+# socket unit (systemd.socket(5)) are written out by hand.
 
 [Unit]
 Description=Read-only Docker proxy socket for the Tentacle
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle
+PartOf=docker.service
+After=docker.service
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Socket]
 ListenStream=/run/docker-events-proxy.sock
@@ -16,4 +38,4 @@ SocketMode=0660
 RemoveOnStop=yes
 
 [Install]
-WantedBy=sockets.target
+WantedBy=docker.service

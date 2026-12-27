@@ -238,16 +238,84 @@ fn the_units_keep_their_promises() {
     ] {
         assert!(service.lines().any(|l| l == line), "{line}");
     }
-    // nothing ties the Tentacle or these units to Docker's own units
-    for unit in [socket, service, include_str!("../dist/tentacle.service")] {
-        for l in unit.lines().filter(|l| !l.starts_with('#')) {
-            assert!(
-                !l.contains("docker.service") && !l.contains("docker.socket"),
-                "{l}"
-            );
+    // the proxy goes down with Docker and never starts it; the Tentacle is
+    // tied to neither
+    let directives = |unit: &str| -> Vec<String> {
+        unit.lines()
+            .filter(|l| !l.starts_with('#') && l.contains("docker.s"))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        directives(socket),
+        [
+            "PartOf=docker.service",
+            "After=docker.service",
+            "WantedBy=docker.service"
+        ]
+    );
+    assert_eq!(
+        directives(service),
+        [
+            "After=docker-events-proxy.socket docker.service",
+            "PartOf=docker.service"
+        ]
+    );
+    let tentacle = include_str!("../dist/tentacle.service");
+    assert!(directives(tentacle).is_empty());
+    assert!(!tentacle.contains("\nRequires="));
+}
+
+/// systemd itself loads the units beside a stand-in Docker and finds no
+/// ordering cycle; without `DefaultDependencies=no` it finds one, which shows
+/// that it looks.
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_finds_no_ordering_cycle() {
+    let socket = include_str!("../dist/docker-events-proxy.socket");
+    let service = include_str!("../dist/docker-events-proxy.service")
+        .replace("/usr/local/bin/tentacle docker-proxy", "/bin/true");
+    // as docker-ce's: an ordinary service, so after basic.target
+    let docker = "[Unit]\nRequires=basic.target\nAfter=basic.target\n\
+                  [Service]\nExecStart=/bin/true\n";
+    let verify = |name: &str, socket: &str| -> Option<String> {
+        let d = std::env::temp_dir().join(format!("tdp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("docker.service.wants")).unwrap();
+        let units = [
+            ("docker.service", docker),
+            ("docker-events-proxy.socket", socket),
+            ("docker-events-proxy.service", &service),
+        ];
+        for (unit, text) in units {
+            std::fs::write(d.join(unit), text).unwrap();
         }
-    }
-    assert!(!include_str!("../dist/tentacle.service").contains("\nRequires="));
+        std::os::unix::fs::symlink(
+            d.join("docker-events-proxy.socket"),
+            d.join("docker.service.wants/docker-events-proxy.socket"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("systemd-analyze")
+            .args(["verify", "--man=no"])
+            .args(units.map(|(unit, _)| d.join(unit)))
+            .output();
+        let _ = std::fs::remove_dir_all(&d);
+        let out = out.ok()?;
+        Some(String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let Some(said) = verify("units", socket) else {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "no systemd-analyze"
+        );
+        return;
+    };
+    assert!(!said.contains("ordering cycle"), "{said}");
+    assert!(!said.contains("docker-events-proxy.socket:"), "{said}");
+    assert!(!said.contains("docker-events-proxy.service:"), "{said}");
+    let cyclic = socket.replace("\nDefaultDependencies=no\n", "\n");
+    let said = verify("cycle", &cyclic).unwrap();
+    assert!(said.contains("ordering cycle"), "{said}");
 }
 
 #[cfg(unix)]

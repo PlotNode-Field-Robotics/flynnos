@@ -4,12 +4,16 @@
 # thing between the Tentacle and Docker (crates/tentacle/src/docker_proxy.rs).
 # Make the user first:
 #   useradd --system --no-create-home --shell /usr/sbin/nologin docker-events-proxy
+#
+# PartOf= and After=docker.service: it stops before dockerd does, as the
+# socket unit explains. Never Requires=, BindsTo= or Wants= on Docker.
 
 [Unit]
 Description=Read-only Docker proxy for the Tentacle
 Documentation=https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/crates/tentacle
 Requires=docker-events-proxy.socket
-After=docker-events-proxy.socket
+After=docker-events-proxy.socket docker.service
+PartOf=docker.service
 
 [Service]
 Type=simple

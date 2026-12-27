@@ -532,6 +532,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now docker-events-proxy.socket
 ```
 
+`enable` puts the socket under `docker.service` (`docker.service.wants/`), not
+`sockets.target`, so Docker must be a systemd service of that name.
+
 Then set this in `/etc/tentacle/tentacle.toml` and `sudo systemctl restart
 tentacle`:
 
@@ -554,14 +557,31 @@ sudo userdel docker-events-proxy
 An update replaces the `tentacle` program; the running proxy sees that within
 30 seconds and exits, and the Tentacle's next connection starts the new one.
 The proxy never starts Docker. systemd may be holding Docker's socket, and
-then a connect would start a stopped dockerd, so the proxy connects only while
-`/run/docker.pid` names a live process. Otherwise it answers 502 without
-connecting, and the collector tries again, waiting up to five minutes between
-tries; events of that gap are not replayed. A host whose dockerd writes another
-pid file (`--pidfile`, `"pidfile"` in `daemon.json`, rootless or snap Docker)
-always gets 502. One gap is left: dockerd removes the file only as it exits, so
-a question asked while it is still stopping its containers can start it again.
-To be sure it stays down: `sudo systemctl stop docker.socket docker.service`.
+then a connect would start a stopped dockerd. Two things prevent that:
+
+- Its units are `PartOf=` and `After=docker.service`, so they go down before
+  dockerd and come back after it:
+
+  | Docker | the proxy |
+  |---|---|
+  | `systemctl stop docker` | socket and service stop first; the socket file is gone and the collector waits, idle |
+  | `systemctl start docker`, or at boot | the socket starts again |
+  | `systemctl restart docker`, a package upgrade | stopped first, started again after |
+  | dockerd crashes and systemd restarts it | 502 while it is down, then restarted with it |
+  | dockerd fails and is not restarted | 502 |
+
+- It connects only while `/run/docker.pid` names a live process, and otherwise
+  answers 502 without connecting. A host whose dockerd writes another pid file
+  (`--pidfile`, `"pidfile"` in `daemon.json`, rootless or snap Docker) always
+  gets 502.
+
+What remains: stopping dockerd behind systemd's back (a signal by hand) does
+not stop the proxy first, so a question in those seconds can wait on Docker's
+socket. Docker's own unit restarts dockerd then anyway.
+
+The collector tries again by itself, waiting up to five minutes between tries;
+events of the gap, including those of containers Docker stops as it goes down,
+are not replayed.
 If the socket unit has failed (say the `docker` group was missing), fix the
 cause, then `sudo systemctl reset-failed 'docker-events-proxy*'` and
 `sudo systemctl restart docker-events-proxy.socket`.
