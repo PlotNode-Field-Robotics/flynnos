@@ -309,6 +309,7 @@ where
         first = false;
         drop_cancelled(&mut calls, &mut queued);
         let mut alive = true;
+        let mut answered = false;
         for c in &mut calls {
             c.sends += 1;
             if wr.write_all(c.line.as_bytes()).await.is_err() {
@@ -349,6 +350,7 @@ where
                     // a line cut short by the service's end is no message
                     let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
                     if let Some(id) = response_id(&v) {
+                        answered = true;
                         calls.retain(|c| c.id != id);
                     }
                     put(out, &format!("{l}\n")).await?;
@@ -356,6 +358,7 @@ where
             }
         }
         // the link is lost: answer what must not be repeated now, keep the rest
+        let pause = o.pause;
         o = Outage::new(limit);
         let (keep, lost): (Vec<Call>, Vec<Call>) = calls
             .into_iter()
@@ -363,6 +366,13 @@ where
         calls = keep;
         for c in &lost {
             put(out, &not_known(&c.id)).await?;
+        }
+        // a service that greets and hangs up, again and again, is not asked
+        // in a busy loop: the pause grows on until an answer came through
+        if !answered {
+            o.pause = pause;
+            let pause = tokio::time::sleep(o.next_pause());
+            let _ = watching(&mut input, &mut queued, pause).await;
         }
     }
 }

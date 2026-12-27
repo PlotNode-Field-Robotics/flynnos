@@ -365,6 +365,36 @@ fn a_service_that_never_comes_ends_the_job_at_the_limit_with_a_plain_message() {
 }
 
 #[test]
+fn a_service_that_greets_and_hangs_up_is_not_asked_in_a_busy_loop() {
+    let d = dir("jwhang");
+    let ledger = d.join("l.seg");
+    let listener = listen(&ledger);
+    let asked = Arc::new(Mutex::new(0));
+    let n = asked.clone();
+    std::thread::spawn(move || {
+        for c in listener.incoming().map_while(Result::ok) {
+            *n.lock().unwrap() += 1;
+            let mut from = BufReader::new(&c);
+            for answer in [
+                r#"{"ok":true,"pid":1}"#,
+                r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            ] {
+                let _ = from.read_line(&mut String::new());
+                let _ = writeln!(&c, "{answer}");
+            }
+        }
+    });
+    let mut c = joining(&ledger, "60");
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = c.kill();
+    let _ = c.wait();
+    // pauses of 0.1, 0.2, 0.4, 0.8 and 1.6 s: a handful, not thousands
+    let n = *asked.lock().unwrap();
+    assert!((2..=10).contains(&n), "asked {n} times in 3 s");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_refusal_is_not_waited_out() {
     let d = dir("jwno");
     let ledger = d.join("l.seg");
