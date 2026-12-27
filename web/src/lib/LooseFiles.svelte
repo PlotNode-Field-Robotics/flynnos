@@ -43,11 +43,23 @@
     else ticked.delete(blob);
   }
 
-  /** Tick a group, up to the cap; or, when it is all ticked, untick it. */
+  /** What a group's one button does now: tick as many of it as the cap
+   * allows, or, when those are ticked, untick the group. */
+  function groupButton(files: LooseFile[]) {
+    const mine = files.filter((f) => ticked.has(f.blob)).length;
+    const most = Math.min(files.length, MAX_SET - ticked.size + mine);
+    const untick = mine > 0 && mine >= most;
+    const n = files.length;
+    const label = untick
+      ? mine < n ? 'Untick all' : `Untick all in this group (${n})`
+      : most > 0 && most < n ? `Tick the first ${most} of ${n}` : `Tick all in this group (${n})`;
+    return { untick, label, idle: !untick && most === 0 };
+  }
+
   function tickGroup(files: LooseFile[]) {
-    const all = files.every((f) => ticked.has(f.blob));
+    const { untick } = groupButton(files);
     for (const f of files) {
-      if (all) ticked.delete(f.blob);
+      if (untick) ticked.delete(f.blob);
       else if (ticked.size < MAX_SET) ticked.add(f.blob);
     }
   }
@@ -87,9 +99,8 @@
           <h3 id={`loose-${g.id}-h`}>{g.title} ({g.count})</h3>
           {#if !g.files.length}<p class="hint">These are not shown: the list is full with the files above.</p>{/if}
           {#if choosing && g.files.length}
-            <button type="button" class="btn btn-quiet" onclick={() => tickGroup(g.files)}>
-              {g.files.every((f) => ticked.has(f.blob)) ? 'Untick' : 'Tick'} all in this group ({g.files.length})
-            </button>
+            {@const b = groupButton(g.files)}
+            <button type="button" class="btn btn-quiet" disabled={b.idle} onclick={() => tickGroup(g.files)}>{b.label}</button>
           {/if}
           <ul>
             {#each g.files as f (f.blob)}

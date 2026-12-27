@@ -134,6 +134,8 @@ export interface MockState {
   storedFiles: Record<string, StoredFileMock>;
   /** What GET /owner/files answers; null: it fails. Absent: no such files. */
   loose?: { files: { blob: string; names: string[]; name_hidden: boolean; older?: string[]; never_used: boolean; from: { item: string; removed_at: number | null } | null; mime: string; size: number; uploaded: { at: number; by: string } }[]; total: number; never: number; hidden: number } | null;
+  /** Hashes a set's plan already finds in use. */
+  blockedAtPlan?: string[];
   /** Hashes that come into use after a set is planned, before the passkey. */
   comesIntoUse?: string[];
   /** The next forget is done, but the server could not delete everything. */
@@ -2052,7 +2054,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (op.op === 'forget_files') {
           const id = `pl-own-${state.ownerPlans.size + 1}`;
           state.ownerPlans.set(id, op);
-          return json(route, 200, { ok: true, plan_id: id, step_up: requestOptions() });
+          const used = new Set((state.blockedAtPlan ?? []).map((h) => `blob:sha256:${h}`));
+          const left = (op.blobs as string[]).filter((x) => used.has(x)).map((blob) => ({ blob, why: 'it is not on the list of files on nothing: something may use it now' }));
+          return json(route, 200, { ok: true, plan_id: id, step_up: requestOptions(), count: (op.blobs as string[]).length - left.length, left });
         }
         if (op.op === 'forget_file') {
           const f = state.storedFiles[String(op.blob).replace('blob:sha256:', '')];

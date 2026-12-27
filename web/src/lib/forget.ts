@@ -76,10 +76,16 @@ export function listLoose(): Promise<LooseList> {
   return getJson<LooseList>('/owner/files');
 }
 
+/** A file of a set that is not forgotten. */
+export interface LeftFile {
+  blob: string;
+  why: string;
+}
+
 /** What `forget_files` answers: the files that went and those that stayed. */
 export interface ForgetSetReply {
   forgotten: string[];
-  left: { blob: string; why: string }[];
+  left: LeftFile[];
   purge_incomplete?: boolean;
 }
 

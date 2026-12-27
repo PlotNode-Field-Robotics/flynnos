@@ -59,10 +59,11 @@ export class PlanDiffers extends Error {}
  * the plan is applied. The server refuses every op but its few. With `shown`
  * (the ids the person was told it changes), a plan for any other set throws
  * `PlanDiffers` before the passkey check. `recheck` runs after the plan is
- * made and before the passkey check, and throws to stop it. Answers what the
+ * made and before the passkey check, gets the plan's answer, and throws to
+ * stop it. Answers what the
  * apply answered.
  */
-export async function asOwner<R = unknown>(op: Record<string, unknown>, reason: string, shown?: string[], recheck?: () => Promise<void>): Promise<R> {
+export async function asOwner<R = unknown>(op: Record<string, unknown>, reason: string, shown?: string[], recheck?: (plan: object) => Promise<void>): Promise<R> {
   needPasskeys();
   const env: CommandEnvelope = { v: 1, mode: 'plan', ops: [op], idempotency_key: newKey(), reason };
   const p = await postJson<{ plan_id: string; preview?: { op?: string; id?: string }[]; step_up: RequestOptionsReply }>('/owner/begin', env);
@@ -71,7 +72,7 @@ export async function asOwner<R = unknown>(op: Record<string, unknown>, reason: 
     const planned = (p.preview ?? []).filter((r) => r.op !== 'bulk').map((r) => r.id);
     if (planned.length !== shown.length || !shown.every((id) => planned.includes(id))) throw new PlanDiffers();
   }
-  await recheck?.();
+  await recheck?.(p);
   const out = await getAssertion(p.step_up);
   return await confirmed(
     postJson<R>('/owner/finish', {

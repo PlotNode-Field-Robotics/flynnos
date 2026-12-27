@@ -187,3 +187,47 @@ test('one passkey check forgets the ticked files and names the one that stayed',
   await expect(list.getByRole('checkbox')).toHaveCount(0);
   expect(state.ownerApplied).toEqual([{ op: 'forget_files', blobs: [ZIP_HASH, PNG_HASH, 'c'.repeat(64)].map((h) => `blob:sha256:${h}`) }]);
 });
+
+test('a group over the cap ticks its first 100 and then unticks', async ({ page }) => {
+  const files = Array.from({ length: 150 }, (_, n) => row(n.toString(16).padStart(64, '0'), [`file ${n}.zip`]));
+  await start(page, { loose: { files, total: 150, never: 150, hidden: 0 } });
+  await chip(page).click();
+  const list = page.getByTestId('loose-files');
+  await list.getByRole('button', { name: 'Choose files' }).click();
+  await list.getByRole('button', { name: 'Tick the first 100 of 150' }).click();
+  await expect(list.getByRole('checkbox', { checked: true })).toHaveCount(100);
+  await expect(list.getByRole('checkbox', { name: 'file 100.zip' })).toBeDisabled();
+  await expect(list.getByTestId('loose-bar')).toContainText('100 is the most at once.');
+  await expect(list.getByTestId('loose-bar').getByRole('button')).toHaveText('Forget 100 files…');
+  await list.getByRole('button', { name: 'Untick all' }).click();
+  await expect(list.getByRole('checkbox', { checked: true })).toHaveCount(0);
+});
+
+test('a left file is said before the passkey check, and the ticks stay on their files', async ({ page }) => {
+  const state = await start(page, { loose: three(), blockedAtPlan: ['c'.repeat(64)] });
+  await chip(page).click();
+  const list = page.getByTestId('loose-files');
+  await list.getByRole('button', { name: 'Choose files' }).click();
+  await list.getByRole('checkbox', { name: 'old photo.png' }).check();
+  await list.getByRole('checkbox', { name: 'note.txt' }).check();
+  // under him: one file goes, a new one arrives
+  const added = row('d'.repeat(64), ['new scan.zip']);
+  state.loose = { files: [added, ...three().files.slice(1)], total: 3, never: 1, hidden: 0 };
+  await list.getByTestId('loose-bar').getByRole('button', { name: 'Forget 2 files…' }).click();
+  const sheet = page.getByTestId('forget-set-sheet');
+  await expect(sheet.getByTestId('forget-set-names')).toContainText(/Uploaded .*2026.* by desk-a/);
+  await expect(sheet.getByTestId('forget-set-names')).toContainText(/was on CDX-40, removed .*2026/);
+  await expect(sheet.getByTestId('forget-set-names')).toContainText('taken off FT-12');
+  await page.getByLabel('I understand this cannot be undone').check();
+  await page.getByTestId('forget-set-passkey').click();
+  await expect(sheet.getByTestId('forget-set-note')).toContainText('1 of the ticked files cannot go. Nothing is forgotten yet.');
+  await expect(sheet.getByTestId('forget-set-left')).toContainText('note.txt');
+  await expect(sheet.getByTestId('forget-set-names').locator('li')).toHaveText([/old photo\.png/]);
+  await expect(page.getByTestId('forget-set-passkey')).toBeDisabled();
+  expect(state.ownerApplied).toEqual([]);
+  await expect(list).toContainText('new scan.zip');
+  await expect(list).not.toContainText('parts list.zip');
+  await expect(list.getByRole('checkbox', { name: 'new scan.zip' })).not.toBeChecked();
+  await expect(list.getByRole('checkbox', { name: 'old photo.png' })).toBeChecked();
+  await expect(list.getByRole('checkbox', { name: 'note.txt' })).toBeChecked();
+});
