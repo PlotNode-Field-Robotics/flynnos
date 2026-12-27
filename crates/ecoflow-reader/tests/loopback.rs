@@ -6,13 +6,14 @@ use ecoflow_reader::crc::crc16;
 #[cfg(target_os = "linux")]
 use ecoflow_reader::device::MAX_COMMAND_AGE;
 use ecoflow_reader::device::testing::Recorder;
-use ecoflow_reader::device::{Command, Engine, LinkEnd, open, run_link};
+use ecoflow_reader::device::{Command, Engine, LinkEnd, Sink, open, run_link, serve};
+use ecoflow_reader::fake::FakeUnit;
 use ecoflow_reader::frame::{FrameReader, from_hex};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::{Arc, Mutex, mpsc::Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -234,4 +235,106 @@ fn the_socket_gives_up_on_unacknowledged_data_within_the_command_age_limit() {
     let sock = socket2::SockRef::from(&s);
     assert_eq!(sock.tcp_user_timeout().unwrap(), Some(MAX_COMMAND_AGE));
     assert_eq!(sock.linger().unwrap(), Some(Duration::ZERO));
+}
+
+/// A recorder that can be read while `serve` runs.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Recorder>>);
+
+impl Sink for Shared {
+    fn publish(&mut self, topic: &str, payload: &str, retain: bool) {
+        self.0.lock().unwrap().publish(topic, payload, retain);
+    }
+}
+
+impl Shared {
+    /// Wait (30 s at most) until the last message on `topic` contains `text`.
+    fn wait_for(&self, topic: &str, text: &str) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !self
+            .0
+            .lock()
+            .unwrap()
+            .last(topic)
+            .is_some_and(|p| p.contains(text))
+        {
+            assert!(Instant::now() < until, "no {text:?} on {topic}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A unit that takes the power-off frame, closes the link and stays on. Serves
+/// one connection after another until `stop`; returns how many power-off frames
+/// it got.
+fn closes_but_stays_on(l: &TcpListener, stop: &AtomicBool) -> usize {
+    let unit = FakeUnit::new();
+    let mut offs = 0;
+    l.set_nonblocking(true).unwrap();
+    while !stop.load(Ordering::Relaxed) {
+        let Ok((mut s, _)) = l.accept() else {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut reader = FrameReader::new();
+        let before = offs;
+        while offs == before && !stop.load(Ordering::Relaxed) {
+            if unit.pushes().any(|f| s.write_all(f).is_err()) {
+                break;
+            }
+            let mut buf = [0u8; 512];
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => reader.push(&buf[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+            while let Some(f) = reader.next_frame() {
+                if (f.dst, f.cmd_set, f.cmd_id) == (2, 32, 41) {
+                    offs += 1;
+                }
+            }
+        }
+    }
+    offs
+}
+
+#[test]
+fn a_unit_that_closes_the_link_on_a_power_off_but_stays_on_is_shown_as_on() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = cfg(20);
+    c.port = l.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let unit = thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || closes_but_stays_on(&l, &stop)
+    });
+    let sink = Shared::default();
+    let (tx, rx) = mpsc::channel();
+    let service = thread::spawn({
+        let (sink, stop) = (sink.clone(), Arc::clone(&stop));
+        move || {
+            let e = Engine::new(c.clone(), sink, "homeassistant", Instant::now());
+            serve(e, &c, &rx, &AtomicU64::new(1), &stop);
+        }
+    });
+    let base = "ecoflow_reader/ecoflow_delta_pro";
+    sink.wait_for(&format!("{base}/availability"), "online");
+    tx.send(Command::new("power_off", "PRESS")).unwrap();
+    sink.wait_for(&format!("{base}/availability"), "offline");
+    sink.wait_for(
+        &format!("{base}/state"),
+        "power_off PRESS: NOT confirmed, the unit is on",
+    );
+    stop.store(true, Ordering::Relaxed);
+    service.join().unwrap();
+    assert_eq!(unit.join().unwrap(), 1, "the power off is sent only once");
+    let rec = sink.0.lock().unwrap();
+    assert!(
+        !rec.msgs
+            .iter()
+            .any(|(_, p, _)| p.contains("PRESS: confirmed"))
+    );
 }

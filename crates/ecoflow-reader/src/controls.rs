@@ -6,7 +6,8 @@
 //! confirmed on the real unit or from source only.
 //!
 //! Power off (2/32/41) is a button, not one of `CONTROLS`: it has no state,
-//! and it counts as confirmed when the unit stops talking (see `plan_power_off`).
+//! and nothing the unit sends says that it is off, so it is never confirmed
+//! (see `Plan::link_drop`).
 //! Left out on purpose (loses settings): factory reset (2/32/3). Left out
 //! because the unit does not report them back, so a write could not be
 //! confirmed: solar priority (2/32/92), DC standby time (5/32/84), fan mode
@@ -336,8 +337,8 @@ pub struct Plan {
     /// Pushed values that must show up for the write to count as confirmed.
     /// Empty only for power off (`link_drop`).
     pub expect: Vec<Expect>,
-    /// Power off: confirmed only by the unit closing the link after the frame
-    /// was written, never by `expect`.
+    /// Power off: the link is expected to drop, and that confirms nothing. The
+    /// outcome is unknown, or that the unit is still on; never confirmed off.
     pub link_drop: bool,
     /// What the state said before the write, for the log.
     pub old: Option<i64>,

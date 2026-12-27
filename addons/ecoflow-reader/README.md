@@ -73,9 +73,14 @@ inside the unit, so a change can still arrive a few seconds late.
 So is any change while one of the unit's parts
 has not reported for 15 seconds. **AC output off cuts power to whatever is plugged
 into the AC sockets. Power off switches the whole unit off** (every output);
-it counts as confirmed only when the unit closes the link after the command was
-sent. If the Wi-Fi fails or the unit just goes silent, **Last write** says not
-confirmed: check the unit. You switch it back on by hand. Factory reset is deliberately not offered.
+it is never shown as confirmed, because a unit that is off cannot say so, and a
+closed link, a Wi-Fi fault and a silent unit look the same from here. Afterwards
+the device is normally `unavailable` and the log says the outcome is not known:
+**that is not proof that the unit is off, check the unit.** If it reports again,
+**Last write** says `NOT confirmed, the unit is on`: it did not switch off, or
+somebody switched it on again. The command is never sent again by itself, and if
+the add-on restarts meanwhile it forgets the command (**Last write** says `none
+yet`). You switch the unit back on by hand. Factory reset is deliberately not offered.
 
 ## When one part stops reporting
 
