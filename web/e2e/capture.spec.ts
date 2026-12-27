@@ -339,3 +339,15 @@ test('a send that never answers is given up and the capture keeps waiting', asyn
   await expect(page.getByRole('status').filter({ hasText: 'cannot be reached' })).toBeVisible();
   await stored(page, ['hung on the way']);
 });
+
+test('the Capture page has the same Note or Ticket choice as the + dialog (FT-1677)', async ({ page }) => {
+  const state = await openShell(page, '/capture');
+  const choice = page.getByRole('main').getByRole('radiogroup', { name: 'Save as' });
+  await expect(choice.getByRole('radio', { name: /Ticket/ })).toBeChecked();
+  await choice.getByRole('radio', { name: /^Note/ }).click();
+  // a note may be longer than an idea's one line
+  const long = 'synthetic note '.repeat(10).trim();
+  await capture(page, long);
+  await expect(page.getByRole('status').filter({ hasText: 'a note on Notes' })).toBeVisible();
+  expect(state.captureLog).toMatchObject([{ subject: long, as: 'note' }]);
+});

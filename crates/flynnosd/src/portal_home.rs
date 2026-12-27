@@ -2,10 +2,13 @@
 //!
 //! * The digest ("since you last looked", F-057.1): worked out from the item
 //!   store's read model, the same history the MCP `brief` reads its
-//!   "changes since" from, but rendered for a person. Grouped by workstream
-//!   (the item's category, else its kind), never by agent. Many small changes
-//!   become one line per outcome (shipped, decided, opened, stuck, updated),
-//!   with a few titles and a count. Claims and link records are bookkeeping and
+//!   "changes since" from, but rendered for a person. Finished work comes
+//!   first (closed tickets, status updates, decisions), then the other changes
+//!   grouped by workstream (the category's own label, else the kind in words),
+//!   never by agent, and readings and checkpoints are only counted (FT-1677).
+//!   Many small changes become one line per outcome (shipped, reported,
+//!   decided, opened, stuck, updated), with a few titles and a count. Claims
+//!   and link records are bookkeeping and
 //!   are left out. The owner's own changes are not news to the owner and are
 //!   left out. With no "caught up" mark and no look-back asked for, no change
 //!   is listed: nothing is invented (RL-16, F-054).
@@ -23,13 +26,14 @@
 //! * The health strip: RECOGNIZER's last reading of this machine, this
 //!   daemon's build, and the Up board (every watched device, worst first).
 
-use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
+use crate::portal_find::{HIDDEN_KINDS, Labels, TITLE_FIELDS, clip, plain_str};
 use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
 use flynnos_devices::health::{Board, Level, State};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::schema::Schema;
 use flynnos_portal_api::{BuildInfo, CaughtUpError, DigestQuery, HomeSource};
+use flynnos_tickets::kinds::{is_ticket, parent_code};
 use flynnos_tron::{Principal, Tron};
 use recognizer::SystemStatus;
 use serde_json::{Value, json};
@@ -54,6 +58,8 @@ const STALE_S: i64 = 300;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Outcome {
     Shipped,
+    /// A new status update (only in the finished lines).
+    Reported,
     Decided,
     Opened,
     Stuck,
@@ -64,6 +70,7 @@ impl Outcome {
     pub fn name(self) -> &'static str {
         match self {
             Outcome::Shipped => "shipped",
+            Outcome::Reported => "reported",
             Outcome::Decided => "decided",
             Outcome::Opened => "opened",
             Outcome::Stuck => "stuck",
@@ -138,13 +145,63 @@ pub fn outcome_of(
     best
 }
 
+/// A code or a kind name in words, for one with no label: `open_loop` is
+/// `Open loop`, `home.roof_work` is `Home · Roof work`.
+fn words(code: &str) -> String {
+    let part = |p: &str| {
+        let p = p.replace(['_', '-'], " ");
+        let mut c = p.chars();
+        c.next()
+            .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+    };
+    code.split('.')
+        .map(part)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
+/// A workstream's name for a person: the category records' labels (area
+/// first), never the raw code.
+fn group_name(labels: &Labels, code: &str) -> String {
+    let label = |c: &str| labels.get(c).map_or_else(|| words(c), str::to_owned);
+    match parent_code(code) {
+        // a category nobody labelled says its area in the words already
+        Some(area) if labels.get(code).is_some() => {
+            format!("{} \u{b7} {}", label(area), label(code))
+        }
+        _ => label(code),
+    }
+}
+
+// outcome -> (id number, display id, title)
+type Lines = BTreeMap<Outcome, Vec<(u64, String, Option<String>)>>;
+
+fn lines_json(lines: Lines) -> Vec<Value> {
+    lines
+        .into_iter()
+        .map(|(o, mut items)| {
+            // newest items first
+            items.sort_by_key(|(n, _, _)| std::cmp::Reverse(*n));
+            let count = items.len();
+            let sample: Vec<Value> = items
+                .into_iter()
+                .take(SAMPLE)
+                .map(|(_, id, title)| json!({"id": id, "title": title}))
+                .collect();
+            json!({"outcome": o.name(), "count": count, "items": sample})
+        })
+        .collect()
+}
+
 /// The digest body for changes at or after `from` (`None`: list no changes).
 pub fn build_digest(v: &View, schema: &dyn Schema, from: Option<u64>) -> Value {
-    // group -> outcome -> (id number, display id, title)
-    type Lines = BTreeMap<Outcome, Vec<(u64, String, Option<String>)>>;
+    use flynnos_records::kinds::{CHECKPOINT, DECISION, STATUS_UPDATE};
+    let mut finished = Lines::new();
     let mut groups: BTreeMap<String, Lines> = BTreeMap::new();
+    let (mut readings, mut checkpoints) = (0usize, 0usize);
     let mut changed = 0usize;
     if let Some(from) = from {
+        let labels = Labels::of(v, schema);
         for (n, it) in &v.items {
             if it.voided || HIDDEN_KINDS.contains(&it.kind.as_str()) {
                 continue;
@@ -159,15 +216,35 @@ pub fn build_digest(v: &View, schema: &dyn Schema, from: Option<u64>) -> Value {
                 continue;
             };
             changed += 1;
+            // there are hundreds of these: a count says enough
+            if it.kind == flynnos_assets::kinds::READING {
+                readings += 1;
+                continue;
+            }
+            if it.kind == CHECKPOINT {
+                checkpoints += 1;
+                continue;
+            }
+            let row = (*n, display(*n), title_of(spec, it));
+            let done = match o {
+                Outcome::Shipped if is_ticket(&it.kind) => Some(o),
+                Outcome::Opened if it.kind == STATUS_UPDATE => Some(Outcome::Reported),
+                Outcome::Decided if it.kind == DECISION => Some(o),
+                _ => None,
+            };
+            if let Some(o) = done {
+                finished.entry(o).or_default().push(row);
+                continue;
+            }
             let group = spec
                 .and_then(|s| plain_str(s, it, "category"))
-                .map_or_else(|| it.kind.clone(), |c| clip(c, 60));
+                .map_or_else(|| words(&it.kind), |c| group_name(&labels, c));
             groups
-                .entry(group)
+                .entry(clip(&group, 60))
                 .or_default()
                 .entry(o)
                 .or_default()
-                .push((*n, display(*n), title_of(spec, it)));
+                .push(row);
         }
     }
     let mut rows: Vec<(String, usize, usize, Lines)> = groups
@@ -189,24 +266,12 @@ pub fn build_digest(v: &View, schema: &dyn Schema, from: Option<u64>) -> Value {
         .into_iter()
         .take(MAX_GROUPS)
         .map(|(name, _, total, lines)| {
-            let lines: Vec<Value> = lines
-                .into_iter()
-                .map(|(o, mut items)| {
-                    // newest items first
-                    items.sort_by_key(|(n, _, _)| std::cmp::Reverse(*n));
-                    let count = items.len();
-                    let sample: Vec<Value> = items
-                        .into_iter()
-                        .take(SAMPLE)
-                        .map(|(_, id, title)| json!({"id": id, "title": title}))
-                        .collect();
-                    json!({"outcome": o.name(), "count": count, "items": sample})
-                })
-                .collect();
-            json!({"name": name, "total": total, "lines": lines})
+            json!({"name": name, "total": total, "lines": lines_json(lines)})
         })
         .collect();
-    json!({"groups": groups_json, "hidden_groups": hidden_groups, "changed_total": changed})
+    json!({"finished": lines_json(finished), "groups": groups_json,
+           "rolled": {"readings": readings, "checkpoints": checkpoints},
+           "hidden_groups": hidden_groups, "changed_total": changed})
 }
 
 /// Rows of "needs you" with the titles run through the same sensitivity
@@ -560,6 +625,23 @@ mod tests {
         }
     }
 
+    struct Kinds(Vec<KindSpec>);
+
+    impl Schema for Kinds {
+        fn name(&self) -> &str {
+            "home-test/1"
+        }
+        fn kinds(&self) -> &[KindSpec] {
+            &self.0
+        }
+        fn link_types(&self) -> &[flynnos_items::schema::LinkType] {
+            &[]
+        }
+        fn summary_fields(&self) -> &[&str] {
+            &[]
+        }
+    }
+
     fn fields(v: Value) -> FieldMap {
         v.as_object().unwrap().clone()
     }
@@ -721,6 +803,74 @@ mod tests {
     }
 
     const SESSION: &str = "portal:s-test-1";
+
+    #[test]
+    fn finished_work_comes_first_and_readings_and_checkpoints_are_counted() {
+        let mut v = View::default();
+        let mut put = |n: u64, kind: &str, category: Option<&str>, events: Vec<Event>| {
+            let mut it = item(
+                "done",
+                events.into_iter().map(|e| hist(9, "desk-a", e)).collect(),
+            );
+            it.id = n;
+            it.kind = kind.into();
+            if let Some(c) = category {
+                it.fields.insert("category".into(), json!(c));
+            }
+            v.items.insert(n, it);
+        };
+        let closed = || Event::Closed { resolution: None };
+        put(1, "task", Some("home.roof_work"), vec![created(), closed()]);
+        put(2, "status_update", None, vec![created()]);
+        put(3, "decision", None, vec![created()]);
+        put(4, "task", Some("home.roof_work"), vec![created()]);
+        put(5, "open_loop", None, vec![created()]);
+        put(6, "reading", None, vec![created()]);
+        put(7, "reading", None, vec![created()]);
+        put(8, "checkpoint", None, vec![created()]);
+        let kinds = [
+            "task",
+            "status_update",
+            "decision",
+            "open_loop",
+            "reading",
+            "checkpoint",
+        ];
+        let cats = Kinds(
+            kinds
+                .iter()
+                .map(|name| {
+                    let mut k = spec();
+                    k.name = (*name).into();
+                    k.fields.push(FieldSpec::new(
+                        "category",
+                        FieldType::Text { max: 81 },
+                        false,
+                        "category",
+                    ));
+                    k
+                })
+                .collect(),
+        );
+        let d = build_digest(&v, &cats, Some(0));
+        let finished: Vec<(&str, u64)> = d["finished"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["outcome"].as_str().unwrap(), l["count"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(finished, [("shipped", 1), ("reported", 1), ("decided", 1)]);
+        assert_eq!(d["rolled"], json!({"readings": 2, "checkpoints": 1}));
+        // the rest, under names in words: no codes, no readings, no checkpoints
+        let names: Vec<&str> = d["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Home \u{b7} Roof work", "Open loop"]);
+        assert_eq!(d["changed_total"], 8);
+    }
 
     fn all_lines(d: &Value) -> usize {
         d["groups"]

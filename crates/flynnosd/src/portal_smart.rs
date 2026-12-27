@@ -439,10 +439,60 @@ mod tests {
         assert_eq!(got, vec![shown("F", 6)]);
     }
 
+    /// FT-1677: "Blocked on me" is everything that waits on Flynn, by the one
+    /// rule the "Needs you" lane and Notifications use (the tickets' own
+    /// `needs_flynn` lane), with or without a blocker.
     #[test]
-    fn blocked_on_me_needs_a_blocker_as_well_as_the_owner_wait() {
-        // waiting on the owner alone is not blocked: nothing blocks item 8
-        assert!(ids(&sample(), "blocked-on-me").is_empty());
+    fn blocked_on_me_is_the_needs_you_set_blocker_or_not() {
+        let plugins = flynnos_mcp::default_plugins(&HomeZone::default()).expect("plugins load");
+        let schema = plugins.schema().clone();
+        let mut v = View::default();
+        let mut put = |n: u64, kind: &str, fields: Value| {
+            let id = num("FT", n);
+            v.items.insert(id, item(id, kind, fields, NOW - n as i64));
+        };
+        put(
+            1,
+            "task",
+            json!({"subject": "Synthetic pick", "status": "todo", "waiting_on": "owner"}),
+        );
+        put(
+            2,
+            "task",
+            json!({"subject": "Synthetic note form", "status": "waiting",
+                   "waiting_on": "Flynn - three picks"}),
+        );
+        put(
+            3,
+            "question",
+            json!({"subject": "Synthetic ask", "status": "asked"}),
+        );
+        put(
+            4,
+            "task",
+            json!({"subject": "Synthetic not his", "status": "todo", "waiting_on": "parts"}),
+        );
+        let (rows, total) = run_def(
+            &*schema,
+            &v,
+            NOW,
+            &HomeZone::default(),
+            &def("blocked-on-me"),
+        )
+        .unwrap();
+        let got: Vec<String> = rows.into_iter().map(|r| r.id).collect();
+        assert_eq!(got, [shown("FT", 1), shown("FT", 2), shown("FT", 3)]);
+        // the same set and count Notifications lists
+        let brief = schema.brief(&v, NOW, 50, None);
+        assert_eq!(brief["needs_flynn_total"], json!(total));
+        let mut listed: Vec<String> = brief["needs_flynn"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, got);
     }
 
     #[test]

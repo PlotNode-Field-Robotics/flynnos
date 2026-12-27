@@ -280,6 +280,19 @@ function replace(state: { menu?: string } | null, url: string) {
 }
 
 /**
+ * Keep a small choice with this history step, so Back and a reload find the
+ * screen as it was left (FT-1677). A new step starts without it.
+ */
+export function keepInStep(key: 'look', value: number | null) {
+  const prior = history.state && typeof history.state === 'object' ? history.state : {};
+  history.replaceState({ ...prior, [key]: value }, '', location.href);
+}
+
+export function keptInStep(key: 'look'): unknown {
+  return (history.state as Record<string, unknown> | null)?.[key];
+}
+
+/**
  * Note the query this step arrived with, once: a screen may rewrite its
  * address in place later (Views adds its kind), and the lit menu entry
  * follows the arrival, also on Back and Forward.

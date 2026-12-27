@@ -333,6 +333,8 @@ function newHome(): HomeMock {
       since_ms: 1_760_000_000_000,
       changed_total: 4,
       hidden_groups: 0,
+      finished: [],
+      rolled: { readings: 0, checkpoints: 0 },
       groups: [
         {
           name: 'synthetic.alpha',
@@ -354,6 +356,8 @@ function newHome(): HomeMock {
       since_ms: 1_759_900_000_000,
       changed_total: 7,
       hidden_groups: 0,
+      finished: [],
+      rolled: { readings: 0, checkpoints: 0 },
       groups: [
         { name: 'synthetic.alpha', total: 7, lines: [{ outcome: 'updated', count: 7, items: [{ id: 'FT-1', title: 'Synthetic older thing' }] }] },
       ],
@@ -2362,7 +2366,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         }
         // caught up: the mark moves to the head the page sent; nothing is newer
         state.home.caughtUp.push(Number((body as unknown as { head: number }).head));
-        state.home.digest = { ...state.home.digest, mode: 'mark', changed_total: 0, groups: [], since: state.home.digest.head };
+        state.home.digest = { ...state.home.digest, mode: 'mark', changed_total: 0, finished: [], groups: [], rolled: { readings: 0, checkpoints: 0 }, since: state.home.digest.head };
         return json(route, 200, { ok: true, since: state.home.digest.head, since_ms: 1_760_000_200_000 });
       }
       default:
