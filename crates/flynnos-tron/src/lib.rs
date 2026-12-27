@@ -56,7 +56,7 @@ pub use principal::{Channel, OwnerProof, OwnerVerifier, Principal, Role};
 pub use settings::{SeenChange, SeenOut, SeenRow};
 pub use undo::UNDO_WINDOW_MS;
 
-use flynnos_items::store::{Clock, ItemReader, ItemStore, ItemWriter, Rng, Stamp};
+use flynnos_items::store::{Clock, ItemReader, ItemStore, ItemWriter, Loaded, Rng, Stamp};
 use std::sync::{Arc, Mutex};
 
 /// The kernel's key: the only type [`ItemStore::open`] accepts. Its field is
@@ -175,9 +175,21 @@ where
         clock: Arc<dyn Clock>,
         rng: Arc<dyn Rng>,
     ) -> Result<Tron<S>, String> {
-        let (reader, writer) = ItemStore::open(
+        Self::boot_loaded(Loaded::unverified(store), plugins, cfg, clock, rng)
+    }
+
+    /// [`Tron::boot`] for a store that may be verified already, so the chain
+    /// is not replayed a second time.
+    pub fn boot_loaded(
+        ledger: Loaded<S>,
+        plugins: Plugins,
+        cfg: TronConfig,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<Tron<S>, String> {
+        let (reader, writer) = ItemStore::open_loaded(
             KernelKey(()),
-            store,
+            ledger,
             plugins.schema().clone(),
             clock,
             rng.clone(),

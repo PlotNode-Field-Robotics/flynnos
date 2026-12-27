@@ -1,11 +1,13 @@
+use disc::Store;
 use disc_store_file::{FileStore, MemStore, Recovery, SyncPolicy};
 use flynnos_items::engine::{Committer, ItemsDomain, PlanSource};
-use flynnos_items::store::{CounterRng, ReleaseAs};
+use flynnos_items::store::{CounterRng, Loaded, ReleaseAs};
 use flynnos_items::{
     Actor, ItemStore, ItemWriter, ManualClock, Presented, Schema, Stamp, TestSchema,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn actor(n: &str) -> Actor {
     Actor {
@@ -456,4 +458,115 @@ fn engine_seam_round_trips() {
         .unwrap();
     assert_eq!(dp.reads, vec![("FT-2".to_string(), "v:1".to_string())]);
     let _ = TestSchema::default().describe();
+}
+
+/// A [`MemStore`] that stays with the test while a store owns a handle to it,
+/// counting the records read.
+#[derive(Clone, Default)]
+struct Counting {
+    mem: Arc<Mutex<MemStore>>,
+    reads: Arc<AtomicU64>,
+}
+
+impl Store for Counting {
+    type Error = <MemStore as Store>::Error;
+
+    fn len(&self) -> Result<u64, Self::Error> {
+        self.mem.lock().unwrap().len()
+    }
+
+    fn read(&self, seq: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.mem.lock().unwrap().read(seq)
+    }
+
+    fn append_batch(&mut self, batch: &[Vec<u8>]) -> Result<(), Self::Error> {
+        self.mem.lock().unwrap().append_batch(batch)
+    }
+
+    fn sync(&mut self) -> Result<(), Self::Error> {
+        self.mem.lock().unwrap().sync()
+    }
+}
+
+fn open_loaded(ledger: Loaded<Counting>) -> Result<ItemWriter<Counting>, String> {
+    ItemStore::open_loaded_for_tests(
+        ledger,
+        Arc::new(TestSchema::default()),
+        Arc::new(ManualClock::new(2_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .map(|s| s.1)
+}
+
+/// A ledger of one batch, sealed as writes were before FT-1779: `tsrc` 1.
+fn ledger_with_rtc_seal() -> Counting {
+    let payload = json!({
+        "m": {"rc": 1, "t": 1000, "agent": "owner", "session": "s"},
+        "e": "blob_forgotten", "hash": "0".repeat(64),
+    });
+    let draft = disc::Draft {
+        kind: flynnos_items::model::kinds::BLOB_FORGOTTEN,
+        sv: 1,
+        stream: 7,
+        sver: 1,
+        label: 1,
+        credential: false,
+        basis: None,
+        payload: serde_json::to_vec(&payload).unwrap(),
+    };
+    let ctx = disc::Ctx {
+        t_src: 1_000,
+        tsrc: 1,
+        ceiling: 4,
+        rules: [0; 32],
+        steps: 1,
+        signer: 0,
+    };
+    let empty = disc::State::new();
+    let next = disc::append(&empty, &[draft], &ctx, &disc_sha256::Sha256Digest).unwrap();
+    let mut store = Counting::default();
+    disc::persist(&mut store, &empty, &next).unwrap();
+    store
+}
+
+fn seal_sources(store: &Counting) -> Vec<u8> {
+    let state = disc::load(store, &disc_sha256::Sha256Digest).unwrap();
+    state
+        .records_of_kind(disc::SEAL_KIND)
+        .map(|r| disc::Seal::decode(&r.payload).unwrap().tsrc)
+        .collect()
+}
+
+/// FT-1779: a new write's seal says the time source is unknown, and the old
+/// seals that say RTC still load beside it.
+#[test]
+fn new_seals_say_the_time_source_is_unknown_and_old_ones_still_load() {
+    let store = ledger_with_rtc_seal();
+    let s = open_loaded(Loaded::unverified(store.clone())).unwrap();
+    let a = actor("claude");
+    let p = s.plan(&a, None, &epic_ops()).expect("plan");
+    s.commit(&a, &Stamp::AI_GUESS, None, &p, json!({"note":"test"}))
+        .expect("commit");
+    assert_eq!(seal_sources(&store), [1, 0]);
+    let _writer = open_loaded(Loaded::verify(store).unwrap()).unwrap();
+}
+
+/// FT-1779: verifying and then opening reads each record once.
+#[test]
+fn opening_a_verified_store_reads_each_record_once() {
+    let store = ledger_with_rtc_seal();
+    let n = store.len().unwrap();
+    store.reads.store(0, Ordering::SeqCst);
+    let s = open_loaded(Loaded::verify(store.clone()).unwrap()).unwrap();
+    assert_eq!(store.reads.load(Ordering::SeqCst), n);
+    assert!(s.head().is_some());
+}
+
+#[test]
+fn a_state_that_is_behind_its_store_is_refused() {
+    let mut ledger = Loaded::verify(ledger_with_rtc_seal()).unwrap();
+    ledger.store_mut().append_batch(&[b"x".to_vec()]).unwrap();
+    let why = open_loaded(ledger).err().unwrap();
+    assert!(why.contains("holds 2 records, the store 3"), "{why}");
 }

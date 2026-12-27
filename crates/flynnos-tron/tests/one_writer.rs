@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 const FORBIDDEN: &[&str] = &[
     "ItemWriter",
     "ItemStore::open",
+    "ItemStore::open_loaded",
+    "open_loaded_for_tests",
     "open_for_tests",
     "KernelKey",
     "disc::append",
@@ -43,6 +45,7 @@ const FORBIDDEN: &[&str] = &[
     "persist_new",
     "append_batch",
     "Tron::boot",
+    "Tron::boot_loaded",
     "Tron::open",
     "mws_journal",
     "mws_holds",
@@ -54,6 +57,7 @@ const FORBIDDEN: &[&str] = &[
 /// (file, name) pairs that are allowed: the two places a kernel starts.
 const BOOT_SITES: &[(&str, &str)] = &[
     ("crates/flynnosd/src/daemon.rs", "Tron::boot"),
+    ("crates/flynnosd/src/daemon.rs", "Tron::boot_loaded"),
     ("crates/flynnos-mcp/src/bin/flynnos-mcp.rs", "Tron::boot"),
 ];
 
@@ -626,6 +630,8 @@ fn a_write_added_to_the_mcp_server_is_caught() {
     assert!(caught("fs.append_batch(&recs)?;"));
     assert!(caught("let j = self.tron.mws_journal();"));
     assert!(caught("let t = Tron::boot(store, p, c, k, r)?;"));
+    assert!(caught("let t = Tron::boot_loaded(l, p, c, k, r)?;"));
+    assert!(caught("let s = ItemStore::open_loaded(k, l, s, c, r)?;"));
     assert!(caught(
         "#[cfg(test)]\nmod t {}\nfn f() { let _ = ItemStore::open; }"
     ));

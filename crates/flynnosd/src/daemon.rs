@@ -764,7 +764,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     let devices = crate::devices::build_with(&ctx.config, data, &health)?;
     let local_root = crate::owner::LocalRoot::new();
     let read_only = opened.read_only;
-    let tron = Tron::boot(
+    let tron = Tron::boot_loaded(
         opened.store,
         plugins,
         TronConfig {
