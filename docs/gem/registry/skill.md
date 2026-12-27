@@ -21,7 +21,7 @@ A served version has `served: true`, `name`, `description`, `version`, `state`, 
 
 Each load is recorded, with agent and connection, in a load record that survives a restart. A changed procedure is a retraction: a session that loaded the old current version is told in its next [brief](../mcp-tool/brief.md). `brief` with a `focus` also names the procedures whose `focus_on` matches that item.
 
-Clients with the skills extension get the same procedures as `skills/list` (at most 99, only those whose `SKILL.md` says `flynnos-catalogue`), `skills/get` and `skill://` reads. Workers get none from a server: `flynnos-copy pin` writes them into a clone.
+Clients with the skills extension get the same procedures as `skills/list` (at most 99, only those whose `SKILL.md` says `flynnos-catalogue`), `skills/get` and `skill://` reads. Workers get none from a server: `flynnos-pin pin` writes them into a clone.
 
 ## Example
 
@@ -35,4 +35,4 @@ get {"ids": ["@skill/work-ticket"]}
 - [brief](../mcp-tool/brief.md): tells a session when a procedure it loaded changed
 - [get](../mcp-tool/get.md): how a lookup list is read
 - [orientation](../registry/orientation.md): how well sessions orient
-- [flynnos-copy](../command/flynnos-copy.md): `pin` and `plugin-render` write confirmed procedures to disk
+- [flynnos-pin](../command/flynnos-pin.md): `pin` and `plugin-render` write confirmed procedures to disk

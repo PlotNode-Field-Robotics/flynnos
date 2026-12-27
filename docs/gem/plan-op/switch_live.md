@@ -28,7 +28,7 @@ An `update` of `state` to `live`. Any other change to `live` is the owner's alon
 ## Example
 
 ```json
-{"op":"switch_live","id":"RL-90","reason":"the nightly copy is writing the repo now"}
+{"op":"switch_live","id":"RL-90","reason":"the new way is in use now"}
 ```
 
 ## See also

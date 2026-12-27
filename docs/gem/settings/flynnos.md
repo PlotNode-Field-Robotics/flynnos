@@ -1,13 +1,13 @@
 ---
 id: flynnos
 kind: settings
-summary: flynnos.toml, the one settings file for every machine: its layout, per-machine overrides, devices and the nightly copy
-spec_hash: e36754bb16dff66b
+summary: flynnos.toml, the one settings file for every machine: its layout, per-machine overrides, devices and the plugin
+spec_hash: 27f4dabb42bde3d2
 ---
 
 # flynnos
 
-`flynnos.toml` is the one settings file for all your machines. You edit it, and `flynnos apply` turns it into the file the service really reads, `flynnosd.toml`. You open it whenever you want to change how FlynnOS behaves, add a device, or give one machine a different setting from the others.
+`flynnos.toml` is the one settings file for all your machines. You edit it, and `flynnos apply` turns it into the file the service really reads, `flynnosd.toml`. You open it whenever you want to change how FlynnOS behaves, add a device, or give one machine a different setting from the others. It holds your machines, your devices, the service's settings (the Portal's are among them) and the address the Claude plugin connects to.
 
 The file is at `~/.config/flynnos/flynnos.toml`, unless `FLYNNOS_CONFIG` or `--config` names another. Machines are named by you (for example `arcade` for the server and `mac`); `flynnos` picks the machine from `--machine`, then `FLYNNOS_MACHINE`, then `mac` on a Mac and `arcade` on Linux.
 
@@ -90,33 +90,20 @@ id = "arcade"
 plugin = "arcade"
 ```
 
-### copy
-<!-- gem: config-key/flynnos.copy | ce11c29f905feb8d -->
+### plugin
+<!-- gem: config-key/flynnos.plugin | 42a426b0e7f1fb6d -->
 
-Value: table: [copy], read by flynnos-copy (the nightly copy): mode, repo_dir, remote, branch, public_repo, door_read, door_write, on_hand_edit, push_retries, switch_marker, state_dir, deploy_key_path, known_hosts_path, sea_ticket, plugin_connector_url; no file is generated from it
+Value: table: [plugin], read by flynnos-pin plugin-render: plugin_connector_url (https URL, default empty); no file is generated from it
 
-The settings of the nightly copy, which `flynnos-copy` reads. It is one table, `[copy]`, and `[machine.NAME.copy]` can lay values over it for one machine. `flynnos apply` checks it but writes no file from it. Every key is optional, and an unknown key is an error that names it.
+One key for the Claude plugin that [flynnos-pin](../command/flynnos-pin.md) builds. `plugin_connector_url` is the `https` address of the remote MCP endpoint, which `flynnos-pin plugin-render` writes into the plugin's connector entry. It is empty by default, and with it empty `plugin-render` refuses. It takes a plain host, an optional port and path, and no user info, query or fragment. `[machine.NAME.plugin]` can lay a value over it for one machine. An unknown key is an error that names it. No restart is needed: the file is read each time.
 
-Danger: with `mode = "write"` the copy commits what changed and pushes it to the repo in `remote`. It never forces a push. The default `mode = "verify"` only compares and writes nothing.
+This key used to be in `[copy]`, the settings of the nightly copy, which is gone. A `[copy]` section left in your file is skipped: `flynnos check` and `flynnos apply` go on and print a note that you can delete it.
 
-- `mode`: `verify` (default) or `write`.
-- `repo_dir` and `state_dir`: absolute paths. The copy's own working clone (default `/var/lib/flynnos-copy/everything-app`) and the folder with its lock, state and `last.json` (default `/var/lib/flynnos-copy`).
-- `remote` and `branch`: where it pushes, and the branch (default `main`). Write mode accepts only `git@github.com:<owner>/everything-app.git`.
-- `public_repo`: the public repo the F series is read from, read only.
-- `door_read` and `door_write`: names of the read-only door alias (default `flynnos-copy-ro`) and of the alias used only for the failure comment (default `flynnos-copy-rw`).
-- `on_hand_edit`: `skip_path` (default) leaves a path someone edited by hand alone and writes the rest. `stop` writes nothing.
-- `push_retries`: how many times to start over when the push is refused because the repo moved. 1 to 10, default 3.
-- `switch_marker`: empty, or `m:<number>`, set once at the switch.
-- `deploy_key_path` and `known_hosts_path`: absolute paths of the deploy key and the pinned known_hosts. Only paths: the key itself is never written here.
-- `sea_ticket`: empty, or `FT-<number>`, the standing ticket that gets a comment when a run fails.
-- `plugin_connector_url`: an `https` address of the remote MCP endpoint, which `flynnos-copy plugin-render` writes into the plugin's connector entry. Empty by default, and with it empty `plugin-render` refuses. A plain host, an optional port and path, no user info, query or fragment.
-
-No restart is needed: `flynnos-copy` reads the file each time it runs.
+After going back to an older build, `flynnos check` and `flynnos apply` refuse `[plugin]` as an unknown key: remove the section, or go forward again. `flynnosd` itself is not affected.
 
 ```toml
-[copy]
-mode = "verify"
-on_hand_edit = "skip_path"
+[plugin]
+plugin_connector_url = "https://mcp.example.com/mcp"
 ```
 
 ### machine.NAME
@@ -124,7 +111,7 @@ on_hand_edit = "skip_path"
 
 Value: table: overrides for one machine; tables merge, scalars and lists replace
 
-Overrides for one machine, named by you. The name is lower-case letters, digits and `-`, starting with a letter, up to 32 characters. It can hold `runs`, `home`, `service`, `device` and `copy`. The merge rule is the same for every key: tables merge deeply, and a value or a list in the machine section replaces the base value, so a `[[machine.NAME.device]]` list replaces the whole device list. There are no conditions and no templates. Once the file declares any machine, resolving for a name it does not declare is an error, so a typo does not quietly give you the base settings.
+Overrides for one machine, named by you. The name is lower-case letters, digits and `-`, starting with a letter, up to 32 characters. It can hold `runs`, `home`, `service`, `device` and `plugin`. The merge rule is the same for every key: tables merge deeply, and a value or a list in the machine section replaces the base value, so a `[[machine.NAME.device]]` list replaces the whole device list. There are no conditions and no templates. Once the file declares any machine, resolving for a name it does not declare is an error, so a typo does not quietly give you the base settings.
 
 ```toml
 [machine.NAME.service.log]

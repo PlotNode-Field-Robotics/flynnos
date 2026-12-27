@@ -11,8 +11,8 @@ license.workspace = true
 # The real type the generated file is checked against: flynnosd's service
 # config (and the [[device]] checks it runs).
 flynnosd = { path = "../flynnosd" }
-# `[copy]` is checked against the type flynnos-copy reads (light: no service code).
-flynnos-copy = { path = "../flynnos-copy" }
+# `[plugin]` is checked by the code flynnos-pin reads it with (light: no service code).
+flynnos-pin = { path = "../flynnos-pin" }
 # Default directories per OS.
 flynnos-platform = { path = "../flynnos-platform" }
 # The plan hash.

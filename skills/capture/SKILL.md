@@ -6,9 +6,9 @@ metadata:
 ---
 # Capture
 
-Rests on: RL-17, RL-18, RL-19, RL-23, RL-24, RL-25, RL-28, RL-49, RL-51, RL-52, RL-86, RL-88, F-061.5, F-069.6 (SO-1), FT-284 (permanent links). Replaces the SO-1 routing copies.
+Rests on: RL-17, RL-18, RL-19, RL-23, RL-24, RL-25, RL-28, RL-49, RL-51, RL-52, RL-86, RL-88, F-069.6 (SO-1), FT-284 (permanent links). Replaces the SO-1 routing copies.
 
-Everything Flynn says about FlynnOS is captured into FlynnOS in the same session (RL-17, F-069.6). Sea is the single source of truth outside code and CI (RL-24); the private design repo is only its nightly copy (F-061.5).
+Everything Flynn says about FlynnOS is captured into FlynnOS in the same session (RL-17, F-069.6). Sea is the single source of truth outside code and CI (RL-24); the private design repo is not a copy of it, so never record there instead.
 
 ## What goes where
 

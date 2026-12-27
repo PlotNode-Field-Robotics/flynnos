@@ -101,7 +101,7 @@ Makes a narrow door: this connection may call only the tools in the list (comma 
 - The list belongs to this one connection and travels to the shared service in its hello. If a service is too old to confirm it, the client refuses to run, so a narrow door never quietly opens wide. It cannot be used with `--hub`.
 
 ```
-restrict,from="192.0.2.10",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent copy-notify --read-only false --allow-tools brief,comment" ssh-ed25519 AAAA... flynnos-copy-notify
+restrict,from="192.0.2.10",command="/usr/local/bin/flynnos-mcp --data /var/lib/flynnos/disc.seg --agent notify --read-only false --allow-tools brief,comment" ssh-ed25519 AAAA... notify
 ```
 
 ### --allow-ops

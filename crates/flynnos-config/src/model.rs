@@ -15,8 +15,8 @@
 //! id = "ha"
 //! plugin = "home-assistant"
 //!
-//! [copy]                    # read by flynnos-copy, not generated into a file
-//! mode = "verify"
+//! [plugin]                  # read by flynnos-pin, not generated into a file
+//! plugin_connector_url = "https://mcp.example.test"
 //!
 //! [machine.arcade]          # overrides for one machine
 //! runs = ["flynnosd"]
@@ -48,8 +48,13 @@ pub(crate) const RETIRED_COMPONENT: &str = "portal";
 /// that still has one is told to drop it instead of a bare "unknown key".
 const RETIRED_KEYS: &[&str] = &["connectors", "portal"];
 
-const TOP_KEYS: &[&str] = &["schema", "home", "service", "device", "copy", "machine"];
-const OVERLAY_KEYS: &[&str] = &["runs", "home", "service", "device", "copy"];
+const TOP_KEYS: &[&str] = &["schema", "home", "service", "device", "plugin", "machine"];
+const OVERLAY_KEYS: &[&str] = &["runs", "home", "service", "device", "plugin"];
+
+/// The removed nightly copy's section (FT-1784). A file that still has one
+/// works as before: the section is taken out and [`Config::notes`] says so.
+const LEFTOVER_KEY: &str = "copy";
+
 /// Why a file was refused: where, and what is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
@@ -102,6 +107,7 @@ pub struct Resolved {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     root: Table,
+    notes: Vec<String>,
 }
 
 fn table_of<'a>(v: &'a Value, at: &str) -> Result<&'a Table, Problem> {
@@ -117,6 +123,25 @@ fn no_retired_keys(t: &Table, at: &str) -> Result<(), Problem> {
         )),
         None => Ok(()),
     }
+}
+
+/// Take every `copy` section out of the file: where it was, and what it held.
+fn take_leftovers(root: &mut Table) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = root
+        .remove(LEFTOVER_KEY)
+        .map(|v| (LEFTOVER_KEY.to_string(), v))
+        .into_iter()
+        .collect();
+    if let Some(Value::Table(machines)) = root.get_mut("machine") {
+        for (name, m) in machines.iter_mut() {
+            if let Value::Table(m) = m
+                && let Some(v) = m.remove(LEFTOVER_KEY)
+            {
+                out.push((format!("machine.{name}.{LEFTOVER_KEY}"), v));
+            }
+        }
+    }
+    out
 }
 
 fn only_keys(t: &Table, allowed: &[&str], at: &str) -> Result<(), Problem> {
@@ -135,7 +160,7 @@ impl Config {
     /// checked against the real types in [`Config::resolve`] and
     /// [`Config::check`].
     pub fn parse(text: &str) -> Result<Config, Problem> {
-        let root: Table = text.parse().map_err(|e: toml::de::Error| {
+        let mut root: Table = text.parse().map_err(|e: toml::de::Error| {
             problem("flynnos.toml", format!("not valid TOML: {e}"))
         })?;
         match root.get("schema") {
@@ -153,6 +178,7 @@ impl Config {
                 ));
             }
         }
+        let leftovers = take_leftovers(&mut root);
         no_retired_keys(&root, "")?;
         only_keys(&root, TOP_KEYS, "")?;
         check_section_shapes(&root, "")?;
@@ -175,7 +201,14 @@ impl Config {
             }
         }
         scan_secrets(&Value::Table(root.clone()), "")?;
-        Ok(Config { root })
+        let mut notes = Vec::new();
+        for (at, v) in leftovers {
+            scan_secrets(&v, &at)?;
+            notes.push(format!(
+                "[{at}] is no longer used, you can delete it (plugin_connector_url, if it is there, goes in [plugin] now)"
+            ));
+        }
+        Ok(Config { root, notes })
     }
 
     /// The machines named in `[machine.*]`.
@@ -184,6 +217,12 @@ impl Config {
             Some(Value::Table(m)) => m.keys().cloned().collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Plain notes about sections this build no longer reads: nothing is wrong,
+    /// they can go.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     /// Resolve for `machine` and check every generated file against the real
@@ -313,10 +352,10 @@ fn check_section_shapes(t: &Table, at: &str) -> Result<(), Problem> {
         Some(Value::Array(a)) if a.iter().all(Value::is_table) => {}
         Some(_) => return Err(problem(p("device"), "must be [[device]] tables")),
     }
-    // [copy] is read by flynnos-copy, which has the last word on its keys
-    if let Some(c) = t.get("copy") {
-        flynnos_copy::config::parse(table_of(c, &p("copy"))?)
-            .map_err(|e| problem(p(&format!("copy.{}", e.key())), e.to_string()))?;
+    // [plugin] is read by flynnos-pin, which has the last word on its keys
+    if let Some(c) = t.get("plugin") {
+        flynnos_pin::config::parse(table_of(c, &p("plugin"))?)
+            .map_err(|e| problem(p(&format!("plugin.{}", e.key)), e.to_string()))?;
     }
     Ok(())
 }
