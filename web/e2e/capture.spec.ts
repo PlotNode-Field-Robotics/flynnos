@@ -351,3 +351,13 @@ test('the Capture page has the same Note or Ticket choice as the + dialog (FT-16
   await expect(page.getByRole('status').filter({ hasText: 'a note on Notes' })).toBeVisible();
   expect(state.captureLog).toMatchObject([{ subject: long, as: 'note' }]);
 });
+
+test('an idea typed on several lines goes as one, a note keeps them (FT-1677)', async ({ page }) => {
+  const state = await openShell(page, '/capture');
+  await capture(page, 'first line\n\tsecond line');
+  await expect(page.getByRole('status').filter({ hasText: 'Captured as' })).toBeVisible();
+  await page.getByRole('main').getByRole('radio', { name: /^Note/ }).click();
+  await capture(page, 'first line\nsecond line');
+  await expect(page.getByRole('status').filter({ hasText: 'a note on Notes' })).toBeVisible();
+  expect(state.captureLog.map((c) => c.subject)).toEqual(['first line second line', 'first line\nsecond line']);
+});

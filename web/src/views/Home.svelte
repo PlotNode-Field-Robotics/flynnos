@@ -175,6 +175,7 @@
     shipped: 'Shipped',
     reported: 'Status updates',
     decided: 'Decided',
+    proposed: 'Proposed',
     opened: 'Opened',
     stuck: 'Stuck',
     updated: 'Updated',

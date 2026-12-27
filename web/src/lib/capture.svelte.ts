@@ -46,7 +46,8 @@ export const CAPTURE_TARGETS: CaptureTarget[] = [
     // the existing capture path (POST /api/v1/capture makes an idea), through
     // the offline queue: with no connection it waits on this device and goes
     // later, in order, with its own key (captureQueue.svelte.ts)
-    save: (text) => submit(text),
+    // an idea's subject is one line (the server refuses a break or a tab)
+    save: (text) => submit(text.replace(/\s*[\r\n\t]+\s*/g, ' ')),
     sent: (id, replayed) => (replayed ? 'Already captured.' : `Captured${id ? ` as ${id}` : ''}, an idea ticket in the inbox.`),
     // the idea stays what Capture picks first (F-085)
     default: true,

@@ -206,7 +206,7 @@ export interface TilesResponse {
 
 // ---- /api/v1/home (crates/flynnos-portal-api, home.rs; data from flynnosd's portal_home.rs) ----
 
-export type Outcome = 'shipped' | 'reported' | 'decided' | 'opened' | 'stuck' | 'updated';
+export type Outcome = 'shipped' | 'reported' | 'decided' | 'proposed' | 'opened' | 'stuck' | 'updated';
 
 export interface DigestItem {
   id: string;

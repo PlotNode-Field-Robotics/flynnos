@@ -7,7 +7,7 @@
 //!   grouped by workstream (the category's own label, else the kind in words),
 //!   never by agent, and readings and checkpoints are only counted (FT-1677).
 //!   Many small changes become one line per outcome (shipped, reported,
-//!   decided, opened, stuck, updated), with a few titles and a count. Claims
+//!   decided, proposed, opened, stuck, updated), with a few titles and a count. Claims
 //!   and link records are bookkeeping and
 //!   are left out. The owner's own changes are not news to the owner and are
 //!   left out. With no "caught up" mark and no look-back asked for, no change
@@ -30,7 +30,7 @@ use crate::portal_find::{HIDDEN_KINDS, Labels, TITLE_FIELDS, clip, plain_str};
 use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
 use flynnos_devices::health::{Board, Level, State};
 use flynnos_items::ids::display;
-use flynnos_items::model::{Event, ItemState, Meta, View};
+use flynnos_items::model::{Event, FieldMap, ItemState, Meta, View};
 use flynnos_items::schema::Schema;
 use flynnos_portal_api::{BuildInfo, CaughtUpError, DigestQuery, HomeSource};
 use flynnos_tickets::kinds::{is_ticket, parent_code};
@@ -60,7 +60,10 @@ pub enum Outcome {
     Shipped,
     /// A new status update (only in the finished lines).
     Reported,
+    /// A decision whose status became `decided`.
     Decided,
+    /// A decision still being talked over.
+    Proposed,
     Opened,
     Stuck,
     Updated,
@@ -72,6 +75,7 @@ impl Outcome {
             Outcome::Shipped => "shipped",
             Outcome::Reported => "reported",
             Outcome::Decided => "decided",
+            Outcome::Proposed => "proposed",
             Outcome::Opened => "opened",
             Outcome::Stuck => "stuck",
             Outcome::Updated => "updated",
@@ -110,12 +114,18 @@ pub fn outcome_of(
 ) -> Option<Outcome> {
     let fresh = |seq: u64, m: &Meta| seq >= from && m.agent != OWNER;
     let status = status_of(spec, it);
+    let decision = it.kind == flynnos_records::kinds::DECISION;
+    let says_decided = |f: &FieldMap| f.get("status").and_then(Value::as_str) == Some("decided");
     let mut best: Option<Outcome> = None;
     let mut note = |o: Outcome| best = Some(best.map_or(o, |b| b.min(o)));
     for h in it.history.iter().filter(|h| fresh(h.seq, &h.meta)) {
         match &h.ev {
-            Event::Created { .. } => note(if it.kind == flynnos_records::kinds::DECISION {
-                Outcome::Decided
+            Event::Created { fields, .. } => note(if decision {
+                match status {
+                    Some("decided") if says_decided(fields) => Outcome::Decided,
+                    None | Some("proposed" | "discussing") => Outcome::Proposed,
+                    _ => Outcome::Updated,
+                }
             } else {
                 Outcome::Opened
             }),
@@ -125,7 +135,9 @@ pub fn outcome_of(
                 Outcome::Shipped
             }),
             Event::Patched { set, .. } => note(
-                if set.contains_key("status") && status.is_some_and(|s| STUCK.contains(&s)) {
+                if decision && status == Some("decided") && says_decided(set) {
+                    Outcome::Decided
+                } else if set.contains_key("status") && status.is_some_and(|s| STUCK.contains(&s)) {
                     Outcome::Stuck
                 } else {
                     Outcome::Updated
@@ -592,7 +604,7 @@ mod tests {
     use disc_store_file::MemStore;
     use flynnos_devices::health::TargetStatus;
     use flynnos_items::TestSchema;
-    use flynnos_items::model::{FieldMap, HistEntry};
+    use flynnos_items::model::HistEntry;
     use flynnos_items::schema::{FieldSpec, FieldType, KindSpec};
     use flynnos_items::store::{CounterRng, ManualClock};
     use flynnos_tron::{Plugins, Principal, Tron, TronConfig};
@@ -766,6 +778,47 @@ mod tests {
         assert_eq!(outcome_of(Some(&s), &quiet, &[(4, &own)], 0), None);
     }
 
+    #[test]
+    fn a_decision_is_finished_only_when_its_status_became_decided() {
+        let s = spec();
+        let decision = |status: &str, events: Vec<(u64, Event)>| {
+            let mut it = item(
+                status,
+                events
+                    .into_iter()
+                    .map(|(seq, e)| hist(seq, "desk-a", e))
+                    .collect(),
+            );
+            it.kind = "decision".into();
+            it
+        };
+        let made = |status: &str| Event::Created {
+            kind: "decision".into(),
+            prefix: "F".into(),
+            fields: fields(json!({"status": status})),
+            parent: None,
+            links: vec![],
+        };
+        let of = |it: &ItemState, from| outcome_of(Some(&s), it, &[], from);
+        let proposed = decision("proposed", vec![(5, made("proposed"))]);
+        assert_eq!(of(&proposed, 0), Some(Outcome::Proposed));
+        let born = decision("decided", vec![(5, made("decided"))]);
+        assert_eq!(of(&born, 0), Some(Outcome::Decided));
+        // decided later by a status edit, the create being before the mark
+        let later = decision(
+            "decided",
+            vec![(5, made("proposed")), (9, patched("decided"))],
+        );
+        assert_eq!(of(&later, 6), Some(Outcome::Decided));
+        assert_eq!(of(&later, 0), Some(Outcome::Decided));
+        // taken back since: not finished
+        let back = decision(
+            "withdrawn",
+            vec![(5, made("decided")), (9, patched("withdrawn"))],
+        );
+        assert_eq!(of(&back, 0), Some(Outcome::Updated));
+    }
+
     fn tron() -> Arc<Tron<MemStore>> {
         Arc::new(
             Tron::boot(
@@ -852,6 +905,16 @@ mod tests {
                 })
                 .collect(),
         );
+        v.items
+            .get_mut(&3)
+            .unwrap()
+            .fields
+            .insert("status".into(), json!("decided"));
+        v.items
+            .get_mut(&3)
+            .unwrap()
+            .history
+            .push(hist(10, "desk-a", patched("decided")));
         let d = build_digest(&v, &cats, Some(0));
         let finished: Vec<(&str, u64)> = d["finished"]
             .as_array()

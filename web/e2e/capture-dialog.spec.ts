@@ -174,3 +174,12 @@ test('Capture left the More group; /capture still works', async ({ page }) => {
   await expect(page.getByRole('main').getByRole('heading', { name: 'Capture', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Capture it' })).toBeVisible();
 });
+
+test('an idea typed on several lines in the dialog goes as one (FT-1677)', async ({ page }) => {
+  const state = await openShell(page, '/');
+  const dlg = await openCapture(page);
+  await box(page).fill('first line\nsecond line');
+  await dlg.getByRole('button', { name: 'Save' }).click();
+  await expect(dlg.getByRole('status')).toContainText('Captured as');
+  expect(state.captureLog.map((c) => c.subject)).toEqual(['first line second line']);
+});
