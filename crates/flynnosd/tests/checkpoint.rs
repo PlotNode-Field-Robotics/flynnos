@@ -6,12 +6,19 @@ use disc_store_file::MemStore;
 use flynnos_items::ManualClock;
 use flynnos_items::store::CounterRng;
 use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
-use flynnos_tron::{Done, Principal, Tron, TronConfig};
+use flynnos_tron::{Done, OwnerProof, OwnerVerifier, Principal, Tron, TronConfig};
 use flynnosd::checkpoint::{self, Task};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 const MIN: i64 = 60_000;
+
+struct Verifier;
+impl OwnerVerifier for Verifier {
+    fn verify(&self, session: &str, p: &OwnerProof) -> bool {
+        p.signed == session.as_bytes()
+    }
+}
 
 struct Rig {
     clock: Arc<ManualClock>,
@@ -40,7 +47,10 @@ fn rig() -> Rig {
         Tron::boot(
             MemStore::new(),
             flynnos_mcp::default_plugins(&zone).unwrap(),
-            TronConfig::default(),
+            TronConfig {
+                owner_verifier: Some(Arc::new(Verifier)),
+                ..TronConfig::default()
+            },
             clock.clone(),
             Arc::new(CounterRng::default()),
         )
@@ -67,6 +77,23 @@ impl Rig {
         let key = format!("test-write-{}", self.keys);
         assert!(matches!(
             self.tron.apply(&who, p.n, &key),
+            Ok(Done::Applied(_))
+        ));
+    }
+
+    /// A top-level category is the owner's to add (TK-010).
+    fn owner_adds_area(&self, code: &str, label: &str) {
+        let cli = Principal::cli("owner", "cli:local-root:01");
+        let proof = OwnerProof {
+            key_id: "owner-key".into(),
+            signed: b"cli:local-root:01".to_vec(),
+            signature: b"ok".to_vec(),
+        };
+        let owner = self.tron.owner(&cli, &proof).unwrap();
+        let ops = json!([{"op":"add_category","code":code,"label":label}]);
+        let p = self.tron.plan(&owner, &ops, None).expect("plan");
+        assert!(matches!(
+            self.tron.apply(&owner, p.n, "test-owner-area"),
             Ok(Done::Applied(_))
         ));
     }
@@ -274,13 +301,11 @@ fn a_checkpoint_is_filed_under_the_project_its_work_was_for() {
     let mut r = rig();
     let a = r.sx.mint("desk-a", Door::Ssh, "stdio").id;
     let b = r.sx.mint("code", Door::Ssh, "stdio").id;
+    r.owner_adds_area("synthetic", "Synthetic");
     r.write(
         &a,
         "desk-a",
-        json!([
-            {"op":"create","kind":"project","fields":{"name":"Synthetic"}},
-            {"op":"add_category","code":"synthetic","label":"Synthetic"},
-        ]),
+        json!([{"op":"create","kind":"project","fields":{"name":"Synthetic"}}]),
     );
     r.write(
         &a,
