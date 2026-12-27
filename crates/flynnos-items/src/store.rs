@@ -395,6 +395,41 @@ impl Stamp {
 /// pair [`ItemReader`] and [`ItemWriter`] that [`ItemStore::open`] returns.
 pub struct ItemStore;
 
+/// A store, with its replayed state if it has already been verified, so a
+/// start-up that verifies the whole chain does not replay it a second time to
+/// open it. The state can only come from loading this very store.
+pub struct Loaded<S> {
+    store: S,
+    state: Option<State>,
+}
+
+impl<S: Store> Loaded<S> {
+    /// Replay and verify the whole chain of `store`, and keep the result.
+    pub fn verify(store: S) -> Result<Self, disc::StoreFault<S::Error>> {
+        let state = disc::load(&store, &Sha256Digest)?;
+        Ok(Loaded {
+            store,
+            state: Some(state),
+        })
+    }
+
+    /// A store that opening still has to load.
+    pub fn unverified(store: S) -> Self {
+        Loaded { store, state: None }
+    }
+
+    /// The verified state; `None` for [`Loaded::unverified`].
+    pub fn state(&self) -> Option<&State> {
+        self.state.as_ref()
+    }
+
+    /// The store itself. Records added through this after [`Loaded::verify`]
+    /// make opening refuse the now out-of-date state.
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+}
+
 /// The type a caller of [`ItemStore::open`] must hand over: the kernel's key,
 /// `flynnos_tron::KernelKey`, which only `flynnos-tron` can construct (its
 /// field is private).
@@ -445,9 +480,25 @@ impl ItemStore {
     where
         S::Error: std::fmt::Debug,
     {
+        Self::open_loaded(key, Loaded::unverified(store), schema, clock, rng)
+    }
+
+    /// [`ItemStore::open`] for a store that may be verified already: its
+    /// state is used as it is instead of replaying the chain again. Refused if
+    /// the store no longer holds as many records as the state.
+    pub fn open_loaded<S: Store, K: 'static>(
+        key: K,
+        ledger: Loaded<S>,
+        schema: Arc<dyn Schema>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<(ItemReader<S>, ItemWriter<S>), String>
+    where
+        S::Error: std::fmt::Debug,
+    {
         key_gate::<K>(KERNEL_KEY, &KERNEL_KEY_TYPE)?;
         drop(key);
-        Self::split(store, schema, clock, rng)
+        Self::split(ledger, schema, clock, rng)
     }
 
     /// [`ItemStore::open`] without the kernel's key, for test code only: the
@@ -463,11 +514,13 @@ impl ItemStore {
     where
         S::Error: std::fmt::Debug,
     {
-        Self::split(store, schema, clock, rng)
+        Self::split(Loaded::unverified(store), schema, clock, rng)
     }
 
-    fn split<S: Store>(
-        store: S,
+    /// [`ItemStore::open_loaded`] without the kernel's key, for test code only.
+    #[cfg(feature = "test-writer")]
+    pub fn open_loaded_for_tests<S: Store>(
+        ledger: Loaded<S>,
         schema: Arc<dyn Schema>,
         clock: Arc<dyn Clock>,
         rng: Arc<dyn Rng>,
@@ -475,7 +528,19 @@ impl ItemStore {
     where
         S::Error: std::fmt::Debug,
     {
-        let shared = Arc::new(Shared::open(store, schema, clock, rng)?);
+        Self::split(ledger, schema, clock, rng)
+    }
+
+    fn split<S: Store>(
+        ledger: Loaded<S>,
+        schema: Arc<dyn Schema>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn Rng>,
+    ) -> Result<(ItemReader<S>, ItemWriter<S>), String>
+    where
+        S::Error: std::fmt::Debug,
+    {
+        let shared = Arc::new(Shared::open(ledger, schema, clock, rng)?);
         let reader = ItemReader { s: shared.clone() };
         Ok((reader.clone(), ItemWriter { s: shared, reader }))
     }
@@ -895,9 +960,10 @@ impl<S: Store> Shared<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// Open over `store`, replaying whatever it holds.
+    /// Open over `ledger`, replaying whatever its store holds unless that
+    /// was done already.
     fn open(
-        store: S,
+        ledger: Loaded<S>,
         schema: Arc<dyn Schema>,
         clock: Arc<dyn Clock>,
         rng: Arc<dyn Rng>,
@@ -910,8 +976,23 @@ where
                 ));
             }
         }
-        let state = disc::load(&store, &Sha256Digest)
-            .map_err(|e| format!("ledger does not load: {e:?}"))?;
+        let Loaded { store, state } = ledger;
+        let state = match state {
+            Some(state) => {
+                let n = store
+                    .len()
+                    .map_err(|e| format!("ledger does not load: {e:?}"))?;
+                if n != state.len() as u64 {
+                    return Err(format!(
+                        "ledger does not load: the verified state holds {} records, the store {n}",
+                        state.len()
+                    ));
+                }
+                state
+            }
+            None => disc::load(&store, &Sha256Digest)
+                .map_err(|e| format!("ledger does not load: {e:?}"))?,
+        };
         let mut registry = Registry::new();
         for k in kinds::ALL {
             registry.set_current(k, 1).map_err(|e| format!("{e:?}"))?;
@@ -2152,7 +2233,8 @@ where
         }
         let ctx = Ctx {
             t_src: now,
-            tsrc: 1,
+            // 0 = unknown: nothing here checks where the clock gets its time.
+            tsrc: 0,
             ceiling: stamp.ceiling,
             rules: stamp.rules,
             steps: drafts.len() as u8,

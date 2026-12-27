@@ -2,8 +2,8 @@
 
 use crate::config::Config;
 use crate::logging;
-use disc_sha256::Sha256Digest;
 use disc_store_file::{FileStore, Recovery, StoreError};
+use flynnos_items::store::Loaded;
 use std::fmt;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -42,7 +42,8 @@ pub struct Summary {
 }
 
 pub struct Opened {
-    pub store: FileStore,
+    /// The store, with its verified state unless `verify_on_start` is off.
+    pub store: Loaded<FileStore>,
     pub summary: Summary,
     /// Why the store takes no writes, when it was opened read-only.
     pub read_only: Option<String>,
@@ -87,14 +88,15 @@ pub fn store_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Replay the whole chain of `store`.
-fn verify(store: &FileStore) -> Result<Summary, OpenError> {
-    let state =
-        disc::load(store, &Sha256Digest).map_err(|e| OpenError::Verify(format!("{e:?}")))?;
-    Ok(Summary {
-        records: state.records().len() as u64,
-        head_seq: state.head().map(|h| h.seq),
+fn verify(store: FileStore) -> Result<(Loaded<FileStore>, Summary), OpenError> {
+    let ledger = Loaded::verify(store).map_err(|e| OpenError::Verify(format!("{e:?}")))?;
+    let state = ledger.state();
+    let summary = Summary {
+        records: state.map_or(0, |s| s.records().len() as u64),
+        head_seq: state.and_then(|s| s.head()).map(|h| h.seq),
         verified: true,
-    })
+    };
+    Ok((ledger, summary))
 }
 
 /// Open (creating if new) the store in `data_dir`.
@@ -156,15 +158,16 @@ fn open_with(
         }
         other => other?,
     };
-    let summary = if cfg.verify_on_start {
-        verify(&store)?
+    let (store, summary) = if cfg.verify_on_start {
+        verify(store)?
     } else {
         use disc::Store;
-        Summary {
+        let summary = Summary {
             records: store.len()?,
             head_seq: None,
             verified: false,
-        }
+        };
+        (Loaded::unverified(store), summary)
     };
     Ok(Opened {
         store,
@@ -221,13 +224,14 @@ pub fn check(data_dir: &Path) -> Result<Option<Summary>, OpenError> {
         return Ok(None);
     }
     let store = FileStore::open(&path, disc_store_file::SyncPolicy::Manual, Recovery::Refuse)?;
-    verify(&store).map(Some)
+    verify(store).map(|(_, summary)| Some(summary))
 }
 
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
     use disc::{Ctx, Draft, State, append};
+    use disc_sha256::Sha256Digest;
 
     /// Append the record step 2 of FT-1554 will write; only tests write it
     /// now. `stream` is any stream of its own.
@@ -331,6 +335,25 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// FT-1779: the state verified at start is handed on, so the items store
+    /// does not replay the chain again. With the check off there is none.
+    #[test]
+    fn open_hands_on_the_state_it_verified() {
+        let dir = tmpdir("store-handon");
+        fill(&dir, 3);
+        let o = open(&dir, &Config::default()).unwrap();
+        assert_eq!(o.store.state().map(|s| s.len()), Some(6));
+        drop(o);
+        let off = Config {
+            verify_on_start: false,
+            ..Config::default()
+        };
+        let o = open(&dir, &off).unwrap();
+        assert!(o.store.state().is_none());
+        assert_eq!((o.summary.records, o.summary.verified), (6, false));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn torn_tail_is_cut_with_a_copy_or_refused() {
         let dir = tmpdir("store-torn");
@@ -388,7 +411,7 @@ mod tests {
         assert_eq!((o.summary.records, o.summary.head_seq), (4, Some(3)));
         assert!(o.read_only.as_deref().unwrap().contains("disk is full"));
         assert_eq!(
-            o.store.append_batch(&[b"x".to_vec()]),
+            o.store.store_mut().append_batch(&[b"x".to_vec()]),
             Err(StoreError::Poisoned)
         );
         drop(o);
