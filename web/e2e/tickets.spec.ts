@@ -1260,3 +1260,20 @@ test('a ticket moved to Done on the board is closed, after a confirm', async ({ 
   await expect.poll(() => state.commands.map((c) => c.mode)).toEqual(['plan', 'apply']);
   expect(state.commands[0]!.ops).toEqual([{ op: 'close', id: 'FT-31', status: 'done', expected_version: 'v:1' }]);
 });
+
+// Which tickets "Blocked on me" selects is the server's rule (portal_smart.rs
+// holds it to the "Needs you" lane); here the two counts the page shows agree.
+test('Blocked on me lists as many tickets as Needs you, blocker or not (FT-1677)', async ({ page }) => {
+  const waits = [
+    row(41, 'task', 'Synthetic pick', { status: 'todo', lane: 'needs_flynn', needs_you: true }),
+    row(42, 'task', 'Synthetic FlynnOS pick', { status: 'todo', category: 'flynnos', lane: 'needs_flynn', needs_you: true }),
+  ];
+  await openShell(page, '/views?kind=task', {
+    items: [...layoutItems(), ...waits],
+    head: 60,
+    smart: { filters: SMART_ALL, runs: { 'blocked-on-me': waits }, truncated: {} },
+  });
+  await expect(page.getByRole('region', { name: 'Needs you, 2 tickets' })).toBeVisible();
+  await page.goto('/views?smart=blocked-on-me');
+  await expect(page.locator('[data-smart-note]')).toContainText('Blocked on me: 2 matches');
+});

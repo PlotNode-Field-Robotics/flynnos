@@ -12,7 +12,7 @@
   import { ago, greeting } from '../lib/greeting';
   import Line from '../lib/Line.svelte';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
-  import { hrefFor, itemHref, linkClick, openItem } from '../lib/router.svelte';
+  import { hrefFor, itemHref, keepInStep, keptInStep, linkClick, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
   import Tiles from '../lib/Tiles.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
@@ -25,7 +25,9 @@
   let healthFailed = $state(false);
   let devices = $state<DevicesResponse | null>(null);
   let devicesFailed = $state(false);
-  let back = $state<LookBack>(null);
+  // the look-back picked on this history step, so Back returns to it (FT-1677)
+  const kept = keptInStep('look');
+  let back = $state<LookBack>(kept === 24 || kept === 168 ? { hours: kept } : null);
   let busy = $state(false);
   let note = $state('');
   let problem = $state('');
@@ -90,6 +92,7 @@
     try {
       await markCaughtUp(d.head);
       back = null;
+      keepInStep('look', null);
       note = 'Marked caught up. New changes will show here.';
       await loadDigest();
     } catch (e) {
@@ -101,6 +104,7 @@
 
   function look(b: LookBack) {
     back = b;
+    keepInStep('look', b?.hours ?? null);
     note = '';
     problem = '';
     void loadDigest();
@@ -169,7 +173,9 @@
 
   const OUTCOME: Record<Outcome, string> = {
     shipped: 'Shipped',
+    reported: 'Status updates',
     decided: 'Decided',
+    proposed: 'Proposed',
     opened: 'Opened',
     stuck: 'Stuck',
     updated: 'Updated',
@@ -220,6 +226,19 @@
   const devicesNeed = $derived(devicesFailed || !!devices?.devices.some((d) => d.state === 'waiting'));
 </script>
 
+{#snippet lines(list: DigestResponse['finished'])}
+  <ul class="lines">
+    {#each list as l (l.outcome)}
+      <li data-outcome={l.outcome}>
+        <span class="outcome">{OUTCOME[l.outcome]} {l.count}</span>
+        <span class="items">
+          {#each l.items as it, i (it.id)}{i > 0 ? ', ' : ''}<a class="mono" href={itemHref(it.id)} onclick={(e) => openItem(e, it.id)}>{it.id}</a>{it.title ? ` ${it.title}` : ''}{/each}{l.count > l.items.length ? `, and ${l.count - l.items.length} more` : ''}
+        </span>
+      </li>
+    {/each}
+  </ul>
+{/snippet}
+
   <div class="page">
     <h1>Home</h1>
     <p class="greeting" data-testid="greeting">{hello}</p>
@@ -254,21 +273,26 @@
             </p>
           {/if}
         {/if}
+        {#if digest.finished.length > 0}
+          <div class="group" data-group="finished">
+            <h3>Finished</h3>
+            {@render lines(digest.finished)}
+          </div>
+        {/if}
         {#each digest.groups as g (g.name)}
           <div class="group">
             <h3>{g.name}</h3>
-            <ul class="lines">
-              {#each g.lines as l (l.outcome)}
-                <li data-outcome={l.outcome}>
-                  <span class="outcome">{OUTCOME[l.outcome]} {l.count}</span>
-                  <span class="items">
-                    {#each l.items as it, i (it.id)}{i > 0 ? ', ' : ''}<a class="mono" href={itemHref(it.id)} onclick={(e) => openItem(e, it.id)}>{it.id}</a>{it.title ? ` ${it.title}` : ''}{/each}{l.count > l.items.length ? `, and ${l.count - l.items.length} more` : ''}
-                  </span>
-                </li>
-              {/each}
-            </ul>
+            {@render lines(g.lines)}
           </div>
         {/each}
+        {#if digest.rolled.readings > 0}
+          <p class="hint" data-rolled="readings">{digest.rolled.readings} reading{digest.rolled.readings === 1 ? '' : 's'} recorded.</p>
+        {/if}
+        {#if digest.rolled.checkpoints > 0}
+          <p class="hint" data-rolled="checkpoints">
+            <a href={hrefFor('loops')} onclick={(e) => linkClick(e, 'loops')}>{digest.rolled.checkpoints} checkpoint{digest.rolled.checkpoints === 1 ? '' : 's'} written.</a>
+          </p>
+        {/if}
         {#if digest.hidden_groups > 0}
           <p class="hint">And {digest.hidden_groups} more workstream{digest.hidden_groups === 1 ? '' : 's'} with changes.</p>
         {/if}
@@ -429,7 +453,8 @@
     min-width: 7.5em;
   }
 
-  .lines li[data-outcome='shipped'] .outcome {
+  .lines li[data-outcome='shipped'] .outcome,
+  .lines li[data-outcome='reported'] .outcome {
     color: var(--up);
   }
 

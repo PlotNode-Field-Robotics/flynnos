@@ -1,22 +1,24 @@
 <script lang="ts">
-  // Capture: one box, one press. It never asks for a kind; Claude files it
-  // later. The capture is put on this device first and then sent, so with no
+  // Capture: one box, one press. It goes as an idea ticket (Claude files it
+  // later) unless Note is picked, with the same choice as the + dialog
+  // (FT-1677). The capture is put on this device first and then sent, so with no
   // connection it waits here ("waiting to send") and goes, in order and with
   // its own key, when the server is back (captureQueue.svelte.ts).
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
-  import { MAX_CAPTURE_NOTE, MAX_SUBJECT } from '../lib/captureKeys.svelte';
-  import { discard, edit, flush, openQueue, queue, refused, submit, waiting } from '../lib/captureQueue.svelte';
+  import { CAPTURE_TARGETS, firstTarget, maxFor } from '../lib/capture.svelte';
+  import CaptureChoice from '../lib/CaptureChoice.svelte';
+  import { discard, edit, flush, openQueue, queue, refused, waiting } from '../lib/captureQueue.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
 
-  let input: HTMLInputElement | undefined = $state();
+  let input: HTMLTextAreaElement | undefined = $state();
   let text = $state('');
   let busy = $state(false);
   let say = $state<{ tone: 'ok' | 'bad'; words: string } | null>(null);
-  // set while a kept note is being changed (FT-864): it goes back as a note
-  let as = $state<'note' | undefined>(undefined);
+  let chosen = $state(firstTarget()?.id ?? '');
 
-  const max = $derived(as === 'note' ? MAX_CAPTURE_NOTE : MAX_SUBJECT);
+  const target = $derived(CAPTURE_TARGETS.find((t) => t.id === chosen && !t.disabled));
+  const max = $derived(maxFor(target));
   const tooLong = $derived(text.trim().length > max);
   const wait = $derived(waiting());
   const kept = $derived(refused());
@@ -50,24 +52,16 @@
       input?.focus();
       return;
     }
-    if (t.length > max) return;
-    const kind = as;
+    if (t.length > max || !target?.save) return;
+    const to = target;
     busy = true;
     say = null;
     // the box is empty from the press, so the next thought can be typed while this one goes
     text = '';
     try {
-      const r = await submit(t, kind);
-      as = undefined;
+      const r = await to.save!(t);
       if (r.kind === 'sent') {
-        say = {
-          tone: 'ok',
-          words: r.replayed
-            ? 'Already captured.'
-            : kind === 'note'
-              ? `Saved${r.id ? ` as ${r.id}` : ''}. It is a note on Notes.`
-              : `Captured${r.id ? ` as ${r.id}` : ''}. It is an idea ticket in the inbox.`,
-        };
+        say = { tone: 'ok', words: to.sent?.(r.id, r.replayed) ?? 'Captured.' };
       } else if (r.kind === 'queued') {
         say = {
           tone: 'ok',
@@ -86,7 +80,8 @@
     const was = queue.items.find((i) => i.n === n)?.as;
     const back = await edit(n);
     if (back === null) return;
-    as = was;
+    // it goes back as what it was (FT-864)
+    chosen = was === 'note' ? 'note' : 'ticket';
     text = back;
     say = null;
     input?.focus();
@@ -115,19 +110,26 @@
   >
     <label class="field">
       <span class="sr-only">Capture a thought</span>
-      <input
+      <textarea
         bind:this={input}
         bind:value={text}
-        type="text"
+        rows="3"
         placeholder="Capture a thought"
         autocomplete="off"
         autocapitalize="sentences"
         enterkeyhint="send"
-      />
+        onkeydown={(e) => {
+          // Enter files it; Shift+Enter is a new line, as in the + dialog
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            void file();
+          }
+        }}
+      ></textarea>
     </label>
-    {#if as === 'note'}<p class="as">Changing a note: it goes back as a note.</p>{/if}
     {#if text.length >= max - 20}<p class="count" class:bad={text.length >= max} data-testid="subject-count" aria-live="polite">{text.length}/{max}</p>{/if}
     {#if tooLong}<p class="bad">Too long: {max} characters at most.</p>{/if}
+    <CaptureChoice bind:chosen />
     <Toolbar label="Capture actions" ids={['capture.file', 'capture.send-now']} primary={['capture.file']} {busy} />
   </form>
 
@@ -190,10 +192,12 @@
     gap: var(--sp-3);
   }
 
-  input {
+  textarea {
     width: 100%;
-    min-height: 44px;
-    padding: 0 var(--sp-3);
+    min-height: 88px;
+    padding: var(--sp-2) var(--sp-3);
+    color: var(--text);
+    resize: vertical;
     border-radius: var(--radius-s);
     border: 1px solid var(--line-strong);
     background: var(--ink-2);
@@ -201,7 +205,7 @@
     font-size: 16px;
   }
 
-  input::placeholder {
+  textarea::placeholder {
     color: var(--text-dim);
   }
 

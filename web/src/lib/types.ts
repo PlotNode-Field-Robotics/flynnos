@@ -206,7 +206,7 @@ export interface TilesResponse {
 
 // ---- /api/v1/home (crates/flynnos-portal-api, home.rs; data from flynnosd's portal_home.rs) ----
 
-export type Outcome = 'shipped' | 'decided' | 'opened' | 'stuck' | 'updated';
+export type Outcome = 'shipped' | 'reported' | 'decided' | 'proposed' | 'opened' | 'stuck' | 'updated';
 
 export interface DigestItem {
   id: string;
@@ -250,7 +250,12 @@ export interface DigestResponse {
   /** When the window starts, ms since 1970 (null when the server cannot say). */
   since_ms: number | null;
   changed_total: number;
+  /** Finished work (closed tickets, status updates, decisions), shown first. */
+  finished: DigestGroup['lines'];
+  /** The other changes, by workstream. */
   groups: DigestGroup[];
+  /** Readings and checkpoints: only how many changed. */
+  rolled: { readings: number; checkpoints: number };
   hidden_groups: number;
   needs_flynn: { total: number; rows: NeedsRow[] };
   open_loops: { total: number; rows: LoopRow[] };

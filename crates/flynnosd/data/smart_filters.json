@@ -4,7 +4,7 @@
     {
       "id": "blocked-on-me",
       "label": "Blocked on me",
-      "where": {"state": "open", "filter": {"blocked": true, "waiting_on": "owner"}}
+      "where": {"state": "open", "filter": {"lane": "needs_flynn"}}
     },
     {
       "id": "due-this-week",

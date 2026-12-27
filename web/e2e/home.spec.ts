@@ -130,3 +130,41 @@ test('a failing server shows plain errors and no numbers', async ({ page }) => {
   await expect(main).not.toContainText('CPU');
   await expect(main.locator('[data-outcome]')).toHaveCount(0);
 });
+
+test('Back from an item keeps the look-back that was picked (FT-1677)', async ({ page }) => {
+  await openHome(page);
+  await page.getByRole('button', { name: 'Look back a week' }).click();
+  await expect(page.getByTestId('window')).toHaveText('In the last week');
+  await page.getByRole('main').getByRole('link', { name: 'FT-1', exact: true }).click();
+  await expect(page).toHaveURL(/\/i\/FT-1$/);
+  await page.goBack();
+  await expect(page.getByTestId('window')).toHaveText('In the last week');
+  // and a reload of the same step too
+  await page.reload();
+  await expect(page.getByTestId('window')).toHaveText('In the last week');
+});
+
+test('finished work comes first, and readings and checkpoints are one line each (FT-1677)', async ({ page }) => {
+  await openHome(page, (h) => {
+    h.digest = {
+      ...h.digest,
+      finished: [
+        { outcome: 'shipped', count: 1, items: [{ id: 'FT-21', title: 'Synthetic closed thing' }] },
+        { outcome: 'reported', count: 1, items: [{ id: 'SU-2', title: 'Synthetic update' }] },
+        { outcome: 'decided', count: 1, items: [{ id: 'F-3', title: 'Synthetic choice' }] },
+      ],
+      groups: [{ name: 'Home \u00b7 Garden', total: 1, lines: [{ outcome: 'opened', count: 1, items: [{ id: 'FT-22', title: 'Synthetic new thing' }] }] }],
+      rolled: { readings: 240, checkpoints: 1 },
+    };
+  });
+  const main = page.getByRole('main');
+  const headings = main.locator('section[aria-labelledby="h-digest"] h3');
+  await expect(headings).toHaveText(['Finished', 'Home \u00b7 Garden']);
+  const finished = main.locator('[data-group="finished"] li');
+  await expect(finished).toHaveCount(3);
+  await expect(finished.nth(0)).toContainText('Shipped 1');
+  await expect(finished.nth(1)).toContainText('Status updates 1');
+  await expect(finished.nth(2)).toContainText('Decided 1');
+  await expect(main.locator('[data-rolled="readings"]')).toHaveText('240 readings recorded.');
+  await expect(main.locator('[data-rolled="checkpoints"]')).toHaveText('1 checkpoint written.');
+});
