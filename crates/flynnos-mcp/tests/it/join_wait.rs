@@ -273,6 +273,14 @@ fn joining(ledger: &Path, wait: &str) -> Child {
     c
 }
 
+/// Reads its stderr until it says that it waits (its start-up line comes
+/// first), and gives what was read.
+fn until_waiting(err: &mut impl BufRead) -> String {
+    let mut said = String::new();
+    while !said.contains("waiting up to") && err.read_line(&mut said).unwrap() > 0 {}
+    said
+}
+
 /// Its exit code, stdout and stderr, with its input open to the end.
 fn ended(mut c: Child) -> (Option<i32>, String, String) {
     let input = c.stdin.take();
@@ -297,8 +305,7 @@ fn a_service_that_comes_up_within_the_limit_is_joined() {
     let mut c = joining(&ledger, "60");
     // it says that it waits, then the service starts
     let mut err = BufReader::new(c.stderr.take().unwrap());
-    let mut said = String::new();
-    err.read_line(&mut said).unwrap();
+    let mut said = until_waiting(&mut err);
     assert!(said.contains("waiting up to 60 s"), "{said}");
     let _s = Service::start(&ledger);
     let mut line = String::new();
@@ -331,10 +338,7 @@ fn a_call_cancelled_while_the_service_is_away_is_never_sent() {
     .concat();
     let input = c.stdin.as_mut().unwrap();
     input.write_all(ahead.as_bytes()).unwrap();
-    let mut said = String::new();
-    BufReader::new(c.stderr.as_mut().unwrap())
-        .read_line(&mut said)
-        .unwrap();
+    let said = until_waiting(&mut BufReader::new(c.stderr.as_mut().unwrap()));
     assert!(said.contains("waiting up to 60 s"), "{said}");
     let r = Relay::start("jwcan");
     let ids: Vec<Value> = BufReader::new(c.stdout.take().unwrap())
