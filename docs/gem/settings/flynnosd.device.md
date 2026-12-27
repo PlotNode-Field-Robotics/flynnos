@@ -149,7 +149,7 @@ credential = "device.admin-token"
 
 Value: list of systemd unit names the arcade tools may read (logs, status); default FlynnOS's own units
 
-The only systemd units the narrow tools `arcade.logs.tail` and `arcade.service.status` may name. A unit not on the list is refused before anything runs, with `not_permitted`. Each entry is a full unit name with its type (`.service`, `.timer`, `.socket`), up to 32 of them, with no repeats. Without the key the list is FlynnOS's own units: flynnosd, flynnos-preview (service and socket), flynnos-periscope, flynnos-copy (service and timer) and sea-backup (service and timer).
+The only systemd units the narrow tools `arcade.logs.tail` and `arcade.service.status` may name. A unit not on the list is refused before anything runs, with `not_permitted`. Each entry is a full unit name with its type (`.service`, `.timer`, `.socket`), up to 32 of them, with no repeats. Without the key the list is FlynnOS's own units: flynnosd, flynnos-preview (service and socket), flynnos-periscope and sea-backup (service and timer).
 
 The tools are for checking on FlynnOS, not for reading anything on the box, so adding a unit is a decision for the owner, made with `flynnos apply`.
 

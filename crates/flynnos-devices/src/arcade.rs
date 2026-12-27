@@ -85,8 +85,6 @@ pub const DEFAULT_UNITS: &[&str] = &[
     "flynnos-preview.service",
     "flynnos-preview.socket",
     "flynnos-periscope.service",
-    "flynnos-copy.service",
-    "flynnos-copy.timer",
     "sea-backup.service",
     "sea-backup.timer",
 ];
@@ -104,7 +102,6 @@ pub const DEPLOYED_BINS: &[&str] = &[
     "flynnos-mcp",
     "flynnos-preview",
     "flynnos-previewd",
-    "flynnos-copy",
     "flynnos-periscope",
     "flynnos-resolver",
     "flynnos",

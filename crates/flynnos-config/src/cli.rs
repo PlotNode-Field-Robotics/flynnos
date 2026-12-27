@@ -279,6 +279,13 @@ fn build_env_with(a: &Args, strict: bool) -> Result<Env, String> {
     })
 }
 
+/// Say on stderr which sections of `flynnos.toml` are no longer used.
+fn print_notes(c: &Config) {
+    for n in c.notes() {
+        eprintln!("flynnos: note: {n}");
+    }
+}
+
 fn load(env: &Env) -> Result<Config, String> {
     let text = std::fs::read_to_string(&env.master)
         .map_err(|e| format!("cannot read {}: {e}", env.master.display()))?;
@@ -334,9 +341,9 @@ fn run(args: &[String]) -> Res {
         }
         ["check"] => {
             let env = build_env(&a).map_err(|e| (2, e))?;
-            load(&env)
-                .and_then(|c| c.check().map_err(|e| e.to_string()))
-                .map_err(|e| (1, e))?;
+            let c = load(&env).map_err(|e| (1, e))?;
+            c.check().map_err(|e| (1, e.to_string()))?;
+            print_notes(&c);
             println!("flynnos.toml is fine");
             Ok(0)
         }
@@ -569,6 +576,11 @@ fn change(a: &Args, target: Option<Option<u32>>) -> Res {
         Some(n) => apply::preview_rollback(&env, n),
     }
     .map_err(|e| (1, e.to_string()))?;
+    if target.is_none()
+        && let Ok(c) = load(&env)
+    {
+        print_notes(&c);
+    }
     print!("{}", plan.render());
     if a.flag("--dry-run") {
         return Ok(0);
@@ -854,7 +866,7 @@ mod tests {
         for (k, _) in KEYS {
             let top = k.split('.').next().unwrap();
             assert!(
-                ["schema", "home", "service", "device", "copy", "machine"].contains(&top),
+                ["schema", "home", "service", "device", "plugin", "machine"].contains(&top),
                 "{k}"
             );
         }

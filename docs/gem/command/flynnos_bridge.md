@@ -188,7 +188,7 @@ For `keyline`: makes a narrow door. The list of tools is passed on as `--allow-t
 A leaked key of a narrow door can do only what its list allows. The list may hold only letters, digits and `. _ , / : -`, because sshd runs the command through a shell. See [--allow-tools](../command/flynnos-mcp.md) of `flynnos-mcp` for what the door does.
 
 ```
-flynnos bridge keyline copy-notify ./notify.pub --read-only false --allow-tools brief,comment
+flynnos bridge keyline notify ./notify.pub --read-only false --allow-tools brief,comment
 ```
 
 ### --allow-ops

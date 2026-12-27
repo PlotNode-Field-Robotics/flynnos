@@ -1521,20 +1521,73 @@ fn a_config_the_service_would_refuse_is_refused_here() {
 }
 
 #[test]
-fn the_copy_section_is_checked_by_the_type_flynnos_copy_reads() {
-    let ok = "schema = 1\n[copy]\nmode = \"write\"\npush_retries = 3\ndeploy_key_path = \"/var/lib/flynnos-copy/keys/everything-app\"\nswitch_marker = \"m:120\"\n[machine.arcade]\nruns = [\"flynnosd\"]\n[machine.arcade.copy]\non_hand_edit = \"stop\"";
+fn a_leftover_copy_section_is_noted_and_changes_nothing() {
+    // the nightly copy is gone (FT-1784); a file written for it must still work,
+    // keys this build never heard of included
+    let plain =
+        "schema = 1\n[service.log]\nlevel = \"info\"\n[machine.arcade]\nruns = [\"flynnosd\"]\n";
+    let left = format!(
+        "{plain}[machine.arcade.copy]\non_hand_edit = \"stop\"\n[copy]\nmode = \"write\"\npush_retries = 3\ndeploy_key_path = \"/var/lib/example/keys/repo\"\nswitch_marker = \"m:120\"\nnope = 1\n"
+    );
+    let (plain, left) = (Config::parse(plain).unwrap(), Config::parse(&left).unwrap());
+    left.check().unwrap();
+    assert_eq!(
+        left.resolve("arcade").unwrap(),
+        plain.resolve("arcade").unwrap()
+    );
+    assert!(plain.notes().is_empty());
+    let notes = left.notes();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    for (n, at) in notes.iter().zip(["[copy]", "[machine.arcade.copy]"]) {
+        assert!(
+            n.starts_with(&format!("{at} is no longer used, you can delete it")),
+            "{n}"
+        );
+    }
+    // only the section itself: `copy` is still unknown inside another one
+    assert!(err("schema = 1\n[home]\ncopy = 1").contains("unknown key"));
+}
+
+#[test]
+fn check_and_apply_go_on_with_a_leftover_copy_section_and_say_so() {
+    let t = Tmp::new();
+    let file = t.path("flynnos.toml");
+    std::fs::write(&file, "schema = 1\n[copy]\nmode = \"write\"\n").unwrap();
+    for cmd in [&["check"][..], &["apply", "--dry-run"]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_flynnos"))
+            .args(cmd)
+            .arg("--config")
+            .arg(&file)
+            .arg("--state-dir")
+            .arg(t.path("state"))
+            .arg("--flynnosd-target")
+            .arg(t.path("flynnosd.toml"))
+            .args(["--machine", "arcade"])
+            .env("USER", "tester")
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{cmd:?}: {said}");
+        assert!(
+            said.contains("[copy] is no longer used, you can delete it"),
+            "{cmd:?}: {said}"
+        );
+    }
+}
+
+#[test]
+fn the_plugin_section_is_checked_by_the_code_that_reads_it() {
+    let ok = "schema = 1\n[plugin]\nplugin_connector_url = \"https://mcp.example.test\"\n[machine.arcade]\nruns = [\"flynnosd\"]\n[machine.arcade.plugin]\nplugin_connector_url = \"\"";
     let c = Config::parse(ok).unwrap();
     c.check().unwrap();
     // nothing is generated from it
     let r = c.resolve("arcade").unwrap();
-    assert!(r.components.iter().all(|x| !x.text.contains("[copy]")));
-    let e = err("schema = 1\n[copy]\nnope = 1");
-    assert!(e.contains("copy.nope"), "{e}");
-    let e = err("schema = 1\n[copy]\nmode = \"push\"");
-    assert!(e.contains("copy.mode"), "{e}");
-    let e = err("schema = 1\n[machine.arcade.copy]\nbranch = \"-x\"");
-    assert!(e.contains("copy.branch"), "{e}");
-    // a key value is never written here: only its path
-    let e = err("schema = 1\n[copy]\ndeploy_key = \"abc\"");
-    assert!(e.contains("copy.deploy_key"), "{e}");
+    assert!(r.components.iter().all(|x| !x.text.contains("plugin")));
+    let e = err("schema = 1\n[plugin]\nnope = 1");
+    assert!(e.contains("plugin.nope"), "{e}");
+    let e = err("schema = 1\n[machine.arcade.plugin]\nplugin_connector_url = \"http://x.example\"");
+    assert!(
+        e.contains("machine.arcade.plugin.plugin_connector_url"),
+        "{e}"
+    );
 }

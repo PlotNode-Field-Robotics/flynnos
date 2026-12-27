@@ -1,8 +1,8 @@
 //! The door: one MCP tool call at a time, as line JSON-RPC over a child
 //! process's stdio (`ssh <host>` whose forced command is `flynnos-mcp
 //! --agent importer`). No shell is involved: the command is an argument
-//! list. Errors never carry the server's text. Shared by flynnos-copy,
-//! flynnos-pin, flynnos-exam and flynnos-periscope.
+//! list. Errors never carry the server's text. Shared by flynnos-pin,
+//! flynnos-exam and flynnos-periscope.
 #![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
@@ -102,7 +102,7 @@ impl LineRpc {
         c.request(
             "initialize",
             json!({"protocolVersion": PROTOCOL, "capabilities": {},
-                   "clientInfo": {"name": "flynnos-copy", "version": env!("CARGO_PKG_VERSION")}}),
+                   "clientInfo": {"name": "flynnos-door", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
         c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
         Ok(c)

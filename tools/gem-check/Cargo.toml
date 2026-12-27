@@ -26,7 +26,7 @@ flynnos-periscope = { path = "../../crates/flynnos-periscope" }
 flynnos-resolver = { path = "../../crates/flynnos-resolver" }
 flynnos-anchor = { path = "../../crates/flynnos-anchor" }
 flynnos-exam = { path = "../../crates/flynnos-exam" }
-# the flynnos-copy commands' GEM entries
+# the flynnos-pin commands' GEM entries
 flynnos-pin = { path = "../../crates/flynnos-pin" }
 disc-sha256 = { path = "../../crates/disc-sha256" }
 # the portal-drift commands' GEM entries

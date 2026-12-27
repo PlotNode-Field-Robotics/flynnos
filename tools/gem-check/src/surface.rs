@@ -384,16 +384,15 @@ fn cli(v: &mut Vec<Item>) {
             format!("flynnos-exam command: {synopsis} | {help}"),
         ));
     }
-    for (name, synopsis, help) in flynnos_pin::COMMANDS
+    for (name, synopsis, help) in flynnos_pin::pin::COMMANDS
         .iter()
-        .chain(flynnos_pin::pin::COMMANDS)
         .chain(flynnos_pin::plugin::COMMANDS)
     {
         v.push(Item::new(
             "cli",
             (*name).to_string(),
             (*synopsis).to_string(),
-            format!("flynnos-copy command: {synopsis} | {help}"),
+            format!("flynnos-pin command: {synopsis} | {help}"),
         ));
     }
     for (name, synopsis, help) in portal_drift::COMMANDS {

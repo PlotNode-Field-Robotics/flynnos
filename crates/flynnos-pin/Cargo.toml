@@ -7,6 +7,13 @@ publish.workspace = true
 description = "Procedures written to disk, pinned by digest and checked: into a worker clone's .claude/skills, or into a Claude Code plugin folder. Reads through the MCP door only."
 license.workspace = true
 
+[lib]
+name = "flynnos_pin"
+
+[[bin]]
+name = "flynnos-pin"
+path = "src/main.rs"
+
 [dependencies]
 # The door the procedures are read through.
 flynnos-door = { path = "../flynnos-door" }
@@ -15,6 +22,8 @@ flynnos-records = { path = "../flynnos-records" }
 serde_json = "1"
 # sha256 of the files and the listing digest (std only).
 disc-sha256 = { path = "../disc-sha256" }
+# `[plugin]` in flynnos.toml: a generic table, no derive (as in flynnosd).
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 # The repo's own skill rules, run over every procedure before it is rendered
 # into the plugin: one rule set for CI and for the plugin repo.
 skill-check = { path = "../../tools/skill-check" }

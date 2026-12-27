@@ -481,7 +481,7 @@ apply {"plan_id":"…","key":"…"}
   when the start succeeded (or timed out). One `arcade` device per box.
 
   **Logs come from FlynnOS's own journal namespace, never the system
-  journal.** flynnosd, flynnos-preview, flynnos-periscope and flynnos-copy
+  journal.** flynnosd, flynnos-preview and flynnos-periscope
   set `LogNamespace=flynnos`, so their lines go to
   `systemd-journald@flynnos` and are read with `journalctl
   --namespace=flynnos`. flynnosd runs as `flynnos` without sudo and in no

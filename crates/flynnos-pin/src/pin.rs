@@ -2,7 +2,7 @@
 //! CI get no skills from an MCP server, so a worker clone carries a copy of
 //! the current procedures on disk, pinned by digest and checked before use.
 //!
-//! `flynnos-copy pin <dir> [--name N]... -- <door>` reads the current (listed
+//! `flynnos-pin pin <dir> [--name N]... -- <door>` reads the current (listed
 //! procedures, unless names are given)
 //! version of each procedure through the normal door (`get @skill` and
 //! `get @skill/<name>`, every file by `resources/read`, its bytes checked
@@ -14,7 +14,7 @@
 //! - `<dir>/.claude/skills/flynnos-pin.json` (format [`FORMAT`]): each
 //!   procedure's name, version, record, digest, focus and manifest.
 //!
-//! `flynnos-copy pin-verify <dir>` checks a pinned copy before a worker
+//! `flynnos-pin pin-verify <dir>` checks a pinned copy before a worker
 //! starts: every file is there with its hash and size and passes the file
 //! checks, no file or skill folder is there that the pin did not write, each
 //! digest is what its manifest gives, and (since a clone agreeing with
@@ -42,13 +42,13 @@ pub(crate) const MAX_BYTES: u64 = 200_000;
 /// The command's GEM entries: name, synopsis, help.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
-        "flynnos-copy pin",
-        "flynnos-copy pin DIR [--name NAME]... -- DOOR...",
+        "flynnos-pin pin",
+        "flynnos-pin pin DIR [--name NAME]... -- DOOR...",
         "write the current listed procedures (or the ones named) into a worker clone's .claude/skills, pinned by digest and checked (claude -p gets no server skills)",
     ),
     (
-        "flynnos-copy pin-verify",
-        "flynnos-copy pin-verify DIR [--expect NAME=DIGEST]... [-- DOOR...]",
+        "flynnos-pin pin-verify",
+        "flynnos-pin pin-verify DIR [--expect NAME=DIGEST]... [-- DOOR...]",
         "check a worker clone's pinned procedures against the launcher's expected digests and/or the server: hashes, sizes, file checks, digests, no extra files or skills",
     ),
 ];

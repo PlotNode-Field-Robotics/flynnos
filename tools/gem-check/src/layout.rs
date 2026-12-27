@@ -44,7 +44,6 @@ const HOSTS: &[(&str, &str, &str)] = &[
         "flynnos-anchor",
         "flynnos-anchor: the Claude Code hook and status line",
     ),
-    ("command", "flynnos-copy", "flynnos-copy: the nightly copy"),
     (
         "command",
         "flynnos-mcp",
@@ -54,6 +53,11 @@ const HOSTS: &[(&str, &str, &str)] = &[
         "command",
         "flynnos-periscope",
         "flynnos-periscope: reads GitHub",
+    ),
+    (
+        "command",
+        "flynnos-pin",
+        "flynnos-pin: writes confirmed procedures to disk",
     ),
     (
         "command",
@@ -86,7 +90,7 @@ const HOSTS: &[(&str, &str, &str)] = &[
     (
         "settings",
         "flynnos",
-        "The settings file: machines, devices, the Portal and the nightly copy",
+        "The settings file: machines, devices, the Portal and the plugin",
     ),
     (
         "settings",
@@ -199,9 +203,9 @@ fn command(id: &str) -> &'static str {
         },
         "flynnos-bridge" => "flynnos bridge",
         "flynnos-anchor" => "flynnos-anchor",
-        "flynnos-copy" => "flynnos-copy",
         "flynnos-mcp" => "flynnos-mcp",
         "flynnos-periscope" => "flynnos-periscope",
+        "flynnos-pin" => "flynnos-pin",
         "flynnos-resolver" => "flynnos-resolver",
         "flynnosd" => match word {
             "install" | "uninstall" | "--user" | "--no-start" => "flynnosd install",
@@ -282,7 +286,7 @@ mod tests {
             ),
             ("config-key", "flynnosd.log.level", "flynnosd"),
             ("config-key", "flynnosd.target[].name", "flynnosd.up"),
-            ("config-key", "flynnos.copy", "flynnos"),
+            ("config-key", "flynnos.plugin", "flynnos"),
             ("status", "bug.fixing", "bug"),
         ] {
             let it = Item::new(kind, id, "", String::new());
