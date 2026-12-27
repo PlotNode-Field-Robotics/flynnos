@@ -115,14 +115,20 @@ with sync_playwright() as p:
             downUnknown: down('binary_sensor.three_up', dead, [['unavailable', D]]),
             ha: card({ icon: 'ha', entity: 'sensor.sun_next_dawn' }, mk({ 'sensor.sun_next_dawn': st('x', D) }, { connected: true })),
             haOffline: card({ icon: 'ha', entity: 'sensor.sun_next_dawn' }, mk({ 'sensor.sun_next_dawn': st('x', D) }, { connected: false })),
-            later: card({}, mk({ [up]: st('on', D) })),
+            later: card({}, mk({ [up]: st('on', D), 'sensor.eg4_1_pv_power': st('5', H) })),
+            laterReg: card({}, mk({ [up]: st('on', D), 'sensor.other_name_power': st('5', H) }, { entities: reg })),
           };
+          window.__first = ['later', 'laterReg'].map((k) => window.__ls[k].shadowRoot.querySelector('.seen').textContent);
           /* a sibling reporting must repaint the tile although the Up entity did not change */
-          window.__ls.later.hass = mk({ [up]: window.__ls.later.hass.states[up], 'sensor.eg4_1_pv_power': st('7', 1e3) });
+          for (const [k, id, entities] of [['later', 'sensor.eg4_1_pv_power'], ['laterReg', 'sensor.other_name_power', reg]]) {
+            const e = window.__ls[k]; e.hass = mk({ [up]: e.hass.states[up], [id]: st('7', 1e3) }, { entities });
+          }
         }""")
+        got = pg.evaluate('window.__first')
+        expect('last seen before the sibling reports', got == ['—', '—'], got)
         pg.wait_for_timeout(2500)  # cards paint at most every 2 s
         got = pg.evaluate("() => Object.fromEntries(Object.entries(window.__ls).map(([k, e]) => [k, e.shadowRoot.querySelector('.seen').textContent]))")
-        want = {'registry': 'now', 'prefix': '5 m', 'quiet': '—', 'unavailableSibling': '—', 'downKnown': '2 h', 'offKnown': '2 h', 'downUnknown': '—', 'ha': 'now', 'haOffline': '—', 'later': 'now'}
+        want = {'registry': 'now', 'prefix': '5 m', 'quiet': '—', 'unavailableSibling': '—', 'downKnown': '2 h', 'offKnown': '2 h', 'downUnknown': '—', 'ha': 'now', 'haOffline': '—', 'later': 'now', 'laterReg': 'now'}
         expect('last seen', got == want, got)
         pg.close()
         head, notes = texts('overview', 'fo=stale', 'flynnos-header h1', 'flynnos-notices .n b')
