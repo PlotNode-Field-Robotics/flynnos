@@ -14,7 +14,9 @@
 //! * [`push`]: signed batches to Kora's ingest over HTTPS, with backoff, a
 //!   heartbeat every minute, and the gate in front of `tentacle-act`;
 //! * [`sdnotify`]: `Type=notify` and the systemd watchdog, by hand;
-//! * [`out`]: the local warn-mode log and the Proving Ground's `--out` file.
+//! * [`out`]: the local warn-mode log and the Proving Ground's `--out` file;
+//! * [`docker_proxy`]: `tentacle docker-proxy`, a separate service that gives
+//!   the Docker collector a read-only door to Docker.
 //!
 //! Nothing in this crate runs a fix. Orders from Kora reach the separate
 //! root helper `tentacle-act` only when the config says `act = "enabled"`
@@ -31,6 +33,7 @@ pub mod agent;
 pub mod collectors;
 pub mod conditions;
 pub mod config;
+pub mod docker_proxy;
 pub mod keys;
 pub mod order;
 pub mod out;

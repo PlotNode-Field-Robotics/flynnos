@@ -41,14 +41,14 @@
 # Tentacle's version moves only when the rest is in place. The files it
 # replaces are kept as FILE.prev.
 #
-# It never installs or enables tentacle-act (one that is already installed is
-# updated with the rest), and never touches kvmd.
+# It never installs or enables tentacle-act or the Docker proxy (units already
+# installed are updated with the rest), and never touches kvmd.
 # Needs: bash, sha256sum, tar, systemctl, and (without --tarball) curl and gh
 # signed in.
 set -euo pipefail
 
 # Pinned: equal to crates/tentacle/Cargo.toml's version (a test checks it).
-VERSION=0.3.64
+VERSION=0.3.65
 REPO=PlotNode-Field-Robotics/flynnos
 WORKFLOW=.github/workflows/tentacle-release.yml
 
@@ -275,7 +275,8 @@ if [ -x "$PREFIX/tentacle" ]; then
     # not finish they are not the running version's
     if [ ! -f "$UNFINISHED" ] || [ "$have" = "tentacle $(cat "$UNFINISHED")" ]; then
       keep 0755 "$ACT"
-      for x in tentacle.service tentacle.service.d/pikvm.conf tentacle-act@.service tentacle-act.socket; do
+      for x in tentacle.service tentacle.service.d/pikvm.conf tentacle-act@.service tentacle-act.socket \
+        docker-events-proxy.socket docker-events-proxy.service; do
         keep 0644 "$UNIT_DIR/$x"
       done
     fi
@@ -343,8 +344,10 @@ if [ "$pikvm" -eq 1 ]; then
   install -d -m 0755 "$UNIT_DIR/tentacle.service.d"
   put 0644 "$dropin_src" "$UNIT_DIR/tentacle.service.d/pikvm.conf"
 fi
-# tentacle-act only where someone installed it; nothing is enabled or started.
-for x in tentacle-act@.service tentacle-act.socket; do
+# tentacle-act and the Docker proxy only where someone installed them; nothing
+# is enabled or started.
+for x in tentacle-act@.service tentacle-act.socket \
+  docker-events-proxy.socket docker-events-proxy.service; do
   [ ! -f "$UNIT_DIR/$x" ] || put 0644 "$here/$x" "$UNIT_DIR/$x"
 done
 [ ! -f "$ACT" ] || put 0755 "$act_bin" "$ACT"

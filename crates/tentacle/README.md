@@ -500,6 +500,92 @@ collector's own socket, once a minute, only when that collector is on. A
 socket proxy has to allow that as well as `GET /events`, or containers stay
 unknown.
 
+### The Docker collector and its read-only proxy (FT-1391)
+
+The `docker` group is as good as root, so the Tentacle is never in it.
+`tentacle docker-proxy` is: a second service, under its own user
+`docker-events-proxy`, listening on `/run/docker-events-proxy.sock` (root and
+the `tentacle` group). It answers three requests and no others: `GET /events`,
+`GET /containers/json?all=1` and `GET /containers/{name}/json`. It writes its
+own requests to Docker (only the checked name comes from the caller) and
+writes each answer anew:
+
+| answer | what comes back |
+|---|---|
+| list | name, state, health mark |
+| one container | `State.Status`, `State.Health.Status` (no environment, labels, mounts or health log) |
+| event | type, action, name, exit code, signal, image, time |
+
+Off unless installed. On a systemd Linux device with Docker, from the
+release's `dist/` folder.
+
+First check that `tentacle --version` says 0.3.65 or later. An older program
+does not know `docker-proxy`: the service fails at every start until the
+socket fails on systemd's start limit. The same happens after a rollback to an
+older version; remove the units then (see Undo).
+
+```sh
+getent group docker tentacle   # both must be there
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin docker-events-proxy
+sudo install -m 0644 docker-events-proxy.socket docker-events-proxy.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now docker-events-proxy.socket
+```
+
+`enable` puts the socket under `docker.service` (`docker.service.wants/`), not
+`sockets.target`, so Docker must be a systemd service of that name.
+
+Then set this in `/etc/tentacle/tentacle.toml` and `sudo systemctl restart
+tentacle`:
+
+```toml
+[collectors.docker]
+enabled = true
+socket = "/run/docker-events-proxy.sock"
+```
+
+Undo: set `enabled = false` and restart the Tentacle, then
+
+```sh
+sudo systemctl disable --now docker-events-proxy.socket
+sudo systemctl stop docker-events-proxy.service
+cd /etc/systemd/system && sudo rm -f docker-events-proxy.socket* docker-events-proxy.service*
+sudo systemctl daemon-reload
+sudo userdel docker-events-proxy
+```
+
+An update replaces the `tentacle` program; the running proxy sees that within
+30 seconds and exits, and the Tentacle's next connection starts the new one.
+The proxy never starts Docker. systemd may be holding Docker's socket, and
+then a connect would start a stopped dockerd. Two things prevent that:
+
+- Its units are `PartOf=` and `After=docker.service`, so they go down before
+  dockerd and come back after it:
+
+  | Docker | the proxy |
+  |---|---|
+  | `systemctl stop docker` | socket and service stop first; the socket file is gone and the collector waits, idle |
+  | `systemctl start docker`, or at boot | the socket starts again |
+  | `systemctl restart docker`, a package upgrade | stopped first, started again after |
+  | dockerd crashes and systemd restarts it | 502 while it is down, then restarted with it |
+  | dockerd fails and is not restarted | 502 |
+
+- It connects only while `/run/docker.pid` names a live process, and otherwise
+  answers 502 without connecting. A host whose dockerd writes another pid file
+  (`--pidfile`, `"pidfile"` in `daemon.json`, rootless or snap Docker) always
+  gets 502.
+
+What remains: stopping dockerd behind systemd's back (a signal by hand) does
+not stop the proxy first, so a question in those seconds can wait on Docker's
+socket. Docker's own unit restarts dockerd then anyway.
+
+The collector tries again by itself, waiting up to five minutes between tries;
+events of the gap, including those of containers Docker stops as it goes down,
+are not replayed.
+If the socket unit has failed (say the `docker` group was missing), fix the
+cause, then `sudo systemctl reset-failed 'docker-events-proxy*'` and
+`sudo systemctl restart docker-events-proxy.socket`.
+
 The list of what should run is in the device's dependency map on the server
 (`dist/expected.map.toml` is an example): `expect = "running"` or `"off"`.
 Kora records an `expected_missing` would-have when an item expected running
