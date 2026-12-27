@@ -134,6 +134,8 @@ export interface MockState {
   storedFiles: Record<string, StoredFileMock>;
   /** What GET /owner/files answers; null: it fails. Absent: no such files. */
   loose?: { files: { blob: string; names: string[]; name_hidden: boolean; older?: string[]; never_used: boolean; from: { item: string; removed_at: number | null } | null; mime: string; size: number; uploaded: { at: number; by: string } }[]; total: number; never: number; hidden: number } | null;
+  /** Hashes that come into use after a set is planned, before the passkey. */
+  comesIntoUse?: string[];
   /** The next forget is done, but the server could not delete everything. */
   purgeIncomplete?: boolean;
   /** Writes whose answer is lost once, though the write is done: an op name. Taken out as it is used. */
@@ -1298,7 +1300,8 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
 /** The file is forgotten: every item and article that lists it says so. */
 function forgetStored(state: MockState, hex: string) {
   const forgotten = { at: T0 + 7_200_000 };
-  state.storedFiles[hex]!.forgotten = forgotten;
+  const stored = state.storedFiles[hex];
+  if (stored) stored.forgotten = forgotten;
   if (state.loose) {
     state.loose.files = state.loose.files.filter((f) => f.blob !== `blob:sha256:${hex}`);
     state.loose.total = state.loose.files.length;
@@ -2046,6 +2049,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         const env = body as unknown as { mode: string; ops: Record<string, unknown>[] };
         const op = env.ops[0]!;
+        if (op.op === 'forget_files') {
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, op);
+          return json(route, 200, { ok: true, plan_id: id, step_up: requestOptions() });
+        }
         if (op.op === 'forget_file') {
           const f = state.storedFiles[String(op.blob).replace('blob:sha256:', '')];
           if (!f) return json(route, 422, { error: 'not_found', problems: [{ message: 'no such stored file' }] });
@@ -2113,6 +2121,17 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (!op) return json(route, 404, { error: 'plan_not_found' });
         if (checkAnswer(b.assertion, 'webauthn.get')) return json(route, 401, { error: 'failed' });
         state.ownerPlans.delete(b.plan_id);
+        if (op.op === 'forget_files') {
+          // what is on the list still and not in use goes; the rest is named
+          const listed = new Set(state.loose?.files.map((f) => f.blob));
+          const used = new Set((state.comesIntoUse ?? []).map((h) => `blob:sha256:${h}`));
+          const asked = op.blobs as string[];
+          const forgotten = asked.filter((x) => listed.has(x) && !used.has(x));
+          const left = asked.filter((x) => !forgotten.includes(x)).map((blob) => ({ blob, why: 'it is not on the list of files on nothing: something may use it now' }));
+          for (const x of forgotten) forgetStored(state, x.replace('blob:sha256:', ''));
+          state.ownerApplied.push(op);
+          return json(route, 200, { ok: true, applied: forgotten.length, forgotten, left, purge_incomplete: false });
+        }
         if (op.op === 'forget_file') {
           const hex = String(op.blob).replace('blob:sha256:', '');
           const f = state.storedFiles[hex]!;

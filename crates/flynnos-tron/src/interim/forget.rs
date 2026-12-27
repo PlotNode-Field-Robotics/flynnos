@@ -14,6 +14,12 @@
 //! included; apply reads the uses and the blockers again under the writer
 //! lock. TRON deletes no bytes: the ledger record is what says they must be
 //! gone (`flynnos_mcp::blobs::purge_forgotten`).
+//!
+//! `{"op":"forget_files","blobs":[..]}` is the same for up to [`MAX_SET`]
+//! files that are on nothing ([`View::unused_blobs`]), on one passkey check
+//! whose action names the sorted set. The records of one set are one batch.
+//! A file that is no longer on nothing when it commits is left and named; a
+//! file left at plan time stays left.
 
 use super::{ApplyErr, ApplyOk, Done, Interim, PLAN_TTL_MS, gate};
 use crate::Tron;
@@ -30,6 +36,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The op's name.
 pub const FORGET_FILE: &str = "forget_file";
 
+/// The op that forgets a set of files on nothing.
+pub const FORGET_FILES: &str = "forget_files";
+
+/// The most files one [`FORGET_FILES`] names.
+pub const MAX_SET: usize = 100;
+
 /// The kinds whose items a report counts and never names (the Portal's
 /// hidden kinds).
 pub use flynnos_items::model::HIDDEN_KINDS;
@@ -39,8 +51,16 @@ const MAX_HELD: usize = 16;
 
 /// Whether `ops` asks to forget a file (alone or not).
 pub fn is_forget(ops: &Value) -> bool {
+    ops.as_array().is_some_and(|l| {
+        l.iter()
+            .any(|o| o["op"] == FORGET_FILE || o["op"] == FORGET_FILES)
+    })
+}
+
+/// Whether `ops` asks to forget a set of files.
+pub fn is_forget_set(ops: &Value) -> bool {
     ops.as_array()
-        .is_some_and(|l| l.iter().any(|o| o["op"] == FORGET_FILE))
+        .is_some_and(|l| l.iter().any(|o| o["op"] == FORGET_FILES))
 }
 
 /// One place the file is used, on an item that may be named.
@@ -228,8 +248,8 @@ pub struct Loose {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasOn {
     pub item: String,
-    /// When that item was removed (voided); `None`: the item is still there
-    /// and the file was taken off it.
+    /// When that item was removed (voided), before or after the file left it;
+    /// `None`: the item is still there and the file was taken off it.
     pub removed_at: Option<i64>,
 }
 
@@ -242,10 +262,11 @@ fn was_on<'a>(view: &'a View, of: &BTreeSet<&'a str>) -> BTreeMap<&'a str, (i64,
             .get(&id)
             .filter(|i| !HIDDEN_KINDS.contains(&i.kind.as_str()))
     };
-    // the use that ended last wins; `removed_at` only when voiding ended it
+    // the use that ended last wins; an item removed since is said as removed
     let mut note = |hash: &'a str, it: &ItemState, ended: i64| {
         if of.contains(hash) && out.get(hash).is_none_or(|(was, _)| *was < ended) {
-            let removed_at = it.voided_at().filter(|t| *t <= ended);
+            // also when it was removed after the file was taken off it
+            let removed_at = it.voided_at();
             let item = display(it.id);
             out.insert(hash, (ended, WasOn { item, removed_at }));
         }
@@ -386,10 +407,106 @@ pub fn unattached(view: &View, cap: usize) -> Unattached {
 /// A planned forget, in memory like every plan.
 pub(crate) struct ForgetPlan {
     who: Principal,
-    hash: String,
+    target: Target,
     ops: Value,
     digest: String,
     expires_ms: i64,
+}
+
+/// What a held plan forgets.
+enum Target {
+    One(String),
+    /// The files that could go when it was planned, sorted, and those that
+    /// could not.
+    Set {
+        hashes: Vec<String>,
+        left: Vec<Left>,
+    },
+}
+
+/// A file of a set that is not forgotten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Left {
+    pub hash: String,
+    pub why: &'static str,
+}
+
+/// A new plan for a set.
+#[derive(Debug)]
+pub struct SetOut {
+    pub n: u64,
+    pub action: String,
+    pub ttl_ms: i64,
+    /// How many would be forgotten.
+    pub count: usize,
+    pub left: Vec<Left>,
+}
+
+/// What a set's apply did.
+pub struct SetDone {
+    /// `None`: no file could go, and nothing was written.
+    pub done: Option<Done<ApplyOk>>,
+    pub forgotten: Vec<String>,
+    pub left: Vec<Left>,
+}
+
+/// Which of `asked` are on nothing now, and why each other one may not go.
+fn sort_out(view: &View, asked: &[String]) -> (Vec<String>, Vec<Left>) {
+    let unused: BTreeSet<&str> = view.unused_blobs().iter().map(|(h, _)| *h).collect();
+    let (mut go, mut left) = (Vec::new(), Vec::new());
+    for hash in asked {
+        let why = if view.forgotten_at(hash).is_some() {
+            "it was forgotten already"
+        } else if !view.blobs.contains_key(hash) {
+            "there is no such stored file"
+        } else if !unused.contains(hash.as_str()) {
+            "it is not on the list of files on nothing: something may use it now"
+        } else {
+            go.push(hash.clone());
+            continue;
+        };
+        left.push(Left {
+            hash: hash.clone(),
+            why,
+        });
+    }
+    (go, left)
+}
+
+/// The sorted hashes of `[{"op":"forget_files",..}]` and the op with its list
+/// in that order, by shape alone.
+fn set_shape(ops: &Value) -> Option<(Vec<String>, Value)> {
+    let [op] = ops.as_array()?.as_slice() else {
+        return None;
+    };
+    let o = op.as_object()?;
+    let keys = ["op", "blobs", "reason"];
+    if o.get("op")?.as_str()? != FORGET_FILES || o.keys().any(|k| !keys.contains(&k.as_str())) {
+        return None;
+    }
+    let list = o.get("blobs")?.as_array()?;
+    if list.len() > MAX_SET {
+        return None;
+    }
+    let set = list
+        .iter()
+        .map(|b| hash_of(b).map(str::to_owned))
+        .collect::<Option<BTreeSet<_>>>()?;
+    if set.is_empty() || set.len() != list.len() {
+        return None;
+    }
+    let hashes: Vec<String> = set.into_iter().collect();
+    let mut op = o.clone();
+    let blobs: Vec<String> = hashes.iter().map(|h| format!("blob:sha256:{h}")).collect();
+    op.insert("blobs".into(), json!(blobs));
+    Some((hashes, json!([op])))
+}
+
+/// The 64 hex of `"blob:sha256:<hex>"`.
+fn hash_of(blob: &Value) -> Option<&str> {
+    let hash = blob.as_str()?.strip_prefix("blob:sha256:")?;
+    let hex = hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    hex.then_some(hash)
 }
 
 /// A new forget plan.
@@ -420,15 +537,14 @@ fn shape(ops: &Value) -> Option<(String, Vec<String>)> {
     if o.get("op")?.as_str()? != FORGET_FILE || o.keys().any(|k| !keys.contains(&k.as_str())) {
         return None;
     }
-    let hash = o.get("blob")?.as_str()?.strip_prefix("blob:sha256:")?;
-    let hex = hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let hash = hash_of(o.get("blob")?)?;
     let uses = o
         .get("uses")?
         .as_array()?
         .iter()
         .map(|u| u.as_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()?;
-    hex.then(|| (hash.to_owned(), uses))
+    Some((hash.to_owned(), uses))
 }
 
 /// Why `r` may not be forgotten, if it may not.
@@ -477,6 +593,66 @@ where
                 "where the file is used is not what was shown; look again",
             ));
         }
+        let digest = report.digest.clone();
+        let (n, action) = self.hold_forget(who, ops.clone(), digest, Target::One(hash))?;
+        Ok(ForgetOut {
+            n,
+            action,
+            ttl_ms: PLAN_TTL_MS,
+            report,
+        })
+    }
+
+    /// Plan the forget of a set of files on nothing. Writes nothing.
+    pub fn forget_set_plan(&self, who: &Principal, ops: &Value) -> Result<SetOut, Refused> {
+        if !who.is_step_up() || who.role() != Role::Owner {
+            return Err(refused(
+                "/ops",
+                "not_permitted",
+                "only Flynn forgets a file, from the Portal with a passkey",
+            ));
+        }
+        let Some((asked, ops)) = set_shape(ops) else {
+            return Err(refused(
+                "/ops",
+                "invalid_argument",
+                format!(
+                    "one op: {{\"op\":\"forget_files\",\"blobs\":[\"blob:sha256:<64 hex>\",..]}}, 1 to {MAX_SET} files, each once"
+                ),
+            ));
+        };
+        let (hashes, left) = self.reader.read(|v, _| sort_out(v, &asked));
+        if hashes.is_empty() {
+            return Err(refused(
+                "/ops/0/blobs",
+                "illegal_state",
+                "none of these files is on nothing now; nothing was deleted",
+            ));
+        }
+        let count = hashes.len();
+        let digest = hash_value(&json!(hashes));
+        let target = Target::Set {
+            hashes,
+            left: left.clone(),
+        };
+        let (n, action) = self.hold_forget(who, ops, digest, target)?;
+        Ok(SetOut {
+            n,
+            action,
+            ttl_ms: PLAN_TTL_MS,
+            count,
+            left,
+        })
+    }
+
+    /// Hold one plan; its number and the action the passkey approves.
+    fn hold_forget(
+        &self,
+        who: &Principal,
+        ops: Value,
+        digest: String,
+        target: Target,
+    ) -> Result<(u64, String), Refused> {
         let now = self.reader.now_ms();
         let mut im = self.im();
         im.forgets.retain(|_, p| p.expires_ms > now);
@@ -490,23 +666,18 @@ where
             im.forgets.remove(&oldest);
         }
         let n = self.plan_number(&mut im)?;
-        let action = action(who, n, ops, &report.digest);
+        let action = action(who, n, &ops, &digest);
         im.forgets.insert(
             n,
             ForgetPlan {
                 who: who.clone(),
-                hash,
-                ops: ops.clone(),
-                digest: report.digest.clone(),
+                target,
+                ops,
+                digest,
                 expires_ms: now + PLAN_TTL_MS,
             },
         );
-        Ok(ForgetOut {
-            n,
-            action,
-            ttl_ms: PLAN_TTL_MS,
-            report,
-        })
+        Ok((n, action))
     }
 
     /// The action digest of forget plan `n`, when `who` made it and it is
@@ -516,6 +687,13 @@ where
         let im = self.im();
         let p = im.forgets.get(&n).filter(|p| p.who == *who)?;
         (p.expires_ms > now).then(|| action(who, n, &p.ops, &p.digest))
+    }
+
+    /// Whether `who` holds forget plan `n` and it is one of a set.
+    pub fn forget_is_set(&self, who: &Principal, n: u64) -> bool {
+        let im = self.im();
+        let p = im.forgets.get(&n).filter(|p| p.who == *who);
+        p.is_some_and(|p| matches!(p.target, Target::Set { .. }))
     }
 
     /// Commit forget plan `n` once, under `key`, and sync it. The caller then
@@ -533,7 +711,8 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &request)) {
             return Ok(d);
         }
-        if im.forgets.get(&n).is_none_or(|p| p.who != *who) {
+        let one = |p: &ForgetPlan| p.who == *who && matches!(p.target, Target::One(_));
+        if !im.forgets.get(&n).is_some_and(one) {
             return Err(ApplyErr::NotFound);
         }
         // single use: gone after this call, whatever it answers
@@ -543,9 +722,12 @@ where
         if p.expires_ms <= now {
             return Err(ApplyErr::Expired);
         }
+        let Target::One(hash) = &p.target else {
+            return Err(ApplyErr::NotFound);
+        };
         let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": request,
             "plan": format!("pl-{n}"), "digest": p.digest, "role": who.role().as_str(),
-            "channel": who.channel().as_str(), "forgot": format!("blob:sha256:{}", p.hash)});
+            "channel": who.channel().as_str(), "forgot": format!("blob:sha256:{hash}")});
         crate::step_up::marks(&mut blob, who);
         let failed = |failure: Failure| ApplyErr::Failed {
             failure,
@@ -557,10 +739,10 @@ where
             .forget_blob(
                 &actor,
                 &self.stamp(who),
-                &p.hash,
+                hash,
                 |v| {
                     let no = |code, message: String| Err(failure(code, message));
-                    let Some(r) = report(v, &p.hash) else {
+                    let Some(r) = report(v, hash) else {
                         return no("not_found", "no such stored file".into());
                     };
                     if let Some((code, message)) = blocked(&r) {
@@ -592,6 +774,102 @@ where
             warnings: Vec::new(),
             would_assign: Default::default(),
         }))
+    }
+}
+
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    /// Commit set plan `n` once, under `key`, and sync it. Each file is
+    /// checked again under the writer lock; the records of those that may
+    /// still go are one batch. The caller then deletes the bytes.
+    pub fn forget_set_apply(
+        &self,
+        who: &Principal,
+        n: u64,
+        key: &str,
+    ) -> Result<SetDone, ApplyErr> {
+        let actor = who.actor();
+        let now = self.reader.now_ms();
+        let mut im: std::sync::MutexGuard<'_, Interim> = self.im();
+        let request = hash_value(&json!({"op": FORGET_FILES, "plan_id": n}));
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &request)) {
+            return Ok(SetDone {
+                done: Some(d),
+                forgotten: Vec::new(),
+                left: Vec::new(),
+            });
+        }
+        let set = |p: &ForgetPlan| p.who == *who && matches!(p.target, Target::Set { .. });
+        if !im.forgets.get(&n).is_some_and(set) {
+            return Err(ApplyErr::NotFound);
+        }
+        // single use: gone after this call, whatever it answers
+        let Some(p) = im.forgets.remove(&n) else {
+            return Err(ApplyErr::NotFound);
+        };
+        if p.expires_ms <= now {
+            return Err(ApplyErr::Expired);
+        }
+        let Target::Set { hashes, mut left } = p.target else {
+            return Err(ApplyErr::NotFound);
+        };
+        let failed = |failure: Failure| ApplyErr::Failed {
+            failure,
+            ops: p.ops.clone(),
+            presented: None,
+        };
+        let mut forgotten = Vec::new();
+        let committed = self
+            .writer
+            .forget_blobs(
+                &actor,
+                &self.stamp(who),
+                |v| {
+                    let (go, late) = sort_out(v, &hashes);
+                    left.extend(late);
+                    go
+                },
+                |go| {
+                    forgotten = go.to_vec();
+                    let gone: Vec<String> = go.iter().map(|h| format!("blob:sha256:{h}")).collect();
+                    let mut blob = json!({"interim": 1, "op": "apply", "key": key,
+                        "hash": request, "plan": format!("pl-{n}"), "digest": p.digest,
+                        "role": who.role().as_str(), "channel": who.channel().as_str(),
+                        "forgot": gone});
+                    crate::step_up::marks(&mut blob, who);
+                    blob
+                },
+            )
+            .map_err(failed)?;
+        let Some(committed) = committed else {
+            return Ok(SetDone {
+                done: None,
+                forgotten,
+                left,
+            });
+        };
+        im.bind(&actor.agent, key, &request, committed.no);
+        im.note_applied(n, &p.digest);
+        // the records are on stable storage before any byte is deleted
+        self.writer.sync().map_err(|e| {
+            failed(failure(
+                "unavailable",
+                format!("the records were not synced; nothing was deleted: {e}"),
+            ))
+        })?;
+        let ops = forgotten.len();
+        Ok(SetDone {
+            done: Some(Done::Applied(ApplyOk {
+                committed,
+                ops,
+                warnings: Vec::new(),
+                would_assign: Default::default(),
+            })),
+            forgotten,
+            left,
+        })
     }
 }
 

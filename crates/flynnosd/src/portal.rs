@@ -255,6 +255,9 @@ where
             list = self.accept_device_ops(&list)?;
         }
         let ops = self.with_reason(list, env.reason.as_deref());
+        if flynnos_tron::interim::forget::is_forget_set(&ops) {
+            return self.forget_set_plan_as(me, &ops);
+        }
         if flynnos_tron::interim::forget::is_forget(&ops) {
             return self.forget_plan_as(me, &ops);
         }
@@ -389,6 +392,9 @@ where
             return forbidden();
         }
         if forget.is_some() {
+            if tron.forget_is_set(&me, n) {
+                return self.forget_set_apply_as(&me, n, key);
+            }
             return self.forget_apply_as(&me, n, key);
         }
         // an accept applies only to the records as they were planned: a change

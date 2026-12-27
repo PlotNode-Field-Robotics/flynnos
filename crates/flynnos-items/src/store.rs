@@ -773,6 +773,20 @@ where
         self.s.forget_blob(actor, stamp, hash, check, journal)
     }
 
+    /// [`ItemWriter::forget_blob`] for several files at once: under the writer
+    /// lock `pick` names the ones that may still go, and a record for each and
+    /// the journal blob are appended as one DISC batch. `None`: it named none,
+    /// and nothing was written.
+    pub fn forget_blobs(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        pick: impl FnOnce(&View) -> Vec<String>,
+        journal: impl FnOnce(&[String]) -> Value,
+    ) -> Result<Option<Committed>, Failure> {
+        self.s.forget_blobs(actor, stamp, pick, journal)
+    }
+
     /// Append one device-action record (docs/design/devices.md §5.2) with the
     /// engine's journal note, as one DISC batch. Returns its number (`DA-n`)
     /// with the commit.
@@ -1734,6 +1748,33 @@ where
             vec![(BLOB_BASE + no, ev)],
             journal,
         )
+    }
+
+    /// See [`ItemWriter::forget_blobs`].
+    pub fn forget_blobs(
+        &self,
+        actor: &Actor,
+        stamp: &Stamp,
+        pick: impl FnOnce(&View) -> Vec<String>,
+        journal: impl FnOnce(&[String]) -> Value,
+    ) -> Result<Option<Committed>, Failure> {
+        let mut g = self.lock();
+        let now = self.clock.now_ms();
+        let hashes = pick(&g.view);
+        if hashes.is_empty() {
+            return Ok(None);
+        }
+        let mut evs = Vec::with_capacity(hashes.len());
+        for hash in &hashes {
+            let Some(no) = g.view.blobs.get(hash).map(|b| b.no) else {
+                return Err(Failure::new("not_found", "no such stored file"));
+            };
+            let ev = Event::BlobForgotten { hash: hash.clone() };
+            evs.push((BLOB_BASE + no, ev));
+        }
+        let blob = journal(&hashes);
+        self.write_streams(&mut g, actor, stamp, now, evs, blob)
+            .map(Some)
     }
 
     /// Append one device-action record and the journal note (see

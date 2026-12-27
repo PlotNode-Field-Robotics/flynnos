@@ -1,7 +1,8 @@
 // The owner's forget-a-file (FT-1554): what the server knows about one stored
 // file before it is forgotten (POST /api/v1/owner/file, a read). The forget
 // itself goes through the owner step-up (lib/auth.ts asOwner).
-import { getJson, postJson } from './api';
+import { ApiFailure, getJson, postJson } from './api';
+import { sayError } from './auth';
 
 /** One place the file is used, on an item that may be named. */
 export interface FilePlace {
@@ -73,4 +74,27 @@ export interface LooseList {
 
 export function listLoose(): Promise<LooseList> {
   return getJson<LooseList>('/owner/files');
+}
+
+/** What `forget_files` answers: the files that went and those that stayed. */
+export interface ForgetSetReply {
+  forgotten: string[];
+  left: { blob: string; why: string }[];
+  purge_incomplete?: boolean;
+}
+
+/** The most files one passkey check forgets (the server's cap). */
+export const MAX_SET = 100;
+
+/** Why a forget did not happen, when the server or the passkey said no. */
+export function forgetRefusal(e: unknown): string {
+  if (e instanceof ApiFailure) {
+    if (e.code === 'sign_in_required') return 'You are signed out. Nothing was forgotten.';
+    if (e.code === 'reauth_required') return 'This Portal session was not opened with a passkey. Sign out, sign in with Face ID / Touch ID, then try again.';
+    if (e.status !== 401 && e.status !== 429) {
+      const reason = e.problems.join(' ') || e.detail || `error ${e.status}`;
+      return `FlynnOS refused: ${reason}. Nothing was forgotten.`;
+    }
+  }
+  return sayError(e);
 }

@@ -4,7 +4,7 @@
 //! deletes the bytes once the record is committed.
 
 use super::*;
-use flynnos_tron::interim::forget::{Report, older_versions, report, unattached};
+use flynnos_tron::interim::forget::{Left, Report, older_versions, report, unattached};
 use std::time::Duration;
 
 /// The waits before a purge that failed is tried again: an upload may hold
@@ -66,6 +66,12 @@ fn read_json(hash: &str, r: &Report) -> Value {
         j["forgotten"] = json!({"at": t});
     }
     j
+}
+
+fn left_json(left: &[Left]) -> Value {
+    left.iter()
+        .map(|l| json!({"blob": format!("blob:sha256:{}", l.hash), "why": l.why}))
+        .collect()
 }
 
 impl<S: disc::Store> TronCommands<S>
@@ -152,6 +158,70 @@ where
         })
     }
 
+    pub(super) fn forget_set_plan_as(
+        &self,
+        me: &Principal,
+        ops: &Value,
+    ) -> Result<OwnerPlanned, CommandReply> {
+        let out = self
+            .core
+            .tron
+            .forget_set_plan(me, ops)
+            .map_err(|r| refusal_reply(StatusCode::UNPROCESSABLE_ENTITY, &r))?;
+        Ok(OwnerPlanned {
+            action: out.action,
+            reply: CommandReply {
+                status: StatusCode::OK,
+                body: json!({
+                    "ok": true, "plan_id": format!("pl-{}", out.n),
+                    "expires_in_s": out.ttl_ms / 1000,
+                    "count": out.count, "left": left_json(&out.left),
+                }),
+            },
+        })
+    }
+
+    /// Commit a set, then delete, as [`Self::forget_apply_as`]. The reply
+    /// names what went and what stayed.
+    pub(super) fn forget_set_apply_as(&self, me: &Principal, n: u64, key: &str) -> CommandReply {
+        let out = self.core.tron.forget_set_apply(me, n, key);
+        let (result, forgotten, left) = match out {
+            Ok(o) => (Ok(o.done), o.forgotten, o.left),
+            Err(e) => (Err(e), Vec::new(), Vec::new()),
+        };
+        let mut reply = match result.transpose() {
+            Some(r) => done(r, &self.core.tron.reader()),
+            // nothing could go: nothing was written
+            None => CommandReply {
+                status: StatusCode::OK,
+                body: json!({"ok": true, "applied": 0}),
+            },
+        };
+        if reply.status == StatusCode::OK {
+            let gone: Vec<String> = forgotten
+                .iter()
+                .map(|h| format!("blob:sha256:{h}"))
+                .collect();
+            reply.body["forgotten"] = json!(gone);
+            reply.body["left"] = left_json(&left);
+            reply.body["purge_incomplete"] = json!(!self.purge_now());
+        }
+        reply
+    }
+
+    /// Delete the bytes of every forgotten file; false, and tried again in the
+    /// background, when something is still there.
+    fn purge_now(&self) -> bool {
+        let failed = self.core.purge_forgotten();
+        for why in &failed {
+            logging::error("purge incomplete", &[("why", why)]);
+        }
+        if !failed.is_empty() {
+            self.core.retry_purge(&PURGE_RETRIES, log_purge);
+        }
+        failed.is_empty()
+    }
+
     /// Commit, then delete. A delete that fails leaves the file forgotten
     /// (no read gives it out), is logged, shows in `verify` and is tried
     /// again in the background, after the next forget and at every start.
@@ -161,14 +231,7 @@ where
             &self.core.tron.reader(),
         );
         if reply.status == StatusCode::OK {
-            let failed = self.core.purge_forgotten();
-            for why in &failed {
-                logging::error("purge incomplete", &[("why", why)]);
-            }
-            if !failed.is_empty() {
-                self.core.retry_purge(&PURGE_RETRIES, log_purge);
-            }
-            reply.body["purge_incomplete"] = json!(!failed.is_empty());
+            reply.body["purge_incomplete"] = json!(!self.purge_now());
         }
         reply
     }
