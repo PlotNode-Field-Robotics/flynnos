@@ -24,34 +24,35 @@ fn gone(line: &str, v: &str) -> String {
     out
 }
 
-/// The six shapes of the ticket. The key's name stays readable.
+/// The six shapes of the ticket. The name goes as it always did, and now
+/// the value behind it too.
 #[test]
-fn the_value_goes_and_the_name_stays() {
+fn the_name_and_the_value_both_go() {
     let v = value();
     for (line, want) in [
         (
             format!("invalid token: \"user_token\": \"{v}"),
-            "invalid token: \"user_token\": \"<secret>",
+            "invalid token: \"<secret>\": \"<secret>",
         ),
         (
             format!("escaped secret: \"x-api-key\": \"{v}"),
-            "escaped secret: \"x-api-key\": \"<secret>",
+            "escaped secret: \"<secret>\": \"<secret>",
         ),
         (
             format!("creating secret: \"api-key\" = \"{v}"),
-            "creating secret: \"api-key\" = \"<secret>",
+            "creating secret: \"<secret>\" = \"<secret>",
         ),
         (
             format!("with secret: 'secret_key': '{v}"),
-            "with secret: 'secret_key': '<secret>",
+            "with secret: '<secret>': '<secret>",
         ),
         (
             format!("unescaped secret: password = {v}"),
-            "unescaped secret: password = <secret>",
+            "unescaped secret: <secret> = <secret>",
         ),
         (
             format!("with credentials: \\\"password\\\": \\\"{v}"),
-            "with credentials: \\\"password\\\": \\\"<secret>",
+            "with credentials: \\\"<secret>\\\": \\\"<secret>",
         ),
     ] {
         assert_eq!(gone(&line, &v), want, "{line}");
@@ -115,12 +116,12 @@ fn two_pairs_and_nested_text_hide_every_value() {
     // An upper-case `..KEY` name, known by what its value looks like.
     let key = ["Xk9QzPm4", "Rt7WvB2n"].concat();
     let out = gone(&format!("with secret: SIGNING_KEY = {key}"), &key);
-    assert_eq!(out, "with secret: SIGNING_KEY = <secret>");
+    assert_eq!(out, "with secret: <secret> = <secret>");
 }
 
 /// The server's password rules alone have the same trap.
 #[test]
-fn the_password_rules_alone_keep_the_name_and_cut_the_value() {
+fn the_password_rules_alone_cut_the_value_behind_the_name() {
     let v = value();
     for line in [
         format!("unescaped secret: password = {v}"),
@@ -138,7 +139,7 @@ fn a_quoted_name_at_the_end_of_a_line_takes_the_next_one() {
     let v = value();
     let mut s = Scrubber::new();
     let first = s.clean("with secret: 'secret_key': ");
-    assert_eq!(first, "with secret: 'secret_key': ");
+    assert_eq!(first, "with secret: '<secret>': ");
     let second = s.clean(&format!("{v} done"));
     assert!(!second.contains("Nqy5"), "{second}");
 }
@@ -159,7 +160,7 @@ fn a_value_right_after_the_first_word_still_goes() {
     // Real names with a digit group are still names.
     for name in ["oauth2_token", "s3_secret_key"] {
         let out = gone(&format!("bad secret: {name} = {v}"), &v);
-        assert_eq!(out, format!("bad secret: {name} = <secret>"));
+        assert_eq!(out, "bad secret: <secret> = <secret>");
     }
     for secret in ["Summer2024secret", "xK9mQ2pLr7TvToken"] {
         for line in [
@@ -206,10 +207,10 @@ fn lines_with_nothing_secret_behind_the_word_are_as_before() {
     }
 }
 
-/// A name with a word that is not on the list may as well be a password:
-/// it is cut as before, and so is what stands behind it.
+/// A name may as well be a password: it is cut as before, and so is what
+/// stands behind it.
 #[test]
-fn a_word_off_the_list_is_cut_with_what_follows_it() {
+fn a_cut_name_is_cut_with_what_follows_it() {
     for (line, secret, want) in [
         (
             "invalid password: \"open-secret\": authentication failed",
@@ -241,6 +242,16 @@ fn a_word_off_the_list_is_cut_with_what_follows_it() {
             "open-secret",
             "password: \\\"<secret>\\\": <secret>",
         ),
+        (
+            "password: \"secret-key\": denied",
+            "secret-key",
+            "password: \"<secret>\": <secret>",
+        ),
+        (
+            "token: api_token : expired",
+            "api_token",
+            "token: <secret> : <secret>",
+        ),
         // The old cut of a nested pair stays as it was.
         (
             "secret=api_key=\"open-secret\" : x",
@@ -256,17 +267,40 @@ fn a_word_off_the_list_is_cut_with_what_follows_it() {
     }
 }
 
-/// The server's password rules alone: the value behind a listed name that
-/// has no rule there goes too.
+/// The server's password rules alone: the value behind a name that has no
+/// rule there goes too.
 #[test]
-fn the_password_rules_alone_cut_behind_a_listed_name() {
+fn the_password_rules_alone_cut_behind_a_name() {
     let v = value();
     assert_eq!(
         cut_password_values(&format!("secret: \"api_key\": {v}")),
-        "secret: \"api_key\": <secret>"
+        "secret: \"<secret>\": <secret>"
     );
     let out = cut_password_values(&format!("secret: \\\"api_key\\\": \\\"{v}\\\""));
     assert!(!out.contains("Nqy5"), "{out}");
+}
+
+/// Twenty pairs on one line, each with its own blanks and quotes: every
+/// value goes.
+#[test]
+fn twenty_pairs_on_one_line_all_go() {
+    let mut line = String::new();
+    let mut secrets = Vec::new();
+    for i in 0..20 {
+        let v = format!("plover{i:02}Nqy5-juniper!");
+        let gap = " ".repeat(i % 5 + 1);
+        let quote = ["\"", "'", "\\\"", ""][i % 4];
+        let sep = [":", "="][i % 2];
+        line.push_str(&format!(
+            "bad secret: {quote}user_token{quote}{gap}{sep}{gap}{quote}{v}{quote}, "
+        ));
+        secrets.push(v);
+    }
+    for out in [one(&line), cut_secret_values(&line)] {
+        for v in &secrets {
+            assert!(!out.contains(&v[..8]), "{v} in {out}");
+        }
+    }
 }
 
 /// A copy of a value longer than the pattern's cap went by its first 256

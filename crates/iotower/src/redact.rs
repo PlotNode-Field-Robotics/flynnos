@@ -43,7 +43,7 @@
 //! backstop, not a licence: sources must not log secrets at all.
 
 use kora_core::Scrubber;
-use kora_core::scrub::{cut_password_values, next_pair_name};
+use kora_core::scrub::{cut_password_values, mask_behind_names};
 use std::borrow::Cow;
 
 /// What a masked value shows; the same mask the items layer uses.
@@ -378,15 +378,6 @@ fn pairs(line: &str) -> Cow<'_, str> {
         };
         out.push_str(&line[ks..v]);
         if v >= b.len() {
-            i = v;
-            continue;
-        }
-        // `secret: password = x`: the value is the next pair's name. It
-        // stays and is read as a key, so that x goes (FT-1943).
-        if sep
-            && let Some(e) = next_pair_name(line, v)
-            && (b"\\\"'".contains(&b[v]) || b.get(e).is_none_or(|c| is_value_end(*c)))
-        {
             i = v;
             continue;
         }
@@ -921,8 +912,10 @@ fn redact<'a>(keys: &mut Redactor, writer: &str, s: &'a str) -> Cow<'a, str> {
             block = None;
         }
         let r = match &keyed {
-            Cow::Borrowed(line) => shared_rules(line_redact(line)),
-            Cow::Owned(hidden) => Cow::Owned(shared_rules(line_redact(hidden)).into_owned()),
+            Cow::Borrowed(line) => mask_behind_names(line, shared_rules(line_redact(line)), MASK),
+            Cow::Owned(hidden) => Cow::Owned(
+                mask_behind_names(hidden, shared_rules(line_redact(hidden)), MASK).into_owned(),
+            ),
         };
         if matches!(r, Cow::Owned(_)) {
             changed = true;
@@ -943,23 +936,23 @@ fn redact<'a>(keys: &mut Redactor, writer: &str, s: &'a str) -> Cow<'a, str> {
 mod tests {
     use super::*;
 
-    /// A label in front of a key: the key stays and its value goes
+    /// A label in front of a key: the value behind the key goes too
     /// (FT-1943).
     #[test]
-    fn a_label_in_front_of_a_key_leaves_the_key_and_masks_its_value() {
+    fn a_label_in_front_of_a_key_still_masks_the_keys_value() {
         let v = ["plover", "Nqy5", "-juniper!"].concat();
         for (line, want) in [
             (
                 format!("unescaped secret: password = {v}"),
-                format!("unescaped secret: password = {MASK}"),
+                format!("unescaped secret: {MASK} = {MASK}"),
             ),
             (
                 format!("with secret: 'secret_key': '{v}"),
-                format!("with secret: 'secret_key': '{MASK}"),
+                format!("with secret: '{MASK}': '{MASK}"),
             ),
             (
                 format!("invalid token: \"user_token\": \"{v}\""),
-                format!("invalid token: \"user_token\": \"{MASK}\""),
+                format!("invalid token: \"{MASK}\": \"{MASK}\""),
             ),
         ] {
             assert_eq!(redact_message(&line), want, "{line}");

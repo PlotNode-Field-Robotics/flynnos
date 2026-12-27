@@ -48,8 +48,9 @@
 use crate::config::DeviceConfig;
 use crate::mask::{MASK, Masker};
 use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
-use kora_core::scrub::{cut_secret_values, next_pair_name};
+use kora_core::scrub::{cut_secret_values, mask_behind_names};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -505,11 +506,12 @@ pub fn redact_pairs(line: &str) -> String {
             .filter(|c| !"[]{}<>|".contains(*c))
             .collect::<String>()
     };
-    if visible(&cut) == visible(&own) {
+    let out = if visible(&cut) == visible(&own) {
         own
     } else {
         cut
-    }
+    };
+    mask_behind_names(line, Cow::Owned(out), MASK).into_owned()
 }
 
 /// The rules of [`redact_pairs`] that are this plugin's own.
@@ -574,19 +576,6 @@ fn own_pairs(line: &str) -> String {
             out.push_str(&line[i..k]);
             out.push_str(MASK);
             break;
-        }
-        // `secret: 'password': x`: the value is the next pair's name. It
-        // stays and is read as a key, so that x goes (FT-1943).
-        if let Some(name_end) = next_pair_name(line, k) {
-            let value_end = match b[k] {
-                q @ (b'"' | b'\'') => quoted_end(b, k + 1, q) + 1,
-                _ => unquoted_end(b, k),
-            };
-            if value_end == name_end {
-                out.push_str(&line[i..k]);
-                i = k;
-                continue;
-            }
         }
         if matches!(b[k], b'"' | b'\'') {
             let q = b[k];
@@ -1164,19 +1153,19 @@ mod tests {
         }
     }
 
-    /// A label in front of a key: the key stays and its value goes
+    /// A label in front of a key: the value behind the key goes too
     /// (FT-1943).
     #[test]
-    fn a_label_in_front_of_a_key_leaves_the_key_and_masks_its_value() {
+    fn a_label_in_front_of_a_key_still_masks_the_keys_value() {
         let v = ["plover", "Nqy5", "-juniper!"].concat();
         for (line, want) in [
             (
                 format!("invalid token: \"user_token\": \"{v}\""),
-                format!("invalid token: \"user_token\": \"{MASK}\""),
+                format!("invalid token: \"{MASK}\": \"{MASK}\""),
             ),
             (
                 format!("with secret: 'secret_key': '{v}"),
-                format!("with secret: 'secret_key': '{MASK}"),
+                format!("with secret: '{MASK}': '{MASK}"),
             ),
         ] {
             assert_eq!(redact_pairs(&line), want, "{line}");
