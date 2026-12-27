@@ -307,7 +307,7 @@ fn a_value_cut_in_part_in_front_of_an_at_goes_whole() {
             "repo @backup.example:<secret>@s3.backup.example",
         ),
         (
-            "kup@192.0.2.103:Ab3dE/Xk9QzPm4Rt7WvB2n@api.example",
+            "kup@192.0.2.103:Ab3dE/Jx4QP7m/Xk9QzPm4Rt7WvB2n@api.example",
             "kup@<ip4:1>:<secret><email>",
         ),
     ] {
