@@ -9,9 +9,10 @@
 //!   latest is the newest one written. Handoffs are not checkpoints and are
 //!   not shown.
 //! * A loop belongs to the project its `item` points at (the project itself,
-//!   or a stage or step under it). A loop with no such item belongs to the
-//!   project of the newest checkpoint that lists it. Anything else, and any
-//!   checkpoint with no project, goes in the no-project bucket.
+//!   or a stage or step under it, or what [`crate::filing`] says of that
+//!   item). A loop with no such item belongs to the project of the newest
+//!   checkpoint that lists it. A checkpoint that names no project is filed by
+//!   [`crate::filing`] (FT-1677). Anything else goes in the no-project bucket.
 //! * Text goes through [`plain_str`]: a field its kind marks sensitive is
 //!   dropped, never clipped or masked. Person records are never read, and a
 //!   loop about a person is left out whole (RL-53; the same rule as the
@@ -19,6 +20,7 @@
 //! * Ages are the real time since the record was written (RL-16). A loop with
 //!   an unreadable time is not given an invented one.
 
+use crate::filing::Filing;
 use crate::portal_find::{HIDDEN_KINDS, clip, plain_str};
 use flynnos_items::ids::{display, make_id, split_id};
 use flynnos_items::model::{ItemState, View};
@@ -69,7 +71,7 @@ where
 }
 
 /// `PJ-3` to the item id, or `None` for anything that is not a ref.
-fn parse_ref(s: &str) -> Option<u64> {
+pub(crate) fn parse_ref(s: &str) -> Option<u64> {
     let (p, n) = s.trim().split_once('-')?;
     if p.is_empty() || n.is_empty() || n.len() > 12 || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -142,7 +144,7 @@ fn hidden(v: &View, id: u64) -> bool {
 }
 
 /// The live project that `id` is, or sits under (step, stage, project).
-fn project_of(v: &View, id: u64) -> Option<u64> {
+pub(crate) fn project_of(v: &View, id: u64) -> Option<u64> {
     let mut cur = id;
     for _ in 0..MAX_HOPS {
         let it = v.items.get(&cur)?;
@@ -212,14 +214,19 @@ pub fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
     let mut counts: BTreeMap<Option<u64>, usize> = BTreeMap::new();
     // loop id -> the project of the newest checkpoint that lists it
     let mut listed: BTreeMap<u64, (i64, u64, u64)> = BTreeMap::new();
+    let filing = Filing::new(v, schema);
     if let Some(spec) = schema.kind(CHECKPOINT) {
         for (n, it) in &v.items {
             if it.kind != CHECKPOINT || it.voided {
                 continue;
             }
-            let project = plain_ref(spec, it, "project")
-                .and_then(|p| project_of(v, p))
-                .filter(|p| shown(v, *p).is_some());
+            // one that names a project keeps it, readable or not
+            let project = if it.fields.get("project").is_some_and(|p| !p.is_null()) {
+                plain_ref(spec, it, "project").and_then(|p| project_of(v, p))
+            } else {
+                filing.checkpoint(it)
+            }
+            .filter(|p| shown(v, *p).is_some());
             *counts.entry(project).or_default() += 1;
             let e = latest.entry(project).or_insert((i64::MIN, 0));
             if (it.created.t, *n) > *e {
@@ -258,7 +265,7 @@ pub fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
                 continue;
             };
             let project = plain_ref(spec, it, "item")
-                .and_then(|i| project_of(v, i))
+                .and_then(|i| filing.item(i))
                 .or_else(|| listed.get(n).map(|(_, _, p)| *p))
                 .filter(|p| shown(v, *p).is_some());
             loops_total += 1;
@@ -841,5 +848,61 @@ mod tests {
         assert_eq!(l["more"], true);
         assert_eq!(l["rows"].as_array().unwrap().len(), MAX_LOOPS);
         assert_eq!(l["rows"][0]["id"], "OL-1", "oldest first");
+    }
+
+    #[test]
+    fn old_checkpoints_with_no_project_are_filed_by_what_they_were_about() {
+        let mut sch = schema(false, false);
+        sch.0.push(KindSpec {
+            name: "task".into(),
+            prefix: "FT".into(),
+            parent_kinds: vec![],
+            fields: vec![FieldSpec::new(
+                "category",
+                FieldType::Text { max: 81 },
+                false,
+                "category",
+            )],
+        });
+        let mut v = View::default();
+        let shed = json!({"name": "Synthetic Shed"});
+        put(&mut v, "PJ", 1, "project", 1, shed, None);
+        let cat = json!({"category": "synthetic shed.roof"});
+        put(&mut v, "FT", 1, "task", 1, cat, None);
+        let other = json!({"category": "elsewhere"});
+        put(&mut v, "FT", 2, "task", 1, other.clone(), None);
+        put(&mut v, "FT", 3, "task", 1, other, None);
+        // names a ticket of the area, and two nobody has sorted (they say nothing)
+        for n in [4, 5] {
+            let unsorted = json!({"category": "unsorted"});
+            put(&mut v, "FT", n, "task", 1, unsorted, None);
+        }
+        let named =
+            json!({"summary": "named", "done": ["FT-1 synthetic roof", "FT-4 x", "FT-5 y"]});
+        put(&mut v, "CP", 1, "checkpoint", 100, named, None);
+        // names nothing: what its session wrote speaks for it
+        let quiet = json!({"summary": "by session", "session": "s-roof", "from_m": 1, "to_m": 9});
+        put(&mut v, "CP", 2, "checkpoint", 200, quiet, None);
+        let wrote = v.items.get_mut(&id("FT", 1)).unwrap();
+        let mut by = meta("desk-a", 1);
+        by.session = "s-roof".into();
+        wrote.history.push(flynnos_items::model::HistEntry {
+            version: 1,
+            seq: 5,
+            meta: by,
+            ev: flynnos_items::model::Event::Reopened { was: None },
+        });
+        // mostly about something else: it stays with no project
+        let mixed = json!({"summary": "mixed", "next": ["FT-1 a", "FT-2 b", "FT-3 c"]});
+        put(&mut v, "CP", 3, "checkpoint", 300, mixed, None);
+        // a loop about the ticket goes with it
+        let owed = json!({"text": "synthetic loop", "item": "FT-1"});
+        put(&mut v, "OL", 1, "open_loop", 1, owed, None);
+        let out = build(&v, &sch, NOW);
+        assert_eq!(pj(&out, "PJ-1")["checkpoint"]["id"], "CP-2");
+        assert_eq!(pj(&out, "PJ-1")["checkpoint"]["count"], 2);
+        assert_eq!(ids(&pj(&out, "PJ-1")["loops"]), ["OL-1"]);
+        assert_eq!(out["no_project"]["checkpoint"]["id"], "CP-3");
+        assert_eq!(out["no_project"]["checkpoint"]["count"], 1);
     }
 }

@@ -266,3 +266,36 @@ fn new_writes_after_a_checkpoint_get_the_next_one() {
     // it covers only what came after the first
     assert!(second["done"].is_null());
 }
+
+/// FT-1677: work on the tickets of an area is filed under the project of that
+/// name; work elsewhere names no project.
+#[test]
+fn a_checkpoint_is_filed_under_the_project_its_work_was_for() {
+    let mut r = rig();
+    let a = r.sx.mint("desk-a", Door::Ssh, "stdio").id;
+    let b = r.sx.mint("code", Door::Ssh, "stdio").id;
+    r.write(
+        &a,
+        "desk-a",
+        json!([
+            {"op":"create","kind":"project","fields":{"name":"Synthetic"}},
+            {"op":"add_category","code":"synthetic","label":"Synthetic"},
+        ]),
+    );
+    r.write(
+        &a,
+        "desk-a",
+        json!([{"op":"create","kind":"task","fields":{"subject":"alpha work","status":"doing","category":"synthetic"}}]),
+    );
+    r.write(
+        &b,
+        "code",
+        json!([{"op":"create","kind":"task","fields":{"subject":"bravo work","status":"doing"}}]),
+    );
+    r.clock.advance(31 * MIN);
+    assert_eq!(r.task().pass().written, 2);
+    let cps = r.checkpoints();
+    let of = |sid: &str| cps.iter().find(|c| c["session"] == sid).unwrap();
+    assert_eq!(of(&a)["project"], "PJ-1", "{} {}", of(&a), r.dump());
+    assert!(of(&b).get("project").is_none(), "{}", of(&b));
+}
