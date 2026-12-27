@@ -753,7 +753,7 @@ mod new {
         assert!(s.clean("e 192.0.2.4").contains("<ip4:many>"));
     }
 
-    fn corpus_digests() -> [u64; 4] {
+    pub fn corpus_digests() -> [u64; 4] {
         let start = 0xcbf2_9ce4_8422_2325u64;
         let (mut a, mut b, mut c, mut d) = (start, start, start, start);
         sweep(&mut a);
@@ -1608,7 +1608,7 @@ mod old {
         assert!(s.clean("e 192.0.2.4").contains("<ip4:many>"));
     }
 
-    fn corpus_digests() -> [u64; 4] {
+    pub fn corpus_digests() -> [u64; 4] {
         let start = 0xcbf2_9ce4_8422_2325u64;
         let (mut a, mut b, mut c, mut d) = (start, start, start, start);
         sweep(&mut a);
