@@ -214,7 +214,7 @@ pub fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
     let mut counts: BTreeMap<Option<u64>, usize> = BTreeMap::new();
     // loop id -> the project of the newest checkpoint that lists it
     let mut listed: BTreeMap<u64, (i64, u64, u64)> = BTreeMap::new();
-    let filing = Filing::new(v, schema);
+    let filing = Filing::reading(v, schema);
     if let Some(spec) = schema.kind(CHECKPOINT) {
         for (n, it) in &v.items {
             if it.kind != CHECKPOINT || it.voided {
@@ -872,13 +872,8 @@ mod tests {
         let other = json!({"category": "elsewhere"});
         put(&mut v, "FT", 2, "task", 1, other.clone(), None);
         put(&mut v, "FT", 3, "task", 1, other, None);
-        // names a ticket of the area, and two nobody has sorted (they say nothing)
-        for n in [4, 5] {
-            let unsorted = json!({"category": "unsorted"});
-            put(&mut v, "FT", n, "task", 1, unsorted, None);
-        }
-        let named =
-            json!({"summary": "named", "done": ["FT-1 synthetic roof", "FT-4 x", "FT-5 y"]});
+        // names a ticket of the area
+        let named = json!({"summary": "named", "done": ["FT-1 synthetic roof"]});
         put(&mut v, "CP", 1, "checkpoint", 100, named, None);
         // names nothing: what its session wrote speaks for it
         let quiet = json!({"summary": "by session", "session": "s-roof", "from_m": 1, "to_m": 9});
@@ -895,6 +890,22 @@ mod tests {
         // mostly about something else: it stays with no project
         let mixed = json!({"summary": "mixed", "next": ["FT-1 a", "FT-2 b", "FT-3 c"]});
         put(&mut v, "CP", 3, "checkpoint", 300, mixed, None);
+        // one named ticket does not outweigh five writes nobody can place
+        let many = json!({"summary": "many", "session": "s-many", "from_m": 1, "to_m": 9,
+                          "done": ["FT-1 synthetic roof"]});
+        put(&mut v, "CP", 4, "checkpoint", 400, many, None);
+        for n in 10..15 {
+            put(&mut v, "FT", n, "task", 1, json!({}), None);
+            let mut by = meta("desk-a", 1);
+            by.session = "s-many".into();
+            let it = v.items.get_mut(&id("FT", n)).unwrap();
+            it.history.push(flynnos_items::model::HistEntry {
+                version: 1,
+                seq: 5,
+                meta: by,
+                ev: flynnos_items::model::Event::Reopened { was: None },
+            });
+        }
         // a loop about the ticket goes with it
         let owed = json!({"text": "synthetic loop", "item": "FT-1"});
         put(&mut v, "OL", 1, "open_loop", 1, owed, None);
@@ -902,7 +913,15 @@ mod tests {
         assert_eq!(pj(&out, "PJ-1")["checkpoint"]["id"], "CP-2");
         assert_eq!(pj(&out, "PJ-1")["checkpoint"]["count"], 2);
         assert_eq!(ids(&pj(&out, "PJ-1")["loops"]), ["OL-1"]);
-        assert_eq!(out["no_project"]["checkpoint"]["id"], "CP-3");
-        assert_eq!(out["no_project"]["checkpoint"]["count"], 1);
+        assert_eq!(out["no_project"]["checkpoint"]["id"], "CP-4");
+        assert_eq!(out["no_project"]["checkpoint"]["count"], 2);
+        // closing the project does not unfile what is already shown under it
+        v.items.get_mut(&id("PJ", 1)).unwrap().closed = Some(flynnos_items::model::Closed {
+            resolution: None,
+            t: 1,
+            agent: "desk-a".into(),
+        });
+        let out = build(&v, &sch, NOW);
+        assert_eq!(pj(&out, "PJ-1")["checkpoint"]["count"], 2);
     }
 }

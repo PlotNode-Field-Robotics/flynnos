@@ -2162,8 +2162,15 @@ where
         cps.extend(newest(&|i| {
             Self::creator(i).is_some_and(|m| m.agent == agent)
         }));
+        // a hand-written one of the focus project wins over the daemon's own
+        // mechanical ones, however new (FT-1677)
         if let Some(f) = focus
-            && let Some(c) = newest(&|i| field(i, "project") == Some(f))
+            && let Some(c) = v
+                .items
+                .values()
+                .filter(|i| i.kind == "checkpoint" && !i.voided)
+                .filter(|i| field(i, "project") == Some(f))
+                .max_by_key(|i| (field(i, "by_kind") != Some("mechanical"), created_seq(i)))
             && !cps.iter().any(|x| x.id == c.id)
         {
             cps.push(c);

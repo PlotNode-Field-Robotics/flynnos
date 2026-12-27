@@ -258,3 +258,41 @@ fn a_caller_with_no_agent_name_gets_no_checkpoint_on_the_card() {
         "an unnamed caller got a checkpoint ({written}) on its card: {brief}"
     );
 }
+
+/// FT-1677: the daemon files its mechanical checkpoints under a project now;
+/// a newer one must not push a hand-written one off the focus project's row.
+#[test]
+fn a_hand_written_checkpoint_keeps_the_focus_row() {
+    let core = core();
+    let p = make(&core, json!({"name":"Synthetic shed"}), "k-proj-d1");
+    let write = |agent: &str, by_kind: &str, key: &str| {
+        let who = Ident {
+            actor: Some(Actor {
+                agent: agent.into(),
+                session: format!("{agent}-conn"),
+            }),
+            ..who()
+        };
+        let run = |name: &str, args: Value| {
+            let r = core.call(name, args.as_object().cloned(), &who);
+            assert!(!r.is_error.unwrap_or(false), "{name} failed: {r:?}");
+            r.structured_content.clone().unwrap_or(Value::Null)
+        };
+        let fields = json!({"summary": by_kind, "project": p, "by_kind": by_kind});
+        let ops = json!({"ops":[{"op":"create","kind":"checkpoint","fields":fields}]});
+        let plan = run("plan", ops);
+        let args = json!({"plan_id":plan["plan_id"],"idempotency_key":key});
+        common::first_created(&run("apply", args))
+    };
+    let by_hand = write("code", "written", "k-cp-hand1");
+    write("bot-a", "mechanical", "k-cp-mech1");
+    let brief = call(&core, "brief", json!({"focus": p}));
+    let got: Vec<&Value> = brief["you"]
+        .as_array()
+        .expect("you is a list")
+        .iter()
+        .filter(|r| r["type"] == "checkpoint")
+        .map(|r| &r["id"])
+        .collect();
+    assert_eq!(got, [&json!(by_hand)], "{brief}");
+}

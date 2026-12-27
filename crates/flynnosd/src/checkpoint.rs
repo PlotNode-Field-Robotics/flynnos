@@ -433,7 +433,7 @@ where
                 let mut d = draft(v, &s.id)?;
                 let lines = [&d.done, &d.decided, &d.next, &d.blocked, &d.loops];
                 let lines = lines.into_iter().flatten().map(String::as_str);
-                let p = Filing::new(v, &*schema).file(lines, &s.id, d.from_m, d.to_m);
+                let p = Filing::writing(v, &*schema).file(lines, &s.id, d.from_m, d.to_m);
                 d.project = p.map(display);
                 Some(d)
             });

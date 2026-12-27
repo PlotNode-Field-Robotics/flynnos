@@ -5,12 +5,14 @@
 //! An item's project: the project it is or sits under (step, stage, project);
 //! else the project whose steps track it or one of its parents; else the
 //! project named after its category's area (area `garden`, or that area's
-//! label, and an open project called "Garden", case apart; a name two projects
-//! share points nowhere).
+//! label, and a project called "Garden", case apart). An open loop goes by
+//! the item it is about. New writes match open projects only; reading old
+//! records also matches a closed one, when no open project has the name. A
+//! name two such projects share points nowhere.
 //!
-//! A checkpoint takes the project of the items it names; naming none that
-//! says anything, of the items its session wrote. More than half of those
-//! with a project or a category must agree, else it stays with no project.
+//! A checkpoint takes the project of more than half of ALL the items it names
+//! and its session wrote, those with no known project counted too; else it
+//! stays with no project.
 
 use crate::portal_find::{HIDDEN_KINDS, Labels, plain_str};
 use crate::portal_loops::{parse_ref, project_of};
@@ -18,7 +20,7 @@ use flynnos_items::model::{ItemState, View};
 use flynnos_items::schema::Schema;
 use flynnos_mcp::overview;
 use flynnos_records::kinds::{CHECKPOINT, HANDOFF, OPEN_LOOP, STATUS_UPDATE};
-use flynnos_tickets::kinds::{UNSORTED, parent_code};
+use flynnos_tickets::kinds::parent_code;
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +30,22 @@ const LISTS: [&str; 5] = ["done", "decided", "next", "blocked", "loops"];
 
 /// What each session wrote: (ledger position, item).
 type Sessions = BTreeMap<String, Vec<(u64, u64)>>;
+
+/// Project names in lower case; `None` for one that two share.
+fn names<'v>(
+    schema: &dyn Schema,
+    projects: impl Iterator<Item = &'v ItemState>,
+) -> BTreeMap<String, Option<u64>> {
+    let mut out: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    for p in projects.filter(|p| !p.voided) {
+        if let Some(name) = schema.kind(&p.kind).and_then(|s| plain_str(s, p, "name")) {
+            out.entry(name.trim().to_lowercase())
+                .and_modify(|e| *e = None)
+                .or_insert(Some(p.id));
+        }
+    }
+    out
+}
 
 pub(crate) struct Filing<'a> {
     v: &'a View,
@@ -40,74 +58,79 @@ pub(crate) struct Filing<'a> {
 }
 
 impl<'a> Filing<'a> {
-    pub(crate) fn new(v: &'a View, schema: &'a dyn Schema) -> Filing<'a> {
-        let mut named: BTreeMap<String, Option<u64>> = BTreeMap::new();
-        for p in overview::open_projects(v).filter(|p| !p.voided) {
-            let name = schema.kind(&p.kind).and_then(|s| plain_str(s, p, "name"));
-            if let Some(name) = name {
-                named
-                    .entry(name.trim().to_lowercase())
-                    .and_modify(|e| *e = None)
-                    .or_insert(Some(p.id));
-            }
-        }
+    /// For a record being written now: only an open project takes it by name.
+    pub(crate) fn writing(v: &'a View, schema: &'a dyn Schema) -> Filing<'a> {
         Filing {
             v,
             schema,
             tracked: overview::project_of(v),
-            named,
+            named: names(schema, overview::open_projects(v)),
             labels: Labels::of(v, schema),
             sessions: OnceCell::new(),
         }
     }
 
-    /// `None`: the item says nothing about a project. `Some(None)`: it has a
-    /// category, and no project goes by that area's name.
-    fn vote(&self, id: u64) -> Option<Option<u64>> {
-        let it = self
-            .v
+    /// For showing old records: closing a project does not unfile them.
+    pub(crate) fn reading(v: &'a View, schema: &'a dyn Schema) -> Filing<'a> {
+        let mut filing = Self::writing(v, schema);
+        let closed = v
+            .items
+            .values()
+            .filter(|p| p.kind == "project" && p.closed.is_some());
+        for (name, p) in names(schema, closed) {
+            filing.named.entry(name).or_insert(p);
+        }
+        filing
+    }
+
+    /// The item, when it is live and may be shown.
+    fn live(&self, id: u64) -> Option<&ItemState> {
+        self.v
             .items
             .get(&id)
-            .filter(|it| !it.voided && !HIDDEN_KINDS.contains(&it.kind.as_str()))?;
-        if let Some(p) = project_of(self.v, id).or_else(|| self.tracked.get(&id).copied()) {
-            return Some(Some(p));
-        }
-        // not sorted yet is not "about something else"
-        let code =
-            plain_str(self.schema.kind(&it.kind)?, it, "category").filter(|c| *c != UNSORTED)?;
-        let area = parent_code(code).unwrap_or(code);
-        let by = |name: &str| self.named.get(&name.to_lowercase()).copied().flatten();
-        Some(by(area).or_else(|| self.labels.get(area).and_then(by)))
+            .filter(|it| !it.voided && !HIDDEN_KINDS.contains(&it.kind.as_str()))
     }
 
     /// The project of one item, if the rule can tell.
     pub(crate) fn item(&self, id: u64) -> Option<u64> {
-        self.vote(id).flatten()
+        let mut it = self.live(id)?;
+        // a loop speaks through the item it is about
+        if it.kind == OPEN_LOOP
+            && let Some(about) = it.fields.get("item").and_then(Value::as_str)
+        {
+            it = self.live(parse_ref(about)?)?;
+        }
+        if let Some(p) = project_of(self.v, it.id).or_else(|| self.tracked.get(&it.id).copied()) {
+            return Some(p);
+        }
+        let code = plain_str(self.schema.kind(&it.kind)?, it, "category")?;
+        let area = parent_code(code).unwrap_or(code);
+        let by = |name: &str| self.named.get(&name.to_lowercase()).copied().flatten();
+        by(area).or_else(|| self.labels.get(area).and_then(by))
     }
 
-    /// `None` when none of `ids` says anything; else the project more than
-    /// half of those that do agree on.
-    fn agreed(&self, ids: &BTreeSet<u64>) -> Option<Option<u64>> {
-        let mut voters = 0usize;
+    /// The project more than half of `ids` belong to; one with no known
+    /// project counts against.
+    fn agreed(&self, ids: &BTreeSet<u64>) -> Option<u64> {
+        let mut total = 0usize;
         let mut count: BTreeMap<u64, usize> = BTreeMap::new();
-        for vote in ids.iter().filter_map(|id| self.vote(*id)) {
-            voters += 1;
-            if let Some(p) = vote {
+        for id in ids.iter().filter(|id| self.live(**id).is_some()) {
+            total += 1;
+            if let Some(p) = self.item(*id) {
                 *count.entry(p).or_default() += 1;
             }
         }
-        (voters > 0).then(|| {
-            count
-                .into_iter()
-                .find(|(_, n)| n * 2 > voters)
-                .map(|(p, _)| p)
-        })
+        count
+            .into_iter()
+            .find(|(_, n)| n * 2 > total)
+            .map(|(p, _)| p)
     }
 
     fn sessions(&self) -> &Sessions {
         self.sessions.get_or_init(|| {
             let mut out = Sessions::new();
-            let work = |k: &str| ![CHECKPOINT, HANDOFF, STATUS_UPDATE, "reading"].contains(&k);
+            // a summary of the work is not work itself
+            let work = |k: &str| ![CHECKPOINT, HANDOFF, STATUS_UPDATE].contains(&k);
             for (n, it) in self.v.items.iter().filter(|(_, it)| work(&it.kind)) {
                 for h in &it.history {
                     out.entry(h.meta.session.clone())
@@ -133,30 +156,18 @@ impl<'a> Filing<'a> {
         from: u64,
         to: u64,
     ) -> Option<u64> {
-        let named: BTreeSet<u64> = lines
+        let mut all: BTreeSet<u64> = lines
             .filter_map(|l| parse_ref(l.split_whitespace().next()?))
-            // a loop speaks through the item it is about
-            .filter_map(|id| match self.v.items.get(&id) {
-                Some(it) if it.kind == OPEN_LOOP => it
-                    .fields
-                    .get("item")
-                    .and_then(Value::as_str)
-                    .and_then(parse_ref),
-                _ => Some(id),
-            })
             .collect();
-        if let Some(found) = self.agreed(&named) {
-            return found;
-        }
-        let wrote: BTreeSet<u64> = self
-            .sessions()
-            .get(session)
-            .into_iter()
-            .flatten()
-            .filter(|(seq, _)| (from..=to).contains(seq))
-            .map(|(_, id)| *id)
-            .collect();
-        self.agreed(&wrote).flatten()
+        all.extend(
+            self.sessions()
+                .get(session)
+                .into_iter()
+                .flatten()
+                .filter(|(seq, _)| (from..=to).contains(seq))
+                .map(|(_, id)| *id),
+        );
+        self.agreed(&all)
     }
 
     /// [`Filing::file`] for a stored checkpoint.
