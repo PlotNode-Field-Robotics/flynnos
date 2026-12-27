@@ -21,6 +21,17 @@ use serde_json::json;
 
 /// Where Docker listens.
 pub const DOCKER_SOCKET: &str = "/var/run/docker.sock";
+/// dockerd's pid file, root's in a folder everyone can read.
+///
+/// systemd may hold Docker's socket (`docker.socket`, `dockerd -H fd://`),
+/// and then a mere connect starts a Docker somebody stopped. So nothing is
+/// connected to unless this file names a live process. A stat alone would
+/// trust the file a killed dockerd leaves behind, so the process is asked
+/// after with signal 0, which answers for another user's process even where
+/// `ProtectProc=` hides it from `/proc`. A pid taken over by something else
+/// would pass. dockerd removes the file only as it exits, so a question asked
+/// while it is still stopping its containers can bring it back.
+pub const DOCKER_PIDFILE: &str = "/run/docker.pid";
 
 /// What is asked of Docker for `/events`: containers only, and only the
 /// actions of [`crate::collectors::docker::ACTIONS`].
@@ -285,7 +296,7 @@ pub use server::serve;
 mod server {
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -342,8 +353,39 @@ mod server {
         }
     }
 
-    /// Answer connections on `listener` from the Docker socket `docker`.
-    pub fn serve(listener: &UnixListener, docker: &Path) {
+    /// Where Docker is, and the file that says it runs.
+    struct Engine {
+        socket: PathBuf,
+        pidfile: PathBuf,
+    }
+
+    /// Does `pidfile` name a live process? See [`super::DOCKER_PIDFILE`].
+    #[allow(unsafe_code)]
+    fn running(pidfile: &Path) -> bool {
+        let mut text = String::new();
+        let read = std::fs::File::open(pidfile).and_then(|f| f.take(32).read_to_string(&mut text));
+        // zero and below would ask after a whole group of processes
+        let Some(pid) = text
+            .trim()
+            .parse::<libc::pid_t>()
+            .ok()
+            .filter(|p| read.is_ok() && *p > 0)
+        else {
+            return false;
+        };
+        // SAFETY: kill takes two numbers, and signal 0 sends nothing.
+        let found = unsafe { libc::kill(pid, 0) } == 0;
+        // not ours to signal, but there
+        found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// Answer connections on `listener` from the Docker socket `socket`, which
+    /// is connected to only while `pidfile` names a live process.
+    pub fn serve(listener: &UnixListener, socket: &Path, pidfile: &Path) {
+        let engine = Arc::new(Engine {
+            socket: socket.to_path_buf(),
+            pidfile: pidfile.to_path_buf(),
+        });
         let open = Arc::new(AtomicUsize::new(0));
         let streams = Arc::new(AtomicUsize::new(0));
         for client in listener.incoming() {
@@ -358,12 +400,12 @@ mod server {
                 send(&mut client, BUSY);
                 continue;
             };
-            let docker = docker.to_path_buf();
+            let engine = Arc::clone(&engine);
             let streams = Arc::clone(&streams);
             // a thread that cannot start drops the connection and its slot
             let _ = std::thread::Builder::new().spawn(move || {
                 let _slot = slot;
-                handle(client, &docker, &streams);
+                handle(client, &engine, &streams);
             });
         }
     }
@@ -424,7 +466,7 @@ mod server {
         parse_request(&head)
     }
 
-    fn handle(mut client: UnixStream, docker: &Path, streams: &Arc<AtomicUsize>) {
+    fn handle(mut client: UnixStream, docker: &Engine, streams: &Arc<AtomicUsize>) {
         match read_request(&mut client) {
             None => {
                 send(&mut client, REFUSED);
@@ -473,13 +515,17 @@ mod server {
         }
     }
 
-    fn ask(docker: &Path, request: &str) -> Option<UnixStream> {
-        let mut s = UnixStream::connect(docker).ok()?;
+    /// Connect and ask: the only connect to Docker there is.
+    fn ask(docker: &Engine, request: &str) -> Option<UnixStream> {
+        if !running(&docker.pidfile) {
+            return None;
+        }
+        let mut s = UnixStream::connect(&docker.socket).ok()?;
         (set_ticks(&s) && send(&mut s, request.as_bytes())).then_some(s)
     }
 
     /// One whole reply of Docker's: status and body.
-    fn fetch(docker: &Path, request: &str, limit: Duration) -> Option<(u16, Vec<u8>)> {
+    fn fetch(docker: &Engine, request: &str, limit: Duration) -> Option<(u16, Vec<u8>)> {
         let end = Instant::now() + limit;
         let mut s = ask(docker, request)?;
         let mut reply = Vec::new();
@@ -511,7 +557,7 @@ mod server {
 
     /// Docker's event stream once it has said 200: the socket, whether it is
     /// chunked, and the body bytes already read.
-    fn open_events(docker: &Path) -> Option<(UnixStream, bool, Vec<u8>)> {
+    fn open_events(docker: &Engine) -> Option<(UnixStream, bool, Vec<u8>)> {
         let end = Instant::now() + EVENTS_HEAD_LIMIT;
         let mut s = ask(docker, EVENTS_REQUEST)?;
         let mut head = Vec::new();
@@ -531,7 +577,7 @@ mod server {
     }
 
     /// Stream events until Docker or the client goes.
-    fn events(client: &mut UnixStream, docker: &Path) {
+    fn events(client: &mut UnixStream, docker: &Engine) {
         let Some((mut upstream, chunked, mut pending)) = open_events(docker) else {
             send(client, BAD_GATEWAY);
             return;
@@ -634,7 +680,11 @@ pub fn run() -> Result<(), String> {
             }
         })
         .map_err(|e| format!("cannot start a thread: {}", e.kind()))?;
-    serve(&listener, std::path::Path::new(DOCKER_SOCKET));
+    serve(
+        &listener,
+        std::path::Path::new(DOCKER_SOCKET),
+        std::path::Path::new(DOCKER_PIDFILE),
+    );
     Ok(())
 }
 

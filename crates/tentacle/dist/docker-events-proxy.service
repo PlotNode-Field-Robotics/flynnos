@@ -18,6 +18,8 @@ ExecStart=/usr/local/bin/tentacle docker-proxy
 User=docker-events-proxy
 SupplementaryGroups=docker
 
+# Docker is connected to only while /run/docker.pid names a live process, so
+# nothing here may hide /run (no InaccessiblePaths or TemporaryFileSystem on it).
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

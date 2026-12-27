@@ -517,7 +517,12 @@ writes each answer anew:
 | event | type, action, name, exit code, signal, image, time |
 
 Off unless installed. On a systemd Linux device with Docker, from the
-release's `dist/` folder:
+release's `dist/` folder.
+
+First check that `tentacle --version` says 0.3.65 or later. An older program
+does not know `docker-proxy`: the service fails at every start until the
+socket fails on systemd's start limit. The same happens after a rollback to an
+older version; remove the units then (see Undo).
 
 ```sh
 getent group docker tentacle   # both must be there
@@ -548,8 +553,15 @@ sudo userdel docker-events-proxy
 
 An update replaces the `tentacle` program; the running proxy sees that within
 30 seconds and exits, and the Tentacle's next connection starts the new one.
-While Docker is down the proxy answers 502 and the collector tries again,
-waiting up to five minutes between tries; events of that gap are not replayed.
+The proxy never starts Docker. systemd may be holding Docker's socket, and
+then a connect would start a stopped dockerd, so the proxy connects only while
+`/run/docker.pid` names a live process. Otherwise it answers 502 without
+connecting, and the collector tries again, waiting up to five minutes between
+tries; events of that gap are not replayed. A host whose dockerd writes another
+pid file (`--pidfile`, `"pidfile"` in `daemon.json`, rootless or snap Docker)
+always gets 502. One gap is left: dockerd removes the file only as it exits, so
+a question asked while it is still stopping its containers can start it again.
+To be sure it stays down: `sudo systemctl stop docker.socket docker.service`.
 If the socket unit has failed (say the `docker` group was missing), fix the
 cause, then `sudo systemctl reset-failed 'docker-events-proxy*'` and
 `sudo systemctl restart docker-events-proxy.socket`.

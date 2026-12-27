@@ -318,12 +318,117 @@ mod end_to_end {
         d
     }
 
-    fn proxy(d: &Path) -> PathBuf {
+    /// A proxy in `d` to the Docker socket `d`/d, with the pid file `d`/pid.
+    fn proxy_without_docker(d: &Path) -> PathBuf {
         let path = d.join("p");
         let listener = UnixListener::bind(&path).unwrap();
-        let docker = d.join("d");
-        std::thread::spawn(move || serve(&listener, &docker));
+        let (docker, pidfile) = (d.join("d"), d.join("pid"));
+        std::thread::spawn(move || serve(&listener, &docker, &pidfile));
         path
+    }
+
+    /// The same, with Docker said to run (this process stands in).
+    fn proxy(d: &Path) -> PathBuf {
+        std::fs::write(d.join("pid"), std::process::id().to_string()).unwrap();
+        proxy_without_docker(d)
+    }
+
+    const EVENTS_HEAD: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+
+    /// Ask for events; the stream and the first bytes of the answer.
+    fn watch(socket: &Path) -> (UnixStream, String) {
+        let mut s = UnixStream::connect(socket).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.write_all(request().as_bytes()).unwrap();
+        let mut head = vec![0; EVENTS_HEAD.len()];
+        let _ = s.read_exact(&mut head);
+        (s, String::from_utf8_lossy(&head).into_owned())
+    }
+
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + WAIT;
+        while !ok() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn docker_is_not_connected_to_unless_it_runs() {
+        let d = dir("stopped");
+        // stands for systemd holding Docker's socket: a connect would start it
+        let held = UnixListener::bind(d.join("d")).unwrap();
+        held.set_nonblocking(true).unwrap();
+        let socket = proxy_without_docker(&d);
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id().to_string();
+        child.wait().unwrap();
+        // no file, a killed dockerd's file, and files that name no process
+        for pid in [None, Some(&*dead), Some("0"), Some("-1"), Some("x")] {
+            if let Some(pid) = pid {
+                std::fs::write(d.join("pid"), pid).unwrap();
+            }
+            for asked in [LIST_REQUEST.to_string(), inspect("web"), request()] {
+                let reply = exchange(&socket, asked.as_bytes());
+                assert!(reply.starts_with("HTTP/1.1 502"), "{pid:?}: {reply}");
+            }
+            assert_eq!(
+                held.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{pid:?}: connected"
+            );
+        }
+        drop(held);
+        std::fs::remove_file(d.join("d")).unwrap();
+        let docker = fake(&d.join("d"));
+        // process 1 is another user's: there, though not ours to signal
+        std::fs::write(d.join("pid"), "1\n").unwrap();
+        assert!(list_containers(socket.to_str().unwrap()).is_some());
+        let (_s, head) = watch(&socket);
+        assert_eq!(head, EVENTS_HEAD);
+        assert_eq!(docker.got.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_ninth_connection_is_turned_away() {
+        let d = dir("cap");
+        let _docker = fake(&d.join("d"));
+        let socket = proxy(&d);
+        // silent connections hold their places for the 5 s a request may
+        // take; they are accepted in order, so all eight are taken first
+        let idle: Vec<UnixStream> = (0..8)
+            .map(|_| UnixStream::connect(&socket).unwrap())
+            .collect();
+        let reply = exchange(&socket, b"");
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        drop(idle);
+        let path = socket.to_str().unwrap();
+        until("no place was given back", || {
+            list_containers(path).is_some()
+        });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_third_event_stream_is_turned_away() {
+        let d = dir("streams");
+        let _docker = fake(&d.join("d"));
+        let socket = proxy(&d);
+        let (first, head) = watch(&socket);
+        assert_eq!(head, EVENTS_HEAD);
+        let (_second, head) = watch(&socket);
+        assert_eq!(head, EVENTS_HEAD);
+        let reply = exchange(&socket, request().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        // questions are still answered
+        assert!(list_containers(socket.to_str().unwrap()).is_some());
+        drop(first);
+        until("no stream was given back", || {
+            watch(&socket).1 == EVENTS_HEAD
+        });
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Send `bytes`, then everything that comes back until the close.
