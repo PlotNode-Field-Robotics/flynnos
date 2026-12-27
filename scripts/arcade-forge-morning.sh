@@ -61,7 +61,8 @@
 #                     update's own token, handed over by systemd as the credential
 #                     gh-token ($CREDENTIALS_DIRECTORY/gh-token): no new token.
 #   FORGE_JOIN_WAIT   how many seconds a FlynnOS service that restarts is waited
-#                     for, default 300 (the unit stops a run after 10 minutes)
+#                     for, default and at most 300: the unit stops a run after 10
+#                     minutes. A second long wait may fail the run; a rerun is safe
 #   STATE_DIR         default /var/lib/flynnos-forge
 #   GH                the program (default gh)
 # The token is only passed as a file name; nothing here prints it.
@@ -100,7 +101,7 @@ command -v jq > /dev/null || die "jq is required (apt install jq)"
 [[ "$DAILY_HOUR" =~ ^[0-9]{1,2}$ ]] || die "FORGE_DAILY_HOUR must be a number 0 to 23"
 [[ "$LOCAL_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "bad local date"
 [[ "$LOCAL_HOUR" =~ ^[0-9]{1,2}$ ]] || die "bad local hour"
-[[ "$JOIN_WAIT" =~ ^[0-9]{1,3}$ ]] || die "FORGE_JOIN_WAIT must be a number of seconds, 0 to 999"
+{ [[ "$JOIN_WAIT" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$JOIN_WAIT))" -le 300 ]; } || die "FORGE_JOIN_WAIT must be a number of seconds, 0 to 300"
 mkdir -p "$STATE_DIR" || die "cannot make $STATE_DIR"
 exec 9> "$STATE_DIR/forge-morning.lock"
 flock -n 9 || { journal "another run holds the lock"; exit 0; }

@@ -270,9 +270,9 @@ Use: `--join-wait` SECS: with --join, how long to wait for a service that is awa
 
 For a long job, such as an import, that should outlive an update of FlynnOS. It needs `--join`. Give it a number of seconds, up to 86400 (a day); 900 (15 minutes) suits most long jobs. Without it, or with 0, a missing service is an error at once, which is right for anything a person waits for.
 
-When the service is away, at the start or in the middle, it says so once on stderr and tries again with a short, growing pause. When the service is back it says that once, greets it again and carries on. The time limit starts anew each time the service goes away. At the limit it answers every open call with an error, says in one line what happened and what to do, and exits with a failure. A service that refuses this client is not waited for.
+When the service is away, at the start or in the middle, it says so once on stderr and tries again with a short, growing pause. When the service is back it says that once, greets it again and carries on. The time limit starts anew each time the service goes away. At the limit it says in one line on stderr what happened and what to do, and exits with a failure; open calls get no answer. A service that refuses this client is not waited for.
 
-A call whose answer was lost is sent again only if that cannot write twice: a read, or a write that carries an `idempotency_key`. Any other write gets the error `it is not known if it was written`, and the next call goes through as usual. The same goes for `apply` of a `plan_id` on a door with `--allow-tools`, which takes only plans of its own connection: plan again and apply under the same key. A plan made before the restart and not applied yet is gone; plan again.
+A call whose answer was lost is sent again only if that cannot write twice: a read, or a write that carries an `idempotency_key`. Any other write gets the error `it is not known if it was written`, and the next call goes through as usual. A call cancelled while the service is away is never sent. The same goes for `apply` of a `plan_id` on a door with `--allow-tools`, which takes only plans of its own connection: plan again and apply under the same key. A plan made before the restart and not applied yet is gone; plan again.
 
 ```
 flynnos-mcp --data /var/lib/flynnos/disc.seg --agent importer --join --join-wait 900

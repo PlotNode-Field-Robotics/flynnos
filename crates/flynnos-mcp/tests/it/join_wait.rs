@@ -316,6 +316,39 @@ fn a_service_that_comes_up_within_the_limit_is_joined() {
 }
 
 #[test]
+fn a_call_cancelled_while_the_service_is_away_is_never_sent() {
+    let mut c = joining(&dir("jwcan").join("d.seg"), "60");
+    // one write, before there is any service: a run, its cancel, a read
+    let ahead = [
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"device",
+            "arguments":{"do":"run","device":"none","command":"true","why":"test"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find",
+            "arguments":{"queries":[{"count_only":true}]}}}),
+    ]
+    .map(|v| format!("{v}\n"))
+    .concat();
+    let input = c.stdin.as_mut().unwrap();
+    input.write_all(ahead.as_bytes()).unwrap();
+    let mut said = String::new();
+    BufReader::new(c.stderr.as_mut().unwrap())
+        .read_line(&mut said)
+        .unwrap();
+    assert!(said.contains("waiting up to 60 s"), "{said}");
+    let r = Relay::start("jwcan");
+    let ids: Vec<Value> = BufReader::new(c.stdout.take().unwrap())
+        .lines()
+        .take(2)
+        .map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap()["id"].clone())
+        .collect();
+    assert_eq!(ids, [1, 3]);
+    assert_eq!(r.seen.lock().unwrap().ids, [1, 3], "the run was sent");
+    drop(c.stdin.take());
+    assert!(c.wait().unwrap().success());
+}
+
+#[test]
 fn a_service_that_never_comes_ends_the_job_at_the_limit_with_a_plain_message() {
     let d = dir("jwnone");
     let start = Instant::now();
@@ -324,11 +357,8 @@ fn a_service_that_never_comes_ends_the_job_at_the_limit_with_a_plain_message() {
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("for 1 s (--join-wait)"), "{err}");
     assert!(err.contains("systemctl status flynnosd"), "{err}");
-    // the open call is told too, and stdout holds nothing else
-    let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["id"], 1);
-    let m = v["error"]["message"].as_str().unwrap();
-    assert!(m.contains("This call was not sent"), "{m}");
+    // no answer is made up for the open call: a caller sees the door close
+    assert_eq!(out, "");
     // like --join, it creates nothing
     assert!(std::fs::read_dir(&d).unwrap().next().is_none());
     let _ = std::fs::remove_dir_all(&d);

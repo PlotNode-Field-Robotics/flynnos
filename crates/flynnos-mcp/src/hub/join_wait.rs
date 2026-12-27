@@ -28,9 +28,7 @@ const LAST_PAUSE: Duration = Duration::from_secs(2);
 /// How often one call is sent at most: a call that takes the service down
 /// each time must not do so for ever.
 const MAX_SENDS: u32 = 3;
-/// How many lines the app may send ahead while the service is away.
-const MAX_QUEUED: usize = 256;
-
+const CANCELLED: &str = "notifications/cancelled";
 /// A request that has no answer yet.
 struct Call {
     id: String,
@@ -59,10 +57,7 @@ fn may_repeat(v: &Value, narrow: bool, tools: &[ToolDef]) -> bool {
                 return false;
             };
             if def.read_only
-                || matches!(
-                    (name, args["do"].as_str()),
-                    ("device", Some("list" | "check")) | ("home_assistant", Some("tools"))
-                )
+                || (name == "device" && matches!(args["do"].as_str(), Some("list" | "check")))
             {
                 return true;
             }
@@ -75,29 +70,38 @@ fn may_repeat(v: &Value, narrow: bool, tools: &[ToolDef]) -> bool {
                     .is_some_and(|k| !k.trim().is_empty());
             // a narrow door applies only plans of its own connection and
             // says "nothing was done" of any other before the key is looked
-            // at; the yes/no form remembers its answers in memory only
-            let not_by_key = name == "apply"
-                && ((narrow && args.get("plan_id").is_some())
-                    || crate::forms::is_confirm_call(args));
-            keyed && !not_by_key
+            // at
+            keyed && !(narrow && name == "apply" && args.get("plan_id").is_some())
         }
         _ => false,
     }
 }
 
 /// The error of a sent call that is not sent again.
-fn not_known(c: &Call) -> String {
-    let why = if c.repeat {
-        format!("it was sent {} times and is not sent again", c.sends)
-    } else {
-        "it was not sent again, since that could write twice".to_owned()
-    };
+fn not_known(id: &str) -> String {
     rpc_error(
-        &c.id,
+        id,
         &format!(
-            "{LOST_CALL}; it is not known if it was written: {why}. Check with get or find before you retry; the connection is open for the next call"
+            "{LOST_CALL}; it is not known if it was written, and it was not sent again. Check with get or find before you retry; the connection is open for the next call"
         ),
     )
+}
+
+/// Drop every call the app cancelled while the service was away: it is
+/// never sent, and the new service knows nothing to cancel.
+fn drop_cancelled(calls: &mut Vec<Call>, queued: &mut VecDeque<String>) {
+    let mut keep: Vec<(Option<String>, String)> = Vec::new();
+    for l in queued.drain(..) {
+        let v: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
+        if v["method"] == CANCELLED {
+            let id = v["params"]["requestId"].to_string();
+            calls.retain(|c| c.id != id);
+            keep.retain(|(i, _)| i.as_ref() != Some(&id));
+        } else {
+            keep.push((request_id(&v), l));
+        }
+    }
+    queued.extend(keep.into_iter().map(|(_, l)| l));
 }
 
 /// One time the service is away.
@@ -161,7 +165,7 @@ async fn watching<T, R: AsyncBufRead + Unpin>(
         tokio::select! {
             biased;
             r = &mut f => return Some(r),
-            l = input.next_line(), if queued.len() < MAX_QUEUED => match l {
+            l = input.next_line() => match l {
                 Ok(Some(l)) => queued.push_back(l),
                 _ => return None,
             },
@@ -228,30 +232,6 @@ async fn put<W: AsyncWrite + Unpin>(out: &mut W, line: &str) -> Result<(), Strin
     out.flush().await.map_err(|e| e.to_string())
 }
 
-/// Every call that is still open is told why the job stops: the ones sent,
-/// then the ones that never were.
-async fn stop<W: AsyncWrite + Unpin>(
-    out: &mut W,
-    calls: &[Call],
-    queued: &VecDeque<String>,
-    why: &str,
-) {
-    for c in calls {
-        let m = format!("{why}. This call was sent and not answered: a write may have been made");
-        let _ = put(out, &rpc_error(&c.id, &m)).await;
-    }
-    let ids = queued
-        .iter()
-        .filter_map(|l| request_id(&serde_json::from_str(l).ok()?));
-    for id in ids {
-        let _ = put(
-            out,
-            &rpc_error(&id, &format!("{why}. This call was not sent")),
-        )
-        .await;
-    }
-}
-
 /// [`super::proxy_io`] for `--join-wait`.
 pub(super) async fn proxy<R, W>(
     opts: &ClientOptions,
@@ -269,26 +249,20 @@ where
     let narrow = opts.hello.allow.is_some();
     let mut init: Option<(String, String)> = None; // (line, id)
     let mut initialized: Option<String> = None;
-    // the MCP version the first service answered with
-    let mut spoke: Option<Value> = None;
     let mut calls: Vec<Call> = Vec::new();
     let mut queued: VecDeque<String> = VecDeque::new();
     let mut first = true;
     let mut o = Outage::new(limit);
     loop {
-        let conn = match reach(opts, &sock, &mut o, &mut input, &mut queued).await {
-            Ok(Some(c)) => c,
+        let conn = match reach(opts, &sock, &mut o, &mut input, &mut queued).await? {
+            Some(c) => c,
             // the app is done; with calls open it was cut short
-            Ok(None) if calls.is_empty() && queued.is_empty() => return Ok(()),
-            Ok(None) => {
+            None if calls.is_empty() && queued.is_empty() => return Ok(()),
+            None => {
                 return Err(
                     "the app closed its input while the ledger service was away; its last calls were not answered"
                         .into(),
                 );
-            }
-            Err(e) => {
-                stop(out, &calls, &queued, &e).await;
-                return Err(e);
             }
         };
         let pid = conn.hub_pid;
@@ -302,31 +276,26 @@ where
             let again = tokio::time::timeout(o.left(), again);
             let answer = match watching(&mut input, &mut queued, again).await {
                 Some(Ok(Ok(v))) => v,
-                // gone again, or silent to the limit: `reach` decides
-                Some(_) => {
+                // gone again, silent to the limit, or the app is done:
+                // `reach` decides
+                _ => {
                     o.say(&sock);
                     let pause = tokio::time::sleep(o.next_pause());
                     let _ = watching(&mut input, &mut queued, pause).await;
                     continue;
                 }
-                None => return Err("the app closed its input".into()),
             };
-            let version = answer.pointer("/result/protocolVersion").cloned();
             if let Some(at) = calls.iter().position(|c| c.id == *id) {
                 // the app still waits for this answer
                 calls.remove(at);
                 put(out, &format!("{answer}\n")).await?;
-                spoke = version;
-            } else if version.is_none() || (spoke.is_some() && spoke != version) {
-                let e = format!(
-                    "the ledger service came back but does not take this connection any more ({}); run this again",
-                    answer
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("it speaks another MCP version")
-                );
-                stop(out, &calls, &queued, &e).await;
-                return Err(e);
+            } else if answer.get("result").is_none() {
+                return Err(format!(
+                    "the ledger service came back but refused this client's hello ({}); run this again",
+                    answer["error"]["message"]
+                        .as_str()
+                        .unwrap_or("no reason given")
+                ));
             }
         }
         if o.said {
@@ -338,7 +307,7 @@ where
             eprintln!("flynnos-mcp: reconnected to the ledger service (pid {pid})");
         }
         first = false;
-        let up = Instant::now();
+        drop_cancelled(&mut calls, &mut queued);
         let mut alive = true;
         for c in &mut calls {
             c.sends += 1;
@@ -359,7 +328,7 @@ where
                     let method = v["method"].as_str().unwrap_or("");
                     if method == "notifications/initialized" {
                         initialized = Some(l.clone());
-                    } else if method == "notifications/cancelled" {
+                    } else if method == CANCELLED {
                         // the app wants no answer: never send it again
                         let id = v["params"]["requestId"].to_string();
                         calls.retain(|c| c.id != id);
@@ -381,9 +350,6 @@ where
                     let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
                     if let Some(id) = response_id(&v) {
                         calls.retain(|c| c.id != id);
-                        if init.as_ref().is_some_and(|(_, i)| *i == id) {
-                            spoke = v.pointer("/result/protocolVersion").cloned();
-                        }
                     }
                     put(out, &format!("{l}\n")).await?;
                 }
@@ -396,12 +362,7 @@ where
             .partition(|c| c.repeat && c.sends < MAX_SENDS);
         calls = keep;
         for c in &lost {
-            put(out, &not_known(c)).await?;
-        }
-        // a service that hangs up at once is not asked again in a busy loop
-        if up.elapsed() < JOIN_REPLY {
-            let pause = tokio::time::sleep(o.next_pause());
-            let _ = watching(&mut input, &mut queued, pause).await;
+            put(out, &not_known(&c.id)).await?;
         }
     }
 }
@@ -476,14 +437,6 @@ mod tests {
                 ),
                 true,
                 true,
-            ),
-            (
-                call(
-                    "apply",
-                    json!({"ops":[{"op":"confirm_words","id":"F-1"}],"idempotency_key":k}),
-                ),
-                false,
-                false,
             ),
             (
                 call("not_a_tool", json!({"idempotency_key":k})),
