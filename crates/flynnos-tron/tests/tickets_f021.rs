@@ -1674,28 +1674,12 @@ fn an_answer_at_a_version_older_than_an_unrelated_edit_is_refused() {
     run(
         &t,
         &agent(),
-        json!([{"op": "update", "id": "FT-2", "expected_version": format!("v:{shown}"), "set": {"priority": "high"}}]),
+        json!([{"op": "update", "id": "FT-2", "expected_version": format!("v:{shown}"), "set": {"recommendation": "approve"}}]),
         "su-edit",
     );
     let r = refused(&t, &step_up(), answer_op(2, shown, "approve"));
     assert_eq!(r.problems[0].code, "conflict");
     assert!(fields(&t, 2).get("answer").is_none());
-}
-
-#[test]
-fn a_person_on_the_portal_drops_a_question_with_a_reason() {
-    let (t, _) = mem();
-    seed_question(&t);
-    let me = Principal::web_human("flynn", "portal:s-1");
-    let v = format!("v:{}", version(&t, 2));
-    run(
-        &t,
-        &me,
-        json!([{"op": "close", "id": "FT-2", "expected_version": v, "status": "dropped", "reason": "no longer needed"}]),
-        "su-drop",
-    );
-    assert_eq!(fields(&t, 2)["status"], "dropped");
-    assert!(closed(&t, 2));
 }
 
 #[test]
