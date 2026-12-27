@@ -1667,6 +1667,38 @@ fn a_step_up_answers_in_the_owners_own_words_and_nobody_else_does() {
 }
 
 #[test]
+fn an_answer_at_a_version_older_than_an_unrelated_edit_is_refused() {
+    let (t, _) = mem();
+    seed_question(&t);
+    let shown = version(&t, 2);
+    run(
+        &t,
+        &agent(),
+        json!([{"op": "update", "id": "FT-2", "expected_version": format!("v:{shown}"), "set": {"priority": "high"}}]),
+        "su-edit",
+    );
+    let r = refused(&t, &step_up(), answer_op(2, shown, "approve"));
+    assert_eq!(r.problems[0].code, "conflict");
+    assert!(fields(&t, 2).get("answer").is_none());
+}
+
+#[test]
+fn a_person_on_the_portal_drops_a_question_with_a_reason() {
+    let (t, _) = mem();
+    seed_question(&t);
+    let me = Principal::web_human("flynn", "portal:s-1");
+    let v = format!("v:{}", version(&t, 2));
+    run(
+        &t,
+        &me,
+        json!([{"op": "close", "id": "FT-2", "expected_version": v, "status": "dropped", "reason": "no longer needed"}]),
+        "su-drop",
+    );
+    assert_eq!(fields(&t, 2)["status"], "dropped");
+    assert!(closed(&t, 2));
+}
+
+#[test]
 fn a_step_up_answers_only_an_open_or_asked_question() {
     let (t, _) = mem();
     seed_question(&t);

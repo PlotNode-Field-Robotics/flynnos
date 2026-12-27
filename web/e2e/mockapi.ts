@@ -2075,9 +2075,10 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           // FT-1262, FT-1940: a question that is open or asked, an answer that is not blank, the version that was shown
           const d = detailOf(state, op.id);
           const status = d?.fields.find((f) => f.name === 'status')?.value;
+          // the server looks at the version first: a changed question is a conflict
+          if (d && op.expected_version !== d.v) return json(route, 409, { error: 'conflict' });
           if (!d || d.kind !== 'question' || d.closed || (status !== 'open' && status !== 'asked')) return json(route, 422, { error: 'not_permitted', problems: [{ message: 'not a question that waits for an answer' }] });
           if (!String(op.answer).trim()) return json(route, 422, { error: 'not_permitted', problems: [{ message: 'an answer cannot be blank' }] });
-          if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict' });
           const id = `pl-own-${state.ownerPlans.size + 1}`;
           state.ownerPlans.set(id, op);
           return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: [{ op: 'answer', id: op.id }], step_up: requestOptions() });

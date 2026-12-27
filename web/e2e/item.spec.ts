@@ -1018,6 +1018,8 @@ test('a finished status closes the ticket, and an open one reopens it', async ({
   const main = itemArea(page);
   await main.getByRole('button', { name: 'Edit Status' }).click();
   await main.getByRole('combobox', { name: 'Status' }).selectOption('done');
+  await expect(main.getByTestId('close-confirm')).toHaveText('Close as Done?');
+  await main.getByRole('button', { name: 'Close as Done' }).press('Enter');
   await expect(page.getByTestId('save-note')).toHaveText('Saved.');
   await expect(page.getByTestId('closed-chip')).toBeVisible();
   await main.getByRole('button', { name: 'Edit Status' }).click();
@@ -1027,4 +1029,19 @@ test('a finished status closes the ticket, and an open one reopens it', async ({
     { op: 'close', id: 'FT-1', expected_version: 'v:2', status: 'done' },
     { op: 'reopen', id: 'FT-1', expected_version: 'v:3', status: 'doing' },
   ]);
+});
+
+test('arrow keys and a typed letter in the Status list close nothing', async ({ page }) => {
+  const registry = newRegistry();
+  const status = registry.kinds.find((k) => k.name === 'task')!.fields.find((f) => f.name === 'status')!;
+  status.options = ['open', 'done', 'canceled'];
+  const state = await openShell(page, '/i/FT-1', { registry });
+  const main = itemArea(page);
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  const pick = main.getByRole('combobox', { name: 'Status' });
+  await pick.press('ArrowDown');
+  await pick.press('c');
+  await pick.press('Escape');
+  await expect(page.getByTestId('closed-chip')).toHaveCount(0);
+  expect(state.commands).toEqual([]);
 });

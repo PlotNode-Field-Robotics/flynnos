@@ -117,3 +117,30 @@ test('Status > Answered and Close lead to the answer card and send nothing', asy
   expect(state.commands).toEqual([]);
   expect(state.ownerApplied).toEqual([]);
 });
+
+test('Dropped asks for your reason, then closes the question with it', async ({ page }) => {
+  const state = await plainQuestion(page);
+  await page.getByRole('button', { name: 'Edit Status' }).click();
+  await page.getByRole('combobox', { name: 'Status' }).selectOption('dropped');
+  const close = page.getByRole('button', { name: 'Close as Dropped' });
+  await expect(close).toBeDisabled();
+  expect(state.commands).toEqual([]);
+  await page.getByRole('textbox', { name: 'Why drop it' }).fill('No longer needed');
+  await close.click();
+  await expect(page.getByTestId('closed-chip')).toBeVisible();
+  const ops = state.commands.filter((c) => c.mode === 'plan').flatMap((c) => c.ops as unknown[]);
+  expect(ops).toEqual([{ op: 'close', id: 'FT-25', expected_version: 'v:4', status: 'dropped', reason: 'No longer needed' }]);
+});
+
+test('your words stay on the page when the question was closed before they were sent', async ({ page }) => {
+  const state = await enrolled(page);
+  const card = page.getByTestId('question-card');
+  await card.getByRole('button', { name: 'Something else…' }).click();
+  await card.getByRole('textbox').fill('A third synthetic way');
+  const d = state.detail['FT-25'] as { v: string; closed: unknown };
+  d.v = 'v:5';
+  d.closed = { t: 0, by: 'claude' };
+  await card.getByTestId('answer-passkey').click();
+  await expect(page.getByTestId('unsent-words').getByRole('textbox')).toHaveValue('A third synthetic way');
+  expect(state.ownerApplied).toEqual([]);
+});
