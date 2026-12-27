@@ -1781,6 +1781,8 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           const ops = env.ops ?? [];
           const preview: unknown[] = [];
           const warnings: unknown[] = [];
+          /** The status each item is left in by the ops so far. */
+          const left = new Map<unknown, string>();
           const handles = new Set(ops.filter((op) => op.op === 'create' && op.as).map((op) => op.as));
           for (const [i, op] of ops.entries()) {
             if (isCategoryOp(op)) {
@@ -1841,7 +1843,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
             if (have === undefined) return json(route, 404, { error: 'not_found' });
             if (op.expected_version !== have) return json(route, 409, { error: 'conflict', problems: [] });
             if (op.op === 'close' || op.op === 'reopen') {
-              preview.push({ i, op: op.op, id: op.id });
+              // as the server says it: the status change apart, from what an earlier op of the plan left
+              const from = left.get(op.id) ?? it?.status;
+              const to = (op.status as string | undefined) ?? (op.op === 'reopen' ? 'open' : 'done');
+              left.set(op.id, to);
+              preview.push({ i, op: op.op, id: op.id, ...(from && from !== to ? { status: { from, to } } : {}) });
               continue;
             }
             const set = (op.set ?? {}) as Record<string, unknown>;

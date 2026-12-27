@@ -259,6 +259,22 @@ test('after a bulk close the next preview waits for the rows to be read again', 
   await expect(dlg.locator('[data-bulk-summary]')).toContainText('Reopen 1 ticket as doing.');
 });
 
+test('the preview has one line per ticket, with the status change of a close and of a reopen and close', async ({ page }) => {
+  const registry = newRegistry();
+  registry.kinds.find((k) => k.name === 'task')!.fields.find((f) => f.name === 'status')!.options = ['open', 'done', 'canceled'];
+  await openShell(page, '/views?kind=task&view=table', { registry, items: [task(1, 'open'), task(4, 'done')], head: 10 });
+  await pick(page, 'FT-1').check();
+  await pick(page, 'FT-4').check();
+  const bar = page.getByRole('group', { name: 'Edit the picked rows' });
+  await bar.getByRole('combobox', { name: 'Field' }).selectOption('status');
+  await bar.getByRole('combobox', { name: 'Set to' }).selectOption('canceled');
+  await bar.getByRole('button', { name: 'Preview changes' }).click();
+  const dlg = page.getByRole('dialog', { name: 'Preview of the change' });
+  await expect(dlg.locator('[data-preview-row]')).toHaveCount(2);
+  await expect(dlg.locator('[data-preview-row="FT-1"]')).toContainText('status: open → canceled');
+  await expect(dlg.locator('[data-preview-row="FT-4"]')).toContainText('status: done → canceled');
+});
+
 test('a question with no answer is left out of a bulk close and named', async ({ page }) => {
   const registry = newRegistry();
   const base = registry.kinds.find((k) => k.name === 'task')!;

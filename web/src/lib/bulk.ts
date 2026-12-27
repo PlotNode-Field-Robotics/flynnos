@@ -59,12 +59,29 @@ export function parsePlan(raw: unknown): Plan | null {
   const planId = str(o.plan_id);
   if (!planId) return null;
   const rows: PreviewRow[] = [];
+  // one line per item: a reopen and a close of one ticket read as one change (FT-1949)
+  const byId = new Map<string, PreviewRow>();
   for (const r of Array.isArray(o.preview) ? (o.preview as Record<string, unknown>[]) : []) {
     if (!r || typeof r !== 'object') continue;
     const changes: Change[] = (Array.isArray(r.changes) ? (r.changes as Record<string, unknown>[]) : [])
       .filter((c) => c && typeof c.field === 'string')
       .map((c) => ({ field: str(c.field), from: shown(c.from), to: shown(c.to) }));
-    rows.push({ id: str(r.id), changes });
+    // a close or a reopen names its status change apart
+    const s = r.status as { from?: unknown; to?: unknown } | null | undefined;
+    if (s && typeof s === 'object') changes.push({ field: 'status', from: shown(s.from), to: shown(s.to) });
+    const id = str(r.id);
+    const had = id ? byId.get(id) : undefined;
+    if (!had) {
+      const row = { id, changes };
+      rows.push(row);
+      if (id) byId.set(id, row);
+      continue;
+    }
+    for (const c of changes) {
+      const before = had.changes.find((x) => x.field === c.field);
+      if (before) before.to = c.to;
+      else had.changes.push(c);
+    }
   }
   const warnings = (Array.isArray(o.warnings) ? (o.warnings as unknown[]) : []).map((w) =>
     w && typeof w === 'object' && typeof (w as { message?: unknown }).message === 'string' ? str((w as { message: string }).message) : shown(w),
