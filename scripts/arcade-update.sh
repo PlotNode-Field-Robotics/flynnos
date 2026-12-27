@@ -3,6 +3,9 @@
 # and service (flynnos-preview, flynnos-previewd) and the pinned libpdfium on ARCADE from the rolling
 # `arcade-latest` release.
 #
+# A build without flynnos-copy is accepted too (FT-1784): the installed one and
+# its .prev stay as they are.
+#
 # Run as the normal user (flynn); it uses sudo only to install and restart.
 # Needs: curl, sha256sum, tar, sudo, systemd, and gh (see "Trust").
 #
@@ -1012,9 +1015,10 @@ if [ "$FORCE" != 1 ] && [ "$new_sha" = "$build_sha" ] && [ -n "$new_epoch" ] && 
   printf '%s %s\n' "$new_sha" "$new_epoch" | sudo tee "$OLDER" > /dev/null || die "cannot write $OLDER"
   publishing "the release names build $build_sha, older than the installed $old_sha"
 fi
-# a build older than the offline resolver does not ship it: leave it out of
-# every list below (check, .prev copy, install, rollback) and carry on
-for b in flynnos-resolver tentacle-fleet; do
+# a build older than the offline resolver does not ship it, and the nightly copy
+# is being dropped (FT-1784): leave a binary that is not there out of every list
+# below (check, .prev copy, install, rollback) and carry on
+for b in flynnos-resolver tentacle-fleet flynnos-copy; do
   if [ ! -e "$src/$b" ]; then
     err "note: $b is not in this build; the installed one (if any) is left as it is"
     kept=""
@@ -1056,10 +1060,13 @@ fi
 (cd "$src" && sha256sum -c PDFIUM.sha256 > /dev/null) || bad_build "$build_sha" "PDFIUM.sha256 does not match libpdfium.so"
 
 # Run the new binary before touching BIN_DIR.
-# the nightly copy must parse its settings format on this machine (no key, no network)
-printf '[copy]\nmode = "verify"\n' > "$work/copy-check.toml"
-"$src/flynnos-copy" check-config --parse-only --config "$work/copy-check.toml" > /dev/null \
-  || bad_build "$build_sha" "the new flynnos-copy does not run on this machine"
+# the nightly copy, if the build has one, must parse its settings format on this
+# machine (no key, no network)
+if [ -f "$src/flynnos-copy" ]; then
+  printf '[copy]\nmode = "verify"\n' > "$work/copy-check.toml"
+  "$src/flynnos-copy" check-config --parse-only --config "$work/copy-check.toml" > /dev/null \
+    || bad_build "$build_sha" "the new flynnos-copy does not run on this machine"
+fi
 # the config CLI (flynnos apply) must run here too
 "$src/flynnos" version > /dev/null || bad_build "$build_sha" "the new flynnos does not run on this machine"
 "$src/flynnos-mcp" --help > /dev/null || bad_build "$build_sha" "the new flynnos-mcp does not run on this machine"

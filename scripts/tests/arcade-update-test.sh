@@ -1172,5 +1172,113 @@ up || no "latest, not writable: exit $? $(cat "$x/out" "$x/err")"
 is_new "latest, not writable"
 up || no "latest, not writable, up to date: exit $?"
 
+# FT-1784: a build with or without flynnos-copy is accepted; only that binary
+repack() { # $1 = sha: the newest build, packed again after its files changed
+  local t=flynnos-aarch64-linux-$1
+  tar -czf "$x/rel/$t.tar.gz" -C "$x/pkg" "$t"
+  (cd "$x/rel" && sha256sum "$t.tar.gz" > SHA256SUMS)
+}
+without() { # $1 = sha, $2 = a binary the newest build does not carry
+  rm "$x/pkg/flynnos-aarch64-linux-$1/$2"
+  repack "$1"
+}
+copy_is() { # $1 = case, $2 = version of the installed flynnos-copy, $3 = of its .prev
+  grep -qx "# $2" "$x/bin/flynnos-copy" || no "$1: flynnos-copy is not version $2"
+  grep -qx "# $3" "$x/bin/flynnos-copy.prev" || no "$1: flynnos-copy.prev is not version $3"
+  [ ! -e "$x/bin/.flynnos-copy.new" ] || no "$1: a staged flynnos-copy was left"
+}
+old_copy_box() { # box ok, with a flynnos-copy.prev from an earlier update
+  box ok
+  printf '#!/usr/bin/env bash\n# 0\n' > "$x/bin/flynnos-copy.prev"
+}
+
+# with it: installed, .prev kept, and it must run here
+release bbbbbbb 2 ok
+old_copy_box
+up || no "with copy: exit $? $(cat "$x/out" "$x/err")"
+is_new "with copy"
+copy_is "with copy" 2 1
+release bbbbbbb 2 ok
+printf '#!/usr/bin/env bash\nexit 1\n' > "$x/pkg/flynnos-aarch64-linux-bbbbbbb/flynnos-copy"
+repack bbbbbbb
+old_copy_box
+up && no "copy does not run: exit 0"
+is_old "copy does not run"
+says "copy does not run" 'the new flynnos-copy does not run on this machine'
+copy_is "copy does not run" 1 0
+
+# without it: accepted, the installed one and its .prev are left alone
+release bbbbbbb 2 ok
+without bbbbbbb flynnos-copy
+old_copy_box
+up || no "without copy: exit $? $(cat "$x/out" "$x/err")"
+is_new "without copy"
+copy_is "without copy" 1 0
+grep -q 'flynnos-copy is not in this build' "$x/state/arcade-update.log" || no "without copy: not said"
+# and none appears on a box that has none
+box ok
+rm "$x/bin/flynnos-copy"
+up || no "without copy, clean box: exit $? $(cat "$x/out" "$x/err")"
+is_new "without copy, clean box"
+[ ! -e "$x/bin/flynnos-copy" ] && [ ! -e "$x/bin/flynnos-copy.prev" ] || no "without copy, clean box: a flynnos-copy appeared"
+
+# from a build with it to one without that fails: rolled back, the copy never moved
+release bbbbbbb 2 sick
+without bbbbbbb flynnos-copy
+old_copy_box
+up && no "without copy, sick: exit 0"
+is_old "without copy, sick"
+says "without copy, sick" 'rolled back bbbbbbb'
+copy_is "without copy, sick" 1 0
+# cut off half way, undone by the next run, and in by the one after
+release bbbbbbb 2 ok
+without bbbbbbb flynnos-copy
+old_copy_box
+up KILL_AT_RESTART=KILL && no "without copy, cut off: exit 0"
+up && no "without copy, cut off: the run that undid it exited 0"
+is_old "without copy, cut off"
+copy_is "without copy, cut off" 1 0
+up || no "without copy, second try: exit $? $(cat "$x/out" "$x/err")"
+is_new "without copy, second try"
+copy_is "without copy, second try" 1 0
+
+# and back: from a build without it to one with it, which fails, then one that works
+release ccccccc 3 sick
+up && no "copy returns, sick: exit 0"
+says "copy returns, sick" 'rolled back ccccccc'
+grep -q 'flynnosd 2' "$x/running" || no "copy returns, sick: build bbbbbbb is not running"
+grep -q '^# 2' "$x/bin/flynnos-mcp" || no "copy returns, sick: flynnos-mcp is not version 2"
+copy_is "copy returns, sick" 1 1
+release ddddddd 4 ok
+up || no "copy returns: exit $? $(cat "$x/out" "$x/err")"
+grep -q 'flynnosd 4' "$x/running" || no "copy returns: the new flynnosd is not running"
+copy_is "copy returns" 4 1
+# on a box that has none, a failed build takes the one it brought away again
+release bbbbbbb 2 sick
+box ok
+rm "$x/bin/flynnos-copy"
+up && no "copy returns to a clean box, sick: exit 0"
+is_old "copy returns to a clean box, sick"
+[ ! -e "$x/bin/flynnos-copy" ] || no "copy returns to a clean box, sick: flynnos-copy was left"
+
+# these still have to be there
+for b in flynnosd flynnos-mcp flynnos-preview flynnos-previewd flynnos-periscope flynnos; do
+  release bbbbbbb 2 ok
+  without bbbbbbb "$b"
+  box ok
+  up && no "without $b: exit 0"
+  is_old "without $b"
+  says "without $b" "refused bbbbbbb: $b is missing or not a regular file"
+done
+# the name is in the tarball but there is no file under it
+release bbbbbbb 2 ok
+rm "$x/pkg/flynnos-aarch64-linux-bbbbbbb/flynnos-copy"
+mkdir "$x/pkg/flynnos-aarch64-linux-bbbbbbb/flynnos-copy"
+repack bbbbbbb
+box ok
+up && no "copy is a folder: exit 0"
+is_old "copy is a folder"
+says "copy is a folder" 'refused bbbbbbb: flynnos-copy is missing or not a regular file'
+
 [ "$fail" = 0 ] && echo "arcade-update tests: ok"
 exit "$fail"
