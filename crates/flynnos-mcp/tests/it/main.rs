@@ -94,6 +94,7 @@ mod hidden_chars;
 mod history_paging;
 mod hub;
 mod human;
+mod join_wait;
 mod kora_list;
 mod kora_score_ops;
 mod logs;

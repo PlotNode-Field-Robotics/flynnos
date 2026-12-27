@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_flynnos-mcp");
+pub(crate) const BIN: &str = env!("CARGO_BIN_EXE_flynnos-mcp");
 
 /// A fresh, short directory (Unix socket paths are limited to ~100 bytes).
-fn dir(tag: &str) -> PathBuf {
+pub(crate) fn dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("fmh-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -24,17 +24,17 @@ fn dir(tag: &str) -> PathBuf {
 /// atomically (macOS), a process forked while another thread makes its pipes
 /// inherits that pipe's write end, and then its owner never sees end-of-file
 /// when it closes it (the "client did not exit" flake).
-fn spawn_alone(cmd: &mut Command) -> Child {
+pub(crate) fn spawn_alone(cmd: &mut Command) -> Child {
     static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     cmd.spawn().unwrap()
 }
 
-struct Client {
+pub(crate) struct Client {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<Box<dyn Read + Send>>,
-    next: u64,
+    pub(crate) next: u64,
 }
 
 impl Drop for Client {
@@ -57,7 +57,7 @@ impl Client {
 
     /// Any extra arguments and environment (the FLYNNOS_* ones are cleared
     /// first, then `env` is set).
-    fn spawn(ledger: &Path, extra: &[&str], idle: u64, env: &[(&str, &str)]) -> Client {
+    pub(crate) fn spawn(ledger: &Path, extra: &[&str], idle: u64, env: &[(&str, &str)]) -> Client {
         let idle = idle.to_string();
         let mut cmd = Command::new(BIN);
         cmd.args(["--data", ledger.to_str().unwrap(), "--hub-idle", &idle])
@@ -105,7 +105,7 @@ impl Client {
         }
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
         self.next += 1;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
@@ -123,7 +123,7 @@ impl Client {
     }
 
     /// A tool call's structured result; panics on a protocol error.
-    fn tool(&mut self, name: &str, args: Value) -> Value {
+    pub(crate) fn tool(&mut self, name: &str, args: Value) -> Value {
         let r = self.request("tools/call", json!({"name": name, "arguments": args}));
         assert!(r.get("error").is_none(), "{name}: {r}");
         r["result"]["structuredContent"].clone()
@@ -167,7 +167,7 @@ impl Client {
         }
     }
 
-    fn total(&mut self) -> u64 {
+    pub(crate) fn total(&mut self) -> u64 {
         let r = self.tool("find", json!({"queries":[{"count_only": true}]}));
         r["results"][0]["counts"]["total"].as_u64().unwrap()
     }
@@ -175,7 +175,7 @@ impl Client {
     /// Close stdin, as an app does when it stops the server. Waits for the
     /// event (the client's stdout reaching end of file as it exits), not a
     /// short poll; the bound is generous for loaded CI runners.
-    fn close(mut self) {
+    pub(crate) fn close(mut self) {
         drop(self.stdin.take());
         let (tx, rx) = std::sync::mpsc::channel();
         // read the rest of its output on a helper thread, so the bound below
@@ -208,7 +208,7 @@ fn hub_log(ledger: &Path) -> String {
     std::fs::read_to_string(PathBuf::from(p)).unwrap_or_default()
 }
 
-fn socket(ledger: &Path) -> PathBuf {
+pub(crate) fn socket(ledger: &Path) -> PathBuf {
     let mut p = ledger.as_os_str().to_owned();
     p.push(".mcp/sock");
     PathBuf::from(p)

@@ -35,6 +35,10 @@ pub struct Opts {
     /// Only join a ledger service that is already running: never start one,
     /// wait only a moment, fail clearly when there is none (`--join`).
     pub join: bool,
+    /// Seconds a joining client waits for a service that is away, at the
+    /// start and in the middle (`--join-wait`); `None` (also for 0) waits
+    /// only a moment.
+    pub join_wait: Option<u64>,
     /// The blob store directory (`upload`); default `blobs` beside `--data`.
     pub blobs: Option<String>,
     /// Directories `upload {path}` may read from (repeatable).
@@ -57,7 +61,10 @@ pub enum Parsed {
 }
 
 /// One-line usage, printed for `--help`.
-pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--join] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST [--limit OP:name=value:...]...]] [--shortcut card|capture]";
+pub const USAGE: &str = "flynnos-mcp [--data FILE] [--http ADDR] [--agent NAME | --human flynn] [--session LABEL] [--read-only true|false] [--http-token-env VAR] [--allowed-host HOST]... [--allowed-origin ORIGIN]... [--time-zone IANA_NAME] [--hub] [--hub-idle SECS] [--join [--join-wait SECS]] [--blobs DIR] [--blob-quota BYTES] [--upload-root DIR]... [--allow-tools LIST [--allow-ops LIST [--limit OP:name=value:...]...]] [--shortcut card|capture]";
+
+/// The longest `--join-wait`: a day.
+const MAX_JOIN_WAIT: u64 = 86_400;
 
 pub use crate::gem::FLAGS;
 pub use flynnos_auth::client::HUMAN_NAME;
@@ -106,6 +113,7 @@ where
         hub: false,
         hub_idle: None,
         join: false,
+        join_wait: None,
         blobs: None,
         upload_roots: Vec::new(),
         blob_quota: None,
@@ -119,6 +127,7 @@ where
         o.time_zone = parse_zone("FLYNNOS_TIME_ZONE", &v)?;
     }
     let mut agent_flag = false;
+    let mut join_wait: Option<u64> = None;
     let (mut allow_tools, mut allow_ops): (Option<String>, Option<String>) = (None, None);
     let mut limits: Vec<String> = Vec::new();
     let mut a = args.into_iter();
@@ -162,6 +171,12 @@ where
             "--time-zone" => o.time_zone = parse_zone("--time-zone", &val("--time-zone")?)?,
             "--hub" => o.hub = true,
             "--join" => o.join = true,
+            "--join-wait" => {
+                let secs = val("--join-wait")?.parse().ok();
+                join_wait = Some(secs.filter(|s| *s <= MAX_JOIN_WAIT).ok_or_else(|| {
+                    format!("--join-wait needs a number of seconds, 0 to {MAX_JOIN_WAIT}")
+                })?);
+            }
             "--hub-idle" => {
                 o.hub_idle = Some(
                     val("--hub-idle")?
@@ -233,6 +248,10 @@ where
             "--join needs --data and cannot be used with --hub, --http or --shortcut".into(),
         );
     }
+    if join_wait.is_some() && !o.join {
+        return Err("--join-wait needs --join".into());
+    }
+    o.join_wait = join_wait.filter(|s| *s > 0);
     if o.hub && o.allow.is_some() {
         return Err("--allow-tools narrows one client's door; it cannot be used with --hub".into());
     }
@@ -780,6 +799,19 @@ mod tests {
         ] {
             assert!(run(bad).unwrap_err().contains("--join"), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn join_wait_flag() {
+        let wait = |v: &str| run(&["--data", "l", "--join", "--join-wait", v]).map(|o| o.join_wait);
+        assert_eq!(run(&["--data", "l", "--join"]).unwrap().join_wait, None);
+        assert_eq!(wait("0"), Ok(None));
+        assert_eq!(wait("900"), Ok(Some(900)));
+        for bad in ["", "-1", "15m", "86401"] {
+            assert!(wait(bad).unwrap_err().contains("seconds"), "{bad:?}");
+        }
+        let e = run(&["--data", "l", "--join-wait", "9"]).unwrap_err();
+        assert!(e.contains("needs --join"), "{e}");
     }
 
     #[test]

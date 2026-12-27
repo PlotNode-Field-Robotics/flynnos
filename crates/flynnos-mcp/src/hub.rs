@@ -34,6 +34,7 @@
 //! a client that sent one refuses a hub that does not acknowledge it.
 
 pub mod allow;
+mod join_wait;
 
 use crate::cli::ok_name;
 use crate::core::{Config, Core, Door};
@@ -635,6 +636,9 @@ pub struct ClientOptions {
     /// Only join a service that runs (`--join`): the greeting is waited for
     /// at most [`JOIN_REPLY`], and nothing is ever created.
     pub join_only: bool,
+    /// `--join-wait`: a service that is away is waited for this long, at the
+    /// start and in the middle; `None` is plain `--join` (or no `--join`).
+    pub join_wait: Option<Duration>,
 }
 
 /// The hub's last words, for a clear error when it would not start.
@@ -750,6 +754,17 @@ fn start_hub(opts: &ClientOptions) -> io::Result<Option<Started>> {
 pub struct Connected {
     pub stream: UnixStream,
     pub hub_pid: u64,
+    read_only: bool,
+}
+
+/// The "connected" line on stderr, unless [`quiet`].
+fn say_connected(c: &Connected) {
+    if !QUIET.load(Ordering::Relaxed) {
+        eprintln!(
+            "flynnos-mcp: connected to the ledger service (pid {}, read_only={})",
+            c.hub_pid, c.read_only
+        );
+    }
 }
 
 /// Connect to the ledger's hub, starting one if none answers, until
@@ -805,7 +820,10 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
             REPLY_TIMEOUT
         };
         match try_connect(&sock, &opts.hello, reply).await? {
-            Attempt::Ready(c) => return Ok(c),
+            Attempt::Ready(c) => {
+                say_connected(&c);
+                return Ok(c);
+            }
             // a hub was there and went away: progress, not a stuck lock
             Attempt::Lost => busy = None,
             Attempt::Nobody => {
@@ -954,12 +972,11 @@ async fn try_connect(sock: &Path, hello: &Hello, reply: Duration) -> Result<Atte
                     .into(),
             );
         }
-        if !QUIET.load(Ordering::Relaxed) {
-            eprintln!(
-                "flynnos-mcp: connected to the ledger service (pid {hub_pid}, read_only={read_only})"
-            );
-        }
-        Ok(Attempt::Ready(Connected { stream, hub_pid }))
+        Ok(Attempt::Ready(Connected {
+            stream,
+            hub_pid,
+            read_only,
+        }))
     } else {
         let e = v.get("error").and_then(Value::as_str).unwrap_or("refused");
         Err(format!("the ledger service refused this client: {e}"))
@@ -995,13 +1012,23 @@ pub const LOST_CALL: &str = "the FlynnOS ledger service restarted while this cal
 /// The error a client gets for a call that was in flight when the hub went
 /// away: it may or may not have been applied.
 pub fn lost_call(id: &str) -> String {
+    rpc_error(
+        id,
+        &format!(
+            "{LOST_CALL}; a write may or may not have been applied, so check with get or find before retrying"
+        ),
+    )
+}
+
+/// One JSON-RPC error line for the request `id`.
+fn rpc_error(id: &str, message: &str) -> String {
     let id: Value = serde_json::from_str(id).unwrap_or(Value::Null);
     let mut s = json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": {
             "code": -32603,
-            "message": format!("{LOST_CALL}; a write may or may not have been applied, so check with get or find before retrying")
+            "message": message
         }
     })
     .to_string();
@@ -1029,6 +1056,9 @@ where
     R: tokio::io::AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    if let Some(limit) = opts.join_wait {
+        return join_wait::proxy(&opts, limit, input, out).await;
+    }
     let mut init: Option<(String, String)> = None; // (line, id)
     let mut initialized: Option<String> = None;
     let mut pending: HashSet<String> = HashSet::new();
@@ -1099,34 +1129,35 @@ where
     }
 }
 
-/// Replay the app's `initialize` (and `initialized`) on a new hub; the hub's
-/// answer is dropped, since the app already has one.
+/// Replay the app's `initialize` (and `initialized`) on a new hub. The hub's
+/// answer is returned, not sent on: the app already has one.
 async fn replay<R, W>(
     wr: &mut W,
     hub: &mut tokio::io::Lines<R>,
     init: &str,
     id: &str,
     initialized: Option<&str>,
-) -> io::Result<()>
+) -> io::Result<Value>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     wr.write_all(format!("{init}\n").as_bytes()).await?;
-    loop {
+    let answer = loop {
         let Some(l) = hub.next_line().await? else {
             return Err(io::ErrorKind::UnexpectedEof.into());
         };
         if let Ok(v) = serde_json::from_str::<Value>(&l)
             && response_id(&v).as_deref() == Some(id)
         {
-            break;
+            break v;
         }
-    }
+    };
     if let Some(n) = initialized {
         wr.write_all(format!("{n}\n").as_bytes()).await?;
     }
-    wr.flush().await
+    wr.flush().await?;
+    Ok(answer)
 }
 
 #[cfg(test)]

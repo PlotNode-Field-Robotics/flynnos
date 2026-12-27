@@ -75,6 +75,11 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
         "only join a ledger service that is already running; never start one",
     ),
     (
+        "--join-wait",
+        "SECS",
+        "with --join, how long to wait for a service that is away, at the start and in the middle; default 0, only a moment",
+    ),
+    (
         "--blobs",
         "DIR",
         "the blob store upload writes to; default blobs beside --data",
