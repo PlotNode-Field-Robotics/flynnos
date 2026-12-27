@@ -2416,6 +2416,16 @@ fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>, judged:
         if !password_name(key.as_str()) || done_before {
             return Scan::Resume(resume_after(s, m.start(), m.end(), val));
         }
+        // `pw: password = x`: the value is the next pair's name (FT-1943).
+        // Any secret name whose value is already cut stays readable.
+        let next = |name: &str, after: &str| {
+            let cut = after.trim_start_matches(['\\', '"', '\'']);
+            password_name(name) || (secret_name(name) && cut.starts_with("<secret>"))
+        };
+        if names_next_pair(s, val.start(), val.end(), next) && nested_end(s, v, val.end()).is_none()
+        {
+            return Scan::Resume(val.start());
+        }
         let bare = quote_lead(v).is_none() && !v.starts_with(['"', '\'']);
         let end = if bare {
             walk.password_end(s, key.start(), sep.as_str(), val.start())
@@ -2860,6 +2870,15 @@ fn cut_keys(
             || env_key_value(key.as_str(), val.as_str());
         if !secret || is_placeholder(unquote(val.as_str())) {
             return Scan::Resume(resume_after(s, m.start(), m.end(), val));
+        }
+        // `invalid token: "user_token": "x"`: the value is the name of the
+        // pair that follows, so what that pair holds is the secret, not
+        // its name (FT-1943). Where the pair goes whole with the name
+        // (`secret=api_key = "x"`), it still does.
+        if names_next_pair(s, val.start(), val.end(), names_secret_value)
+            && nested_end(s, val.as_str(), val.end()).is_none()
+        {
+            return Scan::Resume(val.start());
         }
         *n += 1;
         // `token='abc = x`: a quote that is never closed takes the rest
@@ -3700,20 +3719,93 @@ fn nested_end(s: &str, val: &str, end: usize) -> Option<usize> {
     let core = val.trim_end_matches('\\');
     let from = end - (val.len() - core.len());
     let rest = s.get(from..)?;
+    // What would be taken as the value may itself name the next pair
+    // (`secret: token: "user_token": "x"`): then it is left to that pair.
+    let taken = |to: usize| {
+        let v = rest[..to].trim_start_matches([' ', '\t', ':', '=']);
+        let start = from + to - v.len();
+        (!names_next_pair(s, start, from + to, names_secret_value)).then_some(from + to)
+    };
     if let Some(m) = patterns().nested_tail.captures(rest) {
         // Either the value ends in a separator or one comes before the quote.
         if core.ends_with(['=', ':']) || m.get(1).is_some() {
-            return Some(from + m.get(0)?.end());
+            return taken(m.get(0)?.end());
         }
     }
     // `credentials: access_key: X`: the value is itself a secret key and
     // its own bare value follows after white space (FT-1324, FT-1325).
     let inner = core.strip_suffix([':', '='])?;
-    if !secret_name(inner) {
+    if !(secret_name(inner) || password_name(inner)) {
         return None;
     }
     let m = patterns().nested_bare.find(rest)?;
-    Some(from + m.end())
+    taken(m.end())
+}
+
+/// Has `name` at most one group of digits, of at most three (`s3_secret`)?
+fn few_digits(name: &str) -> bool {
+    let mut groups = name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|g| !g.is_empty());
+    groups.next().is_none_or(|g| g.len() <= 3) && groups.next().is_none()
+}
+
+/// Do the key/value rules cut the value of a pair with this name? `after`
+/// starts at that value (only an upper-case `..KEY` name asks it).
+fn names_secret_value(name: &str, after: &str) -> bool {
+    secret_name(name) || password_name(name) || {
+        let value = after.trim_start_matches(['\\', '"', '\'']);
+        let end = value
+            .find(|c: char| c.is_whitespace() || "\"'\\,;&}".contains(c))
+            .unwrap_or(value.len());
+        env_key_value(name, &value[..end])
+    }
+}
+
+/// Is `s[start..end]`, found as the value of a secret key, the name of the
+/// pair after it (`token: "user_token": "x"`, `secret: password = x`)? A
+/// word such as `token:` in front of a key must not take the key's name for
+/// the secret and leave its value (FT-1943). It is a name when it is one
+/// word, quoted or not, that `known` accepts, with `:` or `=` and something
+/// to take after it; a quoted one also at the end of a line, so that the
+/// value may follow on the next. A word with a random-looking part, two
+/// groups of digits or four digits in a row is not a name (`oauth2_token` is
+/// one), so a secret that happens to end in a secret word still goes.
+fn names_next_pair(s: &str, start: usize, end: usize, known: impl Fn(&str, &str) -> bool) -> bool {
+    let v = &s[start..end];
+    let (name, end, quoted) = match closed_quote(v) {
+        Some(_) => (unquote(v), end, true),
+        None => {
+            let name = v.trim_end_matches('\\');
+            (name, end - (v.len() - name.len()), false)
+        }
+    };
+    if name.is_empty()
+        || name.len() > MAX_NAME
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        || !few_digits(name)
+        || name.split(['_', '.', '-']).any(random_run)
+    {
+        return false;
+    }
+    // The separator as the key/value pattern reads it: `\\*["']?`, blanks,
+    // `:` or `=`.
+    let rest = s[end..].trim_start_matches('\\');
+    let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+    let Some(after) = rest
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix([':', '='])
+    else {
+        return false;
+    };
+    let after = after.trim_start_matches([' ', '\t']);
+    let something = match after.chars().next() {
+        None | Some('\n' | '\r') => quoted,
+        Some(c) => !",;&}:=".contains(c),
+    };
+    something && known(name, after)
 }
 
 /// Longest key name the key/value pattern matches, in bytes (its names
@@ -5572,6 +5664,84 @@ mod mutant_tests {
         let closed = format!("'{}'", "a".repeat(300));
         let s = format!("{closed}tail more");
         assert_eq!(value_end(&s, closed.len(), &closed), closed.len());
+    }
+}
+
+/// Operators and return values that a mutation run changed with no test
+/// noticing (FT-1450, FT-1451 to FT-1454, FT-1449, FT-1660, FT-1762, FT-1810,
+/// FT-1812, FT-1813). The other two need no test: FT-1346 (`env_key_value`,
+/// `< 16` to `<=`) is caught by `env_key_value_starts_at_16_characters`, and
+/// FT-1811 (`judge`, `part.len() < core.len()` to `<=`) changes nothing,
+/// since a part of a split name is always shorter than the whole.
+#[cfg(test)]
+mod survivor_tests {
+    use super::*;
+
+    /// Made up, 40 characters, all different kinds.
+    fn random40() -> String {
+        ["Xk9QzPm4Rt7WvB2nLs8H", "fJgUe5AoCd3YqZx6MnK1"].concat()
+    }
+
+    /// FT-1450, `log2(len) - 0.9` to `+`: 16 characters at 3.5 bits each are
+    /// enough; the changed rule asks for 4.
+    #[test]
+    fn env_key_value_asks_less_than_four_bits_of_a_short_value() {
+        let value = ["Xk9QzPm4", "Rt7WXk9Q"].concat();
+        assert!((entropy(&value) - 3.5).abs() < 0.001);
+        assert!(env_key_value("SIGNING_KEY", &value));
+    }
+
+    /// FT-1449 (returns `None`), FT-1762 (`+=` to `*=`), FT-1810 (`-=`).
+    #[test]
+    fn cut_mixed_script_returns_the_cut_line_and_counts_each_word() {
+        let word = "Abcdefghij1\u{0430}bcde";
+        let mut n = 0;
+        assert_eq!(
+            cut_mixed_script(&format!("a {word} b {word}."), &mut n),
+            Some("a <secret> b <secret>.".to_string())
+        );
+        assert_eq!(n, 2);
+    }
+
+    /// FT-1451, `digits + 1` to `digits * 1`: what follows the `/` is 19
+    /// characters, too short to be a secret; with the `/` it would be 20.
+    #[test]
+    fn port_like_judges_the_path_without_its_slash() {
+        let path = &random40()[..19];
+        assert!(!looks_secret(path));
+        assert!(looks_secret(&format!("/{path}")));
+        assert!(port_like(&format!("8443/{path}")));
+    }
+
+    /// FT-1452, `||` to `&&`: the whole value is a secret though the part
+    /// after the `/` is too short to be one.
+    #[test]
+    fn port_path_needs_neither_half_to_be_a_secret() {
+        let rest = &random40()[..19];
+        let value = format!("12/{rest}");
+        assert!(!looks_secret(rest) && looks_secret(&value));
+        assert!(!port_path(&value));
+    }
+
+    /// FT-1453 (`start - 1` to `start / 1`), FT-1454 and FT-1813 (returns
+    /// `(0, 0, true)` or `(1, 1, true)`), FT-1660 (`&&` and `||`).
+    #[test]
+    fn token_run_finds_the_run_and_judges_it() {
+        assert_eq!(token_run("ab cdAKIAxx yz", 5, 0), (3, 11, false));
+        // Long but no secret, and a secret but short.
+        let plain = "a".repeat(40);
+        assert_eq!(token_run(&plain, 0, 0), (0, 40, false));
+        let short = &random40()[..24];
+        assert_eq!(token_run(short, 0, 0), (0, 24, false));
+        assert_eq!(token_run(&random40(), 0, 0), (0, 40, true));
+    }
+
+    /// FT-1812, `||` to `&&`: a URL is not judged as a token.
+    #[test]
+    fn token_like_leaves_a_url_alone() {
+        let url = format!("redis://{}", &random40()[..20]);
+        assert!(looks_secret(&url));
+        assert!(!token_like(&url));
     }
 }
 
