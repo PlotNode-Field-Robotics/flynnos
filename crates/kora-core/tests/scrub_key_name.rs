@@ -498,13 +498,185 @@ fn nothing_main_hid_is_shown() {
         ("secret: password: two words", "secret: <secret> words"),
     ] {
         for out in [one(line), one(&one(line))] {
-            let shown = main.replace("<secret>", "\0");
-            let mut left = shown.as_str();
-            for piece in out.split("<secret>") {
-                let at = left.find(piece);
-                assert!(at.is_some(), "{piece:?} of {out:?}, main: {main:?}");
-                left = &left[at.unwrap_or(0) + piece.len()..];
-            }
+            only_shown_by(&out, main);
         }
+    }
+}
+
+/// What every line of a run scrubs to, with one scrubber.
+fn run(lines: &[&str]) -> Vec<String> {
+    let mut s = Scrubber::new();
+    lines.iter().map(|line| s.clean(line)).collect()
+}
+
+/// A value carried to a line is cut after the last pass has read it, so the
+/// line's own key is still there to take its value.
+#[test]
+fn a_carried_value_does_not_take_the_next_key() {
+    assert_eq!(
+        run(&[
+            "with secret: 'secret_key': ",
+            "db_pass: Hunter2!x",
+            "next line"
+        ]),
+        [
+            "with secret: '<secret>': ",
+            "<secret> <secret>",
+            "next line"
+        ]
+    );
+    assert_eq!(
+        run(&[
+            "with secret: 'secret_key': ",
+            "password: Abc,Def9!",
+            "next line"
+        ]),
+        [
+            "with secret: '<secret>': ",
+            "<secret> <secret>",
+            "next line"
+        ]
+    );
+    assert_eq!(
+        run(&[
+            "with secret: 'secret_key': ",
+            "Cookie: a=1; sid=Zz9kQ4",
+            "next line"
+        ]),
+        [
+            "with secret: '<secret>': ",
+            "<secret> <secret>",
+            "next line"
+        ]
+    );
+    assert_eq!(
+        run(&["with secret: \"secret_key\":", "pw: Hunter2!x", "next line"]),
+        [
+            "with secret: \"<secret>\":",
+            "<secret> <secret>",
+            "next line"
+        ]
+    );
+    assert_eq!(
+        run(&[
+            "with secret: 'secret_key': ",
+            "X-Api-Key: Zz9kQ4mNp2Rt7W",
+            "next line"
+        ]),
+        [
+            "with secret: '<secret>': ",
+            "<secret> <secret>",
+            "next line"
+        ]
+    );
+    assert_eq!(
+        run(&[
+            "with secret: 'secret_key': ",
+            "plover-Nqy5 done",
+            "next line"
+        ]),
+        ["with secret: '<secret>': ", "<secret> done", "next line"]
+    );
+    assert_eq!(
+        run(&["db pw=", "password: Abc,Def9!", "next line"]),
+        ["db pw=", "<secret> <secret>", "next line"]
+    );
+    assert_eq!(
+        run(&["db pw=", "db_pass: Hunter2!x", "Zz9kQ4mNp2 done"]),
+        ["db pw=", "<secret> <secret>", "<secret> done"]
+    );
+    assert_eq!(
+        run(&[
+            "bad credential = \"api_key\":",
+            "{pass\": \"Ab0cDef9,Gh8secret-key=\"",
+            "Zz9kQ4mNp2 done"
+        ]),
+        [
+            "bad credential = \"<secret>\":",
+            "<secret>\": \"<secret>\"",
+            "Zz9kQ4mNp2 done"
+        ]
+    );
+    // A pair that is only read once the carried value is gone.
+    let got = run(&[
+        "SIGNING_KEY=\"Wd3+aB3/xY7zQ9mL2\"db_pass: ",
+        "error: pass': 'quiet4wordsecret_key: \"quiet5worddb_pass: ",
+    ]);
+    assert_eq!(got[1], "<secret> pass': '<secret>");
+}
+
+/// The same across lines: what main's scrubber hid in these runs (from a CI
+/// run of its code) is hidden still.
+#[test]
+fn nothing_main_hid_across_lines_is_shown() {
+    let runs: &[&[(&str, &str)]] = &[
+        &[
+            ("with secret: 'secret_key': ", "with secret: '<secret>': "),
+            ("db_pass: Hunter2!x", "db_pass: <secret>"),
+            ("next line", "next line"),
+        ],
+        &[
+            ("with secret: 'secret_key': ", "with secret: '<secret>': "),
+            ("password: Abc,Def9!", "password: <secret>"),
+            ("next line", "next line"),
+        ],
+        &[
+            ("with secret: 'secret_key': ", "with secret: '<secret>': "),
+            ("Cookie: a=1; sid=Zz9kQ4", "Cookie: <secret>"),
+            ("next line", "next line"),
+        ],
+        &[
+            ("with secret: \"secret_key\":", "with secret: \"<secret>\":"),
+            ("pw: Hunter2!x", "pw: <secret>"),
+            ("next line", "next line"),
+        ],
+        &[
+            ("with secret: 'secret_key': ", "with secret: '<secret>': "),
+            ("X-Api-Key: Zz9kQ4mNp2Rt7W", "X-Api-Key: <secret>"),
+            ("next line", "next line"),
+        ],
+        &[
+            ("with secret: 'secret_key': ", "with secret: '<secret>': "),
+            ("plover-Nqy5 done", "plover-Nqy5 done"),
+            ("next line", "next line"),
+        ],
+        &[
+            ("db pw=", "db pw="),
+            ("password: Abc,Def9!", "<secret> <secret>,Def9!"),
+            ("next line", "next line"),
+        ],
+        &[
+            ("db pw=", "db pw="),
+            ("db_pass: Hunter2!x", "<secret> Hunter2!x"),
+            ("Zz9kQ4mNp2 done", "Zz9kQ4mNp2 done"),
+        ],
+        &[
+            (
+                "bad credential = \"api_key\":",
+                "bad credential = \"<secret>\":",
+            ),
+            (
+                "{pass\": \"Ab0cDef9,Gh8secret-key=\"",
+                "{pass\": \"<secret>\"",
+            ),
+            ("Zz9kQ4mNp2 done", "Zz9kQ4mNp2 done"),
+        ],
+    ];
+    for lines in runs {
+        let input: Vec<&str> = lines.iter().map(|(line, _)| *line).collect();
+        for (out, (_, main)) in run(&input).iter().zip(*lines) {
+            only_shown_by(out, main);
+        }
+    }
+}
+
+/// Each piece of `out` that shows also shows in `main`, in the same order.
+fn only_shown_by(out: &str, main: &str) {
+    let shown = main.replace("<secret>", "\0");
+    let mut left = shown.as_str();
+    for piece in out.split("<secret>") {
+        let at = left.find(piece);
+        assert!(at.is_some(), "{piece:?} of {out:?}, main: {main:?}");
+        left = &left[at.unwrap_or(0) + piece.len()..];
     }
 }

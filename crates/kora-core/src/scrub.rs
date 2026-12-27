@@ -2074,18 +2074,27 @@ impl Scrubber {
         // only ever removes more.
         if depth == 0 {
             let mut n = 0u32;
-            // A carried value goes after the last pass has read the line:
-            // cut first, it takes the name of the pair that pass needs.
+            // A value carried to this line is cut after the last pass has
+            // read it: cut first, it takes the name of the pair that pass
+            // needs. Some pairs are only read once it is gone, so the pass
+            // then runs again.
             let (tail, value) = match late_carry {
                 Some(Carry::LateValue) => (None, late_carry),
                 other => (other, None),
             };
             s = cut_carried(s, tail, &mut n);
+            let again = value.map(|_| extra.clone());
             s = cut_rest(p, s, extra, &mut n, true);
             if self.carry.is_none() && truncated_bytes == 0 {
                 self.carry = ends_in_password(&s);
             }
-            s = cut_carried(s, value, &mut n);
+            if let Some(extra) = again {
+                s = cut_carried(s, value, &mut n);
+                s = cut_rest(p, s, extra, &mut n, true);
+                if self.carry.is_none() && truncated_bytes == 0 {
+                    self.carry = ends_in_password(&s);
+                }
+            }
             red.add("key_value", n);
         }
 
@@ -2094,7 +2103,7 @@ impl Scrubber {
         // hide more.
         let mut n = 0u32;
         if named > 0 {
-            s = cut_behind_names(s, named, &mut n);
+            s = cut_behind_names(s, named, false, &mut n);
             // `secret: 'secret_key': ` with the value on the next line.
             let open = s.rfind("<secret>").is_some_and(|i| {
                 let at = i + "<secret>".len();
@@ -2391,7 +2400,7 @@ fn cut_secret_values_here(line: &str) -> String {
     let s = cut_flags(p, line, &mut n, &mut seen);
     let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra, &mut long);
     let s = cut_password_values_here(&s);
-    cut_behind_names(s, named, &mut n)
+    cut_behind_names(s, named, false, &mut n)
 }
 
 /// The password, secret flag and cookie rules alone, over one line, for a
@@ -2411,7 +2420,8 @@ fn cut_password_values_here(line: &str) -> String {
     let (mut seen, mut n) = (Vec::new(), 0);
     let s = cut_flags(p, line, &mut n, &mut seen);
     let s = cut_rest(p, s, seen, &mut n, false);
-    cut_behind_names(s, names_behind(line, false, |_| false), &mut n)
+    let named = names_behind(line, false, |_| false);
+    cut_behind_names(s, named, false, &mut n)
 }
 
 /// The last pass: what the other rules leave of a password or a cookie. An
@@ -3927,7 +3937,7 @@ fn opening(s: &str, rest: &str) -> (usize, Option<char>) {
 /// `<secret>` and a separator, or (`named` 2) a blank where the separator went
 /// with the name. Inside a quote it goes up to that quote, else up to white
 /// space or a quote.
-fn cut_behind_names(s: String, named: u8, n: &mut u32) -> String {
+fn cut_behind_names(s: String, named: u8, glued: bool, n: &mut u32) -> String {
     const MARK: &str = "<secret>";
     if named == 0 {
         return s;
@@ -3943,7 +3953,19 @@ fn cut_behind_names(s: String, named: u8, n: &mut u32) -> String {
             let rest = after.trim_start_matches([' ', '\t']);
             (named > 1 && rest.len() < after.len()).then(|| opening(&s, rest))
         };
-        let Some((value, quote)) = value_behind(&s, at + MARK.len()).or_else(blank) else {
+        // A server redactor may mask only the backslash in front of an
+        // escaped name, and leave the name behind its mark.
+        let name = || {
+            let rest = after.trim_start_matches(['\\', '"', '\'']);
+            let len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
+                .unwrap_or(rest.len());
+            (glued && rest.len() < after.len() && names_secret_value(&rest[..len], ""))
+                .then(|| value_behind(&s, s.len() - rest.len() + len))
+                .flatten()
+        };
+        let found = value_behind(&s, at + MARK.len()).or_else(blank);
+        let Some((value, quote)) = found.or_else(name) else {
             continue;
         };
         let rest = &s[value..];
@@ -3986,7 +4008,7 @@ pub fn mask_behind_names<'a>(
         return masked;
     }
     let mut n = 0;
-    let cut = cut_behind_names(masked.replace(mark, "<secret>"), named, &mut n);
+    let cut = cut_behind_names(masked.replace(mark, "<secret>"), named, true, &mut n);
     if n == 0 {
         masked
     } else {

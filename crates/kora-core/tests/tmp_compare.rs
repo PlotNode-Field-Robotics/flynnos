@@ -40,6 +40,11 @@ fn dump_runs() {
             "{pass\": \"Ab0cDef9,Gh8secret-key=\"",
             "Zz9kQ4mNp2 done",
         ],
+        &[
+            "SIGNING_KEY=\"Wd3+aB3/xY7zQ9mL2\"db_pass: ",
+            "error: pass': 'quiet4wordsecret_key: \"quiet5worddb_pass: ",
+            "Zz9kQ4mNp2 done",
+        ],
     ];
     for run in runs {
         let mut old = kora_core::scrub_old::Scrubber::new();
