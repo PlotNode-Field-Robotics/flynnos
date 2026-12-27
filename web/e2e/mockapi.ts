@@ -1303,7 +1303,8 @@ function clientData(s: string): { type: string; challenge: string; origin: strin
 function forgetStored(state: MockState, hex: string) {
   const forgotten = { at: T0 + 7_200_000 };
   const stored = state.storedFiles[hex];
-  if (stored) stored.forgotten = forgotten;
+  // a copy: a spec may share one object between its tests
+  if (stored) state.storedFiles[hex] = { ...stored, forgotten };
   if (state.loose) {
     state.loose.files = state.loose.files.filter((f) => f.blob !== `blob:sha256:${hex}`);
     state.loose.total = state.loose.files.length;
