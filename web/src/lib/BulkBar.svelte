@@ -9,7 +9,7 @@
   import { apply, editable, explain, MAX_BULK, plan, PlanGone, setOp, undo, type Plan } from './bulk';
   import type { IndexItem } from './localIndex.svelte';
   import type { KindDef } from './registry';
-  import { needsItsPage, statusMove, statusOp, statusWord } from './tickets';
+  import { needsItsPage, statusMove, statusOps, statusWord } from './tickets';
   import Sheet from './Sheet.svelte';
 
   interface Props {
@@ -28,6 +28,8 @@
   let value = $state('');
   let phase = $state<'idle' | 'planning' | 'preview' | 'applying' | 'undoing'>('idle');
   let pending = $state<Plan | null>(null);
+  /** What the pending plan was asked to do, as it was then: the picks and rows may move under an open preview. */
+  let asked = $state({ field: '', value: '', count: 0, closing: 0, reopening: 0, recut: 0, questions: [] as string[] });
   let skipped = $state(0);
   let error = $state('');
   let done = $state<{ receipt: string; count: number; undone: boolean } | null>(null);
@@ -39,9 +41,6 @@
   // open questions a status cannot be set on from here (FT-1940): named, never sent
   const questions = $derived(field === 'status' && value !== '' ? items.filter((i) => editable(i) && needsItsPage(i, value)) : []);
   const targets = $derived(items.filter((i) => editable(i) && !(field === 'status' && (i.status === value || needsItsPage(i, value)))));
-  const moves = $derived(field === 'status' ? targets.map((i) => statusMove(i, value)) : []);
-  const closing = $derived(moves.filter((m) => m === 'close').length);
-  const reopening = $derived(moves.filter((m) => m === 'reopen').length);
   const tickets = (n: number) => `${n} ${n === 1 ? 'ticket' : 'tickets'}`;
   const reason = $derived(`bulk edit from Views: set ${field} to ${value}`);
 
@@ -56,11 +55,19 @@
     phase = 'planning';
     error = '';
     done = null;
+    const moves = field === 'status' ? targets.map((i) => statusMove(i, value)) : [];
+    const n = (m: string) => moves.filter((x) => x === m).length;
+    const now = { field, value, count: targets.length, closing: n('close'), reopening: n('reopen'), recut: n('recut'), questions: questions.map((i) => i.id) };
+    const ops = targets.flatMap((i) => (field === 'status' ? statusOps(i, value) : [setOp(i, field, value)]));
+    // a change between Done and Canceled takes two ops
+    if (ops.length > MAX_BULK) {
+      error = `That is ${ops.length} changes, over the ${MAX_BULK} one plan takes. Pick fewer rows. Nothing was written.`;
+      phase = 'idle';
+      return;
+    }
     try {
-      pending = await plan(
-        targets.map((i) => (field === 'status' ? statusOp(i, value) : setOp(i, field, value))),
-        reason,
-      );
+      pending = await plan(ops, reason);
+      asked = now;
       skipped = items.length - noVersion.length - questions.length - targets.length;
       phase = 'preview';
     } catch (e) {
@@ -74,7 +81,7 @@
     phase = 'applying';
     try {
       const receipt = await apply(pending.planId, reason);
-      done = { receipt, count: targets.length, undone: false };
+      done = { receipt, count: asked.count, undone: false };
       error = '';
       pending = null;
       phase = 'idle';
@@ -173,20 +180,21 @@
 <Sheet open={phase === 'preview' || phase === 'applying'} title="Preview of the change" onclose={cancel}>
   {#if pending}
     <p class="sum" data-bulk-summary>
-      {#if closing || reopening}
-        {#if closing}Close {tickets(closing)} as {statusWord(value)}.{/if}
-        {#if reopening}Reopen {tickets(reopening)} as {statusWord(value)}.{/if}
-        {#if targets.length > closing + reopening}Set status to {statusWord(value)} on {tickets(targets.length - closing - reopening)}.{/if}
+      {#if asked.closing || asked.reopening || asked.recut}
+        {#if asked.closing}Close {tickets(asked.closing)} as {statusWord(asked.value)}.{/if}
+        {#if asked.reopening}Reopen {tickets(asked.reopening)} as {statusWord(asked.value)}.{/if}
+        {#if asked.recut}Change {tickets(asked.recut)} already closed to {statusWord(asked.value)}.{/if}
+        {#if asked.count > asked.closing + asked.reopening + asked.recut}Set status to {statusWord(asked.value)} on {tickets(asked.count - asked.closing - asked.reopening - asked.recut)}.{/if}
       {:else}
-        Set {field} to {value} on {pending.rows.length || targets.length}
-        {(pending.rows.length || targets.length) === 1 ? 'item' : 'items'}.
+        Set {asked.field} to {asked.value} on {asked.count}
+        {asked.count === 1 ? 'item' : 'items'}.
       {/if}
       Nothing is written until you apply.
     </p>
-    {#if questions.length > 0}<p class="note">Left out, a question with no answer: {questions.map((i) => i.id).join(', ')}.</p>{/if}
+    {#if asked.questions.length > 0}<p class="note">Left out, a question with no answer: {asked.questions.join(', ')}.</p>{/if}
     {#if skipped > 0}<p class="note">{skipped} already {skipped === 1 ? 'has' : 'have'} this value and {skipped === 1 ? 'is' : 'are'} left out.</p>{/if}
     <ul class="rows" aria-label="What changes">
-      {#each pending.rows as r (r.id)}
+      {#each pending.rows as r, i (i)}
         <li data-preview-row={r.id}>
           <span class="rid">{r.id}</span>
           {#each r.changes as c (c.field)}
@@ -201,7 +209,7 @@
     {#if error}<p class="msg bad" role="alert" data-bulk-unknown>{error}</p>{/if}
     <div class="actions">
       <button class="btn btn-primary" type="button" disabled={phase === 'applying'} onclick={() => void confirm()}>
-        Apply to {targets.length} {targets.length === 1 ? 'item' : 'items'}
+        Apply to {asked.count} {asked.count === 1 ? 'item' : 'items'}
       </button>
       <button class="btn" type="button" disabled={phase === 'applying'} onclick={cancel}>Cancel</button>
     </div>

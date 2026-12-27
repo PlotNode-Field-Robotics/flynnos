@@ -220,20 +220,26 @@ export function statusGroup(kind: string, status: string | null): StatusGroup | 
  * How a status is set from a list or a board (FT-1940). A ticket is closed
  * exactly when its status is a finished one (rule TK-001), so an update never
  * crosses that line: into a finished status is a `close`, out of it a
- * `reopen`. The server picks the resolution from the status. A kind whose
- * statuses this page does not know is a plain update.
+ * `reopen`. From done to canceled or back it is `recut`, a reopen and a close
+ * in one plan, or the old resolution would stay. The server picks the
+ * resolution from the status. A kind whose statuses this page does not know is
+ * a plain update.
  */
-export function statusMove(item: IndexItem, status: string): 'close' | 'reopen' | 'update' {
-  if (statusGroup(item.kind, status) === null) return 'update';
+export function statusMove(item: IndexItem, status: string): 'close' | 'reopen' | 'recut' | 'update' {
+  const to = statusGroup(item.kind, status);
+  if (to === null) return 'update';
   const was = CLOSED.has(item.status ?? '');
-  return CLOSED.has(status) === was ? 'update' : was ? 'reopen' : 'close';
+  if (CLOSED.has(status) !== was) return was ? 'reopen' : 'close';
+  return was && statusGroup(item.kind, item.status) !== to ? 'recut' : 'update';
 }
 
-export function statusOp(item: IndexItem, status: string): Record<string, unknown> {
-  const op = statusMove(item, status);
-  if (op === 'update') return setOp(item, 'status', status);
+export function statusOps(item: IndexItem, status: string): Record<string, unknown>[] {
+  const move = statusMove(item, status);
+  if (move === 'update') return [setOp(item, 'status', status)];
   if (!item.v) throw new Error(`${item.id} has no version, so it cannot be edited`);
-  return { op, id: item.id, status, expected_version: item.v };
+  const at = { id: item.id, expected_version: item.v };
+  if (move === 'recut') return [{ op: 'reopen', ...at }, { op: 'close', status, ...at }];
+  return [{ op: move, status, ...at }];
 }
 
 /**

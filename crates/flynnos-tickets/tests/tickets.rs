@@ -2278,6 +2278,31 @@ fn ft720_asking_about_a_purchase_does_not_mark_it_ordered() {
     assert_eq!(t.computed(&buy)["lane"], json!("blocked_waiting"));
 }
 
+/// FT-1940: done to canceled in one plan, both ops naming the version shown.
+#[test]
+fn ft1940_a_reopen_and_a_close_in_one_plan_replace_the_resolution() {
+    let t = boot();
+    let a = agent();
+    let id = t.create(&a, "task", json!({"subject":"recut"}));
+    t.run(
+        &a,
+        json!([{"op":"close","id":id,"expected_version":t.v(&id)}]),
+    );
+    let v = t.v(&id);
+    t.run(
+        &a,
+        json!([
+            {"op":"reopen","id":id,"expected_version":v},
+            {"op":"close","id":id,"expected_version":v,"status":"canceled"}
+        ]),
+    );
+    assert_eq!(t.status(&id), "canceled");
+    assert_eq!(
+        t.item(&id).closed.unwrap().resolution.as_deref(),
+        Some("wont_do")
+    );
+}
+
 #[test]
 fn ft623_reopen_goes_back_to_the_status_before_the_close_or_a_named_one() {
     let t = boot();

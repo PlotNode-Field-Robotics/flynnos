@@ -134,7 +134,7 @@
     type TicketFilter,
       needsItsPage,
     statusMove,
-    statusOp,
+    statusOps,
   } from '../lib/tickets';
   import KindIcon, { TICKET_KINDS, kindWord } from '../lib/KindIcon.svelte';
   import TicketBoard from '../lib/TicketBoard.svelte';
@@ -860,12 +860,13 @@
     }
     // closing or reopening is asked first: a drop or one key in the list is easy to do by mistake
     const how = statusMove(item, status);
-    if (how !== 'update' && !confirm(`${how === 'close' ? 'Close' : 'Reopen'} 1 ticket (${item.id}) as ${statusWord(status)}?`)) return;
+    const verb = { close: 'Close', reopen: 'Reopen', recut: 'Change closed', update: '' }[how];
+    if (verb && !confirm(`${verb} 1 ticket (${item.id}) ${how === 'recut' ? 'to' : 'as'} ${statusWord(status)}?`)) return;
     moving.add(item.id);
     moveError = '';
     const why = `move ${item.id} to ${status} on the board`;
     try {
-      const p = await plan([statusOp(item, status)], why);
+      const p = await plan(statusOps(item, status), why);
       await apply(p.planId, why);
       await refresh();
     } catch (e) {

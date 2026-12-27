@@ -251,6 +251,19 @@ test('a question with no answer is left out of a bulk close and named', async ({
   expect(state.commands).toEqual([]);
 });
 
+test('done to canceled reopens and closes again in one plan', async ({ page }) => {
+  const registry = newRegistry();
+  registry.kinds.find((k) => k.name === 'task')!.fields.find((f) => f.name === 'status')!.options = ['open', 'done', 'canceled'];
+  const state = await openShell(page, '/views?kind=task&view=board', { registry, items: [task(4, 'done')], head: 10 });
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('combobox', { name: 'Move FT-4 to' }).selectOption('canceled');
+  await expect(lane(page, 'canceled').locator('[data-card="FT-4"]')).toBeVisible();
+  expect(state.commands[0]!.ops).toEqual([
+    { op: 'reopen', id: 'FT-4', expected_version: 'v:1' },
+    { op: 'close', status: 'canceled', id: 'FT-4', expected_version: 'v:1' },
+  ]);
+});
+
 // ---- smart filters ----
 
 const SMART = [
