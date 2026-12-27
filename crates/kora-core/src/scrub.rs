@@ -2188,6 +2188,10 @@ fn cut_touching(s: String, n: &mut u32) -> String {
         if !(opens && (cut || email) && rest.len() >= 4 && mixed) || path_like(&rest) {
             continue;
         }
+        // The `//` of `scheme://` stays.
+        if s[..start].ends_with(':') && s[start..at].starts_with("//") {
+            start += 2;
+        }
         out.push_str(&s[copied..start]);
         out.push_str("<secret>");
         copied = at;
@@ -5986,6 +5990,10 @@ mod survivor_tests {
             ),
             ("alice:Ab3dE/<secret>@ldap", "alice:<secret>@ldap"),
             ("from=Ab3dE/<email>", "from=<secret><email>"),
+            (
+                "redis://<secret>Ab3dE9x<secret>@host.example",
+                "redis://<secret>@host.example",
+            ),
             // nothing cut, a path, a host, a URL, an image: all as they were
             ("path=/srv/data/<email>", "path=/srv/data/<email>"),
             ("to:<email>", "to:<email>"),
