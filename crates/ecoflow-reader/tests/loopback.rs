@@ -3,6 +3,8 @@
 
 use ecoflow_reader::config::Config;
 use ecoflow_reader::crc::crc16;
+#[cfg(target_os = "linux")]
+use ecoflow_reader::device::MAX_COMMAND_AGE;
 use ecoflow_reader::device::testing::Recorder;
 use ecoflow_reader::device::{Command, Engine, LinkEnd, open, run_link};
 use ecoflow_reader::frame::{FrameReader, from_hex};
@@ -186,4 +188,50 @@ fn a_closed_connection_ends_the_link() {
         Duration::from_secs(20),
     );
     assert!(matches!(end, LinkEnd::Closed | LinkEnd::Io(_)));
+}
+
+/// The unit's side stops reading (stalled Wi-Fi). When the reader gives the
+/// link up, what was still queued is thrown away and the link is reset, so
+/// nothing queued, a command included, can arrive later.
+#[test]
+fn bytes_still_queued_when_the_link_is_given_up_never_arrive() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let mut s = open("127.0.0.1", port).unwrap();
+    let (mut peer, _) = l.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Fill the peer's window and then our own send buffer.
+    s.set_nonblocking(true).unwrap();
+    let chunk = [0u8; 4096];
+    let mut queued = 0;
+    loop {
+        match s.write(&chunk) {
+            Ok(n) => queued += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{e}"),
+        }
+        assert!(queued < 256 << 20, "the send buffer never filled");
+    }
+    drop(s);
+    let mut got = 0;
+    let mut buf = [0u8; 65536];
+    let end = loop {
+        match peer.read(&mut buf) {
+            Ok(0) => break None,
+            Ok(n) => got += n,
+            Err(e) => break Some(e.kind()),
+        }
+    };
+    assert_eq!(end, Some(ErrorKind::ConnectionReset), "{got} of {queued}");
+    assert!(got < queued, "{got} of {queued}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_socket_gives_up_on_unacknowledged_data_within_the_command_age_limit() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let s = open("127.0.0.1", l.local_addr().unwrap().port()).unwrap();
+    let sock = socket2::SockRef::from(&s);
+    assert_eq!(sock.tcp_user_timeout().unwrap(), Some(MAX_COMMAND_AGE));
+    assert_eq!(sock.linger().unwrap(), Some(Duration::ZERO));
 }

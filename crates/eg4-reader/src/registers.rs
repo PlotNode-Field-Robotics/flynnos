@@ -18,8 +18,8 @@
 //! rules are in [`LINKS`] and are checked against the inverter's current values
 //! before a write goes out.
 
+use crate::clock::Stamp;
 use crate::modbus::{Client, Transport};
-use std::time::Instant;
 
 #[derive(Debug, PartialEq)]
 pub enum Kind {
@@ -681,7 +681,7 @@ pub fn perform_write_by<T: Transport>(
     r: u16,
     text: &str,
     source: &str,
-    not_after: Option<Instant>,
+    not_after: Option<Stamp>,
     log: &mut dyn FnMut(String),
 ) -> Result<WriteOutcome, WriteError> {
     let checked = check_write(policy, r, text)
@@ -705,7 +705,7 @@ pub fn perform_write_by<T: Transport>(
     } else {
         None
     };
-    if not_after.is_some_and(|t| Instant::now() > t) {
+    if not_after.is_some_and(|t| t.passed()) {
         let e = Refusal::Invalid("stale, the command got too old while the line was read".into());
         log(format!(
             "write refused device={device} reg={r} value={text:?} source={source}: {e}"
@@ -1191,7 +1191,7 @@ mod tests {
             335,
             "600",
             "mqtt",
-            Some(Instant::now() + Duration::from_millis(200)),
+            Some(Stamp::now() + Duration::from_millis(200)),
             &mut |l| lines.push(l),
         );
         assert_eq!(

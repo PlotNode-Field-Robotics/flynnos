@@ -31,7 +31,8 @@ pub fn listen<S: Read>(s: &mut S, secs: u64) -> Result<Capture, String> {
         match s.read(&mut buf) {
             Ok(0) => ended = true,
             Ok(n) => r.push(&buf[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            // `TimedOut` is the kernel giving the connection up, not idleness.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(format!("read failed: {}", e.kind())),
         }
         while let Some(f) = r.next_frame() {
@@ -116,7 +117,8 @@ pub fn write_once<S: Read + Write>(
         match s.read(&mut buf) {
             Ok(0) => return Err("the unit closed the connection".into()),
             Ok(n) => r.push(&buf[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            // `TimedOut` is the kernel giving the connection up, not idleness.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => return Err(format!("read failed: {}", e.kind())),
         }
         while let Some(f) = r.next_frame() {
@@ -158,7 +160,8 @@ fn power_off_result<S: Read>(
                 return Ok(out);
             }
             Ok(n) => r.push(&buf[..n]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            // `TimedOut` is the kernel giving the connection up, not idleness.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => {
                 return Err(format!(
                     "{out}UNKNOWN: power off sent, not confirmed: the link failed ({}) after {} ms",

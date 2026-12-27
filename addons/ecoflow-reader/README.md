@@ -66,6 +66,10 @@ One write at a time: a change sent while the previous one is still waiting
 for the unit is refused. A change that waited more than 5 seconds, arrived
 while the unit or the broker was not connected yet, or is a retained or
 redelivered MQTT message is never sent: the log and **Last write** say why.
+Time the host spent suspended counts. A command the unit has not received when
+the link is given up is thrown away, and a connection that takes nothing for 5
+seconds is given up. This cannot recall a frame already on the air or already
+inside the unit, so a change can still arrive a few seconds late.
 So is any change while one of the unit's parts
 has not reported for 15 seconds. **AC output off cuts power to whatever is plugged
 into the AC sockets. Power off switches the whole unit off** (every output);

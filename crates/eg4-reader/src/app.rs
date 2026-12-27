@@ -493,7 +493,7 @@ mod tests {
     }
 
     fn cmd(key: &str, payload: &str) -> Command {
-        (key.into(), payload.into(), Instant::now())
+        (key.into(), payload.into(), Instant::now().into())
     }
 
     fn soon() -> Instant {
@@ -572,7 +572,7 @@ mod tests {
         let old = Instant::now()
             .checked_sub(MAX_COMMAND_AGE + Duration::from_secs(1))
             .unwrap();
-        tx.send(("remote_switch".into(), "OFF".into(), old))
+        tx.send(("remote_switch".into(), "OFF".into(), old.into()))
             .unwrap();
         tx.send(cmd("eq_time", "30")).unwrap();
         run_commands(&mut p, &rx, soon());

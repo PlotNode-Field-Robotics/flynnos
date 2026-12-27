@@ -123,7 +123,7 @@ Every write, from a control, the command line or an MQTT message:
 - is refused with a log line, never kept for later, when it comes from Home
   Assistant while the serial port is closed, or has waited more than 5 seconds
   behind a failing line (checked again just before every send, retries
-  included), or was read from
+  included; time the host spent suspended counts), or was read from
   the broker before a reconnect: press the control again once the inverter is
   back;
 - if no good reply comes to a write that was sent (every try lost, too old to
