@@ -72,13 +72,22 @@ struct Pending {
     source: &'static str,
 }
 
-/// A power off whose outcome is not known. Only the unit reporting again
-/// settles it, and only one way: it is on. Nothing ever settles it as off.
+/// A power off that is not settled. Only the unit's full state read again on a
+/// new connection settles it, and only one way: it is on. Nothing ever settles
+/// it as off.
 struct Unsettled {
     key: &'static str,
     shown: String,
     sent: Instant,
     source: &'static str,
+    /// Only state read from here on shows that the unit is on.
+    since: Instant,
+    /// The link came up again after the command.
+    reconnected: bool,
+    /// Shown as on, on the link the command went out on. A unit that shuts
+    /// down slowly still reports for a while, so the end of that link makes
+    /// the outcome unknown again.
+    on: bool,
 }
 
 pub struct Engine<S: Sink> {
@@ -158,6 +167,10 @@ impl<S: Sink> Engine<S> {
         self.last_slow = None;
         self.last_publish = None;
         self.pending.clear();
+        if let Some(u) = &mut self.unsettled {
+            u.since = now;
+            u.reconnected = true;
+        }
         self.link_up = true;
         let l = self.topics.link();
         self.sink.publish(&l, "ON", true);
@@ -191,6 +204,17 @@ impl<S: Sink> Engine<S> {
     /// reason, before or after it got the frame. Its outcome stays unknown
     /// until the unit reports again (`settle_power_off`).
     pub fn disconnected(&mut self, end: &LinkEnd) {
+        if let Some(u) = self.unsettled.as_mut().filter(|u| u.on) {
+            u.on = false;
+            log::warn(&format!(
+                "write unknown control={} value={} link_end={end:?} source={}: the unit still reported after the power-off command, then the link was lost; not confirmed, check the unit",
+                u.key, u.shown, u.source
+            ));
+            self.last_write = format!(
+                "{} {}: unknown, the unit still reported after it, then the link was lost, not confirmed",
+                u.key, u.shown
+            );
+        }
         for p in std::mem::take(&mut self.pending) {
             let (key, shown) = (p.plan.key, &p.plan.shown);
             let sent = if p.written {
@@ -204,7 +228,7 @@ impl<S: Sink> Engine<S> {
             ));
             self.last_write = format!("{key} {shown}: unknown, link lost, not confirmed ({sent})");
             if p.plan.link_drop {
-                self.power_off_unknown(&p);
+                self.power_off_unknown(&p, Instant::now());
             }
         }
         self.link_up = false;
@@ -217,28 +241,41 @@ impl<S: Sink> Engine<S> {
     }
 
     /// Remember a power off whose outcome is not known.
-    fn power_off_unknown(&mut self, p: &Pending) {
+    fn power_off_unknown(&mut self, p: &Pending, now: Instant) {
         log::warn(
             "power off: it is not known whether the unit is off, and no contact with it does not prove that it is; check the unit",
         );
+        self.keep_unsettled(p, now, false);
+    }
+
+    fn keep_unsettled(&mut self, p: &Pending, now: Instant, on: bool) {
         self.unsettled = Some(Unsettled {
             key: p.plan.key,
             shown: p.plan.shown.clone(),
             sent: p.sent,
             source: p.source,
+            since: now,
+            reconnected: false,
+            on,
         });
     }
 
-    /// The unit's state was just read, so it is on: a power off of unknown
-    /// outcome did not switch it off, or somebody switched it on again since.
-    /// The two cannot be told apart from here.
-    fn settle_power_off(&mut self, now: Instant) {
-        if !self.snap.ready() {
-            return;
-        }
-        let Some(u) = self.unsettled.take() else {
-            return;
+    /// Once the unit's full state (all four blocks) was read again it is on: a
+    /// power off of unknown outcome did not switch it off, or somebody switched
+    /// it on again since. The two cannot be told apart from here. Returns true
+    /// when "Last write" changed.
+    fn settle_power_off(&mut self, now: Instant) -> bool {
+        let snap = &self.snap;
+        let Some(u) = self.unsettled.as_mut().filter(|u| {
+            !u.on
+                && snap.ready()
+                && [BlockId::Pd, BlockId::Ems, BlockId::Inv, BlockId::Mppt]
+                    .into_iter()
+                    .all(|b| snap.fresh_since(b, u.since))
+        }) else {
+            return false;
         };
+        u.on = true;
         log::warn(&format!(
             "write MISMATCH control={} value={}: the unit is on, it reports {} s after the power-off command (it did not switch off, or was switched on again) source={}",
             u.key,
@@ -250,6 +287,10 @@ impl<S: Sink> Engine<S> {
             "{} {}: NOT confirmed, the unit is on (it did not switch off, or was switched on again)",
             u.key, u.shown
         );
+        if u.reconnected {
+            self.unsettled = None;
+        }
+        true
     }
 
     fn set_online(&mut self, on: bool) {
@@ -286,8 +327,12 @@ impl<S: Sink> Engine<S> {
         }
         // Before the state goes out, so that it carries the outcome, and before
         // `check_pending`, whose write is the newer one.
-        self.settle_power_off(now);
+        let settled = self.settle_power_off(now);
         self.check_pending(now);
+        if settled {
+            // Does nothing before the unit is online; that publishes it below.
+            self.publish_state(now);
+        }
         if self.online != Some(true) && self.snap.ready() {
             self.set_online(true);
             self.publish_discovery_if_needed();
@@ -302,6 +347,10 @@ impl<S: Sink> Engine<S> {
             .partition(|p| p.plan.confirmed_by(snap, p.sent));
         self.pending = rest;
         let any = !done.is_empty();
+        // The unit carried out a newer command: "Last write" is about that now.
+        if any && self.unsettled.as_ref().is_some_and(|u| u.on) {
+            self.unsettled = None;
+        }
         for p in done {
             let ms = now.saturating_duration_since(p.sent).as_millis();
             log::info(&format!(
@@ -455,7 +504,7 @@ impl<S: Sink> Engine<S> {
                         "{} {}: sent, the unit went silent, not confirmed",
                         p.plan.key, p.plan.shown
                     );
-                    self.power_off_unknown(&p);
+                    self.power_off_unknown(&p, now);
                 } else {
                     log::warn(&format!(
                         "write MISMATCH control={} value={}: the unit is still reporting {} s after the power-off command source={}",
@@ -468,6 +517,7 @@ impl<S: Sink> Engine<S> {
                         "{} {}: NOT confirmed, the unit is still on",
                         p.plan.key, p.plan.shown
                     );
+                    self.keep_unsettled(&p, now, true);
                 }
                 continue;
             }
@@ -564,6 +614,9 @@ impl<S: Sink> Engine<S> {
         match controls::plan(key, payload, &self.snap) {
             Err(e) => refuse(self, &e),
             Ok(plan) => {
+                if plan.link_drop {
+                    self.unsettled = None; // this press is the one that counts now
+                }
                 let frame = plan.frame.clone();
                 self.pending.push(Pending {
                     plan,
@@ -1189,6 +1242,66 @@ mod tests {
             feed_all(&mut e, t1);
             assert_eq!(e.last_write(), OFF_BUT_ON, "reconnect {reconnect}");
         }
+    }
+
+    #[test]
+    fn a_unit_that_still_reports_and_then_drops_the_link_is_unknown_again() {
+        // Shuts down slowly: a frame after the command, then the close, within
+        // the window, after it, and after a silence.
+        for (frame_s, tick_s, shown) in [
+            (1, 2, None),
+            (4, 5, Some("the unit is still on")),
+            (8, 9, Some(OFF_BUT_ON)),
+        ] {
+            let (mut e, t) = engine(true);
+            feed_all(&mut e, t);
+            e.command("power_off", "PRESS", t, "test").unwrap();
+            e.written();
+            if frame_s > 5 {
+                e.tick(t + Duration::from_secs(5), 1);
+            }
+            feed_all(&mut e, t + Duration::from_secs(frame_s));
+            e.tick(t + Duration::from_secs(tick_s), 1);
+            if let Some(s) = shown {
+                assert!(e.last_write().contains(s), "{}", e.last_write());
+            }
+            e.disconnected(&LinkEnd::Closed);
+            let gone = e.last_write().to_string();
+            assert!(gone.contains("PRESS: unknown"), "{frame_s}: {gone}");
+            assert!(!gone.contains("is on") && !gone.contains("still on"));
+            // The unit stays away, then its state is read on a new link.
+            e.disconnected(&LinkEnd::Io("cannot connect".into()));
+            assert_eq!(e.last_write(), gone);
+            let t1 = t + Duration::from_secs(20);
+            e.connected(t1);
+            assert_eq!(e.last_write(), gone);
+            feed_all(&mut e, t1);
+            assert_eq!(e.last_write(), OFF_BUT_ON);
+            // That is final: a later drop says nothing about the command.
+            e.disconnected(&LinkEnd::Closed);
+            assert_eq!(e.last_write(), OFF_BUT_ON);
+            assert_never_confirmed(&e);
+        }
+    }
+
+    #[test]
+    fn on_the_same_link_only_the_full_state_settles_a_power_off_and_at_once() {
+        let (mut e, t) = engine(true);
+        feed_all(&mut e, t);
+        e.command("power_off", "PRESS", t, "test").unwrap();
+        e.written();
+        e.tick(t + Duration::from_secs(5), 1);
+        let t1 = t + Duration::from_secs(8);
+        for name in ["pd", "ems", "inv"] {
+            e.on_frame(&fixture(name), t1);
+            assert!(e.last_write().contains("went silent"), "{}", e.last_write());
+        }
+        let before = e.sink().count(STATE);
+        e.on_frame(&fixture("mppt"), t1);
+        assert_eq!(e.last_write(), OFF_BUT_ON);
+        // Sent with that frame, not at the next poll.
+        assert_eq!(e.sink().count(STATE), before + 1);
+        assert_eq!(state(&e)["last_write"], OFF_BUT_ON);
     }
 
     /// The unit is closing the link just as the press comes in: the write still
