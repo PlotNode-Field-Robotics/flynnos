@@ -43,7 +43,7 @@
 //! backstop, not a licence: sources must not log secrets at all.
 
 use kora_core::Scrubber;
-use kora_core::scrub::cut_password_values;
+use kora_core::scrub::{cut_password_values, next_pair_name};
 use std::borrow::Cow;
 
 /// What a masked value shows; the same mask the items layer uses.
@@ -378,6 +378,15 @@ fn pairs(line: &str) -> Cow<'_, str> {
         };
         out.push_str(&line[ks..v]);
         if v >= b.len() {
+            i = v;
+            continue;
+        }
+        // `secret: password = x`: the value is the next pair's name. It
+        // stays and is read as a key, so that x goes (FT-1943).
+        if sep
+            && let Some(e) = next_pair_name(line, v)
+            && (b"\\\"'".contains(&b[v]) || b.get(e).is_none_or(|c| is_value_end(*c)))
+        {
             i = v;
             continue;
         }
@@ -933,6 +942,30 @@ fn redact<'a>(keys: &mut Redactor, writer: &str, s: &'a str) -> Cow<'a, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A label in front of a key: the key stays and its value goes
+    /// (FT-1943).
+    #[test]
+    fn a_label_in_front_of_a_key_leaves_the_key_and_masks_its_value() {
+        let v = ["plover", "Nqy5", "-juniper!"].concat();
+        for (line, want) in [
+            (
+                format!("unescaped secret: password = {v}"),
+                format!("unescaped secret: password = {MASK}"),
+            ),
+            (
+                format!("with secret: 'secret_key': '{v}"),
+                format!("with secret: 'secret_key': '{MASK}"),
+            ),
+            (
+                format!("invalid token: \"user_token\": \"{v}\""),
+                format!("invalid token: \"user_token\": \"{MASK}\""),
+            ),
+        ] {
+            assert_eq!(redact_message(&line), want, "{line}");
+            assert_eq!(redact_message(&want), want);
+        }
+    }
 
     // The shapes of kora-core's tests for FT-1560 and FT-1568, so the two
     // stay in step. The halves of a fake password; neither may be left.

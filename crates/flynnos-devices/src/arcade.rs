@@ -48,7 +48,7 @@
 use crate::config::DeviceConfig;
 use crate::mask::{MASK, Masker};
 use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
-use kora_core::scrub::cut_secret_values;
+use kora_core::scrub::{cut_secret_values, next_pair_name};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -574,6 +574,19 @@ fn own_pairs(line: &str) -> String {
             out.push_str(&line[i..k]);
             out.push_str(MASK);
             break;
+        }
+        // `secret: 'password': x`: the value is the next pair's name. It
+        // stays and is read as a key, so that x goes (FT-1943).
+        if let Some(name_end) = next_pair_name(line, k) {
+            let value_end = match b[k] {
+                q @ (b'"' | b'\'') => quoted_end(b, k + 1, q) + 1,
+                _ => unquoted_end(b, k),
+            };
+            if value_end == name_end {
+                out.push_str(&line[i..k]);
+                i = k;
+                continue;
+            }
         }
         if matches!(b[k], b'"' | b'\'') {
             let q = b[k];
@@ -1149,6 +1162,27 @@ mod tests {
             ssh: None,
             settings: m,
         }
+    }
+
+    /// A label in front of a key: the key stays and its value goes
+    /// (FT-1943).
+    #[test]
+    fn a_label_in_front_of_a_key_leaves_the_key_and_masks_its_value() {
+        let v = ["plover", "Nqy5", "-juniper!"].concat();
+        for (line, want) in [
+            (
+                format!("invalid token: \"user_token\": \"{v}\""),
+                format!("invalid token: \"user_token\": \"{MASK}\""),
+            ),
+            (
+                format!("with secret: 'secret_key': '{v}"),
+                format!("with secret: 'secret_key': '{MASK}"),
+            ),
+        ] {
+            assert_eq!(redact_pairs(&line), want, "{line}");
+        }
+        let out = redact_pairs(&format!("unescaped secret: password = {v}"));
+        assert!(!out.contains("Nqy5"), "{out}");
     }
 
     #[test]

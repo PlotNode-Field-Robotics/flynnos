@@ -1493,6 +1493,7 @@ impl Scrubber {
         // standing anywhere else on the line goes too (FT-1340, FT-1352).
         let mut seen: Vec<String> = Vec::new();
         let mut extra: Vec<String> = Vec::new();
+        let mut gaps: Vec<String> = Vec::new();
 
         // The value of a secret flag first, before a rule that takes the
         // flag's name for a value (`Basic --auth-token x`) hides it
@@ -1759,7 +1760,7 @@ impl Scrubber {
 
         // 6. secret key = value pairs (keep the key), then `--flag value`.
         let mut n = 0u32;
-        s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
+        s = cut_keys(p, &s, &mut n, &mut seen, &mut extra, &mut gaps);
         s = cut_flags(p, &s, &mut n, &mut seen);
         // `mysql -pVALUE`: the value goes after a password-taking command,
         // or anywhere when it looks like a password rather than a compiler
@@ -1810,11 +1811,14 @@ impl Scrubber {
                 return Scan::Resume(if worded { cue.end() } else { gap.end() });
             }
             n += 1;
-            remember(&mut seen, val.as_str());
             // A value longer than the pattern's cap goes whole.
             let rest = s[val.end()..]
                 .find(|c: char| c.is_whitespace() || "\"'<>,;".contains(c))
                 .unwrap_or(s.len() - val.end());
+            remember(&mut seen, val.as_str());
+            if rest > 0 {
+                remember(&mut seen, &s[val.start()..val.end() + rest]);
+            }
             Scan::ReplaceTo(
                 format!("{}<secret>", &c[0][..val.start() - m.start()]),
                 val.end() + rest,
@@ -2067,12 +2071,19 @@ impl Scrubber {
         if depth == 0 {
             let mut n = 0u32;
             s = cut_carried(s, late_carry, &mut n);
-            s = cut_rest(p, s, extra, &mut n, true);
+            s = cut_rest(p, s, extra, &mut n, true, &mut gaps);
             red.add("key_value", n);
             if self.carry.is_none() && truncated_bytes == 0 {
                 self.carry = ends_in_password(&s);
             }
         }
+
+        // What stood behind a name that may have been a secret, then what
+        // still touches a cut value in front of an `@`. Both only hide more.
+        let mut n = 0u32;
+        s = cut_noted(s, &gaps, &mut n);
+        s = cut_touching(s, &mut n);
+        red.add("key_value", n);
 
         // 13. possible key text left on a line of the writer's own block.
         if own_rest {
@@ -2132,6 +2143,60 @@ fn replace_glued(
         Scan::ReplaceTo(format!("{}{with}", lead.as_str()), m.end() + tail)
     });
     red.add(kind, n);
+    out
+}
+
+/// The cut values a rule may leave beside what it hid.
+const HIDDEN: [&str; 3] = ["<secret>", "<email>", "<cred>"];
+
+/// `host:ab/<secret>@host2`, `key=<secret>Qm7x==@web01`: a rule cut part of
+/// an unbroken value in front of an `@` and left the rest. When a value that
+/// starts after `:` or `=` and runs to an `@` (or an `<email>`) holds a cut
+/// and other text that is no path, all of it goes (FT-1944).
+fn cut_touching(s: String, n: &mut u32) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, found) in s.match_indices(['@', '<']) {
+        let email = found == "<" && s[at..].starts_with("<email>");
+        if !(found == "@" || email) || at < copied {
+            continue;
+        }
+        // Back over the value: cuts, base64 characters, and `=` as padding
+        // at its end only. No further than `MAX_NAME * 8` bytes.
+        let b = s.as_bytes();
+        let mut start = at;
+        let (mut cut, mut back) = (false, Vec::new());
+        while start > copied && at - start < 8 * MAX_NAME {
+            if let Some(h) = HIDDEN.iter().find(|h| s[..start].ends_with(**h)) {
+                start -= h.len();
+                cut = true;
+                continue;
+            }
+            let c = b[start - 1];
+            let padding = c == b'=' && b[start..at].iter().all(|x| *x == b'=');
+            if !(c.is_ascii_alphanumeric() || b"+/_-".contains(&c) || padding) {
+                break;
+            }
+            start -= 1;
+            back.push(c);
+        }
+        let rest: String = back.iter().rev().map(|c| char::from(*c)).collect();
+        let opens = start > 0 && matches!(b[start - 1], b':' | b'=');
+        let mixed = rest
+            .bytes()
+            .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        if !(opens && (cut || email) && rest.len() >= 4 && mixed) || path_like(&rest) {
+            continue;
+        }
+        out.push_str(&s[copied..start]);
+        out.push_str("<secret>");
+        copied = at;
+        *n += 1;
+    }
+    if copied == 0 {
+        return s;
+    }
+    out.push_str(&s[copied..]);
     out
 }
 
@@ -2284,10 +2349,11 @@ pub fn cut_secret_values(line: &str) -> String {
 
 fn cut_secret_values_here(line: &str) -> String {
     let p = patterns();
-    let (mut seen, mut extra, mut n) = (Vec::new(), Vec::new(), 0);
+    let (mut seen, mut extra, mut gaps, mut n) = (Vec::new(), Vec::new(), Vec::new(), 0);
     let s = cut_flags(p, line, &mut n, &mut seen);
-    let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra);
-    cut_password_values_here(&s)
+    let s = cut_keys(p, &s, &mut n, &mut seen, &mut extra, &mut gaps);
+    let s = cut_password_values_here(&s);
+    cut_noted(s, &gaps, &mut n)
 }
 
 /// The password, secret flag and cookie rules alone, over one line, for a
@@ -2304,16 +2370,24 @@ pub fn cut_password_values(line: &str) -> String {
 
 fn cut_password_values_here(line: &str) -> String {
     let p = patterns();
-    let (mut seen, mut n) = (Vec::new(), 0);
+    let (mut seen, mut gaps, mut n) = (Vec::new(), Vec::new(), 0);
     let s = cut_flags(p, line, &mut n, &mut seen);
-    cut_rest(p, s, seen, &mut n, false)
+    let s = cut_rest(p, s, seen, &mut n, false, &mut gaps);
+    cut_noted(s, &gaps, &mut n)
 }
 
 /// The last pass: what the other rules leave of a password or a cookie. An
 /// encoded run that holds one when decoded goes whole. `judged` says the
 /// key/value rules have run on the line.
-fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32, judged: bool) -> String {
-    let mut s = cut_plain(p, s, &mut seen, n, judged);
+fn cut_rest(
+    p: &Patterns,
+    s: String,
+    mut seen: Vec<String>,
+    n: &mut u32,
+    judged: bool,
+    gaps: &mut Vec<String>,
+) -> String {
+    let mut s = cut_plain(p, s, &mut seen, n, judged, gaps);
     if needs_decode(&s) {
         s = scan(&p.run, &s, |c| {
             let Some(m) = c.get(0) else {
@@ -2321,7 +2395,14 @@ fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32, judged:
             };
             let mut found = 0u32;
             if let Some(decoded) = decode_run(m.as_str()) {
-                cut_plain(p, decoded, &mut Vec::new(), &mut found, judged);
+                cut_plain(
+                    p,
+                    decoded,
+                    &mut Vec::new(),
+                    &mut found,
+                    judged,
+                    &mut Vec::new(),
+                );
             }
             if found == 0 {
                 return Scan::Resume(m.end());
@@ -2334,8 +2415,15 @@ fn cut_rest(p: &Patterns, s: String, mut seen: Vec<String>, n: &mut u32, judged:
     s
 }
 
-fn cut_plain(p: &Patterns, s: String, seen: &mut Vec<String>, n: &mut u32, judged: bool) -> String {
-    let s = cut_pairs(p, &s, n, seen, judged);
+fn cut_plain(
+    p: &Patterns,
+    s: String,
+    seen: &mut Vec<String>,
+    n: &mut u32,
+    judged: bool,
+    gaps: &mut Vec<String>,
+) -> String {
+    let s = cut_pairs(p, &s, n, seen, judged, gaps);
     let s = cut_led(p, &s, n, seen);
     let s = cut_short_flags(p, &s, n, seen);
     cut_cookies(p, &s, n)
@@ -2402,7 +2490,14 @@ fn remember_forms(seen: &mut Vec<String>, bare: &str, whole: &str) {
 
 /// Password-type `name=value` pairs: a bare value goes up to white space,
 /// with whatever an earlier rule left glued to its placeholder.
-fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>, judged: bool) -> String {
+fn cut_pairs(
+    p: &Patterns,
+    s: &str,
+    n: &mut u32,
+    seen: &mut Vec<String>,
+    judged: bool,
+    gaps: &mut Vec<String>,
+) -> String {
     let mut walk = Walk::default();
     scan(&p.key_value, s, |c| {
         let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
@@ -2417,14 +2512,28 @@ fn cut_pairs(p: &Patterns, s: &str, n: &mut u32, seen: &mut Vec<String>, judged:
             return Scan::Resume(resume_after(s, m.start(), m.end(), val));
         }
         // `pw: password = x`: the value is the next pair's name (FT-1943).
-        // Any secret name whose value is already cut stays readable.
-        let next = |name: &str, after: &str| {
-            let cut = after.trim_start_matches(['\\', '"', '\'']);
-            password_name(name) || (secret_name(name) && cut.starts_with("<secret>"))
-        };
-        if names_next_pair(s, val.start(), val.end(), next) && nested_end(s, v, val.end()).is_none()
+        if let Some(next) = names_next_pair(s, val.start(), val.end(), names_secret_value)
+            && nested_end(s, v, val.end()).is_none()
         {
-            return Scan::Resume(val.start());
+            let value = &s[next.value..];
+            // The next pair's own key takes its value, or it is cut.
+            if next.listed {
+                let name = unquote(v).trim_end_matches([':', '=', '\\']);
+                if password_name(name) || value.starts_with("<secret>") {
+                    return Scan::Resume(val.start());
+                }
+                // `secret: "api_key": x`: no rule of this pass takes the
+                // value of that name, so it goes here.
+                let gap = &s[next.gap_start..next.value];
+                let end = noted_end(s, next.value, gap);
+                if end > next.value && !value.starts_with('<') {
+                    *n += 1;
+                    let kept = &s[m.start()..next.value];
+                    return Scan::ReplaceTo(format!("{kept}<secret>"), end);
+                }
+                return Scan::Resume(val.start());
+            }
+            next.note(s, gaps);
         }
         let bare = quote_lead(v).is_none() && !v.starts_with(['"', '\'']);
         let end = if bare {
@@ -2825,6 +2934,7 @@ fn cut_keys(
     n: &mut u32,
     seen: &mut Vec<String>,
     extra: &mut Vec<String>,
+    gaps: &mut Vec<String>,
 ) -> String {
     scan(&p.key_value, s, |c| {
         let (Some(m), Some(key), Some(sep), Some(val)) = (c.get(0), c.get(1), c.get(2), c.get(3))
@@ -2874,17 +2984,29 @@ fn cut_keys(
         // `invalid token: "user_token": "x"`: the value is the name of the
         // pair that follows, so what that pair holds is the secret, not
         // its name (FT-1943). Where the pair goes whole with the name
-        // (`secret=api_key = "x"`), it still does.
-        if names_next_pair(s, val.start(), val.end(), names_secret_value)
+        // (`secret=api_key = "x"`), it still does. Only a name made of
+        // listed words stays readable: `"open-secret": x` may as well be a
+        // password and its error.
+        if let Some(next) = names_next_pair(s, val.start(), val.end(), names_secret_value)
             && nested_end(s, val.as_str(), val.end()).is_none()
         {
-            return Scan::Resume(val.start());
+            if next.listed {
+                return Scan::Resume(val.start());
+            }
+            // Not a listed name: cut as before, and the value behind it too.
+            next.note(s, gaps);
         }
         *n += 1;
         // `token='abc = x`: a quote that is never closed takes the rest
         // of the line. What follows is part of the secret, never the
         // name of the next pair (FT-1292).
         remember(seen, unquote(val.as_str()));
+        // A bare value longer than the pattern's cap is remembered whole
+        // too: a copy elsewhere on the line must not lose only its front.
+        let whole = whole_value(s, val.start(), val.end());
+        if whole.len() > val.len() {
+            remember(seen, unquote(whole));
+        }
         // For the last pass: a copy without the punctuation that came
         // with it.
         let bare = unquote(val.as_str());
@@ -3630,6 +3752,18 @@ fn unclosed_quote_end(s: &str, val: &str, end: usize) -> Option<usize> {
     Some(end + rest.find(['\n', '\r']).unwrap_or(rest.len()))
 }
 
+/// The value found at `start..end`, run on to the next delimiter when it
+/// filled the pattern's cap.
+fn whole_value(s: &str, start: usize, end: usize) -> &str {
+    if end - start < 255 {
+        return &s[start..end];
+    }
+    let extra = s[end..]
+        .find(|c: char| c.is_whitespace() || "\"'&,;}".contains(c))
+        .unwrap_or(s.len() - end);
+    &s[start..end + extra]
+}
+
 /// Where a redacted value really ends. A bare value that filled the
 /// pattern's cap runs on to the next delimiter, so a long secret is
 /// redacted whole rather than cut at the cap.
@@ -3719,12 +3853,14 @@ fn nested_end(s: &str, val: &str, end: usize) -> Option<usize> {
     let core = val.trim_end_matches('\\');
     let from = end - (val.len() - core.len());
     let rest = s.get(from..)?;
-    // What would be taken as the value may itself name the next pair
+    // What would be taken as the value may itself be the next pair's name
     // (`secret: token: "user_token": "x"`): then it is left to that pair.
     let taken = |to: usize| {
         let v = rest[..to].trim_start_matches([' ', '\t', ':', '=']);
         let start = from + to - v.len();
-        (!names_next_pair(s, start, from + to, names_secret_value)).then_some(from + to)
+        let listed = names_next_pair(s, start, from + to, names_secret_value)
+            .is_some_and(|next| next.listed);
+        (!listed).then_some(from + to)
     };
     if let Some(m) = patterns().nested_tail.captures(rest) {
         // Either the value ends in a separator or one comes before the quote.
@@ -3735,19 +3871,11 @@ fn nested_end(s: &str, val: &str, end: usize) -> Option<usize> {
     // `credentials: access_key: X`: the value is itself a secret key and
     // its own bare value follows after white space (FT-1324, FT-1325).
     let inner = core.strip_suffix([':', '='])?;
-    if !(secret_name(inner) || password_name(inner)) {
+    if !secret_name(inner) {
         return None;
     }
     let m = patterns().nested_bare.find(rest)?;
     taken(m.end())
-}
-
-/// Has `name` at most one group of digits, of at most three (`s3_secret`)?
-fn few_digits(name: &str) -> bool {
-    let mut groups = name
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|g| !g.is_empty());
-    groups.next().is_none_or(|g| g.len() <= 3) && groups.next().is_none()
 }
 
 /// Do the key/value rules cut the value of a pair with this name? `after`
@@ -3762,22 +3890,153 @@ fn names_secret_value(name: &str, after: &str) -> bool {
     }
 }
 
-/// Is `s[start..end]`, found as the value of a secret key, the name of the
-/// pair after it (`token: "user_token": "x"`, `secret: password = x`)? A
-/// word such as `token:` in front of a key must not take the key's name for
-/// the secret and leave its value (FT-1943). It is a name when it is one
-/// word, quoted or not, that `known` accepts, with `:` or `=` and something
-/// to take after it; a quoted one also at the end of a line, so that the
-/// value may follow on the next. A word with a random-looking part, two
-/// groups of digits or four digits in a row is not a name (`oauth2_token` is
-/// one), so a secret that happens to end in a secret word still goes.
-fn names_next_pair(s: &str, start: usize, end: usize, known: impl Fn(&str, &str) -> bool) -> bool {
+/// The words a key's name is made of when it is safe to leave readable
+/// (`user_token`, `x-api-key`, `DBPASSWORD`). Nothing a password is likely
+/// to be built from besides these (`open`, `my`, `top`, `admin`, `root`).
+const NAME_WORDS: &[&str] = &[
+    "access",
+    "accesskey",
+    "api",
+    "apikey",
+    "auth",
+    "bearer",
+    "client",
+    "clientsecret",
+    "cookie",
+    "credential",
+    "credentials",
+    "db",
+    "dbpass",
+    "dbpassword",
+    "dbpw",
+    "id",
+    "jwt",
+    "key",
+    "oauth",
+    "oauth2",
+    "pass",
+    "passphrase",
+    "passwd",
+    "password",
+    "private",
+    "privatekey",
+    "psk",
+    "pw",
+    "pwd",
+    "refresh",
+    "s3",
+    "secret",
+    "secretkey",
+    "session",
+    "sessionid",
+    "signing",
+    "token",
+    "user",
+    "x",
+];
+
+/// Is every part of `name` one of [`NAME_WORDS`]?
+fn listed_name(name: &str) -> bool {
+    let parts = name_parts(name);
+    !parts.is_empty() && parts.iter().all(|p| NAME_WORDS.contains(&p.as_str()))
+}
+
+/// What looks like a secret key's value and may be the name of the pair
+/// after it.
+struct NextPair {
+    /// Every part of the name is a listed word, so it may stay readable.
+    listed: bool,
+    /// Where what stays behind a cut of the name starts: its closing quote,
+    /// or the end of a bare word.
+    gap_start: usize,
+    /// Where the value behind the name starts (behind its opening quote).
+    value: usize,
+}
+
+impl NextPair {
+    /// For a name that is not listed the line is cut as it always was, the
+    /// name taken for the secret; but it may be a name all the same, so the
+    /// text between it and the value behind it is noted, and that value is
+    /// cut when every other rule has run ([`cut_noted`]).
+    fn note(&self, s: &str, gaps: &mut Vec<String>) {
+        let value = &s[self.value..];
+        let gap = &s[self.gap_start..self.value];
+        if gaps.len() < MAX_GAPS
+            && gap.len() <= MAX_GAP
+            && !value.is_empty()
+            && !value.starts_with(['<', '\n', '\r'])
+            && !gaps.iter().any(|g| g == gap)
+        {
+            gaps.push(gap.to_string());
+        }
+    }
+}
+
+/// Most different gaps noted on a line, and the longest, so that cutting
+/// stays cheap.
+const MAX_GAPS: usize = 8;
+const MAX_GAP: usize = 32;
+
+/// Where the value that starts at `at` ends: inside a quote (`gap`, the text
+/// in front of it, ends with one) at that quote, else at white space or a
+/// quote; a line break ends both. Backslashes in front of a quote stay.
+fn noted_end(s: &str, at: usize, gap: &str) -> usize {
+    let quote = gap.chars().next_back().filter(|c| matches!(c, '"' | '\''));
+    let rest = &s[at..];
+    let end = rest
+        .find(|c: char| match quote {
+            Some(q) => c == q || c == '\n' || c == '\r',
+            None => c.is_whitespace() || c == '"' || c == '\'',
+        })
+        .unwrap_or(rest.len());
+    at + rest[..end].trim_end_matches('\\').len()
+}
+
+/// Cut the values noted by [`NextPair::note`]: what stands behind
+/// `<secret>` and a noted gap.
+fn cut_noted(mut s: String, gaps: &[String], n: &mut u32) -> String {
+    for gap in gaps {
+        let mark = format!("<secret>{gap}");
+        let mut out = String::with_capacity(s.len());
+        let (mut copied, mut from) = (0, 0);
+        while let Some(i) = s[from..].find(&mark) {
+            let at = from + i + mark.len();
+            let end = noted_end(&s, at, gap);
+            if end > at && !s[at..].starts_with('<') {
+                out.push_str(&s[copied..at]);
+                out.push_str("<secret>");
+                copied = end;
+                *n += 1;
+            }
+            from = at.max(end);
+        }
+        out.push_str(&s[copied..]);
+        s = out;
+    }
+    s
+}
+
+/// Is `s[start..end]`, found as the value of a secret key, perhaps the name
+/// of the pair after it (`token: "user_token": "x"`, `secret: password = x`)?
+/// A word such as `token:` in front of a key must not take the key's name for
+/// the secret and leave its value (FT-1943). It is when it is one word,
+/// quoted or not, that `known` accepts, with `:` or `=` and something to take
+/// after it; a quoted one also at the end of a line, so that the value may
+/// follow on the next.
+fn names_next_pair(
+    s: &str,
+    start: usize,
+    end: usize,
+    known: impl Fn(&str, &str) -> bool,
+) -> Option<NextPair> {
     let v = &s[start..end];
-    let (name, end, quoted) = match closed_quote(v) {
-        Some(_) => (unquote(v), end, true),
+    let (name, name_end, quoted) = match closed_quote(v) {
+        Some(q) => (unquote(v), end - q.len(), true),
         None => {
             let name = v.trim_end_matches('\\');
-            (name, end - (v.len() - name.len()), false)
+            // `pass:` in front of a space and the value.
+            let name = name.strip_suffix([':', '=']).unwrap_or(name);
+            (name, start + name.len(), false)
         }
     };
     if name.is_empty()
@@ -3785,27 +4044,61 @@ fn names_next_pair(s: &str, start: usize, end: usize, known: impl Fn(&str, &str)
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        || !few_digits(name)
-        || name.split(['_', '.', '-']).any(random_run)
     {
-        return false;
+        return None;
     }
     // The separator as the key/value pattern reads it: `\\*["']?`, blanks,
     // `:` or `=`.
-    let rest = s[end..].trim_start_matches('\\');
+    let rest = s[if quoted { end } else { name_end }..].trim_start_matches('\\');
     let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
-    let Some(after) = rest
+    let after = rest
         .trim_start_matches([' ', '\t'])
-        .strip_prefix([':', '='])
-    else {
-        return false;
-    };
-    let after = after.trim_start_matches([' ', '\t']);
+        .strip_prefix([':', '='])?
+        .trim_start_matches([' ', '\t']);
     let something = match after.chars().next() {
         None | Some('\n' | '\r') => quoted,
         Some(c) => !",;&}:=".contains(c),
     };
-    something && known(name, after)
+    if !something || !known(name, after) {
+        return None;
+    }
+    let value = after.trim_start_matches('\\');
+    let value = value.strip_prefix(['"', '\'']).unwrap_or(after);
+    Some(NextPair {
+        listed: listed_name(name),
+        gap_start: if quoted { name_end } else { end },
+        value: s.len() - value.len(),
+    })
+}
+
+/// For a redactor with key rules of its own (the server's): does the value
+/// that starts at `at` turn out to be the listed name of the pair after it
+/// (`secret: password = x`, `token: "user_token": "x"`)? The offset where it
+/// ends (behind its closing quote), so that it can be left standing and read
+/// as a key.
+pub fn next_pair_name(line: &str, at: usize) -> Option<usize> {
+    let rest = line.get(at..)?;
+    let open = rest.len() - rest.trim_start_matches('\\').len();
+    let quote = rest[open..]
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\''));
+    if quote.is_none() && open > 0 {
+        return None;
+    }
+    let lead = open + usize::from(quote.is_some());
+    let name = rest[lead..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
+        .unwrap_or(rest.len() - lead);
+    let end = at + lead + name + if quote.is_some() { lead } else { 0 };
+    if !line.is_char_boundary(end.min(line.len())) || end > line.len() {
+        return None;
+    }
+    // no `..KEY` rule here: it searches with the patterns
+    let known = |name: &str, _: &str| secret_name(name) || password_name(name);
+    names_next_pair(line, at, end, known)
+        .is_some_and(|p| p.listed)
+        .then_some(end)
 }
 
 /// Longest key name the key/value pattern matches, in bytes (its names
@@ -5680,6 +5973,33 @@ mod survivor_tests {
     /// Made up, 40 characters, all different kinds.
     fn random40() -> String {
         ["Xk9QzPm4Rt7WvB2nLs8H", "fJgUe5AoCd3YqZx6MnK1"].concat()
+    }
+
+    /// FT-1944: what a cut left beside it in front of an `@` goes with it.
+    #[test]
+    fn cut_touching_takes_the_whole_value_in_front_of_an_at() {
+        for (line, want) in [
+            ("key=<secret>Qm7xLp2Zv9==@web01", "key=<secret>@web01"),
+            (
+                "redis://api_token=<secret>Ab3dE/fGh1<secret>@host.example",
+                "redis://api_token=<secret>@host.example",
+            ),
+            ("alice:Ab3dE/<secret>@ldap", "alice:<secret>@ldap"),
+            ("from=Ab3dE/<email>", "from=<secret><email>"),
+            // nothing cut, a path, a host, a URL, an image: all as they were
+            ("path=/srv/data/<email>", "path=/srv/data/<email>"),
+            ("to:<email>", "to:<email>"),
+            (
+                "remote=/opt/app/<secret>@nas",
+                "remote=/opt/app/<secret>@nas",
+            ),
+            ("ssh://<secret>@host.example", "ssh://<secret>@host.example"),
+            ("unit=getty@tty1.service", "unit=getty@tty1.service"),
+            ("image:App2@sha256:abc", "image:App2@sha256:abc"),
+            ("host Ab3dE/<secret>@nas", "host Ab3dE/<secret>@nas"),
+        ] {
+            assert_eq!(cut_touching(line.to_string(), &mut 0), want, "{line}");
+        }
     }
 
     /// FT-1450, `log2(len) - 0.9` to `+`: 16 characters at 3.5 bits each are

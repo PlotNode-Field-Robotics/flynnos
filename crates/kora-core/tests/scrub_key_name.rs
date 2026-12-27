@@ -205,3 +205,173 @@ fn lines_with_nothing_secret_behind_the_word_are_as_before() {
         assert_eq!(one(line), line);
     }
 }
+
+/// A name with a word that is not on the list may as well be a password:
+/// it is cut as before, and so is what stands behind it.
+#[test]
+fn a_word_off_the_list_is_cut_with_what_follows_it() {
+    for (line, secret, want) in [
+        (
+            "invalid password: \"open-secret\": authentication failed",
+            "open-secret",
+            "invalid password: \"<secret>\": <secret> failed",
+        ),
+        (
+            "bad password: \"open-secret\":",
+            "open-secret",
+            "bad password: \"<secret>\":",
+        ),
+        (
+            "token: Summer24Secret : rejected",
+            "Summer24Secret",
+            "token: <secret> : <secret>",
+        ),
+        (
+            "auth: \"Summer24-pass\": denied",
+            "Summer24-pass",
+            "auth: \"<secret>\": <secret>",
+        ),
+        (
+            "token: Xq7-token = expired",
+            "Xq7-token",
+            "token: <secret> = <secret>",
+        ),
+        (
+            "password: \\\"open-secret\\\": bad",
+            "open-secret",
+            "password: \\\"<secret>\\\": <secret>",
+        ),
+        // The old cut of a nested pair stays as it was.
+        (
+            "secret=api_key=\"open-secret\" : x",
+            "open-secret",
+            "secret=<secret> : x",
+        ),
+    ] {
+        let out = one(line);
+        assert_eq!(out, want, "{line}");
+        for got in [out.clone(), one(&out), cut_secret_values(line)] {
+            assert!(!got.contains(secret), "{got} ({line})");
+        }
+    }
+}
+
+/// The server's password rules alone: the value behind a listed name that
+/// has no rule there goes too.
+#[test]
+fn the_password_rules_alone_cut_behind_a_listed_name() {
+    let v = value();
+    assert_eq!(
+        cut_password_values(&format!("secret: \"api_key\": {v}")),
+        "secret: \"api_key\": <secret>"
+    );
+    let out = cut_password_values(&format!("secret: \\\"api_key\\\": \\\"{v}\\\""));
+    assert!(!out.contains("Nqy5"), "{out}");
+}
+
+/// A copy of a value longer than the pattern's cap went by its first 256
+/// characters only, and its end stayed (FT-1944).
+#[test]
+fn every_copy_of_a_long_value_goes_whole() {
+    let long = "Ab1".repeat(100);
+    for (line, want) in [
+        (
+            format!("payload: {long}: api_key={long} done"),
+            "payload: <secret>: api_key=<secret> done",
+        ),
+        (
+            format!("run -c {long} --env=PASSWORD={long}"),
+            "run -c <secret> --env=PASSWORD=<secret>",
+        ),
+        (
+            format!("-d \"body=b64{long}\" password={long}"),
+            "-d \"body=b64<secret>\" password=<secret>",
+        ),
+        (
+            format!("seen {long}, with secret {long}"),
+            "seen <secret>, with secret <secret>",
+        ),
+    ] {
+        let out = one(&line);
+        assert_eq!(out, want);
+        assert_eq!(one(&out), want);
+    }
+}
+
+/// A rule cut part of a value in front of an `@`; all of it goes (FT-1944).
+#[test]
+fn a_value_cut_in_part_in_front_of_an_at_goes_whole() {
+    for (line, want) in [
+        (
+            "repo @backup.example:Ab3dE/Xk9QzPm4Rt7WvB2n==@s3.backup.example",
+            "repo @backup.example:<secret>@s3.backup.example",
+        ),
+        (
+            "kup@192.0.2.103:Ab3dE/Xk9QzPm4Rt7WvB2n@api.example",
+            "kup@<ip4:1>:<secret><email>",
+        ),
+    ] {
+        assert_eq!(one(line), want, "{line}");
+        assert_eq!(one(want), want);
+    }
+}
+
+/// Paths, URLs, images, units and hosts in front of an `@` do not change.
+#[test]
+fn paths_urls_images_units_and_hosts_stay() {
+    for line in [
+        "path=/srv/data/export@host.example",
+        "scp /var/log/app.log backup@nas.example:/mnt/backup",
+        "ssh deploy@bastion.example",
+        "Started getty@tty1.service",
+        "fetch http://alice:8443/api/v1/status@cache.example ok",
+        "image: ghcr.example/org/app:1.2@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ] {
+        let out = one(line);
+        assert!(
+            !out.contains("<secret>") && !out.contains("<cred>"),
+            "{line} -> {out}"
+        );
+    }
+}
+
+/// Scrubbing what was scrubbed brings nothing back.
+#[test]
+fn a_second_pass_shows_nothing_new() {
+    let v = value();
+    for line in [
+        format!("invalid token: \"user_token\": \"{v}"),
+        format!("secret: password = {v}"),
+        format!("secret: token: password = {v}"),
+        format!("secret: \"open-secret\": {v}"),
+    ] {
+        let once = one(&line);
+        let twice = one(&once);
+        for got in [once, twice] {
+            assert!(!got.contains("Nqy5"), "{got} ({line})");
+        }
+    }
+}
+
+/// Many labels and many `@` on one line still finish quickly.
+#[test]
+fn hostile_lines_finish_quickly() {
+    for piece in [
+        "secret: token: ",
+        "a/b+c=@",
+        "token: open-secret : x ",
+        "<email>",
+        "password: \"secret\": ",
+    ] {
+        let line = piece.repeat(16 * 1024 / piece.len());
+        let start = std::time::Instant::now();
+        one(&line);
+        cut_secret_values(&line);
+        cut_password_values(&line);
+        assert!(
+            start.elapsed().as_secs() < 20,
+            "{piece}: {:?}",
+            start.elapsed()
+        );
+    }
+}
