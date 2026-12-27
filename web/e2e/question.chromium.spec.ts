@@ -69,3 +69,90 @@ test('a question that changed since it was shown is not answered', async ({ page
   await expect(card.getByTestId('answer-note')).toContainText('changed since you opened it');
   expect(state.ownerApplied).toEqual([]);
 });
+
+/** FT-25 without its choices and AI pick, and a question kind whose status is a pick list. */
+async function plainQuestion(page: import('@playwright/test').Page) {
+  const state = await enrolled(page);
+  const d = state.detail['FT-25'] as { fields: { name: string }[] };
+  d.fields = d.fields.filter((f) => f.name !== 'choices' && f.name !== 'recommendation');
+  const kinds = (state.registry as { kinds: Record<string, unknown>[] }).kinds;
+  kinds.push({ ...kinds[0], name: 'question', fields: [{ name: 'status', type: 'select', required: false, options: ['open', 'asked', 'answered', 'dropped'] }] });
+  await page.goto('/i/FT-25');
+  await expect(page.getByTestId('question-card')).toBeVisible();
+  return state;
+}
+
+const OWN = 'Neither: wait a week.\nThen ask again.';
+
+test('a question with no choices is answered in your own words, exactly as typed', async ({ page }) => {
+  const state = await plainQuestion(page);
+  const card = page.getByTestId('question-card');
+  await expect(card.getByTestId('answer-passkey')).toBeDisabled();
+  await card.getByRole('textbox').fill(OWN);
+  await expect(card.getByTestId('your-pick')).toContainText('wait a week.');
+  await card.getByTestId('answer-passkey').click();
+  await expect(card).toHaveAttribute('data-state', 'answered');
+  expect(state.ownerApplied).toEqual([{ op: 'answer', id: 'FT-25', expected_version: 'v:4', answer: OWN }]);
+});
+
+test('a question with choices takes your own words too', async ({ page }) => {
+  const state = await enrolled(page);
+  const card = page.getByTestId('question-card');
+  await card.getByRole('button', { name: 'Something else…' }).click();
+  await card.getByRole('textbox').fill('A third synthetic way');
+  await card.getByTestId('answer-passkey').click();
+  await expect(card.getByTestId('answer-given')).toHaveText('A third synthetic way');
+  expect(state.ownerApplied).toEqual([{ op: 'answer', id: 'FT-25', expected_version: 'v:4', answer: 'A third synthetic way' }]);
+});
+
+test('Status > Answered and Close lead to the answer card and send nothing', async ({ page }) => {
+  const state = await plainQuestion(page);
+  const card = page.getByTestId('question-card');
+  await page.getByTestId('fields').getByRole('button', { name: 'Edit Status' }).click();
+  await page.getByTestId('fields').getByRole('combobox', { name: 'Status' }).selectOption('answered');
+  await expect(card.getByRole('textbox')).toBeFocused();
+  await expect(card.getByTestId('answer-note')).toHaveText('To mark this answered, answer it here. Nothing was sent.');
+  await page.getByTestId('close-toggle').click();
+  await expect(card.getByTestId('answer-note')).toContainText('To close this question');
+  expect(state.commands).toEqual([]);
+  expect(state.ownerApplied).toEqual([]);
+});
+
+test('Dropped asks for your reason, then closes the question with it', async ({ page }) => {
+  const state = await plainQuestion(page);
+  await page.getByTestId('fields').getByRole('button', { name: 'Edit Status' }).click();
+  await page.getByTestId('fields').getByRole('combobox', { name: 'Status' }).selectOption('dropped');
+  const close = page.getByRole('button', { name: 'Close as Dropped' });
+  await expect(close).toBeDisabled();
+  expect(state.commands).toEqual([]);
+  await page.getByRole('textbox', { name: 'Why drop it' }).fill('No longer needed');
+  await close.click();
+  await expect(page.getByTestId('closed-chip')).toBeVisible();
+  const ops = state.commands.filter((c) => c.mode === 'plan').flatMap((c) => c.ops as unknown[]);
+  expect(ops).toEqual([{ op: 'close', id: 'FT-25', expected_version: 'v:4', status: 'dropped', reason: 'No longer needed' }]);
+});
+
+test('your words stay on the page when the question was closed before they were sent', async ({ page }) => {
+  const state = await enrolled(page);
+  const card = page.getByTestId('question-card');
+  await card.getByRole('button', { name: 'Something else…' }).click();
+  await card.getByRole('textbox').fill('A third synthetic way');
+  const d = state.detail['FT-25'] as { v: string; closed: unknown };
+  d.v = 'v:5';
+  d.closed = { t: 0, by: 'claude' };
+  await card.getByTestId('answer-passkey').click();
+  await expect(page.getByTestId('unsent-words').getByRole('textbox')).toHaveValue('A third synthetic way');
+  expect(state.ownerApplied).toEqual([]);
+});
+
+test('an answer whose reply was lost, but which landed, is shown as recorded', async ({ page }) => {
+  const state = await enrolled(page);
+  state.loseAnswer.add('answer');
+  const card = page.getByTestId('question-card');
+  await card.getByRole('button', { name: 'Something else…' }).click();
+  await card.getByRole('textbox').fill('A third synthetic way');
+  await card.getByTestId('answer-passkey').click();
+  const kept = page.getByTestId('unsent-words');
+  await expect(kept.getByRole('heading')).toHaveText('Your words · recorded as the answer');
+  await expect(kept).not.toContainText('not sent');
+});

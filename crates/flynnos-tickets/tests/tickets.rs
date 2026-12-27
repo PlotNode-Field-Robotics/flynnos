@@ -2865,3 +2865,25 @@ fn a_task_takes_status_review() {
     );
     assert_eq!(t.status(&id), "review");
 }
+
+/// FT-1940: what the ticket page sends for Dropped, as the plain Portal person.
+#[test]
+fn ft1940_a_person_on_the_portal_drops_an_asked_question_with_a_reason() {
+    let t = boot();
+    let person = Principal::web_human("flynn", "portal:s-1");
+    let task = t.create(&agent(), "task", json!({"subject":"Synthetic task"}));
+    let c = t.run(
+        &agent(),
+        json!([{"op":"ask","on":[task],"subject":"Approve it?","choices":["yes","no"]}]),
+    );
+    let id = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(t.status(&id), "asked");
+    let drop = json!({"op":"close","id":id,"expected_version":t.v(&id),"status":"dropped"});
+    let r = t.refused(&person, json!([drop]));
+    assert!(has_rule(&r, "TK-016"), "{:?}", r.problems);
+    let mut drop = drop;
+    drop["reason"] = json!("no longer needed");
+    t.run(&person, json!([drop]));
+    assert_eq!(t.status(&id), "dropped");
+    assert!(t.item(&id).closed.is_some());
+}

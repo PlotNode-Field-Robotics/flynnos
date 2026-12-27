@@ -15,7 +15,7 @@
 //! | `add_category` | `{"op":"add_category","code":"home","label":"Home"}` (+ `reason`) | add a top-level ticket category (an area); CLU TK-010 lets only the owner (FT-685) |
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
 //! | `accept_device` | `[{"op":"update","id":"DV-n","expected_version":..,"set":{"state":"ready"}}]`, or with a re-set-up device the update of the older record plus a `void` of the new one (FT-747) | accept a device that is `waiting`; the two-record form is still one approved action, and it is the only batch of two a step-up takes |
-//! | `answer` | `{"op":"answer","id":"FT-n","expected_version":"v:n","answer":"<one of its choices>"}` (+ `reason`) | answer a question (FT-1262): the question is open or asked, the answer is exactly one of its own choices, and the version is the one the page showed |
+//! | `answer` | `{"op":"answer","id":"FT-n","expected_version":"v:n","answer":"<his words>"}` (+ `reason`) | answer a question (FT-1262, FT-1940): the question is open or asked, the answer is one of its choices or his own words (not blank), and the version is the one the page showed |
 //! | `pin` / `unpin` | `{"op":"update","id":"CDX-n","expected_version":"v:n","set":{"pinned":true}}` (+ `reason`) | pin or unpin a Codex article (CLU CDX-002, FT-1557): the article is live, `set` holds `pinned` and nothing else, and the version is the one the page showed. Any other `update` is refused |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
@@ -24,7 +24,7 @@
 //! sub-category, and `kind` and `parent` are refused like any other extra key.
 //!
 //! Every other owner-only power stays out of reach: closing a question
-//! unanswered, answering one with words that are not its choices, confirming or retiring a rule, instruction or procedure (the
+//! unanswered, confirming or retiring a rule, instruction or procedure (the
 //! records plugin's `confirm`), any other write to a category record (a raw
 //! `create`, `update`, `void` or restore), releasing another's claim,
 //! any other change of an article, undoing the owner's or a person's own write, and
@@ -257,7 +257,7 @@ fn named_ops(ops: &Value) -> Vec<Value> {
 
 fn not_permitted(path: String, message: impl Into<String>) -> Problem {
     Problem::new(path, "not_permitted", message)
-        .fix("a passkey step-up confirms an asset, undoes an agent's change, answers a question with one of its choices, pins or unpins an article (set holds pinned alone, with expected_version), or adds, hides or shows a top-level category; plan anything else as yourself")
+        .fix("a passkey step-up confirms an asset, undoes an agent's change, answers a question, pins or unpins an article (set holds pinned alone, with expected_version), or adds, hides or shows a top-level category; plan anything else as yourself")
 }
 
 /// Refuse a step-up owner's batch unless every op is one of
@@ -290,8 +290,9 @@ pub(crate) fn check(
             }),
         };
     }
-    // a pin is for the version that was shown, exactly: the planner would
-    // plan a stale one again when the fields do not overlap (FT-1557)
+    // a pin or an answer is for the version that was shown, exactly: the
+    // planner would plan a stale one again when the fields do not overlap
+    // (FT-1557, FT-1940)
     if let Some(p) = stale_pin(schema, view, ops) {
         return Err(Refused {
             problems: vec![p],
@@ -337,16 +338,16 @@ pub(crate) fn check(
     }
 }
 
-/// The conflict of a pin or unpin whose article is no longer at the version
-/// that was shown.
+/// The conflict of a pin, unpin or answer whose item is no longer at the
+/// version that was shown.
 pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option<Problem> {
     let [op] = ops.as_array()?.as_slice() else {
         return None;
     };
-    let ("pin" | "unpin", target) = op_target(op)? else {
+    let ("pin" | "unpin" | "answer", target) = op_target(op)? else {
         return None;
     };
-    let [id, shown] = target.as_slice() else {
+    let [id, shown, ..] = target.as_slice() else {
         return None;
     };
     let it = view
@@ -498,7 +499,8 @@ fn refuse_target(
 
 /// Why a step-up may not run this answer, if it may not (FT-1262): the id
 /// must be a live question that is still open or asked, and the answer must
-/// be exactly one of that question's own choices. `targets` is the id, the
+/// not be blank. It is the owner's own words (FT-1940): one of the choices or
+/// anything else, signed exactly as sent (the length cap is the field's). `targets` is the id, the
 /// version read and the answer; the version is checked by the planner and
 /// bound into the action digest.
 fn refuse_answer(
@@ -544,15 +546,10 @@ fn refuse_answer(
             ),
         ));
     }
-    let is_choice = item
-        .fields
-        .get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(|c| c.iter().any(|x| x.as_str() == Some(answer.as_str())));
-    (!is_choice).then(|| {
+    answer.trim().is_empty().then(|| {
         not_permitted(
             format!("{path}/answer"),
-            format!("a passkey step-up answers with one of the question's own choices; that is not one of {id}'s"),
+            format!("an answer to {id} cannot be blank"),
         )
     })
 }

@@ -997,15 +997,13 @@ fn a_passkey_for_one_answer_does_not_apply_another_answer_or_another_question() 
 }
 
 #[test]
-fn a_step_up_answers_only_a_question_with_one_of_its_own_choices() {
+fn a_step_up_answers_only_a_question_and_never_with_blank_words() {
     let t = rig();
     let id = asked_question(&t, "qc");
-    // a choice the question does not have
-    let r = t.cmds.owner_plan(
-        &t.stamp(),
-        &t.cred(),
-        t.env(answer_of(&t, &id, "do something else")),
-    );
+    // a blank answer
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(answer_of(&t, &id, "  ")));
     assert_eq!(
         r.err().expect("refused").status,
         StatusCode::UNPROCESSABLE_ENTITY
@@ -1028,6 +1026,41 @@ fn a_step_up_answers_only_a_question_with_one_of_its_own_choices() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(answer_fields(&t, &id).0, Value::Null);
+}
+
+#[test]
+fn a_passkey_signs_the_owners_own_words_and_the_version_shown() {
+    let mut t = rig();
+    let id = asked_question(&t, "qw");
+    let plan = |t: &Rig, words: &str| {
+        t.cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(answer_of(t, &id, words)))
+            .unwrap_or_else(|r| panic!("{}", r.body))
+    };
+    let said = plan(&t, "Wait until spring.");
+    let swapped = plan(&t, "Do it now.");
+    // the touch for one text cannot apply another
+    let proof = t.step_up(&said.action);
+    let plan_id = swapped.reply.body["plan_id"].as_str().unwrap().to_string();
+    let r = t.apply(&proof, &plan_id, "k-own-words-swap");
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_eq!(answer_fields(&t, &id).0, Value::Null);
+    // a version that was not the one shown is not planned
+    let stale = t.cmds.owner_plan(
+        &t.stamp(),
+        &t.cred(),
+        t.env(json!([{"op":"answer","id":id,"expected_version":"v:999","answer":"Late."}])),
+    );
+    assert!(stale.is_err());
+    let said = plan(&t, "Wait until spring.");
+    let proof = t.step_up(&said.action);
+    let plan_id = said.reply.body["plan_id"].as_str().unwrap().to_string();
+    let r = t.apply(&proof, &plan_id, "k-own-words");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        answer_fields(&t, &id),
+        (json!("Wait until spring."), json!("answered"))
+    );
 }
 
 /// An article an agent wrote; its id.

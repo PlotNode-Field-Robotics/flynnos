@@ -1238,6 +1238,8 @@ function statusesOf(registry: unknown, kind: string): string[] {
 function applyToDetail(d: MockDetail, op: Record<string, unknown>, registry: unknown) {
   if (op.op === 'close') d.closed = { t: T0 + 7_200_000, by: 'flynn' };
   if (op.op === 'reopen') d.closed = null;
+  const status = d.fields.find((f) => f.name === 'status');
+  if ((op.op === 'close' || op.op === 'reopen') && op.status && status) status.value = op.status;
   for (const [name, value] of Object.entries((op.set ?? {}) as Record<string, unknown>)) {
     if (name === 'kind') {
       // as the server does: a status the new kind does not have moves to its first one
@@ -2085,13 +2087,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview, step_up: requestOptions() });
         }
         if (op.op === 'answer') {
-          // FT-1262: a question that is open or asked, one of its own choices, the version that was shown
+          // FT-1262, FT-1940: a question that is open or asked, an answer that is not blank, the version that was shown
           const d = detailOf(state, op.id);
-          const choices = (d?.fields.find((f) => f.name === 'choices')?.value ?? []) as string[];
           const status = d?.fields.find((f) => f.name === 'status')?.value;
+          // the server looks at the version first: a changed question is a conflict
+          if (d && op.expected_version !== d.v) return json(route, 409, { error: 'conflict' });
           if (!d || d.kind !== 'question' || d.closed || (status !== 'open' && status !== 'asked')) return json(route, 422, { error: 'not_permitted', problems: [{ message: 'not a question that waits for an answer' }] });
-          if (!choices.includes(String(op.answer))) return json(route, 422, { error: 'not_permitted', problems: [{ message: 'not one of its own choices' }] });
-          if (op.expected_version !== d.v) return json(route, 409, { error: 'conflict' });
+          if (!String(op.answer).trim()) return json(route, 422, { error: 'not_permitted', problems: [{ message: 'an answer cannot be blank' }] });
           const id = `pl-own-${state.ownerPlans.size + 1}`;
           state.ownerPlans.set(id, op);
           return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: [{ op: 'answer', id: op.id }], step_up: requestOptions() });

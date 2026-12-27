@@ -14,7 +14,7 @@
 //! all: confirming an asset, undoing an agent's change, adding, hiding or
 //! showing a top-level ticket category, pinning or unpinning a Codex article
 //! (FT-1557; the digest binds the article and the version shown) and answering an open question with
-//! one of its own choices, forgetting one stored file (`forget_file`,
+//! one of its choices or the owner's own words, forgetting one stored file (`forget_file`,
 //! FT-1554; the digest binds the hash and every use) (TRON's `step_up::STEP_UP_OPS`; the digest binds the
 //! question, the version read and the choice, FT-1262), and
 //! accepting a device that waits for Flynn's yes (`accept_device`, FT-747: the

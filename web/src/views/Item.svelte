@@ -24,7 +24,7 @@
   import FileMore from '../lib/FileMore.svelte';
   import ForgetFile from '../lib/ForgetFile.svelte';
   import { isCodexArticle, keepArticle, keptGeneration } from '../lib/offlineArticles';
-  import { untrack } from 'svelte';
+  import { untrack, tick } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import Article from '../lib/Article.svelte';
@@ -65,7 +65,9 @@
   import { blocks, MAX_BLOCKS } from '../lib/markdown';
   import { addAll, dropZone, MAX_FILE_MB, pick, takeHeld, type Picked } from '../lib/upload';
   import { syncIndex } from '../lib/localIndex.svelte';
-  import { answerQuestion, sayAnswer } from '../lib/questionAnswer';
+  import { applyOnce } from '../lib/bulk';
+  import { CLOSED, statusGroup } from '../lib/tickets';
+  import { answerQuestion, MAX_ANSWER, sayAnswer } from '../lib/questionAnswer';
   import { fetchRegistry, savedRegistry, type FieldDef } from '../lib/registry';
   import { homeOf, hrefFor, itemHref, linkClick, openItem, route } from '../lib/router.svelte';
   import { status } from '../lib/status.svelte';
@@ -164,7 +166,12 @@
   /** The passkey check is open. */
   let answering = $state(false);
   /** The plain line about the last answer try, for the question it was on. */
-  let answerNote = $state<{ id: string; state: 'saved' | 'failed'; text: string } | null>(null);
+  let answerNote = $state<{ id: string; state: 'saved' | 'failed' | 'hint'; text: string } | null>(null);
+  /** His own words for a question (FT-1940), kept per question. */
+  let ownWords = $state<Record<string, string>>({});
+  /** Questions whose answer got no clear reply: the words may have been recorded. */
+  let lostAnswer = $state<Record<string, boolean>>({});
+  let answerCard = $state<HTMLElement | null>(null);
   /** The answer just written on this page, kept to show the success state once the card is answered. */
   let answeredNow = $state<{ id: string; choice: string } | null>(null);
 
@@ -176,9 +183,27 @@
     return typeof v === 'string' && v ? [v] : [];
   });
   const recommend = $derived(body.find((f) => f.name === 'recommendation'));
-  const pickedI = $derived(item && choicePick && choicePick.id === item.id && choicePick.i < choiceList.length ? choicePick.i : null);
+  const pickedI = $derived(item && choicePick && choicePick.id === item.id && choicePick.i >= 0 && choicePick.i < choiceList.length ? choicePick.i : null);
+  const ownText = $derived(item ? (ownWords[item.id] ?? '') : '');
+  /** The text box is open: always without choices, else after "Something else…" (place -1) or with words already in it. */
+  const ownOpen = $derived(!choiceList.length || (item && choicePick?.id === item.id ? choicePick.i === -1 : ownText !== ''));
+  /** Exactly what the passkey would sign, or null. */
+  const answerText = $derived(pickedI !== null ? choiceList[pickedI]! : ownOpen && ownText.trim() ? ownText : null);
   const doneHere = $derived(item && answeredNow && answeredNow.id === item.id ? answeredNow : null);
   const qNote = $derived(item && answerNote && answerNote.id === item.id ? answerNote : null);
+  /** What became of words still in the box of a question that no longer waits: never "not sent" when they may be on record. */
+  const wordsFate = $derived.by((): 'recorded' | 'other' | 'unknown' | 'unsent' => {
+    const got = body.find((f) => f.name === 'answer')?.value;
+    if (got === ownText) return 'recorded';
+    if (got !== undefined) return 'other';
+    return item && lostAnswer[item.id] ? 'unknown' : 'unsent';
+  });
+  const FATE = {
+    recorded: 'Your words · recorded as the answer',
+    other: 'Your words · not the recorded answer',
+    unknown: 'Your words · not known if they were saved',
+    unsent: 'Your words · not sent',
+  };
   const inCard = (name: string) => asking && (name === 'choices' || name === 'recommendation');
   // the grid: every set field but the heading, the description and what the card shows
   const props = $derived(body.filter((f) => f.name !== 'body' && !inCard(f.name)));
@@ -333,7 +358,7 @@
   // ---- editing (FT-542) ----
 
   /** The open editor: one field at a time, pinned to the version it was opened on. */
-  type Editing = { name: string; draft: string; before: string; v: string };
+  type Editing = { name: string; draft: string; before: string; v: string; reason?: string };
   let editing = $state<Editing | null>(null);
   /** The one plain line about the last save, shown where it happened. */
   type Note = { where: string; state: 'saving' | 'saved' | 'failed' | 'conflict' | 'unknown'; text: string };
@@ -393,9 +418,19 @@
     copied = false;
   }
 
+  /**
+   * A finished status picked in the open Status list (FT-1940): it waits for
+   * its own button, since an arrow key or a typed letter changes a list too.
+   */
+  const confirming = $derived(
+    editing?.name === 'status' && editing.draft !== editing.before && CLOSED.has(editing.draft) && !(asking && editing.draft === 'answered') ? editing.draft : null,
+  );
+  /** Dropping an open question needs his reason (rule TK-016). */
+  const needReason = $derived(confirming !== null && asking);
+
   /** A pick list saves as soon as a choice is made (Escape still cancels before that). */
   function picked() {
-    if (editing && editing.draft !== editing.before) void saveEdit();
+    if (editing && editing.draft !== editing.before && confirming === null) void saveEdit();
   }
 
   function cancelEdit() {
@@ -411,6 +446,12 @@
       e.preventDefault();
       void saveEdit();
     }
+  }
+
+  /** Enter on a pick list never submits its form: only a button confirms (FT-1940). */
+  function pickKeys(e: KeyboardEvent) {
+    if (e.key === 'Enter') e.preventDefault();
+    else keys(e);
   }
 
   /** Read the item again and show it. Null when the read failed. */
@@ -457,16 +498,32 @@
       note = { where: e.name, state: 'failed', text: 'The title cannot be empty. Nothing was saved.' };
       return;
     }
+    if (needReason && !e.reason?.trim()) return;
     const id = item.id;
     const statusBefore = currentOf(item, 'status');
-    const op = updateOp(id, e.v, e.name, editorOf(e), e.draft, e.before);
-    if (!op) {
+    // statuses the server is sure to refuse for an open question are not sent (FT-1940)
+    if (e.name === 'status' && asking && e.draft !== e.before) {
+      if (e.draft === 'answered') {
+        editing = null;
+        void toAnswerCard('To mark this answered, answer it here. Nothing was sent.');
+        return;
+      }
+      if (e.draft === 'asked') {
+        editing = null;
+        note = { where: e.name, state: 'failed', text: 'A question becomes Asked only when it is asked of you. Nothing was sent.' };
+        return;
+      }
+    }
+    const recut = recutOps(item, e);
+    const op = recut ? null : (statusOp(item, e) ?? updateOp(id, e.v, e.name, editorOf(e), e.draft, e.before));
+    const ops = recut ?? (op ? [op] : null);
+    if (!ops) {
       editing = null;
       return;
     }
     note = { where: e.name, state: 'saving', text: 'Saving' };
     try {
-      await saveOp(op, `edited ${e.name} on the ticket page`);
+      await applyOnce(ops, `edited ${e.name} on the ticket page`);
       void syncIndex();
       if (!still(id)) return;
       const fresh = await reload(id);
@@ -502,10 +559,40 @@
     }
   }
 
+  /**
+   * From one finished group to the other (done, canceled): a reopen and a close
+   * in one plan, or the old resolution would stay (FT-1940). Else null.
+   */
+  function recutOps(it: ItemResponse, e: Editing): Record<string, unknown>[] | null {
+    if (e.name !== 'status' || !it.closed || !CLOSED.has(e.draft)) return null;
+    const to = statusGroup(it.kind, e.draft);
+    if (to === null || statusGroup(it.kind, e.before) === to) return null;
+    const at = { id: it.id, expected_version: e.v };
+    return [{ op: 'reopen', ...at }, { op: 'close', status: e.draft, ...at }];
+  }
+
+  /** A status in or out of the finished ones moves by close or reopen, never by update (rule TK-001). */
+  function statusOp(it: ItemResponse, e: Editing): Record<string, unknown> | null {
+    if (e.name !== 'status' || !e.draft || e.draft === e.before || CLOSED.has(e.draft) === !!it.closed) return null;
+    const op = { op: it.closed ? 'reopen' : 'close', id: it.id, expected_version: e.v, status: e.draft };
+    // a question closed with no answer needs a reason (rule TK-016)
+    return needReason ? { ...op, reason: e.reason!.trim() } : op;
+  }
+
+  /** Bring the answer card to view, with one plain line in it. */
+  async function toAnswerCard(text: string) {
+    if (!item) return;
+    note = null;
+    answerNote = { id: item.id, state: 'hint', text };
+    await tick();
+    answerCard?.scrollIntoView({ block: 'center' });
+    (answerCard?.querySelector('textarea') ?? answerCard)?.focus({ preventScroll: true });
+  }
+
   async function answerWithPasskey() {
-    if (!item || answering || pickedI === null) return;
+    if (!item || answering || answerText === null) return;
     const id = item.id;
-    const choice = choiceList[pickedI]!;
+    const choice = answerText;
     answering = true;
     answerNote = null;
     try {
@@ -513,10 +600,16 @@
       void syncIndex();
       answeredNow = { id, choice };
       choicePick = null;
+      delete ownWords[id];
       answerNote = { id, state: 'saved', text: 'Answered. Saved with your passkey.' };
       await reload(id);
     } catch (err) {
       answerNote = { id, state: 'failed', text: sayAnswer(err) };
+      // no clear reply: it may be written, so read the question again
+      if (err instanceof Unconfirmed) {
+        lostAnswer[id] = true;
+        await reload(id);
+      }
       // a changed question: show it as it is now
       if (err instanceof ApiFailure && (err.status === 409 || err.code === 'conflict')) await reload(id);
     } finally {
@@ -528,6 +621,12 @@
     if (!item || saving) return;
     const id = item.id;
     const closing = !item.closed;
+    // closing an open question as done is the owner's answer (rule TK-015)
+    if (asking) {
+      editing = null;
+      void toAnswerCard('To close this question, answer it here, or set Status to Dropped. Nothing was sent.');
+      return;
+    }
     const op = { op: closing ? 'close' : 'reopen', id, expected_version: item.v };
     editing = null;
     copied = false;
@@ -898,7 +997,7 @@
         id="edit-{e.name}"
         value={e.draft}
         disabled={saving}
-        onkeydown={keys}
+        onkeydown={pickKeys}
         onchange={(ev) => {
           if (editing) editing.draft = ev.currentTarget.value;
           picked();
@@ -919,14 +1018,26 @@
       {#if e.name === 'subject' && e.draft.length >= MAX_SUBJECT - 20}<span class="hint" class:over={e.draft.length >= MAX_SUBJECT} data-testid="subject-count" aria-live="polite">{e.draft.length}/{MAX_SUBJECT}</span>{/if}
       {#if editorOf(e) === 'tags'}<span class="hint">Separate tags with commas.</span>{/if}
     {/if}
+    {#if e.name === 'status' && confirming !== null}
+      {@const to = word('status', confirming)}
+      <p class="confirm" role="status" data-testid="close-confirm">{item?.closed ? `Change to ${to}?` : `Close as ${to}?`}</p>
+      {#if needReason}
+        <label class="sr-only" for="drop-reason">Why drop it</label>
+        <input id="drop-reason" type="text" maxlength="200" placeholder="A short reason" autocomplete="off" disabled={saving} bind:value={e.reason} onkeydown={keys} />
+      {/if}
+    {/if}
     <div class="actions">
       <!-- after a lost answer a pick list has a button too: the same pick again fires no change -->
-      {#if editorOf(e) !== 'select' || (note?.state === 'unknown' && note.where === e.name)}
+      {#if e.name === 'status' && confirming !== null}
+        <button class="btn btn-primary" type="submit" disabled={saving || (needReason && !e.reason?.trim())} onkeydown={keys}
+          >{saving ? 'Saving' : `${item?.closed ? 'Change to' : 'Close as'} ${word('status', confirming)}`}</button
+        >
+      {:else if editorOf(e) !== 'select' || (note?.state === 'unknown' && note.where === e.name)}
         <button class="btn btn-primary" type="submit" disabled={saving || (e.name === 'subject' && e.draft.trim().length > MAX_SUBJECT)}>{saving ? 'Saving' : 'Save'}</button>
       {:else if saving}
         <span class="hint" role="status">Saving</span>
       {/if}
-      <button class="btn" type="button" onclick={cancelEdit} disabled={saving}>Cancel</button>
+      <button class="btn" type="button" onclick={cancelEdit} onkeydown={keys} disabled={saving}>Cancel</button>
     </div>
   </form>
 {/snippet}
@@ -1248,11 +1359,11 @@
       {#if doneHere}
         <section class="qcard answered" aria-labelledby="h-q" data-testid="question-card" data-state="answered">
           <h2 id="h-q">Question · answered</h2>
-          <p class="gave" data-testid="answer-given"><b>{doneHere.choice}</b></p>
+          <p class="gave" data-testid="answer-given"><b class="words">{doneHere.choice}</b></p>
           <p class="by" role="status" data-testid="answer-note">Answered by you, with your passkey.</p>
         </section>
-      {:else if asking && (choiceList.length || recommend)}
-        <section class="qcard" aria-labelledby="h-q" data-testid="question-card">
+      {:else if asking}
+        <section class="qcard" aria-labelledby="h-q" data-testid="question-card" tabindex="-1" bind:this={answerCard}>
           <h2 id="h-q">Question · your answer needed</h2>
           {#if choiceList.length}
             <ol class="choices">
@@ -1272,27 +1383,61 @@
                 </li>
               {/each}
             </ol>
+            <button
+              class="pick other"
+              type="button"
+              aria-pressed={ownOpen}
+              disabled={answering}
+              onclick={() => {
+                if (item) choicePick = { id: item.id, i: -1 };
+                answerNote = null;
+              }}>Something else…</button
+            >
           {/if}
           {#if recommend}
             <p class="rec" data-testid="recommendation"><b>AI recommends</b> · {@render plain(recommend, fieldText(recommend))}</p>
           {/if}
-          {#if pickedI !== null}
-            <p class="your" data-testid="your-pick">Your answer: <b>{choiceList[pickedI]}</b></p>
-          {:else if choiceList.length}
+          {#if ownOpen}
+            <label class="sr-only" for="own-answer">Your answer in your own words</label>
+            <textarea
+              id="own-answer"
+              rows="3"
+              maxlength={MAX_ANSWER}
+              placeholder="Your answer, in your own words"
+              autocapitalize="sentences"
+              disabled={answering}
+              value={ownText}
+              oninput={(ev) => {
+                if (item) ownWords[item.id] = ev.currentTarget.value;
+                answerNote = null;
+              }}></textarea>
+          {/if}
+          {#if answerText !== null}
+            <p class="your" data-testid="your-pick">Your answer: <b class="words">{answerText}</b></p>
+          {:else if choiceList.length && !ownOpen}
             <p class="your hint" data-testid="your-pick">Pick an answer first.</p>
           {/if}
           <!-- answering a question is owner-only (RL-56): one passkey check for exactly this answer -->
           <button
             class="passkey"
             type="button"
-            disabled={pickedI === null || answering || !choiceList.length}
-            title={pickedI === null ? 'Pick an answer first' : undefined}
+            disabled={answerText === null || answering}
+            title={answerText === null ? (ownOpen ? 'Write an answer first' : 'Pick an answer first') : undefined}
             onclick={() => void answerWithPasskey()}
             data-testid="answer-passkey">{answering ? 'Waiting for your passkey…' : 'Answer with Face ID / Touch ID'}</button
           >
           {#if qNote}
             <p class="note" class:bad={qNote.state === 'failed'} role={qNote.state === 'failed' ? 'alert' : 'status'} data-testid="answer-note" data-state={qNote.state}>{qNote.text}</p>
           {/if}
+        </section>
+      {/if}
+
+      <!-- words he wrote for a question that was closed or changed before they were sent: never lost -->
+      {#if !asking && !doneHere && ownText}
+        <section class="qcard" aria-label="Your words" data-testid="unsent-words">
+          <h2>{FATE[wordsFate]}</h2>
+          {#if qNote && wordsFate !== 'recorded'}<p class="note bad" role="alert">{qNote.text}</p>{/if}
+          <textarea aria-label="The words you wrote" rows="3" readonly value={ownText}></textarea>
         </section>
       {/if}
 
@@ -1830,6 +1975,21 @@
     font-size: var(--fs-s);
   }
 
+  .words {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .pick.other {
+    align-self: flex-start;
+    margin-left: 0;
+  }
+
+  .qcard textarea {
+    width: 100%;
+    box-sizing: border-box;
+  }
+
   .your.hint {
     color: var(--text-dim);
   }
@@ -2341,6 +2501,11 @@
     background: var(--ink-2);
     border: 1px solid var(--line-strong);
     border-radius: var(--radius-s);
+  }
+
+  .confirm {
+    margin: 0;
+    font-size: var(--fs-s);
   }
 
   .editor textarea {
