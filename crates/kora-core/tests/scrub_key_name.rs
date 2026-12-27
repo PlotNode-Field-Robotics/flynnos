@@ -252,11 +252,11 @@ fn a_cut_name_is_cut_with_what_follows_it() {
             "api_token",
             "token: <secret> : <secret>",
         ),
-        // The old cut of a nested pair stays as it was.
+        // A nested pair; the word behind the second name goes as well.
         (
             "secret=api_key=\"open-secret\" : x",
             "open-secret",
-            "secret=<secret> : x",
+            "secret=<secret> : <secret>",
         ),
     ] {
         let out = one(line);
@@ -407,5 +407,104 @@ fn hostile_lines_finish_quickly() {
             "{piece}: {:?}",
             start.elapsed()
         );
+    }
+}
+
+/// What main's scrubber made of these lines, taken from a CI run of its code.
+/// Whatever it hid is hidden still: each piece that shows now showed then, in
+/// the same order.
+#[test]
+fn nothing_main_hid_is_shown() {
+    for (line, main) in [
+        (
+            "invalid token: \"user_token\": \"plover-Nqy5\"",
+            "invalid token: \"<secret>\": \"plover-Nqy5\"",
+        ),
+        (
+            "escaped secret: \"x-api-key\": \"plover-Nqy5",
+            "escaped secret: \"<secret>\": \"plover-Nqy5",
+        ),
+        (
+            "creating secret: \"api-key\" = \"plover-Nqy5\"",
+            "creating secret: \"<secret>\" = \"plover-Nqy5\"",
+        ),
+        (
+            "with secret: 'secret_key': 'plover-Nqy5'",
+            "with secret: '<secret>': 'plover-Nqy5'",
+        ),
+        (
+            "unescaped secret: password = plover-Nqy5",
+            "unescaped secret: <secret> = plover-Nqy5",
+        ),
+        (
+            "with credentials: \\\"password\\\": \\\"plover-Nqy5",
+            "with credentials: \\\"<secret>\\\": \\\"plover-Nqy5",
+        ),
+        (
+            "invalid password: \"open-secret\": authentication failed",
+            "invalid password: \"<secret>\": authentication failed",
+        ),
+        (
+            "bad password: \"open-secret\":",
+            "bad password: \"<secret>\":",
+        ),
+        (
+            "token: Summer24Secret : rejected",
+            "token: <secret> : rejected",
+        ),
+        (
+            "auth: \"Summer24-pass\": denied",
+            "auth: \"<secret>\": denied",
+        ),
+        ("token: Xq7-token = expired", "token: <secret> = expired"),
+        (
+            "password: \\\"open-secret\\\": bad",
+            "password: \\\"<secret>\\\": bad",
+        ),
+        (
+            "password: \"secret-key\": denied",
+            "password: \"<secret>\": denied",
+        ),
+        ("token: api_token : expired", "token: <secret> : expired"),
+        (
+            "secret: \"api_key\": plover-Nqy5",
+            "secret: \"<secret>\": plover-Nqy5",
+        ),
+        ("secret=api_key=\"open-secret\" : x", "secret=<secret> : x"),
+        (
+            "secret=api_key = \"open-secret\" next",
+            "secret=<secret> next",
+        ),
+        ("secret: api_key: \"open-secret\"", "secret: <secret>"),
+        (
+            "secret: token: hunter2hunter2 tail",
+            "secret: <secret> tail",
+        ),
+        ("token: hostname: web01", "token: <secret> web01"),
+        ("credentials: access_key:", "credentials: <secret>"),
+        (
+            "with secret: SIGNING_KEY = Xk9QzPm4Rt7WvB2n",
+            "with secret: <secret> = <secret>",
+        ),
+        (
+            "bad secret: oauth2_token = plover-Nqy5",
+            "bad secret: <secret> = plover-Nqy5",
+        ),
+        (
+            "bad secret: s3_secret_key = plover-Nqy5",
+            "bad secret: <secret> = plover-Nqy5",
+        ),
+        ("password: two words", "password: <secret> words"),
+        ("secret: password: two words", "secret: <secret> words"),
+    ] {
+        for out in [one(line), one(&one(line))] {
+            let shown = main.replace("<secret>", "\0");
+            let mut left = shown.as_str();
+            for piece in out.split("<secret>") {
+                let at = left.find(piece);
+                assert!(at.is_some(), "{piece:?} of {out:?}, main: {main:?}");
+                left = &left[at.unwrap_or(0) + piece.len()..];
+            }
+        }
     }
 }
