@@ -25,6 +25,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 /// The pause between two tries: it doubles from the first to the last.
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LAST_PAUSE: Duration = Duration::from_secs(2);
+/// A link that held this long, or brought an answer, ends an outage.
+const STEADY: Duration = Duration::from_secs(10);
 /// How often one call is sent at most: a call that takes the service down
 /// each time must not do so for ever.
 const MAX_SENDS: u32 = 3;
@@ -310,6 +312,7 @@ where
         drop_cancelled(&mut calls, &mut queued);
         let mut alive = true;
         let mut answered = false;
+        let up = Instant::now();
         for c in &mut calls {
             c.sends += 1;
             if wr.write_all(c.line.as_bytes()).await.is_err() {
@@ -358,8 +361,6 @@ where
             }
         }
         // the link is lost: answer what must not be repeated now, keep the rest
-        let pause = o.pause;
-        o = Outage::new(limit);
         let (keep, lost): (Vec<Call>, Vec<Call>) = calls
             .into_iter()
             .partition(|c| c.repeat && c.sends < MAX_SENDS);
@@ -367,10 +368,12 @@ where
         for c in &lost {
             put(out, &not_known(&c.id)).await?;
         }
-        // a service that greets and hangs up, again and again, is not asked
-        // in a busy loop: the pause grows on until an answer came through
-        if !answered {
-            o.pause = pause;
+        if answered || up.elapsed() >= STEADY {
+            o = Outage::new(limit);
+        } else {
+            // it greets and hangs up, again and again: still the same outage,
+            // so the pause grows on and the limit holds
+            o.said = false;
             let pause = tokio::time::sleep(o.next_pause());
             let _ = watching(&mut input, &mut queued, pause).await;
         }

@@ -365,7 +365,7 @@ fn a_service_that_never_comes_ends_the_job_at_the_limit_with_a_plain_message() {
 }
 
 #[test]
-fn a_service_that_greets_and_hangs_up_is_not_asked_in_a_busy_loop() {
+fn a_service_that_greets_and_hangs_up_ends_the_job_at_the_limit_with_no_busy_loop() {
     let d = dir("jwhang");
     let ledger = d.join("l.seg");
     let listener = listen(&ledger);
@@ -384,10 +384,11 @@ fn a_service_that_greets_and_hangs_up_is_not_asked_in_a_busy_loop() {
             }
         }
     });
-    let mut c = joining(&ledger, "60");
-    std::thread::sleep(Duration::from_secs(3));
-    let _ = c.kill();
-    let _ = c.wait();
+    let start = Instant::now();
+    let (code, _, err) = ended(joining(&ledger, "3"));
+    assert!(start.elapsed() >= Duration::from_secs(3));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("for 3 s (--join-wait)"), "{err}");
     // pauses of 0.1, 0.2, 0.4, 0.8 and 1.6 s: a handful, not thousands
     let n = *asked.lock().unwrap();
     assert!((2..=10).contains(&n), "asked {n} times in 3 s");
