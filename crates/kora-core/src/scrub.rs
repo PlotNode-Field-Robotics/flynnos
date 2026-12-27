@@ -2182,10 +2182,20 @@ fn cut_touching(s: String, n: &mut u32) -> String {
         }
         let rest: String = back.iter().rev().map(|c| char::from(*c)).collect();
         let opens = start > 0 && matches!(b[start - 1], b':' | b'=');
-        let mixed = rest
-            .bytes()
-            .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
-        if !(opens && (cut || email) && rest.len() >= 4 && mixed) || path_like(&rest) {
+        let has = |f: fn(&u8) -> bool| rest.bytes().any(|c| f(&c));
+        let touched = if cut {
+            rest.len() >= 4 && has(u8::is_ascii_uppercase) | has(u8::is_ascii_digit)
+        } else {
+            // With no cut beside it, only what reads as a piece of a token:
+            // not `https://web01/<email>` or `to=backup2/<email>`.
+            email
+                && !rest.starts_with("//")
+                && rest.len() >= 8
+                && has(u8::is_ascii_uppercase)
+                && has(u8::is_ascii_lowercase)
+                && has(u8::is_ascii_digit)
+        };
+        if !(opens && touched) || path_like(&rest) {
             continue;
         }
         // The `//` of `scheme://` stays.
@@ -5989,7 +5999,10 @@ mod survivor_tests {
                 "redis://api_token=<secret>@host.example",
             ),
             ("alice:Ab3dE/<secret>@ldap", "alice:<secret>@ldap"),
-            ("from=Ab3dE/<email>", "from=<secret><email>"),
+            ("from=Jx4QP/3OF5p7/<email>", "from=<secret><email>"),
+            ("https://web01/<email>", "https://web01/<email>"),
+            ("https://B/<email>/", "https://B/<email>/"),
+            ("to=backup2/<email>", "to=backup2/<email>"),
             (
                 "redis://<secret>Ab3dE9x<secret>@host.example",
                 "redis://<secret>@host.example",
