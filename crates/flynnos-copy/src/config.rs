@@ -5,6 +5,7 @@
 //!
 //! Every key is optional. An unknown key is an error that names it.
 
+use flynnos_pin::plugin::connector_url_ok;
 use std::path::PathBuf;
 use toml::{Table, Value};
 
@@ -256,41 +257,6 @@ fn ticket_ok(s: &str) -> bool {
         })
 }
 
-/// An `https://` URL for a connector entry: a plain host (letters, digits,
-/// `.` and `-`), an optional port, an optional path of plain characters; no
-/// user info, query or fragment.
-pub fn connector_url_ok(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("https://") else {
-        return false;
-    };
-    if s.len() > 300 {
-        return false;
-    }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    let host_ok = !host.is_empty()
-        && host.split('.').all(|l| {
-            !l.is_empty()
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    let port_ok =
-        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
-    let path_ok = path
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
-        && !path.contains("..")
-        && !path.contains("//");
-    host_ok && port_ok && path_ok
-}
-
 /// Check and read a `[copy]` table.
 pub fn parse(t: &Table) -> Result<CopyConfig, ConfigError> {
     let mut c = CopyConfig::default();
@@ -488,6 +454,14 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn the_plugin_connector_url_is_read_from_the_file() {
+        let url = "https://other.example.test:8443";
+        let text = format!("[copy]\nplugin_connector_url = \"{url}\"\n");
+        let c = from_flynnos_toml(&text, None).unwrap();
+        assert_eq!(c.plugin_connector_url, url);
     }
 
     #[test]

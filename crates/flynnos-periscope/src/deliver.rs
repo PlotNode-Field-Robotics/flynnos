@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::ledger::{Outbox, Outcome, Pending, Write, calls, writes_for};
 use crate::service::{read_state_text, write_atomic};
 use crate::{Event, Periscope};
-use flynnos_copy::door::{Door, LineRpc};
+use flynnos_door::{Door, LineRpc};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -501,7 +501,7 @@ pub fn turn(cfg: &Config, p: &mut Periscope, session: &mut Option<String>, now_m
 mod tests {
     use super::*;
     use crate::ledger::{MAX_TRIES, MAX_WAIT_MS, Outbox};
-    use flynnos_copy::door::{DoorError, Reply};
+    use flynnos_door::{DoorError, Reply};
 
     /// A fake ledger: FT-1 already references example/app#1; FT-2 is open;
     /// FT-3 is claimed by someone else (its apply is `locked`); FT-4 is

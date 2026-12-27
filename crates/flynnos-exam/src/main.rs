@@ -17,7 +17,7 @@
 //! `record` are optional. `--dry-run` prints the questions and the expected
 //! answers and runs no model.
 
-use flynnos_copy::door::{Door, LineRpc};
+use flynnos_door::{Door, LineRpc};
 use flynnos_exam::{
     KEYS, Reading, check_reading, claude_ok, parse_answers, prompt, questions, report, score,
 };
