@@ -9,6 +9,7 @@
   import { apply, editable, explain, MAX_BULK, plan, PlanGone, setOp, undo, type Plan } from './bulk';
   import type { IndexItem } from './localIndex.svelte';
   import type { KindDef } from './registry';
+  import { needsItsPage, statusMove, statusOps, statusWord } from './tickets';
   import Sheet from './Sheet.svelte';
 
   interface Props {
@@ -27,6 +28,10 @@
   let value = $state('');
   let phase = $state<'idle' | 'planning' | 'preview' | 'applying' | 'undoing'>('idle');
   let pending = $state<Plan | null>(null);
+  /** What the pending plan was asked to do, as it was then: the picks and rows may move under an open preview. */
+  let asked = $state({ field: '', value: '', count: 0, closing: 0, reopening: 0, recut: 0, questions: [] as string[] });
+  /** A write's rows are still being read again: the picks hold old status and versions until then. */
+  let refreshing = $state(false);
   let skipped = $state(0);
   let error = $state('');
   let done = $state<{ receipt: string; count: number; undone: boolean } | null>(null);
@@ -35,7 +40,10 @@
   const options = $derived(fieldDef?.options ?? []);
   // an item that already has the value would make the whole plan refuse ("changes nothing"), so it is left out
   const noVersion = $derived(items.filter((i) => !editable(i)));
-  const targets = $derived(items.filter((i) => editable(i) && !(field === 'status' && i.status === value)));
+  // open questions a status cannot be set on from here (FT-1940): named, never sent
+  const questions = $derived(field === 'status' && value !== '' ? items.filter((i) => editable(i) && needsItsPage(i, value)) : []);
+  const targets = $derived(items.filter((i) => editable(i) && !(field === 'status' && (i.status === value || needsItsPage(i, value)))));
+  const tickets = (n: number) => `${n} ${n === 1 ? 'ticket' : 'tickets'}`;
   const reason = $derived(`bulk edit from Views: set ${field} to ${value}`);
 
   function pickField(name: string) {
@@ -45,16 +53,24 @@
   }
 
   async function preview() {
-    if (!fieldDef || value === '' || targets.length === 0) return;
+    if (!fieldDef || value === '' || targets.length === 0 || refreshing) return;
     phase = 'planning';
     error = '';
     done = null;
+    const moves = field === 'status' ? targets.map((i) => statusMove(i, value)) : [];
+    const n = (m: string) => moves.filter((x) => x === m).length;
+    const now = { field, value, count: targets.length, closing: n('close'), reopening: n('reopen'), recut: n('recut'), questions: questions.map((i) => i.id) };
+    const ops = targets.flatMap((i) => (field === 'status' ? statusOps(i, value) : [setOp(i, field, value)]));
+    // a change between Done and Canceled takes two ops
+    if (ops.length > MAX_BULK) {
+      error = `That is ${ops.length} changes, over the ${MAX_BULK} one plan takes. Pick fewer rows. Nothing was written.`;
+      phase = 'idle';
+      return;
+    }
     try {
-      pending = await plan(
-        targets.map((i) => setOp(i, field, value)),
-        reason,
-      );
-      skipped = items.length - noVersion.length - targets.length;
+      pending = await plan(ops, reason);
+      asked = now;
+      skipped = items.length - noVersion.length - questions.length - targets.length;
       phase = 'preview';
     } catch (e) {
       error = explain(e);
@@ -67,12 +83,12 @@
     phase = 'applying';
     try {
       const receipt = await apply(pending.planId, reason);
-      done = { receipt, count: targets.length, undone: false };
+      done = { receipt, count: asked.count, undone: false };
       error = '';
       pending = null;
       phase = 'idle';
       onclear();
-      await onchanged();
+      await reread();
     } catch (e) {
       error = explain(e);
       // not known whether it was written: the preview stays, and confirming again sends the same apply
@@ -82,6 +98,15 @@
       }
       pending = null;
       phase = 'idle';
+    }
+  }
+
+  async function reread() {
+    refreshing = true;
+    try {
+      await onchanged();
+    } finally {
+      refreshing = false;
     }
   }
 
@@ -97,7 +122,7 @@
       await undo(done.receipt);
       done = { ...done, undone: true };
       error = '';
-      await onchanged();
+      await reread();
     } catch (e) {
       error = explain(e);
     }
@@ -138,7 +163,11 @@
       {#if noVersion.length > 0}
         <span class="note" data-bulk-noversion>Can't edit (no version): {noVersion.map((i) => i.id).join(', ')}</span>
       {/if}
-      <button class="btn" type="button" disabled={!fieldDef || value === '' || targets.length === 0 || busy} onclick={() => void preview()}>
+      {#if questions.length > 0}
+        <span class="note" data-bulk-questions>Left out (answer or drop each question on its own page): {questions.map((i) => i.id).join(', ')}</span>
+      {/if}
+      {#if refreshing}<span class="note" role="status" data-bulk-refreshing>Reading the rows again</span>{/if}
+      <button class="btn" type="button" disabled={!fieldDef || value === '' || targets.length === 0 || busy || refreshing} onclick={() => void preview()}>
         Preview changes
       </button>
     {/if}
@@ -163,12 +192,21 @@
 <Sheet open={phase === 'preview' || phase === 'applying'} title="Preview of the change" onclose={cancel}>
   {#if pending}
     <p class="sum" data-bulk-summary>
-      Set {field} to {value} on {pending.rows.length || targets.length}
-      {(pending.rows.length || targets.length) === 1 ? 'item' : 'items'}. Nothing is written until you apply.
+      {#if asked.closing || asked.reopening || asked.recut}
+        {#if asked.closing}Close {tickets(asked.closing)} as {statusWord(asked.value)}.{/if}
+        {#if asked.reopening}Reopen {tickets(asked.reopening)} as {statusWord(asked.value)}.{/if}
+        {#if asked.recut}Change {tickets(asked.recut)} already closed to {statusWord(asked.value)}.{/if}
+        {#if asked.count > asked.closing + asked.reopening + asked.recut}Set status to {statusWord(asked.value)} on {tickets(asked.count - asked.closing - asked.reopening - asked.recut)}.{/if}
+      {:else}
+        Set {asked.field} to {asked.value} on {asked.count}
+        {asked.count === 1 ? 'item' : 'items'}.
+      {/if}
+      Nothing is written until you apply.
     </p>
+    {#if asked.questions.length > 0}<p class="note">Left out, a question with no answer: {asked.questions.join(', ')}.</p>{/if}
     {#if skipped > 0}<p class="note">{skipped} already {skipped === 1 ? 'has' : 'have'} this value and {skipped === 1 ? 'is' : 'are'} left out.</p>{/if}
     <ul class="rows" aria-label="What changes">
-      {#each pending.rows as r (r.id)}
+      {#each pending.rows as r, i (i)}
         <li data-preview-row={r.id}>
           <span class="rid">{r.id}</span>
           {#each r.changes as c (c.field)}
@@ -183,7 +221,7 @@
     {#if error}<p class="msg bad" role="alert" data-bulk-unknown>{error}</p>{/if}
     <div class="actions">
       <button class="btn btn-primary" type="button" disabled={phase === 'applying'} onclick={() => void confirm()}>
-        Apply to {targets.length} {targets.length === 1 ? 'item' : 'items'}
+        Apply to {asked.count} {asked.count === 1 ? 'item' : 'items'}
       </button>
       <button class="btn" type="button" disabled={phase === 'applying'} onclick={cancel}>Cancel</button>
     </div>

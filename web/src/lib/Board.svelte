@@ -77,8 +77,9 @@
                 disabled={moving.has(item.id)}
                 onchange={(e) => {
                   const v = e.currentTarget.value;
+                  // the list shows where the card is until the index says it moved (a move may be cancelled)
+                  e.currentTarget.value = item.status ?? '';
                   if (v !== '' && v !== item.status) void onmove(item, v);
-                  else e.currentTarget.value = item.status ?? '';
                 }}
               >
                 {#if !item.status || !known.has(item.status)}<option value="">{item.status ?? 'No status'}</option>{/if}

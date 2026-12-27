@@ -5,7 +5,7 @@
 // that plan, like every other write from the Portal.
 
 import { ApiFailure, Unconfirmed, confirmed, postJson } from './api';
-import { newKey } from './bulk';
+import { newKey, setOp } from './bulk';
 import type { Category } from './categories.svelte';
 import type { CommandEnvelope } from './types';
 import type { IndexItem } from './localIndex.svelte';
@@ -214,6 +214,41 @@ export function isStatusGroup(v: string): v is StatusGroup {
 export function statusGroup(kind: string, status: string | null): StatusGroup | null {
   if (!status) return null;
   return STATUS_GROUPS[kind]?.[status] ?? null;
+}
+
+/**
+ * How a status is set from a list or a board (FT-1940). A ticket is closed
+ * exactly when its status is a finished one (rule TK-001), so an update never
+ * crosses that line: into a finished status is a `close`, out of it a
+ * `reopen`. From done to canceled or back it is `recut`, a reopen and a close
+ * in one plan, or the old resolution would stay. The server picks the
+ * resolution from the status. A move this page knows neither end of is a plain
+ * update; a finished ticket is never updated out of its status.
+ */
+export function statusMove(item: IndexItem, status: string): 'close' | 'reopen' | 'recut' | 'update' {
+  const to = statusGroup(item.kind, status);
+  if (to === null && statusGroup(item.kind, item.status) === null) return 'update';
+  const was = CLOSED.has(item.status ?? '');
+  if (CLOSED.has(status) !== was) return was ? 'reopen' : 'close';
+  return was && statusGroup(item.kind, item.status) !== to ? 'recut' : 'update';
+}
+
+export function statusOps(item: IndexItem, status: string): Record<string, unknown>[] {
+  const move = statusMove(item, status);
+  if (move === 'update') return [setOp(item, 'status', status)];
+  if (!item.v) throw new Error(`${item.id} has no version, so it cannot be edited`);
+  const at = { id: item.id, expected_version: item.v };
+  if (move === 'recut') return [{ op: 'reopen', ...at }, { op: 'close', status, ...at }];
+  return [{ op: move, status, ...at }];
+}
+
+/**
+ * A move of an open question that only its own page can make: finishing it
+ * takes the owner's answer or a reason (TK-015, TK-016), and only an ask
+ * makes it `asked`.
+ */
+export function needsItsPage(item: IndexItem, status: string): boolean {
+  return item.kind === 'question' && item.status !== status && !CLOSED.has(item.status ?? '') && (CLOSED.has(status) || status === 'asked');
 }
 
 /** A status as words: `waiting_parts` reads "waiting parts". */
