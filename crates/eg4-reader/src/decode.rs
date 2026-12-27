@@ -225,7 +225,13 @@ pub struct Snapshot {
     pub settings: std::collections::BTreeMap<u16, u16>,
 }
 
-fn join_or_none(names: Vec<&str>) -> String {
+/// The text for one flag word. No bit set is "OK": Home Assistant shows a
+/// payload of "None" as unknown, which is what bits without a name still get.
+fn flag_text(word: u32, table: &[(u32, &'static str)]) -> String {
+    if word == 0 {
+        return "OK".to_string();
+    }
+    let names = flag_names(word, table);
     if names.is_empty() {
         "None".to_string()
     } else {
@@ -275,20 +281,14 @@ impl Snapshot {
             );
         }
         if let Some(f) = self.faults {
-            m.insert(
-                "fault".into(),
-                json!(join_or_none(flag_names(f, &FAULT_BITS))),
-            );
+            m.insert("fault".into(), json!(flag_text(f, &FAULT_BITS)));
             m.insert(
                 "fault_active".into(),
                 json!(if f != 0 { "ON" } else { "OFF" }),
             );
         }
         if let Some(w) = self.warnings {
-            m.insert(
-                "warning".into(),
-                json!(join_or_none(flag_names(w, &WARNING_BITS))),
-            );
+            m.insert("warning".into(), json!(flag_text(w, &WARNING_BITS)));
         }
         for (&r, &raw) in &self.settings {
             if let Some(reg) = crate::registers::by_reg(r) {
@@ -499,7 +499,7 @@ mod tests {
         let j = snap.to_json();
         assert_eq!(j["battery_voltage"], 53.8);
         assert_eq!(j["working_mode"], "Off-Grid");
-        assert_eq!(j["fault"], "None");
+        assert_eq!(j["fault"], "OK");
         assert_eq!(j["fault_active"], "OFF");
         assert_eq!(j["warning"], "Overload");
         assert_eq!(j["cfg_max_charging_voltage"], 56.4);

@@ -80,7 +80,8 @@ Per inverter (a Home Assistant device named after `name`):
   temperature; mains voltage, frequency and power. Some rarely useful ones
   (inverter side values) are created disabled.
 - **Working mode** (Power On, Standby, Mains, Off-Grid, Bypass, Charging,
-  Fault), **Fault** and **Warning** (the names of the active flag bits), and a
+  Fault), **Fault** and **Warning** (the names of the active flag bits, or
+  `OK` when none is set; before 0.1.9 that showed as unknown), and a
   **Fault active** problem sensor.
 - **Up** (connectivity) and **Health** (`up`, `degraded`, `down`): up means a
   good read within three polls (at least 15 s) and fewer than three failed polls
