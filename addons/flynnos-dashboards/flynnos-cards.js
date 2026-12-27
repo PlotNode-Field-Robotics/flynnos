@@ -16,7 +16,7 @@
  * FlynnOS status export entities (arcade_flynnos_*: HA builds the id from the
  * device name "ARCADE FlynnOS") are picked up when present and never required.
  */
-const VERSION = '0.3.8';
+const VERSION = '0.3.9';
 const BASE = (() => { try { return new URL('.', import.meta.url).href; } catch (e) { return '/local/flynnos/'; } })();
 
 /* ---------- icons (same set as the approved mockups) ---------- */
@@ -409,6 +409,12 @@ svg text{font-family:var(--mono)}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 `;
 
+/* iPhone scroll: WebKit has no scroll anchoring, so a card that is redrawn while the page moves can throw
+ * the page back up. Cards wait until the finger and the page are still, and keep their height while redrawn. */
+let MOVED = 0;
+['scroll', 'touchmove', 'wheel'].forEach((e) => window.addEventListener(e, () => { MOVED = Date.now(); }, { passive: true, capture: true }));
+const STILL_MS = 350;
+
 /* ---------- base class ---------- */
 class FO extends HTMLElement {
   constructor() { super(); this.attachShadow({ mode: 'open' }); this._cfg = {}; this._sig = null; this._ready = false; this._x = ''; }
@@ -441,12 +447,19 @@ class FO extends HTMLElement {
   _paint() {
     if (!this._hass) return;
     if (!this.isConnected) { this._dirty = true; return; }
-    this._dirty = false; this._last = Date.now(); if (this._pt) { clearTimeout(this._pt); this._pt = null; }
+    if (this._pt) { clearTimeout(this._pt); this._pt = null; }
+    const still = STILL_MS - (Date.now() - MOVED);
+    if (this._html && still > 0) { this._pt = setTimeout(() => { this._pt = null; this._paint(); }, still); return; }
+    this._dirty = false; this._last = Date.now();
     try {
-      this.shadowRoot.innerHTML = `<style>${CSS}${this.constructor.css || ''}</style>${this.render(this._hass, this._cfg)}`;
+      const html = `<style>${CSS}${this.constructor.css || ''}</style>${this.render(this._hass, this._cfg)}`;
+      if (html === this._html && this.shadowRoot.firstChild) return;
+      const tall = this.offsetHeight;
+      if (tall) { this.style.minHeight = tall + 'px'; clearTimeout(this._hold); this._hold = setTimeout(() => { this.style.minHeight = ''; }, 700); }
+      this._html = html; this.shadowRoot.innerHTML = html;
       if (this.afterPaint) this.afterPaint(this._hass, this._cfg);
     } catch (e) {
-      console.error('flynnos card error', this.localName, e);
+      console.error('flynnos card error', this.localName, e); this._html = '';
       this.shadowRoot.innerHTML = `<style>${CSS}</style><section class="panel ember"><div class="empty">${esc(this.localName)}: ${esc(e.message)}</div></section>`;
     }
   }
