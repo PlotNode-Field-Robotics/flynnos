@@ -322,6 +322,23 @@ fn a_silence_held_back_reads_silent_in_health_and_says_why() {
 }
 
 #[test]
+fn the_briefs_quiet_list_agrees_with_health_about_a_held_silence() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0, T0 + 25 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    let quiet = |at: i64| kora.brief_block(at)["quiet_devices"].clone();
+    kora.tick(T0 + MIN, None);
+    assert_eq!(quiet(T0 + MIN), serde_json::json!([]));
+    kora.tick(T0 + 20 * MIN, None);
+    assert_eq!(
+        quiet(T0 + 20 * MIN),
+        serde_json::json!(["DV-13 (planned work)"])
+    );
+    kora.tick(T0 + 26 * MIN, None);
+    assert_eq!(quiet(T0 + 26 * MIN), serde_json::json!(["DV-13"]));
+}
+
+#[test]
 fn time_kora_was_down_counts_against_what_windows_may_hide() {
     let (t, kora, _k) = silent_since_first_heartbeat();
     let w = window_for("DV-13", "update", T0, T0 + 20 * MIN);

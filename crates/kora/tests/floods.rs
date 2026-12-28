@@ -327,3 +327,54 @@ fn many_summaries_an_hour_add_up_with_their_repeats() {
     assert_eq!(items(&kora), [Urgency::Normal]);
     assert!(is_open(&kora));
 }
+
+#[test]
+fn a_slow_devices_flood_stays_one_open_row_between_summaries() {
+    const SLOW: i64 = 7 * HOUR;
+    let t = Tmp::new("flood-slow");
+    let kora = open(t.path(), T0);
+    let k = enrol(&kora, "DV-13", T0);
+    // made at hour `h` by the device's clock, sent and received seven later
+    let said = |h: i64, n: u64| {
+        let made = T0 + h * HOUR;
+        say_one(&kora, &k, made, made + SLOW, n, 1);
+    };
+    let snapshots = || {
+        std::fs::read_to_string(t.path().join("kora/real/incidents.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("flood:DV-13:"))
+            .count()
+    };
+    for h in 0..72 {
+        said(h, 30);
+    }
+    said(72, 30_000);
+    for h in 73..=90 {
+        let before = snapshots();
+        said(h, 30_000);
+        let after = snapshots();
+        assert_eq!(after, before + 1, "hour {h}");
+        for i in 0..6 {
+            kora.tick(T0 + h * HOUR + SLOW + i * 10 * MIN, None);
+            assert!(is_open(&kora), "hour {h}, tick {i}");
+        }
+        // a tick may compact the file (once a day), never add to it
+        assert!(snapshots() <= after, "hour {h}: a tick wrote the row");
+    }
+    assert_eq!(items(&kora), [Urgency::Normal]);
+}
+
+#[test]
+fn a_flood_that_stopped_at_48_hours_is_not_called_usual() {
+    let (_t, kora, k) = watched(72, 30);
+    for h in 72..=119 {
+        hour(&kora, &k, h, 30_000);
+    }
+    for h in 120..=127 {
+        hour(&kora, &k, h, 30);
+    }
+    assert!(!is_open(&kora));
+    let said = rows(&kora)[0].1.clone();
+    assert!(!said.contains("taken as usual"), "{said}");
+}

@@ -24,6 +24,11 @@
 //! line is the new usual: the row closes and says so, and is not said again.
 //! The high hours count toward the usual, so a flood that stopped and comes
 //! back within about two days of counts is usually not said again.
+//! So do spikes never said: two single hours far over the usual among the
+//! last [`KEPT_HOURS`] counted put the line at three times the smaller one,
+//! and a lasting flood no bigger than that, starting while both are among
+//! them, is never said, because its own hours then hold the line up
+//! (accepted: quiet over complete).
 //!
 //! Hours with planned work, and summaries older than the hour being counted
 //! (a clock set back), are left out.
@@ -181,16 +186,16 @@ impl Counted {
         self.sum = self.sum.saturating_add(n);
         self.last_ms = self.last_ms.max(time_ms);
         if let Some(run) = self.run.as_mut().filter(|r| r.raised) {
-            if run.hours >= KEPT_HOURS {
-                self.run = None;
-                return Some(Flood::Settled {
-                    usual: self.middle(),
-                });
-            }
             if time_ms.saturating_sub(run.over_ms) > QUIET_MS {
                 self.run = None;
             } else if self.sum <= run.line {
                 return None;
+            } else if run.hours >= KEPT_HOURS {
+                // said only while it is still over the line
+                self.run = None;
+                return Some(Flood::Settled {
+                    usual: self.middle(),
+                });
             } else {
                 run.hour = hour;
                 run.over_ms = time_ms;
@@ -326,7 +331,8 @@ impl Engine {
         });
         if let Some(r) = same.and_then(|id| self.incidents.get_mut(&id)) {
             r.closed_ms = None;
-            r.last_ms = r.last_ms.max(time_ms);
+            // Kora's time, as closing is judged: the device's may be slow
+            r.last_ms = r.last_ms.max(now_ms);
             self.dirty.insert(r.id.clone());
             return None;
         }
@@ -348,7 +354,7 @@ impl Engine {
             urgency: Urgency::Normal,
             severity: Severity::Warning,
             opened_ms: time_ms,
-            last_ms: time_ms,
+            last_ms: now_ms,
             closed_ms: None,
             count: 1,
             cause: Cause {
