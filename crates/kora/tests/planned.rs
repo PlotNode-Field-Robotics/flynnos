@@ -62,6 +62,10 @@ impl DeviceDirectory for Dir {
 }
 
 fn open(dir: &Path) -> Kora {
+    open_at(dir, T0)
+}
+
+fn open_at(dir: &Path, now: i64) -> Kora {
     let log: kora::Log = Arc::new(|_: Level, _: &str| {});
     Kora::open(
         KoraConfig {
@@ -74,7 +78,7 @@ fn open(dir: &Path) -> Kora {
         Arc::new(Dir),
         Arc::new(kora::store::utc_day),
         log,
-        T0,
+        now,
     )
     .unwrap()
 }
@@ -286,6 +290,68 @@ fn windows_one_after_another_cannot_hide_a_silence_for_more_than_one_window() {
     assert_eq!(silence_incidents(&kora, T0 + 30 * MIN), 1);
     assert_eq!(silence_plans(&kora), 1);
     assert_eq!(kora.take_alerts(), 1);
+}
+
+fn health(kora: &Kora, now: i64) -> serde_json::Value {
+    kora.health_view(now)["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == "DV-13")
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn a_silence_held_back_reads_silent_in_health_and_says_why() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0, T0 + 25 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + MIN, None);
+    assert_eq!(health(&kora, T0 + MIN)["state"], "ok");
+    kora.tick(T0 + 20 * MIN, None);
+    let d = health(&kora, T0 + 20 * MIN);
+    assert_eq!(d["state"], "silent", "{d}");
+    assert_eq!(d["silent_explained_by"], "planned_work", "{d}");
+    assert_eq!(silence_incidents(&kora, T0 + 20 * MIN), 0);
+    // raised: silent, and no work explains it any more
+    kora.tick(T0 + 26 * MIN, None);
+    let d = health(&kora, T0 + 26 * MIN);
+    assert_eq!(d["state"], "silent", "{d}");
+    assert!(d.get("silent_explained_by").is_none(), "{d}");
+}
+
+#[test]
+fn time_kora_was_down_counts_against_what_windows_may_hide() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0, T0 + 20 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    drop(kora);
+    // twenty minutes down, and another window follows the first
+    let kora = open_at(t.path(), T0 + 24 * MIN);
+    let w = window_for("DV-13", "update", T0 + 18 * MIN, T0 + 45 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 25 * MIN, None);
+    assert_eq!(silence_incidents(&kora, T0 + 25 * MIN), 0);
+    kora.tick(T0 + 30 * MIN, None);
+    assert_eq!(silence_incidents(&kora, T0 + 30 * MIN), 1);
+    assert_eq!(kora.take_alerts(), 1);
+}
+
+#[test]
+fn an_outage_of_koras_longer_than_a_window_raises_nothing_by_itself() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    kora.tick(T0 + MIN, None);
+    drop(kora);
+    let back = T0 + 41 * MIN;
+    let w = window_for("DV-13", "update", back - MIN, back + 10 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    let kora = open_at(t.path(), back);
+    // not overdue by her own up time yet
+    kora.tick(back, None);
+    assert_eq!(silence_incidents(&kora, back), 0);
+    assert_eq!(kora.take_alerts(), 0);
 }
 
 #[test]

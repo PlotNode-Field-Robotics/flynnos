@@ -114,6 +114,19 @@ fn enrol(kora: &Kora, device: &str, now: i64) -> Ed25519KeyPair {
 
 const HOUR: i64 = 60 * MIN;
 
+/// One summary of `n` lines each, `repeat` times over, made at `made` and
+/// sent at `now`.
+fn say_one(kora: &Kora, k: &Ed25519KeyPair, made: i64, now: i64, n: u64, repeat: u64) {
+    let message = format!("mac chatter: {n} lines from kernel in 300s (rolled up)");
+    let mut e = Event::new("DV-13", Source::Journal, made, Severity::Info, message)
+        .with_field("rollup", "mac chatter")
+        .with_field("rolled", n.to_string());
+    e.count = repeat;
+    let b = batch_of("DV-13", &format!("b-{made}-{now}"), vec![e], now);
+    let r = post(kora, k, &b, now);
+    assert_eq!(r.status, 200, "{r:?}");
+}
+
 /// One hour's summary saying `n` lines.
 fn say(kora: &Kora, k: &Ed25519KeyPair, hour: i64, n: u64) {
     let now = T0 + hour * HOUR;
@@ -193,4 +206,124 @@ fn the_usual_count_survives_a_restart() {
     let kora = open(t.path(), T0 + 72 * HOUR);
     say(&kora, &k, 73, 3000);
     assert_eq!(items(&kora), [Urgency::Normal]);
+}
+
+/// The flood incidents: open or not, and what they say.
+fn rows(kora: &Kora) -> Vec<(bool, String)> {
+    kora.with_real(|e| {
+        e.incidents()
+            .filter(|r| r.fingerprint.starts_with("flood:DV-13:"))
+            .map(|r| (r.is_open(), r.cause.message.clone()))
+            .collect()
+    })
+}
+
+fn is_open(kora: &Kora) -> bool {
+    let all = rows(kora);
+    assert_eq!(all.len(), 1, "{all:?}");
+    all[0].0
+}
+
+/// An hour with `n` lines, then Kora's scheduled work.
+fn hour(kora: &Kora, k: &Ed25519KeyPair, h: i64, n: u64) {
+    say(kora, k, h, n);
+    kora.tick(T0 + h * HOUR + MIN, None);
+}
+
+#[test]
+fn a_flood_stays_open_while_it_lasts_and_closes_hours_after_it() {
+    let (_t, kora, k) = watched(72, 30);
+    hour(&kora, &k, 72, 30_000);
+    for h in 73..=90 {
+        hour(&kora, &k, h, 30_000);
+        assert!(is_open(&kora), "hour {h}");
+    }
+    for h in 91..=95 {
+        hour(&kora, &k, h, 30);
+        assert!(is_open(&kora), "hour {h}");
+    }
+    hour(&kora, &k, 96, 30);
+    kora.tick(T0 + 96 * HOUR + 2 * MIN, None);
+    assert!(!is_open(&kora));
+    assert_eq!(items(&kora), [Urgency::Normal]);
+}
+
+#[test]
+fn a_level_that_stays_becomes_usual_and_the_row_says_so() {
+    let (_t, kora, k) = watched(72, 30);
+    for h in 72..=119 {
+        hour(&kora, &k, h, 30_000);
+    }
+    assert!(is_open(&kora));
+    hour(&kora, &k, 120, 30_000);
+    assert!(!is_open(&kora));
+    let said = rows(&kora)[0].1.clone();
+    assert!(said.contains("now taken as usual"), "{said}");
+    for h in 121..160 {
+        hour(&kora, &k, h, 30_000);
+    }
+    assert!(!is_open(&kora));
+    assert_eq!(items(&kora), [Urgency::Normal]);
+}
+
+#[test]
+fn a_raised_flood_is_still_open_after_a_restart() {
+    let (t, kora, k) = watched(72, 30);
+    hour(&kora, &k, 72, 30_000);
+    hour(&kora, &k, 73, 30_000);
+    drop(kora);
+    let kora = open(t.path(), T0 + 73 * HOUR + 2 * MIN);
+    for h in 74..=90 {
+        hour(&kora, &k, h, 30_000);
+        assert!(is_open(&kora), "hour {h}");
+    }
+    assert_eq!(items(&kora), [Urgency::Normal]);
+}
+
+#[test]
+fn a_flood_closed_while_its_summaries_were_late_opens_again() {
+    let (_t, kora, k) = watched(72, 30);
+    hour(&kora, &k, 72, 30_000);
+    hour(&kora, &k, 73, 30_000);
+    let now = T0 + 82 * HOUR;
+    kora.tick(now, None);
+    assert!(!is_open(&kora));
+    for h in 74..=82 {
+        say_one(&kora, &k, T0 + h * HOUR, now + h * MIN, 30_000, 1);
+    }
+    assert!(is_open(&kora));
+    assert_eq!(items(&kora), [Urgency::Normal]);
+}
+
+#[test]
+fn many_summaries_an_hour_add_up_with_their_repeats() {
+    let t = Tmp::new("flood-often");
+    let kora = open(t.path(), T0);
+    let k = enrol(&kora, "DV-13", T0);
+    // as roll-ups come, every five minutes: 120 lines an hour, some folded
+    for h in 0..72 {
+        for i in 0..9 {
+            let at = T0 + h * HOUR + i * 5 * MIN;
+            say_one(&kora, &k, at, at, 10, if i == 8 { 4 } else { 1 });
+        }
+    }
+    // 3,000 an hour, and only 300 if repeats were not counted
+    let jump = |h: i64, i: i64| {
+        let at = T0 + h * HOUR + i * 10 * MIN;
+        say_one(&kora, &k, at, at, 50, 10);
+    };
+    for i in 0..6 {
+        jump(72, i);
+    }
+    assert_eq!(items(&kora), [], "one hour");
+    jump(73, 0);
+    jump(73, 1);
+    assert_eq!(items(&kora), [], "still under the line this hour");
+    jump(73, 2);
+    assert_eq!(items(&kora), [Urgency::Normal]);
+    for i in 3..6 {
+        jump(73, i);
+    }
+    assert_eq!(items(&kora), [Urgency::Normal]);
+    assert!(is_open(&kora));
 }

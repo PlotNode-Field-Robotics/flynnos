@@ -168,6 +168,20 @@ pub struct HbState {
     pub collectors_failing: Vec<String>,
     #[serde(default)]
     pub silent: bool,
+    /// When the last heartbeat really came. A restart of Kora moves
+    /// `last_ms` forward by the time she was away, and never this. `None`:
+    /// no heartbeat yet, or a state file from before it was kept.
+    #[serde(default)]
+    pub heard_ms: Option<i64>,
+}
+
+impl HbState {
+    /// Is it less than one window's longest length since this device was
+    /// really heard? Only then may planned work hold its silence back.
+    fn within_one_window(&self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.heard_ms.unwrap_or(self.last_ms))
+            < kora_core::planned::MAX_WINDOW_MS
+    }
 }
 
 /// One ticket per incident fingerprint.
@@ -1076,6 +1090,7 @@ impl Kora {
                     held: h.held,
                     collectors_failing: failing,
                     silent: false,
+                    heard_ms: Some(now_ms),
                 },
             );
             // the unit list the device told her, or none: then what she
@@ -1489,6 +1504,7 @@ impl Kora {
                     held: 0,
                     collectors_failing: Vec::new(),
                     silent: false,
+                    heard_ms: None,
                 });
                 // a sleepy device (a laptop) is silent only after days;
                 // until then it is asleep and shows when it was last seen
@@ -1513,9 +1529,11 @@ impl Kora {
                 // FT-1678: planned work explains the silence, so no incident
                 // and no alert yet; raised once the work ends. However many
                 // windows follow each other, none hides a silence for longer
-                // than one window can last
-                let waiting = explained
-                    && now_ms.saturating_sub(h.last_ms) < kora_core::planned::MAX_WINDOW_MS;
+                // than one window can last, by the clock: time Kora was away
+                // counts. Only an overdue heartbeat raises it, and overdue is
+                // judged without that time, so an outage of hers raises
+                // nothing that would not be raised without the window
+                let waiting = explained && h.within_one_window(now_ms);
                 let open_now = overdue && !h.silent && !waiting;
                 if open_now {
                     h.silent = true;

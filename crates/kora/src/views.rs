@@ -159,6 +159,21 @@ impl Kora {
         let names = self.names(ids.iter());
         let g = lock(&self.inner);
         let today = now_ms.div_euclid(crate::store::DAY_MS);
+        // FT-1678: silent, and held back because planned work explains it
+        let held_by_work = |d: &str| {
+            !self.cfg.sleepy_devices.iter().any(|s| s == d)
+                && g.hb.get(d).is_some_and(|h| {
+                    !h.silent
+                        && h.within_one_window(now_ms)
+                        && kora_core::detect::heartbeat_overdue(
+                            h.last_ms,
+                            h.interval_ms,
+                            self.cfg.heartbeat_misses,
+                            now_ms,
+                        )
+                        && g.real.silence_explained(d, now_ms)
+                })
+        };
         let devices: Vec<Value> = ids
             .iter()
             .map(|d| {
@@ -180,8 +195,9 @@ impl Kora {
                     .filter(|r| r.is_open() && r.devices.contains(d))
                     .count();
                 let watched_by = g.watched_by(d);
-                let watcher_silent =
-                    watched_by.is_some_and(|w| g.hb.get(w).is_some_and(|h| h.silent));
+                let watcher_silent = watched_by
+                    .is_some_and(|w| g.hb.get(w).is_some_and(|h| h.silent) || held_by_work(w));
+                let planned = enrolled.is_some() && held_by_work(d);
                 // a sleepy device (a laptop) past its usual heartbeat is
                 // asleep, not silent: the Portal shows when it was last seen
                 let sleepy = self.cfg.sleepy_devices.contains(d);
@@ -216,7 +232,7 @@ impl Kora {
                     (None, _) if watched_by.is_some() && open > 0 => "watched_trouble",
                     (None, _) if watched_by.is_some() => "watched",
                     (None, _) => "not_enrolled",
-                    (Some(_), Some(h)) if h.silent => "silent",
+                    (Some(_), Some(h)) if h.silent || planned => "silent",
                     (Some(_), Some(_)) if asleep => "asleep",
                     (Some(_), Some(h)) if h.seq == 0 && h.tentacle_version.is_empty() => "never_heard",
                     (Some(_), Some(_)) if open > 0 => "trouble",
@@ -248,6 +264,9 @@ impl Kora {
                     "events_today": g.events_today.get(d).filter(|(day, _)| *day == today).map_or(0, |(_, n)| *n),
                     "open_incidents": open,
                 });
+                if planned && !is_off {
+                    row["silent_explained_by"] = json!("planned_work");
+                }
                 // FT-1374: only where the device's map expects something
                 if let Some(x) = g.real.expected_health(d, now_ms) {
                     row["expected"] = x;

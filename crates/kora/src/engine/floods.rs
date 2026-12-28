@@ -17,9 +17,16 @@
 //! * **Lasting** is two clock hours in a row, at least [`LASTING_MS`] from
 //!   the first summary over the line to the one that raises it.
 //!
-//! Once raised, the high hours count as usual too, so a level that stays is
-//! said once. Hours with planned work, and summaries older than the hour
-//! being counted (a clock set back), are left out.
+//! **A raised flood** keeps the line it was raised over, so it stays one
+//! open row while its counts are over that line, also across a restart. It
+//! closes [`QUIET_MS`] after the last summary over it (a flood back sooner is
+//! the same row). **A level that stays** for [`KEPT_HOURS`] hours over the
+//! line is the new usual: the row closes and says so, and is not said again.
+//! The high hours count toward the usual, so a flood that stopped and comes
+//! back within about two days of counts is usually not said again.
+//!
+//! Hours with planned work, and summaries older than the hour being counted
+//! (a clock set back), are left out.
 
 use super::*;
 
@@ -42,7 +49,8 @@ const MAX_NAMES: usize = 32;
 const MAX_DEVICES: usize = 64;
 /// A name not counted for this long is forgotten.
 const FORGET_MS: i64 = 30 * 24 * HOUR_MS;
-/// The incident closes this long after the last summary over the line.
+/// A raised flood ends, and its incident closes, this long after the last
+/// summary over its line.
 const QUIET_MS: i64 = 6 * HOUR_MS;
 /// Longest name, and most lines one summary is believed to stand for.
 const MAX_NAME: usize = 48;
@@ -59,6 +67,14 @@ struct Run {
     held: Option<u64>,
     #[serde(default)]
     raised: bool,
+    /// Once raised: the line it was raised over, the last summary over it,
+    /// and the hours that were over it.
+    #[serde(default)]
+    line: u64,
+    #[serde(default)]
+    over_ms: i64,
+    #[serde(default)]
+    hours: usize,
 }
 
 /// What is kept about one name on one device.
@@ -76,12 +92,17 @@ pub(super) struct Counted {
     run: Option<Run>,
 }
 
-/// An hour that stayed far over the usual.
-struct Flood {
-    sum: u64,
-    usual: u64,
-    /// Said now for the first time in this run.
-    new: bool,
+/// What a count says of a raised flood.
+enum Flood {
+    /// An hour that stayed far over the usual.
+    Over {
+        sum: u64,
+        usual: u64,
+        /// Said now for the first time in this run.
+        new: bool,
+    },
+    /// The level stayed so long that it is the usual now.
+    Settled { usual: u64 },
 }
 
 impl Counted {
@@ -102,19 +123,34 @@ impl Counted {
     fn turn(&mut self, hour: i64) {
         let over = self.run.as_ref().is_some_and(|r| r.hour == self.hour);
         match self.run.as_mut() {
-            Some(r) if over && !r.raised => {
+            // a raised run outlasts hours under its line: see `count`
+            Some(r) if r.raised => {
+                r.hours += usize::from(over);
+                self.keep(self.sum);
+            }
+            Some(r) if over => {
                 if let Some(before) = r.held.replace(self.sum) {
                     self.keep(before);
                 }
             }
             _ => self.keep(self.sum),
         }
-        // an hour under the line, or one with no count at all, ends the run
-        if !over || hour != self.hour.saturating_add(1) {
+        // before it is raised, an hour under the line, or one with no count
+        // at all, ends the run
+        if self.run.as_ref().is_some_and(|r| !r.raised)
+            && (!over || hour != self.hour.saturating_add(1))
+        {
             self.end_run();
         }
         self.hour = hour;
         self.sum = 0;
+    }
+
+    /// The middle of the hours kept.
+    fn middle(&self) -> u64 {
+        let mut all: Vec<u64> = self.past.iter().copied().collect();
+        all.sort_unstable();
+        all.get(all.len() / 2).copied().unwrap_or(0)
     }
 
     /// The usual count of an hour, and the line above which it is a flood.
@@ -124,7 +160,7 @@ impl Counted {
         }
         let mut all: Vec<u64> = self.past.iter().copied().collect();
         all.sort_unstable();
-        let middle = all[all.len() / 2];
+        let middle = self.middle();
         let second = all[all.len() - 2];
         let line = middle
             .saturating_mul(FACTOR)
@@ -144,6 +180,28 @@ impl Counted {
         }
         self.sum = self.sum.saturating_add(n);
         self.last_ms = self.last_ms.max(time_ms);
+        if let Some(run) = self.run.as_mut().filter(|r| r.raised) {
+            if run.hours >= KEPT_HOURS {
+                self.run = None;
+                return Some(Flood::Settled {
+                    usual: self.middle(),
+                });
+            }
+            if time_ms.saturating_sub(run.over_ms) > QUIET_MS {
+                self.run = None;
+            } else if self.sum <= run.line {
+                return None;
+            } else {
+                run.hour = hour;
+                run.over_ms = time_ms;
+                let sum = self.sum;
+                return Some(Flood::Over {
+                    sum,
+                    usual: self.middle(),
+                    new: false,
+                });
+            }
+        }
         let (usual, line) = self.usual()?;
         if self.sum <= line {
             return None;
@@ -151,25 +209,25 @@ impl Counted {
         let run = self.run.get_or_insert(Run {
             since_ms: time_ms,
             hour,
-            held: None,
-            raised: false,
+            ..Run::default()
         });
         run.hour = hour;
-        let mut new = false;
-        let mut held = None;
-        if !run.raised && run.held.is_some() && time_ms - run.since_ms >= LASTING_MS {
-            run.raised = true;
-            new = true;
-            held = run.held.take();
+        if run.held.is_none() || time_ms - run.since_ms < LASTING_MS {
+            return None;
         }
-        let raised = run.raised;
+        run.raised = true;
+        run.line = line;
+        run.over_ms = time_ms;
+        // the hour before this one
+        run.hours = 1;
+        let held = run.held.take();
         if let Some(held) = held {
             self.keep(held);
         }
-        raised.then_some(Flood {
+        Some(Flood::Over {
             sum: self.sum,
             usual,
-            new,
+            new: true,
         })
     }
 }
@@ -238,21 +296,41 @@ impl Engine {
             })
             .count(n, time_ms)?;
         let fingerprint = format!("{PREFIX}{}:{name}", e.device);
-        let message = format!(
-            "{name}: {} lines counted in an hour, usually about {}",
-            flood.sum, flood.usual
-        );
-        if let Some(r) = self
+        let open = self
             .incidents
-            .values_mut()
+            .values()
             .find(|r| r.is_open() && r.fingerprint == fingerprint)
-        {
+            .map(|r| r.id.clone());
+        let (sum, usual, new) = match flood {
+            Flood::Over { sum, usual, new } => (sum, usual, new),
+            Flood::Settled { usual } => {
+                let id = open?;
+                let r = self.incidents.get_mut(&id)?;
+                r.closed_ms = Some(now_ms);
+                r.cause.message = format!(
+                    "{name}: about {usual} lines an hour for {KEPT_HOURS} hours, now taken as usual"
+                );
+                self.dirty.insert(id);
+                return None;
+            }
+        };
+        let message = format!("{name}: {sum} lines counted in an hour, usually about {usual}");
+        // one that closed while its run goes on (Kora was away, and the
+        // summaries come late) opens again: the same flood, not a new one
+        let same = open.or_else(|| {
+            self.incidents
+                .values()
+                .filter(|r| !new && r.fingerprint == fingerprint)
+                .max_by_key(|r| r.closed_ms)
+                .map(|r| r.id.clone())
+        });
+        if let Some(r) = same.and_then(|id| self.incidents.get_mut(&id)) {
+            r.closed_ms = None;
             r.last_ms = r.last_ms.max(time_ms);
             self.dirty.insert(r.id.clone());
             return None;
         }
-        // closed by hand or by quiet while the run goes on: not said twice
-        if !flood.new {
+        if !new {
             return None;
         }
         let id = hash::id("finc-", &[&fingerprint, &now_ms.to_string()]);
@@ -323,7 +401,7 @@ mod tests {
     }
 
     fn said(c: &mut Counted, n: u64, time_ms: i64) -> bool {
-        c.count(n, time_ms).is_some_and(|f| f.new)
+        matches!(c.count(n, time_ms), Some(Flood::Over { new: true, .. }))
     }
 
     #[test]
