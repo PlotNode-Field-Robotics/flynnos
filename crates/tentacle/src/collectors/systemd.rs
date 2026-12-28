@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kora_core::planner::Units;
+use kora_core::planner::{FIELD_FAILED_SINCE_MS, Units};
 use kora_core::reality::MAX_UNITS;
 
 use kora_core::{Event, Severity, Source};
@@ -457,6 +457,10 @@ impl Tracker {
                 // the very failure that is already in the spool, said once
                 // more: the planner makes no new plan of it. Without
                 // systemd's stamp two failures cannot be told apart.
+                // when it began, to know a plan made of this failure
+                if let Some(t) = u.since.split(';').find_map(parse_utc_stamp) {
+                    e = e.with_field(FIELD_FAILED_SINCE_MS, t.to_string());
+                }
                 if !u.since.is_empty() && self.said.kept(&u.id).is_some_and(|f| f.what == what) {
                     e = e.with_field("again", "yes");
                 }
@@ -640,7 +644,10 @@ impl Systemd {
         // by every name, for the state report
         let mut oneshot_names = BTreeSet::new();
         for chunk in units.chunks(100) {
+            // UTC so the state-change time can be read
             let mut argv = vec![
+                "/usr/bin/env".into(),
+                "TZ=UTC".into(),
                 self.systemctl.clone(),
                 "show".into(),
                 "--no-pager".into(),

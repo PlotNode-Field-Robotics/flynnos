@@ -451,7 +451,9 @@ impl Engine {
         for s in suppressed {
             if !matches!(
                 s.reason,
-                SuppressReason::Cooldown { .. } | SuppressReason::Escalated
+                SuppressReason::Cooldown { .. }
+                    | SuppressReason::Escalated
+                    | SuppressReason::Repeat
             ) || !UNIT_PLAYBOOKS.contains(&s.playbook.as_str())
             {
                 continue;

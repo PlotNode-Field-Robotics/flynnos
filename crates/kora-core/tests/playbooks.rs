@@ -3512,24 +3512,65 @@ fn a_cooldown_from_a_clock_since_set_back_is_not_running() {
     assert!(p.plan(&e, &ctx_at(T0 - 5000, &[])).plans.is_empty());
 }
 
-/// FT-1393: the daily word that a unit is still failed makes no new plan,
-/// and is planned when nothing was ever planned for that failure.
+/// What the Tentacle's poll says of a unit failed since `since`.
+fn polled(since: i64, now: i64, again: bool) -> Event {
+    let mut e = ev(Source::Systemd, "Failed with result 'exit-code'.")
+        .with_unit("pg-web.service")
+        .with_field("seen_by", "systemctl")
+        .with_field("failed_since_ms", since.to_string());
+    e.time_ms = now;
+    if again {
+        e = e.with_field("again", "yes");
+    }
+    e
+}
+
+/// FT-1393: the daily word that a unit is still failed makes no new plan.
+/// Only of the failure that was planned: another one is planned even when
+/// its first word was lost.
 #[test]
 fn a_unit_still_failed_a_day_on_is_not_planned_again() {
     const DAY: i64 = 86_400_000;
-    let failed = ev(Source::Systemd, "Failed with result 'exit-code'.")
-        .with_unit("pg-web.service")
-        .with_field("seen_by", "systemctl");
-    let again = failed.clone().with_field("again", "yes");
     let mut p = planner();
-    assert_eq!(p.plan(&failed, &ctx_at(T0, &[])).plans.len(), 1);
+    let plan = |p: &mut Planner, since: i64, now: i64, again: bool| {
+        p.plan(&polled(since, now, again), &ctx_at(now, &[]))
+    };
+    assert_eq!(plan(&mut p, T0, T0 + 20_000, false).plans.len(), 1);
+    let key = plan_key_of(&p);
     for day in 1..4 {
-        let out = p.plan(&again, &ctx_at(T0 + day * DAY, &[]));
+        let out = plan(&mut p, T0, T0 + day * DAY, true);
         assert!(out.plans.is_empty(), "{:?}", out.plans);
         assert_eq!(out.suppressed[0].reason, SuppressReason::Repeat);
+        // resolving the incident does not make it a new failure
+        p.resolved("unit_failed", DEV, &key);
     }
-    // a new failure has no `again`
-    assert_eq!(p.plan(&failed, &ctx_at(T0 + 4 * DAY, &[])).plans.len(), 1);
-    // never planned here: the repeat is the first word of it
-    assert_eq!(planner().plan(&again, &ctx_at(T0, &[])).plans.len(), 1);
+    // it recovered and failed again, and that word never arrived
+    let second = T0 + 4 * DAY;
+    assert_eq!(plan(&mut p, second, second + DAY, true).plans.len(), 1);
+    assert!(
+        plan(&mut p, second, second + 2 * DAY, true)
+            .plans
+            .is_empty()
+    );
+
+    // a state saved without the mark leads to planning
+    let mut old = p.state().clone();
+    old.tracks.retain(|k, _| !k.starts_with('~'));
+    let mut q = planner();
+    q.set_state(old).expect("state");
+    assert_eq!(plan(&mut q, second, second + 3 * DAY, true).plans.len(), 1);
+    // and so does a repeat that does not say when it began
+    let mut unsaid = polled(second, second + 4 * DAY, true);
+    unsaid.fields.remove("failed_since_ms");
+    let out = q.plan(&unsaid, &ctx_at(second + 4 * DAY, &[]));
+    assert_eq!(out.plans.len(), 1);
+}
+
+/// The key of the one unit_failed track.
+fn plan_key_of(p: &Planner) -> String {
+    let prefix = format!("unit_failed|{DEV}|");
+    let mut keys = p.state().tracks.keys();
+    keys.find_map(|k| k.strip_prefix(&prefix))
+        .expect("a track")
+        .to_string()
 }

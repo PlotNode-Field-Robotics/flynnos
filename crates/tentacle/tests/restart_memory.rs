@@ -137,6 +137,15 @@ fn a_lost_or_damaged_unit_memory_means_telling() {
 }
 
 #[test]
+fn a_failed_unit_says_when_it_failed() {
+    let m = tmp("since").join("systemd.failed");
+    let mut out = Vec::new();
+    let u = unit("failed", "Thu 1970-01-01 00:01:00 UTC;123456;");
+    start(&m).update("DV-0", T0, &[u], 3, 600_000, &mut out);
+    assert_eq!(out[0].field("failed_since_ms"), Some("60000"));
+}
+
+#[test]
 fn the_state_change_stamps_are_read() {
     let u = parse_show(
         "Id=pg-web.service\nActiveState=failed\n\
@@ -298,8 +307,10 @@ impl Poll for Says {
     }
 }
 
-/// How many events three polls put in the queue.
-fn three_polls(budget: u32, slots: usize, fill: bool) -> u64 {
+/// Three polls of one fact: how many events were queued or refused by a
+/// full queue, and the tracker afterwards with the queue gone (nothing was
+/// spooled).
+fn three_polls(budget: u32, slots: usize, fill: bool) -> (u64, Tracker) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let (tx, rx) = std::sync::mpsc::sync_channel(slots);
@@ -338,19 +349,29 @@ fn three_polls(budget: u32, slots: usize, fill: bool) -> u64 {
         stop,
     });
     tentacle::collectors::Collector::run(&mut c, &mut sink).unwrap();
-    drop(rx);
-    // made each time it was dropped, once when it was queued
-    sink.sent() + full.load(Ordering::Relaxed)
+    // the queue goes with what is in it: nothing reached the spool
+    drop((rx, sink));
+    (sink.sent() + full.load(Ordering::Relaxed), c.0.t)
 }
 
 #[test]
-fn an_event_dropped_by_the_budget_or_a_full_queue_is_made_again() {
+fn an_event_dropped_by_the_budget_or_a_full_queue_is_told_later() {
     // a full queue: each of the three polls tries again
-    assert_eq!(three_polls(100, 1, true), 3);
-    // queued and not yet spooled: made once
-    assert_eq!(three_polls(100, 8, false), 1);
-    // over budget: nothing is ever queued or told
-    assert_eq!(three_polls(0, 8, false), 0);
+    let (n, mut t) = three_polls(100, 1, true);
+    assert_eq!(n, 3);
+    assert_eq!(made(&mut t, T0 + HOUR).0.len(), 1);
+    // queued, and then lost before the spool: made once, and again later
+    let (n, mut t) = three_polls(100, 8, false);
+    assert_eq!(n, 1);
+    assert_eq!(made(&mut t, T0 + HOUR).0.len(), 1);
+    // over budget: nothing is queued, and it is not taken as told
+    let (n, mut t) = three_polls(0, 8, false);
+    assert_eq!(n, 0);
+    let (out, receipts) = made(&mut t, T0 + HOUR);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].field("again"), None);
+    spooled(receipts);
+    assert!(made(&mut t, T0 + 2 * HOUR).0.is_empty());
 }
 
 #[test]
