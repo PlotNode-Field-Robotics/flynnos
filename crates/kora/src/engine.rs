@@ -33,6 +33,7 @@ use crate::store::Store;
 mod clock;
 mod condition;
 mod expected;
+mod floods;
 mod job_notes;
 mod probes;
 mod problems;
@@ -58,6 +59,18 @@ pub const EVIDENCE_LINES: usize = 12;
 /// The message of a silence event. Stable, so the fingerprint (and the
 /// planner's cooldown key) is the same every time a device goes quiet.
 pub const SILENCE_MESSAGE: &str = "heartbeat missing: the Tentacle stopped sending heartbeats";
+
+/// The event a silent device is planned by.
+fn silence_event(device: &str, now_ms: i64) -> Event {
+    Event::new(
+        device,
+        Source::App,
+        now_ms,
+        Severity::Critical,
+        SILENCE_MESSAGE,
+    )
+}
+
 /// Failed runs of the fleet updater in a row before Kora speaks up: about
 /// 3 hours of its 30 minute timer.
 pub const UPDATER_FAILS: u32 = 6;
@@ -122,11 +135,6 @@ struct Saved {
     /// The unit lists devices told her (FT-1367); they age by themselves.
     #[serde(default)]
     units: DeviceUnits,
-    /// Silence plans that planned work is holding back: device to
-    /// (incident, end of the work). The updates restart ARCADE's own
-    /// services too, so this must survive a restart (FT-1367).
-    #[serde(default)]
-    held_silence: BTreeMap<String, (String, i64)>,
     /// The open ticket suggestions (FT-1436). `None`: a state file from
     /// before they were kept.
     #[serde(default)]
@@ -164,6 +172,9 @@ struct Saved {
     /// What each device's clock read lately ([`clock`]).
     #[serde(default)]
     clocks: BTreeMap<String, clock::ClockWatch>,
+    /// The counts of routine summaries, by device and name (FT-1800).
+    #[serde(default)]
+    counts: BTreeMap<String, BTreeMap<String, floods::Counted>>,
     /// The last condition message taken (FT-1785).
     #[serde(default)]
     heard: BTreeMap<String, condition::Heard>,
@@ -257,9 +268,6 @@ pub struct Engine {
     /// Lines of users' units seen lately (device, unit, time): a job's unit
     /// is the system's. Not saved; a row already stored keeps what it says.
     user_lines: VecDeque<(String, String, i64)>,
-    /// Silence incidents whose plan a window kept quiet, to the end of
-    /// that window: if the device is still silent then, the plan is made.
-    held_silence: BTreeMap<String, (String, i64)>,
     /// Saved: when incidents came back.
     returns: BTreeMap<String, Vec<i64>>,
     /// The fleet updater's failed runs in a row, by device.
@@ -292,6 +300,8 @@ pub struct Engine {
     /// The tries counted for each problem ([`tries`]).
     tries: BTreeMap<String, tries::Tries>,
     clocks: BTreeMap<String, clock::ClockWatch>,
+    /// The counts of routine summaries, by device and name ([`floods`]).
+    counts: BTreeMap<String, BTreeMap<String, floods::Counted>>,
     /// The last condition message taken, by fingerprint ([`condition`]).
     heard: BTreeMap<String, condition::Heard>,
     /// The send time of the batch being processed ([`Engine::set_sent`]).
@@ -418,7 +428,6 @@ impl Engine {
     pub fn open(cfg: EngineCfg, store: Store, planner: Planner) -> Engine {
         let mut planner = planner;
         let mut units = DeviceUnits::default();
-        let mut held_silence = BTreeMap::new();
         let mut updater = BTreeMap::new();
         let mut returns: BTreeMap<String, Vec<i64>> = BTreeMap::new();
         let mut problems = None;
@@ -432,6 +441,7 @@ impl Engine {
         let mut rows = BTreeMap::new();
         let mut folded = Vec::new();
         let mut clocks = BTreeMap::new();
+        let mut counts = BTreeMap::new();
         let mut heard = BTreeMap::new();
         let mut late_dropped = 0;
         let mut past_rows = BTreeMap::new();
@@ -443,7 +453,6 @@ impl Engine {
                 let _ = planner.set_state(state);
             }
             units = saved.units;
-            held_silence = saved.held_silence;
             updater = saved.updater;
             returns = saved.returns;
             problems = saved.problems;
@@ -457,6 +466,7 @@ impl Engine {
             rows = saved.rows;
             folded = saved.folded;
             clocks = saved.clocks;
+            counts = saved.counts;
             heard = saved.heard;
             late_dropped = saved.late_dropped;
             past_rows = saved.past_rows;
@@ -521,6 +531,7 @@ impl Engine {
             folded,
             tries,
             clocks,
+            counts,
             heard,
             sent_ms: None,
             made: None,
@@ -543,7 +554,6 @@ impl Engine {
             windows: Vec::new(),
             jobs: Vec::new(),
             user_lines: VecDeque::new(),
-            held_silence,
             updater,
             returns,
             incidents,
@@ -622,82 +632,11 @@ impl Engine {
         self.windows = windows;
     }
 
-    /// A silence incident whose plan was kept quiet by planned work that
-    /// has now ended, and whose device is still silent (the incident is
-    /// still open): make the plan now. Returns the incidents that got one.
-    pub fn plan_held_silence(&mut self, now_ms: i64) -> Vec<String> {
-        let due: Vec<(String, String)> = self
-            .held_silence
-            .iter()
-            // FT-1435: the updater ends its window when the work is over, so
-            // a hold also ends when nothing explains the silence any more
-            .filter(|(dev, (_, end))| *end <= now_ms || !self.silence_explained(dev, now_ms))
-            .map(|(dev, (id, _))| (dev.clone(), id.clone()))
-            .collect();
-        let mut made = Vec::new();
-        for (dev, id) in due {
-            self.held_silence.remove(&dev);
-            let Some(rec) = self.incidents.get(&id) else {
-                continue;
-            };
-            if !rec.is_open() {
-                continue;
-            }
-            let (opened, quiet_s) = (rec.opened_ms, ((now_ms - rec.opened_ms).max(0) / 1000));
-            let e = Event::new(
-                &dev,
-                Source::App,
-                now_ms,
-                Severity::Critical,
-                SILENCE_MESSAGE,
-            )
-            .with_field("quiet_s", quiet_s.to_string())
-            .with_field("after_planned_work", "yes");
-            let ctx = PlanContext {
-                now_ms,
-                units: self.units_of(&dev, now_ms),
-                ..PlanContext::default()
-            };
-            let plans = self.planner.plan(&e, &ctx).plans;
-            let evidence = vec![format!(
-                "still silent when the planned work ended (quiet since {}s before the window closed)",
-                ((now_ms - opened).max(0) / 1000)
-            )];
-            for plan in plans {
-                let w = StoredWouldHave {
-                    ns: self.cfg.ns.to_string(),
-                    on_row: false,
-                    on_row_of: None,
-                    seen: None,
-                    job_notes: Vec::new(),
-                    origin: Origin::Kora,
-                    received_ms: now_ms,
-                    before_ms: None,
-                    before_at_ms: None,
-                    incident: Some(id.clone()),
-                    evidence: evidence.clone(),
-                    plan,
-                };
-                if let Some(r) = self.incidents.get_mut(&id) {
-                    r.would_haves.push(w.plan.id.clone());
-                }
-                self.keep_would_have(w);
-            }
-            self.dirty.insert(id.clone());
-            made.push(id);
-        }
-        made
-    }
-
     /// Does planned work in force at `now_ms` still explain this silence?
-    fn silence_explained(&self, device: &str, now_ms: i64) -> bool {
-        let e = Event::new(
-            device,
-            Source::App,
-            now_ms,
-            Severity::Critical,
-            SILENCE_MESSAGE,
-        );
+    /// While it does, the caller opens no incident (FT-1678), for no longer
+    /// than [`kora_core::planned::MAX_WINDOW_MS`] after the last heartbeat.
+    pub(crate) fn silence_explained(&self, device: &str, now_ms: i64) -> bool {
+        let e = silence_event(device, now_ms);
         self.windows
             .iter()
             .any(|w| w.device == device && w.active(now_ms) && w.explains(SILENCE_PLAYBOOK, &e))
@@ -1002,6 +941,7 @@ impl Engine {
                 || Self::is_clock(r)
                 || r.severity == Severity::Critical
                 || Self::is_repeating(r)
+                || Self::is_flood(r)
                 || r.would_haves.iter().any(|id| {
                     self.would_have(id)
                         .is_some_and(|w| self.plan_wants_ticket(&w.plan))
@@ -1094,7 +1034,8 @@ impl Engine {
     pub fn process(&mut self, e: &Event, now_ms: i64) -> Outcome {
         // kept from before the clamp below, for what came late (FT-1785)
         let before = self.made.replace(condition::Made::of(e));
-        let out = self.process_made(e, now_ms);
+        let mut out = self.process_made(e, now_ms);
+        out.touched.extend(self.note_count(e, now_ms));
         self.made = before;
         out
     }
@@ -1750,48 +1691,31 @@ impl Engine {
             return None;
         }
         let quiet_s = (now_ms.saturating_sub(last_ms).max(0) / 1000).to_string();
-        let e = Event::new(
-            device,
-            Source::App,
-            now_ms,
-            Severity::Critical,
-            SILENCE_MESSAGE,
-        )
-        .with_field("quiet_s", quiet_s.clone())
-        .with_field("interval_s", (interval_ms / 1000).to_string());
+        let mut e = silence_event(device, now_ms)
+            .with_field("quiet_s", quiet_s.clone())
+            .with_field("interval_s", (interval_ms / 1000).to_string());
+        // planned work since the last heartbeat did not bring the device
+        // back: the caller waited for it (FT-1678)
+        let after_work = self.windows.iter().any(|w| {
+            w.device == device
+                && w.end_ms > last_ms
+                && w.start_ms <= now_ms
+                && w.explains(SILENCE_PLAYBOOK, &e)
+        });
+        if after_work {
+            e = e.with_field(kora_core::planned::FIELD_AFTER_WINDOW, "yes");
+        }
         let ctx = PlanContext {
             now_ms,
             units: self.units_of(device, now_ms),
-            windows: self
-                .windows
-                .iter()
-                .filter(|w| w.device == device)
-                .cloned()
-                .collect(),
             ..PlanContext::default()
         };
-        let (plans, held_until) = if sleepy {
-            (Vec::new(), None)
+        let plans = if sleepy {
+            Vec::new()
         } else {
-            let out = self.planner.plan(&e, &ctx);
-            // planned work explains this silence: the incident is still
-            // opened, the plan waits for the end of the window
-            let until = out.suppressed.iter().find_map(|s| match s.reason {
-                SuppressReason::Planned { .. } => ctx
-                    .windows
-                    .iter()
-                    .filter(|w| w.active(now_ms) && w.explains(SILENCE_PLAYBOOK, &e))
-                    .map(|w| w.end_ms)
-                    .max(),
-                _ => None,
-            });
-            (out.plans, until)
+            self.planner.plan(&e, &ctx).plans
         };
         let id = hash::id("sinc-", &[device, &now_ms.to_string()]);
-        if let Some(end) = held_until {
-            self.held_silence
-                .insert(device.to_string(), (id.clone(), end));
-        }
         let quiet_min = now_ms.saturating_sub(last_ms).max(0) / 60_000;
         let title = if sleepy {
             format!(
@@ -1833,10 +1757,13 @@ impl Engine {
             returned_ms: Vec::new(),
             unheard: Default::default(),
         };
-        let evidence = vec![format!(
+        let mut evidence = vec![format!(
             "last heartbeat {quiet_s}s ago, every {}s expected",
             interval_ms / 1000
         )];
+        if after_work {
+            evidence.push("still silent after waiting for planned work".into());
+        }
         for plan in plans {
             rec.would_haves.push(plan.id.clone());
             let w = StoredWouldHave {
@@ -2081,6 +2008,7 @@ impl Engine {
         let mut closed = Vec::new();
         self.retire_unexplained(now_ms);
         self.close_quiet_repeats(now_ms);
+        self.close_quiet_floods(now_ms);
         for core in self.grouper.close_stale(now_ms) {
             let rid = self
                 .alias
@@ -2122,6 +2050,8 @@ impl Engine {
                 && !r.fingerprint.starts_with("updater")
                 // ends after a day without the error
                 && !Self::is_repeating(r)
+                // and these after hours without the flood
+                && !Self::is_flood(r)
                 && now_ms.saturating_sub(r.last_ms) > holds.get(&r.id).copied().unwrap_or(window)
             {
                 r.closed_ms = Some(now_ms);
@@ -2220,7 +2150,6 @@ impl Engine {
         let saved = Saved {
             planner: Some(self.planner.state().clone()),
             units: self.units.clone(),
-            held_silence: self.held_silence.clone(),
             updater: self.updater.clone(),
             returns: self.returns.clone(),
             problems: Some(self.problems.clone()),
@@ -2240,6 +2169,7 @@ impl Engine {
             folded: self.folded.clone(),
             tries: self.tries.clone(),
             clocks: self.clocks.clone(),
+            counts: self.counts.clone(),
             heard: self.heard.clone(),
             late_dropped: self.late_dropped,
             past_rows: self.past_rows.clone(),

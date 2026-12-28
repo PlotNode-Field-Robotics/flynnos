@@ -32,9 +32,19 @@
 //! **A count that went back** (the state folder restored, and a clock too
 //! slow to make up for it). A held message was made long before it is sent;
 //! a new one is not. So the second lower number of a device that was made
-//! within [`FRESH_MS`] of being sent, later and higher than the first, with
-//! no number at or past the highest taken in between, means that the count
-//! went back: that message is taken and the device's marks are forgotten.
+//! within [`FRESH_MS`] of being sent **and after Kora took the highest
+//! number** (her receive time less the message's age, which needs no right
+//! clock), later and higher than the first, with no number at or past the
+//! highest taken in between, means that the count went back: that message is
+//! taken and the device's marks are forgotten. A held message of a few
+//! minutes' age was made before the highest one was, so it never counts.
+//!
+//! **Accepted (FT-1912): the first new message after such a restore is
+//! dropped**, and when it is a `cleared`, its incident may wait for the
+//! [`UNHEARD_MS`] close. One lower number cannot be told for sure from a held
+//! message whose device clock was stepped back before it was sent, and acting
+//! on it could close an incident that is on. Being late to close is the
+//! smaller harm.
 
 use super::*;
 use crate::model::Unheard;
@@ -73,7 +83,8 @@ pub(super) struct Heard {
 pub(super) struct Behind {
     epoch: String,
     n: u64,
-    said_ms: i64,
+    /// When it was made, as Kora's time.
+    made_ms: i64,
 }
 
 /// What the event being processed says of when it was made, on the device's
@@ -281,33 +292,45 @@ impl Engine {
         }
     }
 
-    /// The highest number taken from `device` in `epoch`.
-    fn highest(&self, device: &str, epoch: &str) -> Option<u64> {
+    /// The highest number taken from `device` in `epoch`, and when Kora
+    /// took it.
+    fn highest(&self, device: &str, epoch: &str) -> Option<(u64, i64)> {
         let prefix = format!("{PREFIX}{device}:");
         self.heard
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter_map(|(_, h)| h.order.as_ref())
-            .filter(|(e, _)| e == epoch)
-            .map(|(_, n)| *n)
+            .filter_map(|(_, h)| h.order.as_ref().map(|o| (o, h.at_ms)))
+            .filter(|((e, _), _)| e == epoch)
+            .map(|((_, n), at_ms)| (*n, at_ms))
             .max()
     }
 
     /// A lower number than the last: has the device's count gone back (see
     /// the module)? When it has, the marks of the device are forgotten.
-    fn went_back(&mut self, device: &str, epoch: &str, n: u64, said_ms: i64) -> bool {
-        let fresh = self.sent_ms.is_some_and(|sent| {
-            (-FRESH_SLACK_MS..=FRESH_MS).contains(&sent.saturating_sub(said_ms))
-        });
-        if !fresh {
+    fn went_back(&mut self, device: &str, epoch: &str, n: u64, said_ms: i64, now_ms: i64) -> bool {
+        let Some(age) = self.sent_ms.map(|sent| sent.saturating_sub(said_ms)) else {
+            return false;
+        };
+        if !(-FRESH_SLACK_MS..=FRESH_MS).contains(&age) {
+            return false;
+        }
+        // made before the highest was taken: held back, not a new count
+        let made_ms = now_ms.saturating_sub(age);
+        if self
+            .highest(device, epoch)
+            .is_some_and(|(_, taken_ms)| made_ms <= taken_ms)
+        {
             return false;
         }
         match self.behind.get(device) {
-            Some(b) if b.epoch == epoch && n > b.n && said_ms > b.said_ms => {}
-            Some(b) if b.epoch == epoch => return false,
+            Some(b) if b.epoch == epoch && n > b.n && made_ms > b.made_ms => {}
+            // the same one again, or an older one: the record stays
+            Some(b) if b.epoch == epoch && (n >= b.n || made_ms <= b.made_ms) => return false,
+            // none yet, or a newer message with a lower number (the count
+            // went back again): this one is the record to go on from
             _ => {
                 let epoch = epoch.to_string();
-                let first = Behind { epoch, n, said_ms };
+                let first = Behind { epoch, n, made_ms };
                 self.behind.insert(device.to_string(), first);
                 return false;
             }
@@ -342,7 +365,7 @@ impl Engine {
         let last = heard.and_then(|h| h.order.clone());
         let late = match (&order, &last) {
             (Some((epoch, n)), Some((last_epoch, last_n))) if epoch == last_epoch => {
-                n < last_n && !self.went_back(device, epoch, *n, said_ms)
+                n < last_n && !self.went_back(device, epoch, *n, said_ms, now_ms)
             }
             (Some(_), Some(_)) => false,
             _ => {
@@ -365,7 +388,7 @@ impl Engine {
         // a count that goes on past all that was taken did not go back
         if let Some((epoch, n)) = &order
             && self.behind.contains_key(device)
-            && self.highest(device, epoch).is_none_or(|top| *n >= top)
+            && self.highest(device, epoch).is_none_or(|(top, _)| *n >= top)
         {
             self.behind.remove(device);
         }
@@ -770,6 +793,50 @@ mod tests {
             let lines = e.take_late_notes();
             assert!(lines[0].contains("dropped 2 late"), "{lines:?}");
             assert_eq!(e.late_dropped, 3);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_drop_memory_is_capped_and_forgets_the_one_logged_longest_ago() {
+        let dir = std::env::temp_dir().join(format!("kora-late-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = KoraConfig {
+            enabled: true,
+            ..KoraConfig::default()
+        };
+        let log: crate::Log = Arc::new(|_: Level, _: &str| {});
+        let day = Arc::new(crate::store::utc_day);
+        let kora = Kora::open(cfg, &dir, Arc::new(Dir), day, log, T0).unwrap();
+        kora.with_real_mut(|e| {
+            let drop_one = |e: &mut Engine, i: usize, at: i64| {
+                e.note_late(&format!("cond:DV-13:kind{i}:subject"), at);
+            };
+            for i in 0..MAX_LATE_LINES {
+                drop_one(e, i, T0 + i as i64);
+            }
+            assert_eq!(e.late_lines.len(), MAX_LATE_LINES);
+            assert_eq!(e.late_notes.len(), MAX_LATE_NOTES);
+            // one more: the first goes, and its line finds no room to wait
+            drop_one(e, MAX_LATE_LINES, T0 + MIN);
+            assert_eq!(e.late_lines.len(), MAX_LATE_LINES);
+            assert!(!e.late_lines.contains_key("DV-13:kind0"));
+            assert!(e.late_lines.contains_key("DV-13:kind1"));
+            assert!(
+                e.late_lines
+                    .contains_key(&format!("DV-13:kind{MAX_LATE_LINES}"))
+            );
+            let waiting = e.take_late_notes();
+            assert_eq!(waiting.len(), MAX_LATE_NOTES);
+            assert!(
+                !waiting
+                    .iter()
+                    .any(|l| l.contains(&format!(" kind{MAX_LATE_LINES} ")))
+            );
+            // once read, lines wait again
+            drop_one(e, MAX_LATE_LINES + 1, T0 + 2 * MIN);
+            assert_eq!(e.take_late_notes().len(), 1);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

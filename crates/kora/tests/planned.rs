@@ -1,6 +1,6 @@
 //! FT-1367 in Kora: planned work registered on ARCADE. A silence that
-//! planned work explains gets no plan until the work ends; one still there
-//! then gets it; a file that not only the right user could have written is
+//! planned work explains gets no incident, alert or plan until the work ends
+//! (FT-1678); one still there then gets them; a file that not only the right user could have written is
 //! not believed. Synthetic data only.
 
 use std::collections::BTreeMap;
@@ -173,6 +173,16 @@ fn silence_plans(kora: &Kora) -> usize {
     })
 }
 
+fn silence_incidents(kora: &Kora, now: i64) -> usize {
+    let v = kora.incidents_view(true, "real", 10, now);
+    v["incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "silence")
+        .count()
+}
+
 fn silent_since_first_heartbeat() -> (Tmp, Kora, Ed25519KeyPair) {
     let t = Tmp::new("silence");
     let kora = open(t.path());
@@ -188,27 +198,31 @@ fn silent_since_first_heartbeat() -> (Tmp, Kora, Ed25519KeyPair) {
 }
 
 #[test]
-fn a_silence_the_work_explains_waits_for_the_end_and_is_then_planned() {
+fn a_silence_the_work_explains_waits_for_the_end_and_is_then_raised() {
     let (t, kora, _k) = silent_since_first_heartbeat();
     let w = window_for("DV-13", "update", T0, T0 + 12 * MIN);
     put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
-    // silent for four minutes, inside the window: an incident, no plan
+    // silent for four minutes, inside the window: nothing yet
     kora.tick(T0 + 4 * MIN, None);
-    let inc = kora.incidents_view(true, "real", 10, T0 + 4 * MIN);
-    assert_eq!(inc["incidents"][0]["kind"], "silence", "{inc}");
+    assert_eq!(silence_incidents(&kora, T0 + 4 * MIN), 0);
     assert_eq!(silence_plans(&kora), 0);
+    assert_eq!(kora.take_alerts(), 0);
     kora.tick(T0 + 8 * MIN, None);
-    assert_eq!(silence_plans(&kora), 0, "still inside the window");
-    // the window ends and the device is still silent: now it is planned
-    kora.tick(T0 + 13 * MIN, None);
+    assert_eq!(silence_incidents(&kora, T0 + 8 * MIN), 0, "still inside");
+    assert_eq!(kora.take_alerts(), 0);
+    // the window ends and the device is still silent: now all of it
+    kora.tick(T0 + 12 * MIN, None);
+    assert_eq!(silence_incidents(&kora, T0 + 12 * MIN), 1);
     assert_eq!(silence_plans(&kora), 1);
+    assert_eq!(kora.take_alerts(), 1);
     // and only once
     kora.tick(T0 + 14 * MIN, None);
     assert_eq!(silence_plans(&kora), 1);
+    assert_eq!(kora.take_alerts(), 0);
 }
 
 #[test]
-fn a_device_that_is_back_by_the_end_gets_no_plan() {
+fn a_device_that_is_back_by_the_end_gets_nothing() {
     let (t, kora, k) = silent_since_first_heartbeat();
     let w = window_for("DV-13", "rollback", T0, T0 + 12 * MIN);
     put(t.path(), "DV-13-rollback.window", &w.to_text(), 0o600);
@@ -244,13 +258,34 @@ fn a_device_that_is_back_by_the_end_gets_no_plan() {
     assert_eq!(r.status, 200);
     kora.tick(T0 + 13 * MIN, None);
     assert_eq!(silence_plans(&kora), 0);
+    assert_eq!(silence_incidents(&kora, T0 + 13 * MIN), 0);
+    assert_eq!(kora.take_alerts(), 0);
 }
 
 #[test]
-fn without_a_window_the_silence_is_planned_at_once() {
+fn without_a_window_the_silence_is_raised_at_once() {
     let (_t, kora, _k) = silent_since_first_heartbeat();
     kora.tick(T0 + 4 * MIN, None);
     assert_eq!(silence_plans(&kora), 1);
+    assert_eq!(kora.take_alerts(), 1);
+}
+
+#[test]
+fn windows_one_after_another_cannot_hide_a_silence_for_more_than_one_window() {
+    let (t, kora, _k) = silent_since_first_heartbeat();
+    let w = window_for("DV-13", "update", T0, T0 + 20 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 4 * MIN, None);
+    // the next one starts before the first ends
+    let w = window_for("DV-13", "update", T0 + 18 * MIN, T0 + 45 * MIN);
+    put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
+    kora.tick(T0 + 29 * MIN, None);
+    assert_eq!(silence_incidents(&kora, T0 + 29 * MIN), 0);
+    // half an hour without a heartbeat: said, window or not
+    kora.tick(T0 + 30 * MIN, None);
+    assert_eq!(silence_incidents(&kora, T0 + 30 * MIN), 1);
+    assert_eq!(silence_plans(&kora), 1);
+    assert_eq!(kora.take_alerts(), 1);
 }
 
 #[test]
@@ -327,13 +362,13 @@ fn a_folder_anyone_can_write_to_is_not_believed() {
 }
 
 #[test]
-fn a_held_silence_survives_a_restart_of_kora() {
+fn a_silence_held_back_is_still_raised_after_a_restart_of_kora() {
     // updates restart ARCADE's own services, Kora's too
     let (t, kora, _k) = silent_since_first_heartbeat();
     let w = window_for("DV-13", "update", T0, T0 + 12 * MIN);
     put(t.path(), "DV-13-update.window", &w.to_text(), 0o600);
     kora.tick(T0 + 4 * MIN, None);
-    assert_eq!(silence_plans(&kora), 0);
+    assert_eq!(silence_incidents(&kora, T0 + 4 * MIN), 0);
     drop(kora);
     let kora = open(t.path());
     kora.tick(T0 + 8 * MIN, None);
@@ -350,7 +385,7 @@ fn a_held_silence_survives_a_restart_of_kora() {
 }
 
 #[test]
-fn a_reboot_from_the_device_tool_holds_the_silence_then_plans_it() {
+fn a_reboot_from_the_device_tool_holds_the_silence_then_raises_it() {
     let (t, kora, _k) = silent_since_first_heartbeat();
     // what the device tool writes for `sudo reboot`: device work, no unit
     let w = Window {
@@ -363,9 +398,12 @@ fn a_reboot_from_the_device_tool_holds_the_silence_then_plans_it() {
     };
     put(t.path(), "DV-13-device_job.window", &w.to_text(), 0o600);
     kora.tick(T0 + 4 * MIN, None);
-    let inc = kora.incidents_view(true, "real", 10, T0 + 4 * MIN);
-    assert_eq!(inc["incidents"][0]["kind"], "silence", "{inc}");
-    assert_eq!(silence_plans(&kora), 0, "held while it reboots");
+    assert_eq!(
+        silence_incidents(&kora, T0 + 4 * MIN),
+        0,
+        "held while it reboots"
+    );
+    assert_eq!(kora.take_alerts(), 0);
     kora.tick(T0 + 11 * MIN, None);
     assert_eq!(silence_plans(&kora), 1, "still silent at the end: planned");
 }

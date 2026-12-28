@@ -1233,6 +1233,7 @@ impl Kora {
             IncidentKind::Events => {
                 Engine::is_repeating(&rec)
                     || Engine::is_clock(&rec)
+                    || Engine::is_flood(&rec)
                     || (!rec.would_haves.is_empty() && rec.urgency >= Urgency::Normal)
                     || rec.severity == kora_core::Severity::Critical
             }
@@ -1464,17 +1465,10 @@ impl Kora {
         let jobs: Vec<(Option<String>, TicketJob)> = {
             let mut g = lock(&self.inner);
             // FT-1367: planned work registered on ARCADE, from the folder
-            // only this user can write to; and the silence plans that a
-            // window that has now ended was holding back
+            // only this user can write to
             g.real.set_windows(windows::read_all(&self.dir, now_ms));
             g.real.set_job_notes(jobs::read_all(&self.dir, now_ms));
             g.real.set_tickets_live(self.act_mode());
-            for id in g.real.plan_held_silence(now_ms) {
-                self.log(
-                    Level::Warn,
-                    &format!("kora: {id} still silent after planned work"),
-                );
-            }
             // silence: enrolled devices whose heartbeat is overdue
             let enrolled = g.enrol.enrolled_devices();
             for dev in enrolled {
@@ -1482,6 +1476,7 @@ impl Kora {
                 if self.cfg.off_on_purpose.contains(&dev) {
                     continue;
                 }
+                let explained = g.real.silence_explained(&dev, now_ms);
                 let h = g.hb.entry(dev.clone()).or_insert_with(|| HbState {
                     last_ms: now_ms,
                     interval_ms: DEFAULT_INTERVAL_MS,
@@ -1515,7 +1510,13 @@ impl Kora {
                 if stale_silence {
                     h.silent = false;
                 }
-                let open_now = overdue && !h.silent;
+                // FT-1678: planned work explains the silence, so no incident
+                // and no alert yet; raised once the work ends. However many
+                // windows follow each other, none hides a silence for longer
+                // than one window can last
+                let waiting = explained
+                    && now_ms.saturating_sub(h.last_ms) < kora_core::planned::MAX_WINDOW_MS;
+                let open_now = overdue && !h.silent && !waiting;
                 if open_now {
                     h.silent = true;
                 }

@@ -222,6 +222,7 @@ impl Engine {
         if r.kind != IncidentKind::Events
             || r.fingerprint.starts_with(condition::PREFIX)
             || Self::is_repeating(r)
+            || Self::is_flood(r)
         {
             return r.fingerprint.clone();
         }

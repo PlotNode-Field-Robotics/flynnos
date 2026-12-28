@@ -37,7 +37,6 @@ impl Engine {
         now_ms: i64,
     ) {
         self.accepted = accepted.clone();
-        self.held_silence.retain(|d, _| !off.contains(d));
         let mut close: Vec<(String, &'static str)> = Vec::new();
         for r in self.incidents.values_mut().filter(|r| r.is_open()) {
             if r.last_ms > now_ms.saturating_add(STORED_AHEAD_MS) {
