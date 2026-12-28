@@ -452,16 +452,31 @@ fn scrub_secret_name_at_the_value_cap() {
 #[test]
 fn scrub_repeated_pairs_stay_fast() {
     // `a=a=a=...` and `a:a:a:...` once made the key/value scan quadratic.
-    let mut s = Scrubber::new();
-    for unit in ["a=", "a:", "ab=c:", "x=y "] {
-        let line = unit.repeat(16 * 1024 / unit.len());
+    // Four times the text may take about four times as long; quadratic work
+    // takes sixteen. Measured against itself, because an unoptimised build
+    // on a busy CI runner has no fixed speed (a limit of 5 s failed at 6.8 s
+    // on a slow one).
+    let took = |unit: &str, len: usize| {
+        let line = unit.repeat(len / unit.len());
         let start = std::time::Instant::now();
-        let out = s.scrub(&line);
+        let out = Scrubber::new().scrub(&line);
         let took = start.elapsed();
         assert_eq!(out.truncated_bytes, 0);
-        // Generous: an unoptimised build on a slow CI runner. Quadratic
-        // work took far longer.
-        assert!(took.as_secs() < 5, "{unit:?} took {took:?}");
+        took.as_secs_f64()
+    };
+    for unit in ["a=", "a:", "ab=c:", "x=y "] {
+        // A pause of the runner in one measurement is no verdict: only
+        // three in a row are.
+        let mut ratios = Vec::new();
+        let fast = (0..3).any(|_| {
+            let ratio = took(unit, 16 * 1024) / took(unit, 4 * 1024).max(1e-6);
+            ratios.push(ratio);
+            ratio < 9.0
+        });
+        assert!(
+            fast,
+            "{unit:?}: 16 KB took {ratios:?} times as long as 4 KB"
+        );
     }
 }
 
