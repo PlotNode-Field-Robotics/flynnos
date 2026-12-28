@@ -532,7 +532,11 @@ fn mask_escaped_behind_mask(line: &str) -> String {
         rest = tail;
         let value = tail.trim_start_matches([' ', '\t']);
         let quote = value.trim_start_matches('\\');
-        if value.len() == quote.len() || !quote.starts_with(['"', '\'']) {
+        // No blank: that is the closing quote of the masked value itself.
+        if value.len() == tail.len()
+            || value.len() == quote.len()
+            || !quote.starts_with(['"', '\''])
+        {
             continue;
         }
         let open = tail.len() - quote.len() + 1;
@@ -1250,6 +1254,11 @@ mod tests {
             (
                 format!("with secret: 'secret_key': '{v}"),
                 format!("with secret: '{MASK}': '{MASK}"),
+            ),
+            // two escaped pairs: the text between them stays
+            (
+                format!(r#"\"api_key\": \"{v}\" secret: \"pw\": \"{v}\""#),
+                format!(r#"\"api_key\": \"{MASK}\" secret: {MASK} \"{MASK}\""#),
             ),
         ] {
             assert_eq!(redact_pairs(&line), want, "{line}");
