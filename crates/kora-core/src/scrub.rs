@@ -3990,6 +3990,12 @@ fn cut_behind_names(s: String, named: u8, glued: bool, n: &mut u32) -> String {
     out
 }
 
+/// Is a key's value on this line the name of the pair behind it
+/// (`secret: "password": "x"`)?
+pub fn value_is_a_name(line: &str) -> bool {
+    names_behind(line, true, |_| false) > 0
+}
+
 /// For a redactor with key rules of its own (the server's): `masked` is what
 /// it made of `line`, hidden text marked `mark`. Where a key's value on
 /// `line` is the name of the pair behind it, that pair's value goes too.

@@ -48,7 +48,7 @@
 use crate::config::DeviceConfig;
 use crate::mask::{MASK, Masker};
 use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
-use kora_core::scrub::{cut_secret_values, mask_behind_names};
+use kora_core::scrub::{cut_secret_values, mask_behind_names, value_is_a_name};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::io::Read;
@@ -511,7 +511,42 @@ pub fn redact_pairs(line: &str) -> String {
     } else {
         cut
     };
-    mask_behind_names(line, Cow::Owned(out), MASK, |_| false).into_owned()
+    let out = mask_behind_names(line, Cow::Owned(out), MASK, |_| false).into_owned();
+    if value_is_a_name(line) {
+        mask_escaped_behind_mask(&out)
+    } else {
+        out
+    }
+}
+
+/// `secret: \"pw\": \"x\"`: the rules above take the inner name with its
+/// colon in one piece, and nothing then says that a value follows
+/// (FT-1943). On such a line the escaped quoted text right behind a mask
+/// goes as well. Only hides more.
+fn mask_escaped_behind_mask(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find(MASK) {
+        let (head, tail) = rest.split_at(at + MASK.len());
+        out.push_str(head);
+        rest = tail;
+        let value = tail.trim_start_matches([' ', '\t']);
+        let quote = value.trim_start_matches('\\');
+        if value.len() == quote.len() || !quote.starts_with(['"', '\'']) {
+            continue;
+        }
+        let open = tail.len() - quote.len() + 1;
+        let end = tail[open..]
+            .find(&tail[tail.len() - value.len()..open])
+            .map_or(tail.len(), |e| open + e);
+        if end > open && !tail[open..].starts_with(MASK) {
+            out.push_str(&tail[..open]);
+            out.push_str(MASK);
+            rest = &tail[end..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The rules of [`redact_pairs`] that are this plugin's own.
@@ -1186,14 +1221,7 @@ mod tests {
                         for end in [close, ""] {
                             let line =
                                 format!("bad {word}: {open}{name}{close}{sep}{open}{v}{end}");
-                            // Known gap, as before FT-1943: the escaping
-                            // backslash is masked here, and the shared rule
-                            // then takes the short name and its `:` with it.
-                            let gap = open == "\\\""
-                                && sep == ": "
-                                && ["secret", "password"].contains(&word)
-                                && ["pw", "db_pass", "psk"].contains(&name);
-                            if !gap && redact_pairs(&line).contains("Nqy5") {
+                            if redact_pairs(&line).contains("Nqy5") {
                                 shown.push(line);
                             }
                         }
