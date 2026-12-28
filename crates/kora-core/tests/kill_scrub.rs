@@ -834,9 +834,14 @@ fn the_corpus_scrubs_the_way_it_did() {
     // as a token now reads `<secret>`, and what stood in front of an
     // `<email>` (`+`, `-`, `c/6afujm`'s end) goes into it. Eight lines count
     // one more `high_entropy` for it.
+    // The second (`urls`) was re-blessed for FT-1944. 6 texts moved, compared
+    // in CI with the output of the code before, and all only hide more: in
+    // `<secret>:Jx4QP/3OF5p7/<email>` the piece of the token left in front of
+    // the `<email>` now reads `<secret>` too, and each counts one
+    // `key_value` for it.
     let want: [u64; 4] = [
         0xdf14_f447_c14f_a13d,
-        0x7916_3111_8f26_1a6d,
+        0x28e3_fe6e_0fb3_f5bb,
         0xc5d7_599e_2e72_1d40,
         0xce1e_8fbc_37af_4f2d,
     ];

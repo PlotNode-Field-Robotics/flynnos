@@ -48,8 +48,9 @@
 use crate::config::DeviceConfig;
 use crate::mask::{MASK, Masker};
 use crate::plugin::{Ctx, DevicePlugin, Door, DoorSpec, OpSpec, Outcome, Preview, Problem, Risk};
-use kora_core::scrub::cut_secret_values;
+use kora_core::scrub::{cut_secret_values, mask_behind_names, value_is_a_name};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -505,11 +506,51 @@ pub fn redact_pairs(line: &str) -> String {
             .filter(|c| !"[]{}<>|".contains(*c))
             .collect::<String>()
     };
-    if visible(&cut) == visible(&own) {
+    let out = if visible(&cut) == visible(&own) {
         own
     } else {
         cut
+    };
+    let out = mask_behind_names(line, Cow::Owned(out), MASK, |_| false).into_owned();
+    if value_is_a_name(line) {
+        mask_escaped_behind_mask(&out)
+    } else {
+        out
     }
+}
+
+/// `secret: \"pw\": \"x\"`: the rules above take the inner name with its
+/// colon in one piece, and nothing then says that a value follows
+/// (FT-1943). On such a line the escaped quoted text right behind a mask
+/// goes as well. Only hides more.
+fn mask_escaped_behind_mask(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find(MASK) {
+        let (head, tail) = rest.split_at(at + MASK.len());
+        out.push_str(head);
+        rest = tail;
+        let value = tail.trim_start_matches([' ', '\t']);
+        let quote = value.trim_start_matches('\\');
+        // No blank: that is the closing quote of the masked value itself.
+        if value.len() == tail.len()
+            || value.len() == quote.len()
+            || !quote.starts_with(['"', '\''])
+        {
+            continue;
+        }
+        let open = tail.len() - quote.len() + 1;
+        let end = tail[open..]
+            .find(&tail[tail.len() - value.len()..open])
+            .map_or(tail.len(), |e| open + e);
+        if end > open && !tail[open..].starts_with(MASK) {
+            out.push_str(&tail[..open]);
+            out.push_str(MASK);
+            rest = &tail[end..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The rules of [`redact_pairs`] that are this plugin's own.
@@ -1148,6 +1189,86 @@ mod tests {
             native: None,
             ssh: None,
             settings: m,
+        }
+    }
+
+    /// Every variant of a label in front of a key, as `kora-core` runs them.
+    #[test]
+    fn no_label_in_front_of_a_key_shows_its_value() {
+        let v = ["plover", "Nqy5", "-juniper!"].concat();
+        let words = [
+            "token",
+            "secret",
+            "credentials",
+            "password",
+            "auth",
+            "cookie",
+            "api_key",
+        ];
+        let names = [
+            "user_token",
+            "x-api-key",
+            "secret_key",
+            "password",
+            "clientSecret",
+            "DBPASSWORD",
+            "pw",
+            "db_pass",
+            "psk",
+        ];
+        let quotes = [("\"", "\""), ("'", "'"), ("\\\"", "\\\""), ("", "")];
+        let mut shown = Vec::new();
+        for word in words {
+            for name in names {
+                for (open, close) in quotes {
+                    for sep in [": ", " = ", "=", ":"] {
+                        for end in [close, ""] {
+                            let line =
+                                format!("bad {word}: {open}{name}{close}{sep}{open}{v}{end}");
+                            if redact_pairs(&line).contains("Nqy5") {
+                                shown.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            shown.is_empty(),
+            "{} shown, first: {:?}",
+            shown.len(),
+            &shown[..shown.len().min(12)]
+        );
+    }
+
+    /// A label in front of a key: the value behind the key goes too
+    /// (FT-1943).
+    #[test]
+    fn a_label_in_front_of_a_key_still_masks_the_keys_value() {
+        let v = ["plover", "Nqy5", "-juniper!"].concat();
+        for (line, want) in [
+            (
+                format!("invalid token: \"user_token\": \"{v}\""),
+                format!("invalid token: \"{MASK}\": \"{MASK}\""),
+            ),
+            (
+                format!("with secret: 'secret_key': '{v}"),
+                format!("with secret: '{MASK}': '{MASK}"),
+            ),
+            // two escaped pairs: the text between them stays
+            (
+                format!(r#"\"api_key\": \"{v}\" secret: \"pw\": \"{v}\""#),
+                format!(r#"\"api_key\": \"{MASK}\" secret: {MASK} \"{MASK}\""#),
+            ),
+        ] {
+            assert_eq!(redact_pairs(&line), want, "{line}");
+        }
+        for line in [
+            format!("unescaped secret: password = {v}"),
+            format!("unescaped secret: password = \"{v}\""),
+        ] {
+            let out = redact_pairs(&line);
+            assert!(!out.contains("Nqy5"), "{out} ({line})");
         }
     }
 
