@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::grants::GrantState;
 use crate::listing::{self, Cursor, Place};
 use crate::model::{IncidentRecord, LAB, REAL, StoredWouldHave};
-use crate::{Kora, lock, utc_time};
+use crate::{Inner, Kora, lock, utc_time};
 
 /// The words every view carries about device text.
 pub const PROVENANCE: &str =
@@ -129,6 +129,25 @@ pub struct WouldHaveQuery {
 }
 
 impl Kora {
+    /// FT-1678: is this device silent, and held back because planned work
+    /// explains it? Health and the brief both say so.
+    fn held_by_work(&self, g: &Inner, d: &str, now_ms: i64) -> bool {
+        !self.cfg.sleepy_devices.iter().any(|s| s == d)
+            && !self.cfg.off_on_purpose.iter().any(|o| o == d)
+            && g.enrol.enrolled_key(d).is_some()
+            && g.hb.get(d).is_some_and(|h| {
+                !h.silent
+                    && h.within_one_window(now_ms)
+                    && kora_core::detect::heartbeat_overdue(
+                        h.last_ms,
+                        h.interval_ms,
+                        self.cfg.heartbeat_misses,
+                        now_ms,
+                    )
+                    && g.real.silence_explained(d, now_ms)
+            })
+    }
+
     /// Device health: every device Kora knows (enrolled, waiting, or with a
     /// heartbeat), with its heartbeat age, Tentacle version, spool and
     /// collectors, and open incidents.
@@ -180,8 +199,11 @@ impl Kora {
                     .filter(|r| r.is_open() && r.devices.contains(d))
                     .count();
                 let watched_by = g.watched_by(d);
-                let watcher_silent =
-                    watched_by.is_some_and(|w| g.hb.get(w).is_some_and(|h| h.silent));
+                let watcher_silent = watched_by
+                    .is_some_and(|w| {
+                        g.hb.get(w).is_some_and(|h| h.silent) || self.held_by_work(&g, w, now_ms)
+                    });
+                let planned = self.held_by_work(&g, d, now_ms);
                 // a sleepy device (a laptop) past its usual heartbeat is
                 // asleep, not silent: the Portal shows when it was last seen
                 let sleepy = self.cfg.sleepy_devices.contains(d);
@@ -216,7 +238,7 @@ impl Kora {
                     (None, _) if watched_by.is_some() && open > 0 => "watched_trouble",
                     (None, _) if watched_by.is_some() => "watched",
                     (None, _) => "not_enrolled",
-                    (Some(_), Some(h)) if h.silent => "silent",
+                    (Some(_), Some(h)) if h.silent || planned => "silent",
                     (Some(_), Some(_)) if asleep => "asleep",
                     (Some(_), Some(h)) if h.seq == 0 && h.tentacle_version.is_empty() => "never_heard",
                     (Some(_), Some(_)) if open > 0 => "trouble",
@@ -248,6 +270,9 @@ impl Kora {
                     "events_today": g.events_today.get(d).filter(|(day, _)| *day == today).map_or(0, |(_, n)| *n),
                     "open_incidents": open,
                 });
+                if planned {
+                    row["silent_explained_by"] = json!("planned_work");
+                }
                 // FT-1374: only where the device's map expects something
                 if let Some(x) = g.real.expected_health(d, now_ms) {
                     row["expected"] = x;
@@ -784,10 +809,16 @@ impl Kora {
                 )
             })
             .collect();
-        let quiet: Vec<&String> =
+        let quiet: Vec<String> =
             g.hb.iter()
-                .filter(|(_, h)| h.silent)
-                .map(|(d, _)| d)
+                .filter_map(|(d, h)| {
+                    if h.silent {
+                        Some(d.clone())
+                    } else {
+                        self.held_by_work(&g, d, now_ms)
+                            .then(|| format!("{d} (planned work)"))
+                    }
+                })
                 .collect();
         let today = (self.day)(now_ms);
         let (wh_today, unscored) = crate::score::counts(&g.real, &today, &self.day);

@@ -3264,6 +3264,24 @@ fn a_clock_far_fast_is_still_told_late_from_new() {
     assert_eq!(open_disks(&kora, at(66)), 0);
 }
 
+/// As [`disk_numbered`], made and sent at different times.
+fn disk_said_numbered(
+    kora: &Kora,
+    k: &Ed25519KeyPair,
+    state: &str,
+    order: &str,
+    made: i64,
+    sent: i64,
+    now: i64,
+) {
+    let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made)
+        .with_field("state", state)
+        .with_field(kora_core::wire::FIELD_ORDER, order);
+    let id = format!("b-{}-{now}", order.replace(':', "-"));
+    let b = batch_of("DV-13", &id, vec![e], vec![], sent);
+    assert_eq!(post(kora, k, &b, now).status, 200);
+}
+
 /// As [`disk_said`], with the Tentacle's number for the message.
 fn disk_numbered(kora: &Kora, k: &Ed25519KeyPair, state: &str, order: &str, made: i64, now: i64) {
     let e = over("DV-13", "disk_full", "/", "disk / is 91% full", made)
@@ -3326,6 +3344,39 @@ fn a_count_that_went_back_is_followed_from_the_second_new_message() {
     assert_eq!(open_disks(&kora, at(104)), 0);
     say("over", "a:12", slow(105), slow(105), at(105));
     assert_eq!(open_disks(&kora, at(105)), 1);
+}
+
+#[test]
+fn held_numbered_messages_are_not_a_count_that_went_back() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-held");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_numbered(&kora, &k, "over", "a:12", at(3), at(3));
+    // made before it, held a few minutes, sent after it (FT-1912)
+    let held = |state: &str, order: &str, made: i64, now: i64| {
+        disk_said_numbered(&kora, &k, state, order, made, now, now);
+    };
+    held("over", "a:10", at(1), at(5));
+    held("cleared", "a:11", at(2), at(6));
+    assert_eq!(open_disks(&kora, at(6)), 1);
+}
+
+#[test]
+fn a_count_that_went_back_twice_is_still_followed() {
+    const MIN: i64 = 60_000;
+    let t = Tmp::new("late-twice");
+    let kora = open(t.path(), None);
+    let k = enrol(&kora, "DV-13", T0);
+    let at = |m: i64| T0 + m * MIN;
+    disk_numbered(&kora, &k, "over", "a:1000", at(0), at(0));
+    // one new lower message, then a restore to lower numbers still
+    disk_numbered(&kora, &k, "cleared", "a:500", at(10), at(10));
+    disk_numbered(&kora, &k, "cleared", "a:10", at(20), at(20));
+    assert_eq!(open_disks(&kora, at(20)), 1);
+    disk_numbered(&kora, &k, "cleared", "a:11", at(21), at(21));
+    assert_eq!(open_disks(&kora, at(21)), 0);
 }
 
 #[test]

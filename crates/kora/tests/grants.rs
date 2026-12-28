@@ -1088,6 +1088,41 @@ fn a_silent_watcher_is_one_incident_and_its_subjects_read_unknown() {
 }
 
 #[test]
+fn a_watcher_silent_for_planned_work_leaves_its_subjects_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new("silence-planned");
+    let kora = open(t.path());
+    let k = granted(&kora, T0);
+    let b = batch_of(W, "b-1", vec![], vec![hb(W, 1, T0)], T0);
+    assert_eq!(post(&kora, &k, &b, T0).status, 200);
+    let w = kora_core::planned::Window {
+        who: "fleet-updater".into(),
+        what: "update".into(),
+        device: W.into(),
+        units: vec![],
+        start_ms: T0,
+        end_ms: T0 + 20 * 60_000,
+    };
+    let f = kora.dir().join("planned").join("DV-6-update.window");
+    std::fs::write(&f, w.to_text()).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let now = T0 + 10 * 60_000;
+    kora.tick(now, None);
+    let h = kora.health_view(now);
+    let state = |id: &str| {
+        h["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["device"] == id)
+            .map(|d| d["state"].clone())
+            .unwrap()
+    };
+    assert_eq!(state(W), "silent");
+    assert_eq!(state("DV-12"), "unknown_watcher_silent");
+}
+
+#[test]
 fn the_http_listener_routes_the_grant_path() {
     use kora::http::{GRANT_PATH, Request, route};
     let t = Tmp::new("http");

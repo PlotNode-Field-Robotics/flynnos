@@ -83,7 +83,7 @@ raw_mb_per_day = 256
 
 Value: integer 1 to 20, default 3; heartbeats a Tentacle may miss before Kora opens a silence incident and alerts
 
-How many heartbeat intervals a Tentacle may stay quiet before Kora opens a silence incident and alerts the phone. With the usual one-minute heartbeat, 3 means about three minutes. Kora also raises no silence incident in the first 10 minutes after she starts, because the devices keep their data while she is down and retry with a back-off.
+How many heartbeat intervals a Tentacle may stay quiet before Kora opens a silence incident and alerts the phone. With the usual one-minute heartbeat, 3 means about three minutes. While planned work (an update, a reboot) explains the silence, the incident and the alert wait for the work to end, and at most 30 minutes after the last heartbeat. Kora also raises no silence incident in the first 10 minutes after she starts, because the devices keep their data while she is down and retry with a back-off.
 
 ```toml
 [kora]

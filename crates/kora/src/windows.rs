@@ -15,8 +15,10 @@
 //!
 //! What a window quiets is [`kora_core::planned`]'s decision: only what the
 //! work explains, and Kora uses it for one thing: the silence of the device
-//! it names (its Tentacle is being replaced). Events are quieted on the
-//! device by its own root-owned marker.
+//! it names (its Tentacle is being replaced): its incident and phone alert
+//! wait for the work to end, at most [`kora_core::planned::MAX_WINDOW_MS`]
+//! after its last heartbeat. Events are quieted on the device by its own
+//! root-owned marker.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
