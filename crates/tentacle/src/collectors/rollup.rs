@@ -34,6 +34,7 @@ use serde::Deserialize;
 
 use super::journal::{level_word, strip_ansi};
 use super::quiet::NEVER_DROP;
+use crate::util::due;
 
 /// The most distinct (rule, source) keys kept in one window; past this a
 /// line counts into one overflow key.
@@ -295,7 +296,7 @@ impl Rollup {
     /// The summary events when the window is over (or `force`), one per
     /// rule and source. Empties the window.
     pub fn flush(&mut self, device: &str, now_ms: i64, force: bool) -> Vec<Event> {
-        if self.total == 0 || (!force && now_ms - self.started_ms < self.window_ms) {
+        if self.total == 0 || (!force && !due(now_ms, self.started_ms, self.window_ms)) {
             return Vec::new();
         }
         self.total = 0;
@@ -374,6 +375,16 @@ mod tests {
         ] {
             assert!(!traceback_body(m), "{m:?}");
         }
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hold_the_window_open() {
+        let ahead = 48 * 3_600_000;
+        let mut r = Rollup::new(Vec::new(), true, 60);
+        let e =
+            Event::new("DV-0", Source::Journal, 1, Severity::Error, "  body").with_container("c");
+        assert!(r.add(&e, ahead));
+        assert_eq!(r.flush("DV-0", 0, false).len(), 1);
     }
 
     #[test]

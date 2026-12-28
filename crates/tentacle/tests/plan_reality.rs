@@ -632,3 +632,22 @@ fn the_unit_report_leaves_out_names_that_are_not_plain_units() {
     };
     assert!(hb_units.check().is_ok());
 }
+
+#[test]
+fn the_full_unit_list_is_sent_again_after_the_clock_is_set_back() {
+    use tentacle::collectors::systemd::UnitInventory;
+    use tentacle::unit_report::{REFRESH_MS, UnitReporter};
+    let inv = UnitInventory::new(10 * 60_000);
+    let mut r = UnitReporter::new(inv.clone());
+    let names: BTreeSet<String> = ["a.service".to_string()].into();
+    let ahead = T0 + 48 * 3_600_000;
+    inv.set(names.clone(), ahead);
+    assert!(r.report(ahead).unwrap().names.is_some());
+    inv.set(names.clone(), T0);
+    assert!(r.report(T0).unwrap().names.is_some());
+    // then on its interval again
+    inv.set(names.clone(), T0 + 60_000);
+    assert!(r.report(T0 + 60_000).unwrap().names.is_none());
+    inv.set(names, T0 + REFRESH_MS);
+    assert!(r.report(T0 + REFRESH_MS).unwrap().names.is_some());
+}

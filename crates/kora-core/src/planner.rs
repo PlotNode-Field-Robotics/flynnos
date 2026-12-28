@@ -360,6 +360,10 @@ pub enum SuppressReason {
         /// The playbook that has the plan.
         by: String,
     },
+    /// The once-a-day word that a unit is still failed (FT-1393), of a
+    /// failure that already has a plan or is covered by one: one made since
+    /// the failure began.
+    Repeat,
     /// The planner already remembers [`MAX_TRACKS`] keys and none is idle,
     /// so this new key was refused rather than forgetting a live one.
     /// Treat it as a warning: something is flooding distinct keys.
@@ -469,6 +473,7 @@ impl Planner {
             .map(|p| p.supersedes.clone())
             .unwrap_or_default();
         for target in targets {
+            self.mark_planned(device, &target, unit, now_ms);
             let k = supersede_key(&target, device, unit, playbook, key);
             if !self.state.tracks.contains_key(&k)
                 && !make_room(&mut self.state.tracks, &self.playbooks, now_ms)
@@ -560,6 +565,14 @@ impl Planner {
             };
             let tk = track_key(&pb.id, &event.device, &key);
             let track = self.state.tracks.get(&tk).copied();
+            if standing_repeat(event) && self.planned_since(pb, event) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::Repeat,
+                });
+                continue;
+            }
             if let Some(t) = track {
                 if t.tries > max_tries {
                     out.suppressed.push(Suppressed {
@@ -570,7 +583,11 @@ impl Planner {
                     continue;
                 }
                 let until = t.last_ms.saturating_add(pb.cooldown.ms());
-                if ctx.now_ms < until {
+                // a plan from after now was made under a clock since set
+                // back: it holds nothing back (FT-1722). The plan made now
+                // starts the cooldown again.
+                let ahead = t.last_ms > ctx.now_ms.saturating_add(CLOCK_SLACK_MS);
+                if ctx.now_ms < until && !ahead {
                     out.suppressed.push(Suppressed {
                         playbook: pb.id.clone(),
                         key,
@@ -615,6 +632,8 @@ impl Planner {
                     tries: if gone.is_empty() && !own { next } else { tries },
                 },
             );
+            let marked =
+                (gone.is_empty() && event.source == Source::Systemd).then(|| pb.id.clone());
             let proven = pb
                 .supersede_on
                 .as_ref()
@@ -626,9 +645,56 @@ impl Planner {
                 let (id, device, unit) = (pb.id.clone(), event.device.clone(), unit.to_string());
                 self.cover(&id, &device, &key, &unit, ctx.now_ms);
             }
+            if let Some(id) = marked
+                && let Some(unit) = event.unit.as_deref()
+            {
+                self.mark_planned(&event.device, &id, unit, event.time_ms);
+            }
             out.plans.push(plan);
         }
         out
+    }
+
+    /// Was `pb` planned for this unit, or covered by another playbook's
+    /// plan, since the failure this event is about began? Both times are
+    /// the event's own clock. Nothing known (no start on the event, no
+    /// mark saved) is no.
+    fn planned_since(&self, pb: &Playbook, event: &Event) -> bool {
+        let Some(unit) = event.unit.as_deref() else {
+            return false;
+        };
+        let Some(since) = event
+            .field(FIELD_FAILED_SINCE_MS)
+            .and_then(|v| v.parse::<i64>().ok())
+        else {
+            return false;
+        };
+        self.state
+            .tracks
+            .get(&planned_key(&event.device, &pb.id, unit))
+            .is_some_and(|t| {
+                t.last_ms >= since.saturating_sub(SAME_FAILURE_MS)
+                    && t.last_ms <= event.time_ms.saturating_add(CLOCK_SLACK_MS)
+            })
+    }
+
+    /// Remember when `playbook` last had a plan for, or covering, this unit.
+    /// Unlike its track this stays when the plan is resolved: a unit still
+    /// failed is the same failure. It may be forgotten when the state is
+    /// full, which only leads to planning.
+    fn mark_planned(&mut self, device: &str, playbook: &str, unit: &str, at_ms: i64) {
+        let k = planned_key(device, playbook, unit);
+        if self.state.tracks.contains_key(&k)
+            || make_room(&mut self.state.tracks, &self.playbooks, at_ms)
+        {
+            self.state.tracks.insert(
+                k,
+                Track {
+                    last_ms: at_ms,
+                    tries: 1,
+                },
+            );
+        }
     }
 
     /// The playbook that has a recent plan for this event's unit and covers
@@ -649,6 +715,31 @@ impl Planner {
                     .to_string()
             })
     }
+}
+
+/// How far in the future a plan's time may be before the clock is taken to
+/// have been set back.
+const CLOCK_SLACK_MS: i64 = 5 * 60 * 1000;
+
+/// When a unit's failure began, unix ms by the device's clock (systemd's
+/// state-change time, on the Tentacle's own poll).
+pub const FIELD_FAILED_SINCE_MS: &str = "failed_since_ms";
+
+/// systemd's stamp has whole seconds, and the line that was planned may
+/// have been read a moment before it: this far apart is the same failure.
+const SAME_FAILURE_MS: i64 = 2 * 60 * 1000;
+
+/// The mark [`Planner::mark_planned`] leaves. The `~` prefix is no playbook
+/// id, so it is always idle.
+fn planned_key(device: &str, playbook: &str, unit: &str) -> String {
+    format!("~planned|{device}|{playbook}|{unit}")
+}
+
+/// A unit the Tentacle's own poll found still failed, told before.
+fn standing_repeat(event: &Event) -> bool {
+    event.source == Source::Systemd
+        && event.field("seen_by") == Some("systemctl")
+        && event.field("again") == Some("yes")
 }
 
 /// How long a plan keeps covering the playbooks it supersedes: its own

@@ -60,19 +60,28 @@ pub struct Damage {
 
 /// Date the copy from now, not from the last write to the file.
 fn date_now(path: &Path) {
+    date(path, SystemTime::now());
+}
+
+fn date(path: &Path, at: SystemTime) {
     if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
-        let _ = f.set_modified(SystemTime::now());
+        let _ = f.set_modified(at);
     }
 }
 
 /// Remove the copy of a damaged file in `dir` once it is over 30 days old.
 pub fn prune_damaged(dir: &Path, now: SystemTime) {
     let copy = dir.join(DAMAGED_FILE);
-    let old = std::fs::metadata(&copy)
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > DAMAGED_KEPT));
-    if old {
-        let _ = std::fs::remove_file(copy);
+    let Ok(written) = std::fs::metadata(&copy).and_then(|m| m.modified()) else {
+        return;
+    };
+    match now.duration_since(written) {
+        Ok(age) if age > DAMAGED_KEPT => {
+            let _ = std::fs::remove_file(copy);
+        }
+        Ok(_) => {}
+        // dated by a clock since set back: its 30 days start now (FT-1722)
+        Err(_) => date(&copy, now),
     }
 }
 
@@ -391,6 +400,11 @@ impl Spool {
     /// The parked items, oldest first.
     pub fn parked(&self) -> impl Iterator<Item = &Item> {
         self.parked.iter().filter_map(|s| self.items.get(s))
+    }
+
+    /// Whether the spool has this item.
+    pub fn holds(&self, seq: u64) -> bool {
+        self.items.contains_key(&seq)
     }
 
     /// Whether this item is parked.
@@ -713,5 +727,25 @@ impl Spool {
             .saturating_mul(100)
             .checked_div(self.cap)
             .unwrap_or(100)
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_dated_by_a_wrong_clock_still_goes_after_its_30_days() {
+        let dir = std::env::temp_dir().join(format!("tentacle-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join(DAMAGED_FILE);
+        std::fs::write(&copy, "x").unwrap();
+        let now = SystemTime::now();
+        date(&copy, now + Duration::from_secs(48 * 3600));
+        prune_damaged(&dir, now);
+        assert!(copy.exists(), "its days start now");
+        prune_damaged(&dir, now + DAMAGED_KEPT + Duration::from_secs(60));
+        assert!(!copy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

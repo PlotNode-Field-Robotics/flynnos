@@ -17,7 +17,9 @@
 //!   the real list
 //!   ([`parse_su_list`]). Waiting updates are an info event with
 //!   `check = "softwareupdate"` and `state = "waiting"` (Kora's
-//!   `mac_updates_waiting`), once a day while they wait.
+//!   `mac_updates_waiting`), once a day while they wait and again when
+//!   they change. What was said is kept in a file, so a restart does not
+//!   say it again (FT-1393).
 //! * **Security posture → `packages`**, daily: SIP (`csrutil status`),
 //!   FileVault (`fdesetup isactive`), the application firewall
 //!   (`socketfilterfw --getglobalstate`) and Gatekeeper (`spctl --status`)
@@ -35,12 +37,14 @@
 //! [`MacSystem::poll`] runs commands. Nothing here changes the Mac.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
 
 use super::Poll;
-use crate::util::{Edge, run_cmd};
+use super::told::{Fact, Ledger, Receipt};
+use crate::util::{Edge, due, run_cmd};
 
 /// `launchctl`.
 pub const LAUNCHCTL: &str = "/bin/launchctl";
@@ -283,6 +287,19 @@ struct Runs {
     last_loop_ms: Option<i64>,
 }
 
+/// When each check is due.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Checks {
+    /// The update preferences.
+    pub prefs: bool,
+    /// The security posture.
+    pub posture: bool,
+    /// The disk.
+    pub disk: bool,
+    /// The real update list (which also needs AC power).
+    pub list: bool,
+}
+
 /// The Mac system poller.
 pub struct MacSystem {
     interval: Duration,
@@ -294,7 +311,10 @@ pub struct MacSystem {
     missing: BTreeMap<String, Edge>,
     last_prefs_ms: Option<i64>,
     last_list_ms: Option<i64>,
-    last_waiting_ms: Option<i64>,
+    /// What was said about waiting updates: `count` (the preferences) and
+    /// `list` (`softwareupdate --list`).
+    told: Ledger,
+    receipts: Vec<(usize, Receipt)>,
     last_posture_ms: Option<i64>,
     last_disk_ms: Option<i64>,
 }
@@ -320,9 +340,48 @@ impl MacSystem {
             missing: BTreeMap::new(),
             last_prefs_ms: None,
             last_list_ms: None,
-            last_waiting_ms: None,
+            told: Ledger::default(),
+            receipts: Vec::new(),
             last_posture_ms: None,
             last_disk_ms: None,
+        }
+    }
+
+    /// Keep what was said about waiting updates in `path` across restarts
+    /// (FT-1393). A file that is gone or damaged means nothing was said.
+    #[must_use]
+    pub fn with_memory(mut self, path: PathBuf) -> MacSystem {
+        self.told = Ledger::open(path);
+        self
+    }
+
+    /// The receipts for events since last asked, by their place in `out`.
+    pub fn take_receipts(&mut self) -> Vec<(usize, Receipt)> {
+        std::mem::take(&mut self.receipts)
+    }
+
+    /// Which checks are due at `now_ms`; those are taken as done, but for
+    /// the list, which is done only once it ran. A clock set back makes a
+    /// check due, never a wait as long as the step (FT-1722).
+    pub fn take_due(&mut self, now_ms: i64) -> Checks {
+        let take = |last: &mut Option<i64>, every: i64| {
+            let is = last.is_none_or(|t| due(now_ms, t, every));
+            if is {
+                *last = Some(now_ms);
+            }
+            is
+        };
+        let prefs = take(&mut self.last_prefs_ms, HOUR_MS);
+        let posture = take(&mut self.last_posture_ms, DAY_MS);
+        let disk = take(&mut self.last_disk_ms, DISK_EVERY_MS);
+        // first an hour after the start
+        let first_list = now_ms.saturating_sub(DAY_MS - HOUR_MS);
+        let last_list = *self.last_list_ms.get_or_insert(first_list);
+        Checks {
+            prefs,
+            posture,
+            disk,
+            list: due(now_ms, last_list, DAY_MS),
         }
     }
 
@@ -363,12 +422,14 @@ impl MacSystem {
         };
         let window = self.restart_window_ms;
         let r = self.runs.entry(label.to_string()).or_default();
+        // readings from after now are from a clock since set back
+        r.seen
+            .retain(|(t, _)| (0..=window).contains(&(now_ms - *t)));
         r.seen.push((now_ms, runs));
-        r.seen.retain(|(t, _)| now_ms - *t <= window);
         let first = r.seen.first().map_or(runs, |(_, n)| *n);
         let climbed = runs.saturating_sub(first);
         // one report per window while it loops
-        let quiet = r.last_loop_ms.is_none_or(|t| now_ms - t >= window);
+        let quiet = r.last_loop_ms.is_none_or(|t| due(now_ms, t, window));
         if climbed >= self.restart_threshold && job.failing() && quiet {
             r.last_loop_ms = Some(now_ms);
             let how = match (&job.last_signal, job.last_exit) {
@@ -418,10 +479,24 @@ impl MacSystem {
             e = e.with_field("last_check", d.clone());
         }
         out.push(e);
-        if n > 0 {
-            self.waiting(device, now_ms, &format!("{n} macOS update(s) waiting"), out);
-        } else {
-            self.last_waiting_ms = None;
+        // no count says nothing; none waiting forgets the count only, as
+        // the list may still name updates
+        if p.available == Some(0) {
+            self.told.forget("count");
+        }
+        if n == 0 {
+            return;
+        }
+        let count = self.told.known("count");
+        let said_ms = count
+            .iter()
+            .chain(self.told.known("list").iter())
+            .map(|f| f.at_ms)
+            .max();
+        let what = n.to_string();
+        if count.is_none_or(|f| f.what != what) || said_ms.is_none_or(|t| due(now_ms, t, DAY_MS)) {
+            let msg = format!("{n} macOS update(s) waiting");
+            self.waiting(device, now_ms, "count", what, &msg, out);
         }
     }
 
@@ -434,27 +509,47 @@ impl MacSystem {
         out: &mut Vec<Event>,
     ) {
         if list.is_empty() {
-            self.last_waiting_ms = None;
+            self.told.forget("list");
             return;
         }
-        let names: Vec<&str> = list.iter().take(5).map(|u| u.label.as_str()).collect();
-        let restart = list.iter().any(|u| u.restart);
-        let msg = format!(
-            "{} macOS update(s) waiting{}: {}",
-            list.len(),
-            if restart { " (restart needed)" } else { "" },
-            names.join(", ")
-        );
-        // the list is the better news: say it even if the prefs did today
-        self.last_waiting_ms = None;
-        self.waiting(device, now_ms, &msg, out);
+        let mut all: Vec<String> = list
+            .iter()
+            .map(|u| format!("{}{}", u.label, if u.restart { "*" } else { "" }))
+            .collect();
+        all.sort();
+        let key = super::cut(&all.join("\n"), 4096).to_string();
+        // the list is the better news: said even if the prefs were today
+        if self
+            .told
+            .known("list")
+            .is_none_or(|f| f.what != key || due(now_ms, f.at_ms, DAY_MS))
+        {
+            let names: Vec<&str> = list.iter().take(5).map(|u| u.label.as_str()).collect();
+            let restart = list.iter().any(|u| u.restart);
+            let msg = format!(
+                "{} macOS update(s) waiting{}: {}",
+                list.len(),
+                if restart { " (restart needed)" } else { "" },
+                names.join(", ")
+            );
+            self.waiting(device, now_ms, "list", key, &msg, out);
+        }
     }
 
-    fn waiting(&mut self, device: &str, now_ms: i64, msg: &str, out: &mut Vec<Event>) {
-        if self.last_waiting_ms.is_some_and(|t| now_ms - t < DAY_MS) {
-            return;
-        }
-        self.last_waiting_ms = Some(now_ms);
+    fn waiting(
+        &mut self,
+        device: &str,
+        now_ms: i64,
+        key: &str,
+        what: String,
+        msg: &str,
+        out: &mut Vec<Event>,
+    ) {
+        let fact = Fact {
+            what,
+            at_ms: now_ms,
+        };
+        self.receipts.push((out.len(), self.told.tell(key, fact)));
         out.push(
             ev(
                 device,
@@ -536,10 +631,6 @@ impl MacSystem {
     }
 }
 
-fn due(last: Option<i64>, now_ms: i64, every_ms: i64) -> bool {
-    last.is_none_or(|t| now_ms - t >= every_ms)
-}
-
 /// Run a command; its stdout as text, whatever its exit code (some of
 /// these answer "off" with a non-zero code).
 fn stdout_any(argv: &[&str], timeout: Duration) -> Result<String, String> {
@@ -560,6 +651,10 @@ impl Poll for MacSystem {
         self.interval
     }
 
+    fn receipts(&mut self) -> Vec<(usize, Receipt)> {
+        self.take_receipts()
+    }
+
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
         let mut problems: Vec<String> = Vec::new();
         for label in self.labels.clone() {
@@ -576,15 +671,14 @@ impl Poll for MacSystem {
                 Err(e) => problems.push(e),
             }
         }
-        if due(self.last_prefs_ms, now_ms, HOUR_MS) {
-            self.last_prefs_ms = Some(now_ms);
+        let checks = self.take_due(now_ms);
+        if checks.prefs {
             match stdout_any(&[DEFAULTS, "read", SU_PREFS], CMD_TIMEOUT) {
                 Ok(t) => self.prefs_events(device, now_ms, &parse_su_prefs(&t), out),
                 Err(e) => problems.push(e),
             }
         }
-        if due(self.last_posture_ms, now_ms, DAY_MS) {
-            self.last_posture_ms = Some(now_ms);
+        if checks.posture {
             let get = |argv: &[&str]| stdout_any(argv, CMD_TIMEOUT).unwrap_or_default();
             let p = parse_posture(
                 &get(&[CSRUTIL, "status"]),
@@ -605,8 +699,7 @@ impl Poll for MacSystem {
             );
             self.posture_events(device, now_ms, &p, out);
         }
-        if due(self.last_disk_ms, now_ms, DISK_EVERY_MS) {
-            self.last_disk_ms = Some(now_ms);
+        if checks.disk {
             match stdout_any(&[DISKUTIL, "info", "/"], CMD_TIMEOUT) {
                 Ok(t) => self.disk_events(device, now_ms, parse_diskutil_smart(&t).as_deref(), out),
                 Err(e) => problems.push(e),
@@ -614,9 +707,7 @@ impl Poll for MacSystem {
         }
         // The slow one last, and first an hour after the start (so a
         // starting or stopping Tentacle never waits on Apple's servers).
-        let first_list = now_ms.saturating_sub(DAY_MS - HOUR_MS);
-        let last_list = *self.last_list_ms.get_or_insert(first_list);
-        if due(Some(last_list), now_ms, DAY_MS) {
+        if checks.list {
             // only on AC: the list asks Apple's servers and wakes the radio
             let ac = stdout_any(&[PMSET, "-g", "batt"], CMD_TIMEOUT).is_ok_and(|t| on_ac(&t));
             if ac {

@@ -24,6 +24,7 @@ use kora_core::planner::Units;
 use kora_core::reality::{MAX_UNITS, UnitReport, unit_name_ok, units_digest};
 
 use crate::collectors::systemd::UnitInventory;
+use crate::util::due;
 
 pub use kora_core::reality::MAX_UNIT_LEN;
 
@@ -89,8 +90,7 @@ impl UnitReporter {
         };
         self.clean_list(&raw);
         let changed = self.sent_digest.as_deref() != Some(self.digest.as_str());
-        let due = now_ms.saturating_sub(self.sent_full_ms) >= REFRESH_MS;
-        if changed || due {
+        if changed || due(now_ms, self.sent_full_ms, REFRESH_MS) {
             self.sent_digest = Some(self.digest.clone());
             self.sent_full_ms = now_ms;
             Some(UnitReport {

@@ -28,6 +28,7 @@ pub mod smart;
 pub mod standing;
 pub mod supervisor;
 pub mod systemd;
+pub mod told;
 pub mod udev;
 
 use std::collections::BTreeMap;
@@ -65,6 +66,8 @@ pub struct Raw {
     pub event: Event,
     /// The stream position after this event.
     pub cursor: Option<Cursor>,
+    /// Told that the event is in the spool ([`told`]).
+    pub receipt: Option<told::Receipt>,
 }
 
 /// Most bytes of events waiting in the queue to the pipeline, all
@@ -220,24 +223,36 @@ impl Sink {
 
     /// Send one event (within the budget).
     pub fn emit(&mut self, event: Event) {
-        self.send(event, None, false);
+        self.send(event, None, false, None);
     }
 
     /// Send one event read from a file or stream whose position is saved: a
     /// full queue is waited for, not dropped into (FT-1577). False when it
     /// could not be handed over, so the position must not move past it.
     pub fn emit_kept(&mut self, event: Event) -> bool {
-        self.send(event, None, true)
+        self.send(event, None, true, None)
+    }
+
+    /// Send one event that is told only once it is in the spool (FT-1393).
+    /// One that is dropped here drops its receipt: not told.
+    pub fn emit_told(&mut self, event: Event, receipt: told::Receipt) {
+        self.send(event, None, false, Some(receipt));
     }
 
     /// Send one event with its stream position. With one, a full queue is
     /// waited for, as in [`Sink::emit_kept`].
     pub fn emit_raw(&mut self, event: Event, cursor: Option<Cursor>) {
         let wait = cursor.is_some();
-        self.send(event, cursor, wait);
+        self.send(event, cursor, wait, None);
     }
 
-    fn send(&mut self, event: Event, cursor: Option<Cursor>, wait: bool) -> bool {
+    fn send(
+        &mut self,
+        event: Event,
+        cursor: Option<Cursor>,
+        wait: bool,
+        receipt: Option<told::Receipt>,
+    ) -> bool {
         if wait && self.lost_place {
             self.queue_full.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -252,6 +267,7 @@ impl Sink {
             collector: self.name,
             event,
             cursor,
+            receipt,
         };
         let size = event_bytes(&raw.event);
         loop {
@@ -493,6 +509,10 @@ pub trait Poll: Send {
     }
     /// One poll: push events into `out`.
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String>;
+    /// The receipts for events of the last poll, by their place in `out`.
+    fn receipts(&mut self) -> Vec<(usize, told::Receipt)> {
+        Vec::new()
+    }
 }
 
 /// Turns a [`Poll`] into a [`Collector`].
@@ -515,8 +535,13 @@ impl<P: Poll> Collector for Polled<P> {
             }
             let mut out = Vec::new();
             let res = self.0.poll(sink.device(), now_ms(), &mut out);
-            for e in out {
-                sink.emit(e);
+            let mut receipts: BTreeMap<usize, told::Receipt> =
+                self.0.receipts().into_iter().collect();
+            for (i, e) in out.into_iter().enumerate() {
+                match receipts.remove(&i) {
+                    Some(r) => sink.emit_told(e, r),
+                    None => sink.emit(e),
+                }
             }
             let failed = res.is_err();
             match res {

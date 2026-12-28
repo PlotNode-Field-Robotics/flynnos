@@ -226,6 +226,19 @@ impl Engine {
                 }
                 continue;
             }
+            // the daily word on a failure already planned (FT-1393): seen,
+            // and no try
+            if plan.is_none()
+                && out
+                    .suppressed
+                    .iter()
+                    .any(|s| s.playbook == c.playbook && matches!(s.reason, SuppressReason::Repeat))
+            {
+                if let Some(t) = self.tries.get_mut(&c.name) {
+                    t.seen_ms = now_ms;
+                }
+                continue;
+            }
             if let Some(p) = plan {
                 say_tries(p);
             } else if !out.suppressed.iter().any(|s| {

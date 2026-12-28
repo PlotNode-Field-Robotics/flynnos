@@ -17,7 +17,7 @@ use std::time::Duration;
 use kora_core::{Event, Severity, Source};
 
 use super::{Collector, Cursor, Sink, cut};
-use crate::util::{now_ms, uptime_s};
+use crate::util::{due, now_ms, uptime_s};
 
 /// One parsed record.
 #[derive(Debug, Clone, PartialEq)]
@@ -187,7 +187,7 @@ impl FwRollup {
         now_ms: i64,
         force: bool,
     ) -> Option<(Event, Option<u64>)> {
-        if self.total == 0 || (!force && now_ms - self.started_ms < self.window_ms) {
+        if self.total == 0 || (!force && !due(now_ms, self.started_ms, self.window_ms)) {
             return None;
         }
         let mut rows: Vec<_> = std::mem::take(&mut self.counts).into_iter().collect();
@@ -488,6 +488,13 @@ mod tests {
         assert_eq!(e.fields.get("fw_blocked").map(String::as_str), Some("7"));
         assert!(!e.message.contains("192.0.2"), "no addresses");
         assert!(r.flush("DV-0", 200_000, true).is_none(), "emptied");
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hold_the_window_open() {
+        let mut r = FwRollup::new(60);
+        assert!(r.add(BLOCK, 0, 48 * 3_600_000));
+        assert!(r.flush("DV-0", 0, false).is_some());
     }
 
     #[test]
