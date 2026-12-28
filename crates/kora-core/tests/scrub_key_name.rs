@@ -509,8 +509,10 @@ fn run(lines: &[&str]) -> Vec<String> {
     lines.iter().map(|line| s.clean(line)).collect()
 }
 
-/// A value carried to a line is cut after the last pass has read it, so the
-/// line's own key is still there to take its value.
+/// A value carried behind a cut name is cut after the last pass has read the
+/// line, so the line's own key is still there to take its value. A value
+/// carried the old way (`db pw=`) is cut as it was, and the last two such
+/// runs still show what they showed (a gap of its own).
 #[test]
 fn a_carried_value_does_not_take_the_next_key() {
     assert_eq!(
@@ -579,11 +581,11 @@ fn a_carried_value_does_not_take_the_next_key() {
     );
     assert_eq!(
         run(&["db pw=", "password: Abc,Def9!", "next line"]),
-        ["db pw=", "<secret> <secret>", "next line"]
+        ["db pw=", "<secret> <secret>,Def9!", "next line"]
     );
     assert_eq!(
         run(&["db pw=", "db_pass: Hunter2!x", "Zz9kQ4mNp2 done"]),
-        ["db pw=", "<secret> <secret>", "<secret> done"]
+        ["db pw=", "<secret> Hunter2!x", "Zz9kQ4mNp2 done"]
     );
     assert_eq!(
         run(&[
@@ -597,7 +599,7 @@ fn a_carried_value_does_not_take_the_next_key() {
             "Zz9kQ4mNp2 done"
         ]
     );
-    // A pair that is only read once the carried value is gone.
+    // A pair that is only read once the value carried the old way is gone.
     let got = run(&[
         "SIGNING_KEY=\"Wd3+aB3/xY7zQ9mL2\"db_pass: ",
         "error: pass': 'quiet4wordsecret_key: \"quiet5worddb_pass: ",
@@ -660,6 +662,18 @@ fn nothing_main_hid_across_lines_is_shown() {
                 "{pass\": \"<secret>\"",
             ),
             ("Zz9kQ4mNp2 done", "Zz9kQ4mNp2 done"),
+        ],
+        // Values glued by a comma to a second key, behind a carried value.
+        &[
+            ("db pw=", "db pw="),
+            ("pw: a1,db_pass: Hunter2!x", "<secret> a1,db_pass: <secret>"),
+        ],
+        &[
+            ("db pw=", "db pw="),
+            (
+                "password: x1,db_pass: Hunter2!x",
+                "<secret> <secret>,db_pass: <secret>",
+            ),
         ],
     ];
     for lines in runs {

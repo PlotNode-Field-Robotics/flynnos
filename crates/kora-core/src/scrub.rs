@@ -1834,7 +1834,8 @@ impl Scrubber {
         });
         red.add("key_value", n);
         // The same value again elsewhere on the line.
-        let again = forget_seen(&mut s, &mut long) + forget_seen(&mut s, &mut seen);
+        seen.append(&mut long);
+        let again = forget_seen(&mut s, &mut seen);
         red.add("key_value", again);
 
         // A token with characters no address has, in front of `@host` with no
@@ -2078,35 +2079,19 @@ impl Scrubber {
         // only ever removes more.
         if depth == 0 {
             let mut n = 0u32;
-            // A value carried to this line is cut after the last pass has
-            // read it: cut first, it takes the name of the pair that pass
-            // needs. Some pairs are only read once it is gone, so the pass
-            // then runs again.
+            // A value carried behind a cut name (FT-1943) is cut after the last
+            // pass has read the line: cut first, it takes the name of the
+            // pair that pass needs. So it only ever hides more.
             let (tail, value) = match late_carry {
-                Some(Carry::LateValue | Carry::NamedValue) => (None, Some(Carry::LateValue)),
+                Some(Carry::NamedValue) => (None, Some(Carry::LateValue)),
                 other => (other, None),
             };
             s = cut_carried(s, tail, &mut n);
-            let again = value.map(|_| (s.clone(), extra.clone()));
             s = cut_rest(p, s, extra, &mut n, true);
-            // The next line is told what it was told before: judged, for a
-            // [`Carry::LateValue`], on this line with its value cut first.
-            // Anything more would be cut there first, and may take a key.
-            let before = again
-                .as_ref()
-                .filter(|_| late_carry == Some(Carry::LateValue))
-                .map(|(raw, extra)| {
-                    let mut unused = 0;
-                    let raw = cut_carried(raw.clone(), value, &mut unused);
-                    cut_rest(p, raw, extra.clone(), &mut unused, true)
-                });
             if self.carry.is_none() && truncated_bytes == 0 {
-                self.carry = ends_in_password(before.as_deref().unwrap_or(&s));
+                self.carry = ends_in_password(&s);
             }
-            if let Some((_, extra)) = again {
-                s = cut_carried(s, value, &mut n);
-                s = cut_rest(p, s, extra, &mut n, true);
-            }
+            s = cut_carried(s, value, &mut n);
             red.add("key_value", n);
         }
 
