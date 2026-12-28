@@ -350,8 +350,9 @@ fn three_polls(budget: u32, slots: usize, fill: bool) -> (u64, Tracker) {
     });
     tentacle::collectors::Collector::run(&mut c, &mut sink).unwrap();
     // the queue goes with what is in it: nothing reached the spool
+    let sent = sink.sent();
     drop((rx, sink));
-    (sink.sent() + full.load(Ordering::Relaxed), c.0.t)
+    (sent + full.load(Ordering::Relaxed), c.0.t)
 }
 
 #[test]
