@@ -205,10 +205,19 @@ fn bytes_still_queued_when_the_link_is_given_up_never_arrive() {
     s.set_nonblocking(true).unwrap();
     let chunk = [0u8; 4096];
     let mut queued = 0;
-    loop {
+    // Full once: the kernel may still move bytes to the peer and make room.
+    // Full for a while: what is left can only go when the peer reads.
+    let mut full = 0;
+    while full < 20 {
         match s.write(&chunk) {
-            Ok(n) => queued += n,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Ok(n) => {
+                queued += n;
+                full = 0;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                full += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
             Err(e) => panic!("{e}"),
         }
         assert!(queued < 256 << 20, "the send buffer never filled");
@@ -223,8 +232,21 @@ fn bytes_still_queued_when_the_link_is_given_up_never_arrive() {
             Err(e) => break Some(e.kind()),
         }
     };
-    assert_eq!(end, Some(ErrorKind::ConnectionReset), "{got} of {queued}");
+    // What counts: the rest never comes, and the peer sees no clean end.
     assert!(got < queued, "{got} of {queued}");
+    // A Mac may drop the reset while the peer's window is full, so the peer
+    // is not told and its read times out.
+    if cfg!(target_os = "macos") {
+        assert!(
+            matches!(
+                end,
+                Some(ErrorKind::ConnectionReset | ErrorKind::WouldBlock)
+            ),
+            "{end:?}"
+        );
+    } else {
+        assert_eq!(end, Some(ErrorKind::ConnectionReset), "{got} of {queued}");
+    }
 }
 
 #[cfg(target_os = "linux")]
