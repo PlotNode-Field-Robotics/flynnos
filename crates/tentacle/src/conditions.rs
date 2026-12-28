@@ -128,6 +128,10 @@ struct Job {
     silent: bool,
     /// Looks in a row without it.
     missed: u32,
+    /// A last run that was from after now: a clock since set back stamped
+    /// it, and it is no run even once time passes it (FT-1722).
+    #[serde(default)]
+    stale_run_ms: Option<i64>,
 }
 
 /// What is saved across restarts.
@@ -640,7 +644,14 @@ impl Conditions {
                 self.rhythm.rebase(name, t);
             }
             // no run since this boot (systemd does not always keep it)
-            if let Some(run) = timer.last_run_ms.filter(|r| !ahead(*r)) {
+            if let Some(r) = timer.last_run_ms.filter(|r| ahead(*r)) {
+                job.stale_run_ms = Some(r);
+            }
+            let stale = job.stale_run_ms;
+            if let Some(run) = timer
+                .last_run_ms
+                .filter(|r| !ahead(*r) && Some(*r) != stale)
+            {
                 let before = self.rhythm.last_ms(name);
                 if before != Some(run) {
                     // a gap is learned only when the whole of it was watched,

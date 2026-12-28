@@ -9,6 +9,8 @@ use std::time::Duration;
 use kora_core::Event;
 use tentacle::collectors::mac_system::{MacSystem, SuPrefs, Update};
 use tentacle::collectors::systemd::{Tracker, UnitState, parse_show};
+use tentacle::collectors::told::Receipt;
+use tentacle::collectors::{Poll, Polled, Sink};
 
 const T0: i64 = 1_800_000_000_000;
 const MIN: i64 = 60_000;
@@ -45,7 +47,15 @@ fn start(memory: &Path) -> Tracker {
 fn poll(t: &mut Tracker, now: i64, u: UnitState) -> Vec<String> {
     let mut out = Vec::new();
     t.update("DV-0", now, &[u], 3, 600_000, &mut out);
+    spooled(t.take_receipts());
     out.into_iter().map(|e| e.message).collect()
+}
+
+/// The events reached the spool.
+fn spooled(receipts: Vec<(usize, Receipt)>) {
+    for (_, r) in receipts {
+        r.kept();
+    }
 }
 
 const FAILED: &str = "Failed with result 'exit-code'.";
@@ -161,6 +171,7 @@ fn prefs(m: &mut MacSystem, now: i64, n: u64) -> usize {
     };
     let mut out = Vec::new();
     m.prefs_events("DV-0", now, &p, &mut out);
+    spooled(m.take_receipts());
     waiting(out)
 }
 
@@ -175,6 +186,7 @@ fn list(m: &mut MacSystem, now: i64, labels: &[&str]) -> usize {
         .collect();
     let mut out = Vec::new();
     m.list_events("DV-0", now, &l, &mut out);
+    spooled(m.take_receipts());
     waiting(out)
 }
 
@@ -214,4 +226,140 @@ fn a_lost_or_damaged_mac_memory_means_telling() {
     assert_eq!(prefs(&mut mac(&f), T0 + MIN, 1), 1);
     // a time from a clock since set back says nothing
     assert_eq!(prefs(&mut mac(&f), T0 - 48 * HOUR, 1), 1);
+}
+
+// ---------- told only once it is spooled ----------
+
+/// One poll of a unit that stays failed, without spooling anything.
+fn made(t: &mut Tracker, now: i64) -> (Vec<Event>, Vec<(usize, Receipt)>) {
+    let mut out = Vec::new();
+    t.update("DV-0", now, &[unit("failed", "a")], 3, 600_000, &mut out);
+    (out, t.take_receipts())
+}
+
+#[test]
+fn a_stop_between_making_and_spooling_means_telling() {
+    let m = tmp("between").join("systemd.failed");
+    let mut t = start(&m);
+    let (out, receipts) = made(&mut t, T0);
+    assert_eq!((out.len(), receipts.len()), (1, 1));
+    // on its way: not made a second time
+    assert!(made(&mut t, T0 + MIN).0.is_empty());
+    drop((receipts, t));
+    assert_eq!(
+        poll(&mut start(&m), T0 + MIN, unit("failed", "a")),
+        [FAILED]
+    );
+}
+
+#[test]
+fn a_dropped_event_is_told_later_and_is_no_repeat() {
+    let m = tmp("dropped").join("systemd.failed");
+    let mut t = start(&m);
+    let (_, receipts) = made(&mut t, T0);
+    drop(receipts);
+    let (out, receipts) = made(&mut t, T0 + MIN);
+    assert_eq!(out.len(), 1);
+    // nothing reached the spool: it is not "again", so it is planned
+    assert_eq!(out[0].field("again"), None);
+    spooled(receipts);
+    assert!(made(&mut t, T0 + 2 * MIN).0.is_empty());
+    // a day on it is the same failure said once more, by a new Tentacle too
+    let (out, _) = made(&mut start(&m), T0 + 25 * HOUR);
+    assert_eq!(out[0].field("again"), Some("yes"));
+}
+
+/// A collector that says one fact until it is told, and stops the sink
+/// after `left` polls.
+struct Says {
+    t: Tracker,
+    left: u32,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Poll for Says {
+    fn name(&self) -> &'static str {
+        "systemd"
+    }
+    fn interval(&self) -> Duration {
+        Duration::from_millis(1)
+    }
+    fn poll(&mut self, device: &str, now: i64, out: &mut Vec<Event>) -> Result<(), String> {
+        self.t
+            .update(device, now, &[unit("failed", "a")], 3, 600_000, out);
+        self.left -= 1;
+        if self.left == 0 {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    fn receipts(&mut self) -> Vec<(usize, Receipt)> {
+        self.t.take_receipts()
+    }
+}
+
+/// How many events three polls put in the queue.
+fn three_polls(budget: u32, slots: usize, fill: bool) -> u64 {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let (tx, rx) = std::sync::mpsc::sync_channel(slots);
+    if fill {
+        let mut other = Sink::new(
+            "other",
+            "DV-0",
+            10,
+            tx.clone(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        );
+        other.emit(Event::new(
+            "DV-0",
+            kora_core::Source::App,
+            T0,
+            kora_core::Severity::Info,
+            "filler",
+        ));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let full = Arc::new(AtomicU64::new(0));
+    let mut sink = Sink::new(
+        "systemd",
+        "DV-0",
+        budget,
+        tx,
+        Arc::clone(&stop),
+        Arc::default(),
+        Arc::clone(&full),
+    );
+    let mut c = Polled(Says {
+        t: Tracker::new(),
+        left: 3,
+        stop,
+    });
+    tentacle::collectors::Collector::run(&mut c, &mut sink).unwrap();
+    drop(rx);
+    // made each time it was dropped, once when it was queued
+    sink.sent() + full.load(Ordering::Relaxed)
+}
+
+#[test]
+fn an_event_dropped_by_the_budget_or_a_full_queue_is_made_again() {
+    // a full queue: each of the three polls tries again
+    assert_eq!(three_polls(100, 1, true), 3);
+    // queued and not yet spooled: made once
+    assert_eq!(three_polls(100, 8, false), 1);
+    // over budget: nothing is ever queued or told
+    assert_eq!(three_polls(0, 8, false), 0);
+}
+
+#[test]
+fn a_mac_list_is_kept_when_the_preferences_give_no_count() {
+    let f = tmp("maczero").join("mac_system.waiting");
+    let mut m = mac(&f);
+    assert_eq!(list(&mut m, T0, &["a-1"]), 1);
+    assert_eq!(prefs(&mut mac(&f), T0 + MIN, 0), 0);
+    let mut out = Vec::new();
+    mac(&f).prefs_events("DV-0", T0 + 2 * MIN, &SuPrefs::default(), &mut out);
+    assert_eq!(list(&mut mac(&f), T0 + 3 * MIN, &["a-1"]), 0);
 }

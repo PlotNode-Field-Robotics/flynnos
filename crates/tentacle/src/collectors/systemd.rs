@@ -11,7 +11,6 @@
 //! restart loop warning.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,11 +19,12 @@ use kora_core::planner::Units;
 use kora_core::reality::MAX_UNITS;
 
 use kora_core::{Event, Severity, Source};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::Poll;
+use super::told::{Fact, Ledger, Receipt};
 use crate::state_report::{StateInventory, UnitsSeen};
-use crate::util::{due, run_cmd, write_atomic};
+use crate::util::{due, run_cmd};
 
 /// A list of units and when it was made, unix ms.
 type Listed = (BTreeSet<String>, i64);
@@ -377,17 +377,6 @@ pub fn parse_oneshots(text: &str) -> BTreeSet<String> {
 
 /// A unit still failed is said again after this long.
 const FAILED_AGAIN_MS: i64 = 24 * 3600 * 1000;
-/// Largest memory of failed units read back.
-const MAX_MEMORY: u64 = 256 * 1024;
-
-/// What was last said of a failed unit.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Said {
-    result: String,
-    since: String,
-    at_ms: i64,
-}
-
 /// What the poller remembers between polls.
 #[derive(Debug, Default)]
 pub struct Tracker {
@@ -396,10 +385,9 @@ pub struct Tracker {
     looping: BTreeSet<String>,
     first: bool,
     /// The failed units already told, and when.
-    said: BTreeMap<String, Said>,
-    written: BTreeMap<String, Said>,
-    /// Where `said` is kept, so a restart does not tell it again.
-    memory: Option<PathBuf>,
+    said: Ledger,
+    /// The receipts for the events of the last update.
+    receipts: Vec<(usize, Receipt)>,
 }
 
 impl Tracker {
@@ -416,25 +404,14 @@ impl Tracker {
     /// (FT-1393). A file that is gone or damaged means nothing was told.
     #[must_use]
     pub fn with_memory(mut self, path: PathBuf) -> Tracker {
-        let mut text = Vec::new();
-        if std::fs::File::open(&path)
-            .is_ok_and(|f| f.take(MAX_MEMORY).read_to_end(&mut text).is_ok())
-        {
-            self.said = serde_json::from_slice(&text).unwrap_or_default();
-        }
-        self.written.clone_from(&self.said);
-        self.memory = Some(path);
+        self.said = Ledger::open(path);
         self
     }
 
-    fn save(&mut self) {
-        let Some(path) = &self.memory else { return };
-        if self.said != self.written
-            && let Ok(text) = serde_json::to_vec(&self.said)
-            && write_atomic(path, &text, 0o600).is_ok()
-        {
-            self.written.clone_from(&self.said);
-        }
+    /// The receipts for events of the updates since last asked, by their
+    /// place in `out`.
+    pub fn take_receipts(&mut self) -> Vec<(usize, Receipt)> {
+        std::mem::take(&mut self.receipts)
     }
 
     /// Compare a poll with the last one.
@@ -453,9 +430,11 @@ impl Tracker {
             let failed = u.active == "failed";
             let new_here = failed && self.failed.insert(u.id.clone());
             // told less than a day ago, and it is still that same failure
-            let told = self.said.get(&u.id).is_some_and(|s| {
-                s.result == u.result && s.since == u.since && !due(now_ms, s.at_ms, FAILED_AGAIN_MS)
-            });
+            let what = format!("{}\n{}", u.result, u.since);
+            let told = self
+                .said
+                .known(&u.id)
+                .is_some_and(|f| f.what == what && !due(now_ms, f.at_ms, FAILED_AGAIN_MS));
             // a unit that fails while watched is always news; one found
             // failed or still failed only when it was not told lately
             if failed && ((new_here && !self.first) || !told) {
@@ -475,19 +454,21 @@ impl Tracker {
                 .with_field("unit_scope", "system")
                 .with_field("seen_by", "systemctl")
                 .with_field("result", result.to_string());
-                if !new_here {
+                // the very failure that is already in the spool, said once
+                // more: the planner makes no new plan of it. Without
+                // systemd's stamp two failures cannot be told apart.
+                if !u.since.is_empty() && self.said.kept(&u.id).is_some_and(|f| f.what == what) {
                     e = e.with_field("again", "yes");
                 }
-                out.push(e);
-                let said = Said {
-                    result: u.result.clone(),
-                    since: u.since.clone(),
+                let fact = Fact {
+                    what,
                     at_ms: now_ms,
                 };
-                self.said.insert(u.id.clone(), said);
+                self.receipts.push((out.len(), self.said.tell(&u.id, fact)));
+                out.push(e);
             }
             if !failed {
-                self.said.remove(&u.id);
+                self.said.forget(&u.id);
             }
             if !failed && self.failed.remove(&u.id) {
                 out.push(
@@ -537,8 +518,7 @@ impl Tracker {
         self.failed.retain(|u| seen.contains(u));
         self.restarts.retain(|u, _| seen.contains(u));
         self.looping.retain(|u| seen.contains(u));
-        self.said.retain(|u, _| seen.contains(u));
-        self.save();
+        self.said.retain(|u| seen.contains(u));
         self.first = false;
     }
 }
@@ -947,6 +927,10 @@ impl Poll for Systemd {
                 .update(device, now_ms, &states, self.threshold, self.window_ms, out);
         }
         Ok(())
+    }
+
+    fn receipts(&mut self) -> Vec<(usize, Receipt)> {
+        self.tracker.take_receipts()
     }
 }
 

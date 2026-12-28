@@ -14,6 +14,7 @@ use kora_core::wire::{CollectorState, HEARTBEAT_V, Mode, Urgency};
 use kora_core::{DependencyMap, Event, Heartbeat, Severity, Source};
 
 use crate::collectors::systemd::UnitInventory;
+use crate::collectors::told::Receipt;
 use crate::collectors::{
     self, Collector, CollectorChange, CollectorWatch, Cursor, Polled, Raw, Sink, States,
 };
@@ -129,15 +130,24 @@ struct Held {
     items: VecDeque<(Kind, Severity, serde_json::Value)>,
     /// Items that did not fit.
     lost: u64,
+    /// A waiting item was over the spool's cap once it got there.
+    evicted: bool,
 }
 
 impl Held {
     /// Spool an item, or keep it behind the ones already waiting (FT-1577).
-    fn put(&mut self, spool: &Mutex<Spool>, kind: Kind, sev: Severity, body: serde_json::Value) {
+    /// False when the item is gone: over the cap, or no room to keep it.
+    fn put(
+        &mut self,
+        spool: &Mutex<Spool>,
+        kind: Kind,
+        sev: Severity,
+        body: serde_json::Value,
+    ) -> bool {
         if self.items.is_empty() {
             match spool.lock() {
                 Ok(mut s) => match s.push(kind, sev, body.clone()) {
-                    Ok(_) => return,
+                    Ok(seq) => return s.holds(seq),
                     Err(x) => log(&x),
                 },
                 Err(_) => log("spool lock"),
@@ -145,8 +155,10 @@ impl Held {
         }
         if self.items.len() < HELD_MAX {
             self.items.push_back((kind, sev, body));
+            true
         } else {
             self.lost += 1;
+            false
         }
     }
 
@@ -154,9 +166,10 @@ impl Held {
     fn retry(&mut self, spool: &Mutex<Spool>) {
         let Ok(mut s) = spool.lock() else { return };
         while let Some((kind, sev, body)) = self.items.front() {
-            if s.push(*kind, *sev, body.clone()).is_err() {
+            let Ok(seq) = s.push(*kind, *sev, body.clone()) else {
                 return;
-            }
+            };
+            self.evicted |= !s.holds(seq);
             self.items.pop_front();
         }
     }
@@ -172,26 +185,23 @@ enum Sinks {
 }
 
 impl Sinks {
-    fn put(&mut self, o: &Out) {
+    /// False when the item is not in the spool and will not be.
+    fn put(&mut self, o: &Out) -> bool {
         match (self, o) {
-            (Sinks::File(f), Out::Event(e)) => {
-                if let Err(x) = f.write(&Line::Event { event: e }) {
-                    log(&x);
-                }
-            }
-            (Sinks::File(f), Out::WouldHave(w)) => {
-                if let Err(x) = f.write(&Line::WouldHave { would_have: w }) {
-                    log(&x);
-                }
-            }
+            (Sinks::File(f), Out::Event(e)) => f
+                .write(&Line::Event { event: e })
+                .map_err(|x| log(&x))
+                .is_ok(),
+            (Sinks::File(f), Out::WouldHave(w)) => f
+                .write(&Line::WouldHave { would_have: w })
+                .map_err(|x| log(&x))
+                .is_ok(),
             (Sinks::Live { spool, held, .. }, Out::Event(e)) => {
                 let mut e = e.clone();
                 if let Some(o) = held.order.as_mut() {
                     o.stamp(&mut e);
                 }
-                if let Ok(v) = serde_json::to_value(&e) {
-                    held.put(spool, Kind::Event, e.severity, v);
-                }
+                serde_json::to_value(&e).is_ok_and(|v| held.put(spool, Kind::Event, e.severity, v))
             }
             (
                 Sinks::Live {
@@ -206,9 +216,8 @@ impl Sinks {
                 {
                     log(&x);
                 }
-                if let Ok(v) = serde_json::to_value(w) {
-                    held.put(spool, Kind::WouldHave, plan_severity(w.urgency), v);
-                }
+                serde_json::to_value(w)
+                    .is_ok_and(|v| held.put(spool, Kind::WouldHave, plan_severity(w.urgency), v))
             }
         }
     }
@@ -277,6 +286,14 @@ impl Sinks {
         match self {
             Sinks::Live { held, .. } => std::mem::take(&mut held.lost),
             Sinks::File(_) => 0,
+        }
+    }
+
+    /// Was a waiting item thrown out by the cap, since last asked?
+    fn take_evicted(&mut self) -> bool {
+        match self {
+            Sinks::Live { held, .. } => std::mem::take(&mut held.evicted),
+            Sinks::File(_) => false,
         }
     }
 
@@ -1149,6 +1166,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         stuck_edge: Edge::default(),
         last_retry_ms: 0,
         queued,
+        receipts: Vec::new(),
     };
     let mut pruned_ms = now_ms();
     let proc_root = cfg.proc_root.clone();
@@ -1158,6 +1176,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         } else {
             lp.drain(&rx, &mut pipeline, &mut sinks);
         }
+        lp.commit_told(&mut sinks);
         if sinks.poisoned() {
             return Err("the spool lock is broken; restarting".into());
         }
@@ -1247,6 +1266,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     for o in pipeline.flush(now_ms()) {
         sinks.put(&o);
     }
+    lp.commit_told(&mut sinks);
     if out_mode {
         let _ = std::fs::remove_dir_all(&state_dir);
     } else {
@@ -1314,6 +1334,8 @@ struct Loop {
     last_retry_ms: i64,
     /// Bytes waiting in the queue from the collectors.
     queued: Arc<AtomicUsize>,
+    /// Receipts of events taken, until they are on disk.
+    receipts: Vec<Receipt>,
 }
 
 impl Loop {
@@ -1327,8 +1349,15 @@ impl Loop {
         if raw.collector == "oslog" {
             self.oslog_handled += 1;
         }
+        let mut whole = true;
         for o in pipeline.process(raw.event, now_ms()) {
-            sinks.put(&o);
+            let stored = sinks.put(&o);
+            whole &= stored || !matches!(o, Out::Event(_));
+        }
+        // No event out means it repeats one already spooled (the window),
+        // so it counts. One that was lost drops its receipt: not told.
+        if whole && let Some(r) = raw.receipt {
+            self.receipts.push(r);
         }
         match raw.cursor {
             Some(Cursor::Journal(c)) => {
@@ -1340,6 +1369,20 @@ impl Loop {
                 self.cursors_dirty = true;
             }
             None => {}
+        }
+    }
+
+    /// Count what was told as told, once it is on disk (FT-1393).
+    fn commit_told(&mut self, sinks: &mut Sinks) {
+        if self.receipts.is_empty() || !sinks.sync() {
+            return;
+        }
+        if sinks.take_evicted() {
+            // which one is not known: tell them all again
+            self.receipts.clear();
+        }
+        for r in self.receipts.drain(..) {
+            r.kept();
         }
     }
 
@@ -1581,6 +1624,7 @@ mod started_line_tests {
 mod data_loss_tests {
     use super::*;
     use crate::collectors::oslog::Positions;
+    use crate::collectors::told::{Fact, Ledger};
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("tentacle-agent-{name}-{}", std::process::id()));
@@ -1594,6 +1638,7 @@ mod data_loss_tests {
             collector: "journal",
             event: Event::new("DV-0", Source::Journal, now_ms(), Severity::Error, msg),
             cursor: Some(Cursor::Journal(cursor.into())),
+            receipt: None,
         }
     }
 
@@ -1621,7 +1666,86 @@ mod data_loss_tests {
             stuck_edge: Edge::default(),
             last_retry_ms: 0,
             queued: Arc::default(),
+            receipts: Vec::new(),
         }
+    }
+
+    /// FT-1393: a fact counts as told only once its event is on disk.
+    #[test]
+    fn a_fact_is_told_only_once_its_event_is_in_the_spool() {
+        let dir = tmp("told");
+        let memory = dir.join("told.json");
+        let spool_dir = dir.join("spool");
+        let spool = Arc::new(Mutex::new(Spool::open(&spool_dir, 1 << 20).unwrap()));
+        let mut sinks = Sinks::Live {
+            spool: Arc::clone(&spool),
+            warn_log: None,
+            held: Held::default(),
+        };
+        let mut pipeline = Pipeline::new(Settings::new("DV-0"), now_ms()).unwrap();
+        let ledger = Ledger::open(memory.clone());
+        let fact = Fact {
+            what: "waiting".into(),
+            at_ms: 1,
+        };
+        let told = |key: &str| Ledger::open(memory.clone()).known(key).is_some();
+        let with = |msg: &str, key: &str| {
+            let mut r = raw(msg, "s=1");
+            r.cursor = None;
+            r.receipt = Some(ledger.tell(key, fact.clone()));
+            r
+        };
+
+        // normal: not before the commit, then told
+        let mut l = lp();
+        l.take(with("disk gone", "a"), &mut pipeline, &mut sinks);
+        assert!(!told("a"), "made, not yet synced");
+        l.commit_told(&mut sinks);
+        assert!(told("a"));
+
+        // stopped in between: not told
+        l.take(
+            with("the case fan stopped turning", "b"),
+            &mut pipeline,
+            &mut sinks,
+        );
+        drop(l);
+        assert!(!told("b"));
+        assert_eq!(ledger.known("b"), None, "to be said again");
+
+        // the spool cannot be written: told only once it can
+        let file = spool_dir.join("spool.jsonl");
+        spool.lock().unwrap().compact().unwrap();
+        let kept = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut l = lp();
+        l.take(
+            with("the usb port stopped answering today", "c"),
+            &mut pipeline,
+            &mut sinks,
+        );
+        l.commit_told(&mut sinks);
+        assert!(!told("c"));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, kept).unwrap();
+        l.commit_told(&mut sinks);
+        assert!(told("c"));
+
+        // thrown out by the cap at once: not told
+        let spool = Arc::new(Mutex::new(Spool::in_memory(1)));
+        let mut sinks = Sinks::Live {
+            spool,
+            warn_log: None,
+            held: Held::default(),
+        };
+        let mut r = with("a small thing happened on this box just now", "d");
+        r.event.severity = Severity::Info;
+        l.take(r, &mut pipeline, &mut sinks);
+        l.commit_told(&mut sinks);
+        assert!(!told("d"));
+        assert_eq!(ledger.known("d"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// FT-1577: the cursor never passes an event that is not on disk.

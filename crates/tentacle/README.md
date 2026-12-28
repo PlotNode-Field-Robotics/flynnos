@@ -391,7 +391,9 @@ All report only: nothing is installed, restarted or repaired.
 waiting are told once, again when they change or after a day. What was told is
 kept in the state folder (`systemd.failed`, `mac_system.waiting`); without it,
 or with it damaged, they are told again. A unit that fails anew is always told
-at once.
+at once. A fact counts as told only once its line is in the spool: one lost on
+the way is said again. The daily word on a unit still failed carries
+`again=yes` and makes no new plan.
 
 ## PiKVM
 

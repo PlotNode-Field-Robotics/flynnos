@@ -3496,3 +3496,40 @@ fn no_plan_text_keeps_a_placeholder() {
         }
     }
 }
+
+/// FT-1722: a plan made under a clock that was ahead holds nothing back
+/// once the clock is right, and the cooldown starts again from there.
+#[test]
+fn a_cooldown_from_a_clock_since_set_back_is_not_running() {
+    const HOUR: i64 = 3_600_000;
+    let mut p = planner();
+    let e = ev(Source::Docker, "container die exitCode=137").with_container("radarr");
+    let first = p.plan(&e, &ctx_at(T0 + 48 * HOUR, &[]));
+    assert_eq!(first.plans.len(), 1);
+    assert_eq!(p.plan(&e, &ctx_at(T0, &[])).plans.len(), 1);
+    assert!(p.plan(&e, &ctx_at(T0 + 1000, &[])).plans.is_empty());
+    // a clock a few seconds back is the same cooldown
+    assert!(p.plan(&e, &ctx_at(T0 - 5000, &[])).plans.is_empty());
+}
+
+/// FT-1393: the daily word that a unit is still failed makes no new plan,
+/// and is planned when nothing was ever planned for that failure.
+#[test]
+fn a_unit_still_failed_a_day_on_is_not_planned_again() {
+    const DAY: i64 = 86_400_000;
+    let failed = ev(Source::Systemd, "Failed with result 'exit-code'.")
+        .with_unit("pg-web.service")
+        .with_field("seen_by", "systemctl");
+    let again = failed.clone().with_field("again", "yes");
+    let mut p = planner();
+    assert_eq!(p.plan(&failed, &ctx_at(T0, &[])).plans.len(), 1);
+    for day in 1..4 {
+        let out = p.plan(&again, &ctx_at(T0 + day * DAY, &[]));
+        assert!(out.plans.is_empty(), "{:?}", out.plans);
+        assert_eq!(out.suppressed[0].reason, SuppressReason::Repeat);
+    }
+    // a new failure has no `again`
+    assert_eq!(p.plan(&failed, &ctx_at(T0 + 4 * DAY, &[])).plans.len(), 1);
+    // never planned here: the repeat is the first word of it
+    assert_eq!(planner().plan(&again, &ctx_at(T0, &[])).plans.len(), 1);
+}

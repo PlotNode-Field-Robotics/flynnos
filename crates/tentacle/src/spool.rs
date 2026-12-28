@@ -402,6 +402,11 @@ impl Spool {
         self.parked.iter().filter_map(|s| self.items.get(s))
     }
 
+    /// Whether the spool has this item.
+    pub fn holds(&self, seq: u64) -> bool {
+        self.items.contains_key(&seq)
+    }
+
     /// Whether this item is parked.
     pub fn is_parked(&self, seq: u64) -> bool {
         self.parked.contains(&seq)

@@ -1025,4 +1025,31 @@ fn a_job_is_still_missed_after_its_run_was_stamped_by_a_wrong_clock() {
         t += 5 * MIN;
     }
     assert_eq!(r.open("backup_silent"), 1, "{:?}", r.said);
+    // real time passes the wrong stamp: it is still no run, also for a
+    // new Tentacle
+    r.restart();
+    while t < now + 60 * HOUR {
+        r.look(t, &[timer("nas-backup.timer", ahead)]);
+        t += 5 * MIN;
+    }
+    assert_eq!(r.open("backup_silent"), 1, "{:?}", r.said);
+    // a real run closes it
+    r.look(t, &[timer("nas-backup.timer", t - MIN)]);
+    assert_eq!(r.open("backup_silent"), 0, "{:?}", r.said);
+}
+
+/// FT-1722: a job that is not yet late learns no gap from the wrong stamp
+/// once time passes it: it is late when it would have been.
+#[test]
+fn a_stale_stamp_teaches_no_gap() {
+    let mut r = rig("stalegap");
+    let now = T0 + 10 * DAY;
+    run_timer(&mut r, "nas-backup.timer", DAY, T0, now, i64::MAX);
+    let ahead = now + 10 * HOUR;
+    let mut t = now;
+    while t < now + 30 * HOUR {
+        r.look(t, &[timer("nas-backup.timer", ahead)]);
+        t += 5 * MIN;
+    }
+    assert_eq!(r.open("backup_silent"), 1, "{:?}", r.said);
 }

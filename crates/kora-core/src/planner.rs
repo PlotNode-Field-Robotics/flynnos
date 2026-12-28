@@ -360,6 +360,9 @@ pub enum SuppressReason {
         /// The playbook that has the plan.
         by: String,
     },
+    /// The once-a-day word that a unit is still failed (FT-1393), of a
+    /// failure that already has a plan or is covered by one.
+    Repeat,
     /// The planner already remembers [`MAX_TRACKS`] keys and none is idle,
     /// so this new key was refused rather than forgetting a live one.
     /// Treat it as a warning: something is flooding distinct keys.
@@ -560,6 +563,14 @@ impl Planner {
             };
             let tk = track_key(&pb.id, &event.device, &key);
             let track = self.state.tracks.get(&tk).copied();
+            if standing_repeat(event) && (track.is_some() || self.ever_covered(pb, event)) {
+                out.suppressed.push(Suppressed {
+                    playbook: pb.id.clone(),
+                    key,
+                    reason: SuppressReason::Repeat,
+                });
+                continue;
+            }
             if let Some(t) = track {
                 if t.tries > max_tries {
                     out.suppressed.push(Suppressed {
@@ -570,7 +581,11 @@ impl Planner {
                     continue;
                 }
                 let until = t.last_ms.saturating_add(pb.cooldown.ms());
-                if ctx.now_ms < until {
+                // a plan from after now was made under a clock since set
+                // back: it holds nothing back (FT-1722). The plan made now
+                // starts the cooldown again.
+                let ahead = t.last_ms > ctx.now_ms.saturating_add(CLOCK_SLACK_MS);
+                if ctx.now_ms < until && !ahead {
                     out.suppressed.push(Suppressed {
                         playbook: pb.id.clone(),
                         key,
@@ -631,6 +646,20 @@ impl Planner {
         out
     }
 
+    /// Has a plan of another playbook covered `pb` for this unit, however
+    /// long ago?
+    fn ever_covered(&self, pb: &Playbook, event: &Event) -> bool {
+        let Some(unit) = event.unit.as_deref() else {
+            return false;
+        };
+        let prefix = format!("~supersede|{}|{}|{unit}|", event.device, pb.id);
+        self.state
+            .tracks
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+    }
+
     /// The playbook that has a recent plan for this event's unit and covers
     /// `pb`, if any.
     fn superseded_by(&self, pb: &Playbook, event: &Event, now_ms: i64) -> Option<String> {
@@ -649,6 +678,17 @@ impl Planner {
                     .to_string()
             })
     }
+}
+
+/// How far in the future a plan's time may be before the clock is taken to
+/// have been set back.
+const CLOCK_SLACK_MS: i64 = 5 * 60 * 1000;
+
+/// A unit the Tentacle's own poll found still failed, told before.
+fn standing_repeat(event: &Event) -> bool {
+    event.source == Source::Systemd
+        && event.field("seen_by") == Some("systemctl")
+        && event.field("again") == Some("yes")
 }
 
 /// How long a plan keeps covering the playbooks it supersedes: its own

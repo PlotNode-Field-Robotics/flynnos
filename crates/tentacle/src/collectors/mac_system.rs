@@ -37,15 +37,14 @@
 //! [`MacSystem::poll`] runs commands. Nothing here changes the Mac.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use kora_core::{Event, Severity, Source};
-use serde::{Deserialize, Serialize};
 
 use super::Poll;
-use crate::util::{Edge, due, run_cmd, write_atomic};
+use super::told::{Fact, Ledger, Receipt};
+use crate::util::{Edge, due, run_cmd};
 
 /// `launchctl`.
 pub const LAUNCHCTL: &str = "/bin/launchctl";
@@ -288,23 +287,6 @@ struct Runs {
     last_loop_ms: Option<i64>,
 }
 
-/// Largest memory of told updates read back.
-const MAX_MEMORY: u64 = 64 * 1024;
-
-/// What was last said about waiting updates.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-struct Told {
-    /// The count the preferences gave.
-    count: Option<u64>,
-    /// When a waiting line was last said, from either source.
-    said_ms: i64,
-    /// The updates `softwareupdate --list` named.
-    list: Option<String>,
-    /// When the list was last said.
-    list_ms: i64,
-}
-
 /// When each check is due.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Checks {
@@ -329,8 +311,10 @@ pub struct MacSystem {
     missing: BTreeMap<String, Edge>,
     last_prefs_ms: Option<i64>,
     last_list_ms: Option<i64>,
-    told: Told,
-    memory: Option<PathBuf>,
+    /// What was said about waiting updates: `count` (the preferences) and
+    /// `list` (`softwareupdate --list`).
+    told: Ledger,
+    receipts: Vec<(usize, Receipt)>,
     last_posture_ms: Option<i64>,
     last_disk_ms: Option<i64>,
 }
@@ -356,8 +340,8 @@ impl MacSystem {
             missing: BTreeMap::new(),
             last_prefs_ms: None,
             last_list_ms: None,
-            told: Told::default(),
-            memory: None,
+            told: Ledger::default(),
+            receipts: Vec::new(),
             last_posture_ms: None,
             last_disk_ms: None,
         }
@@ -367,22 +351,13 @@ impl MacSystem {
     /// (FT-1393). A file that is gone or damaged means nothing was said.
     #[must_use]
     pub fn with_memory(mut self, path: PathBuf) -> MacSystem {
-        let mut text = Vec::new();
-        if std::fs::File::open(&path)
-            .is_ok_and(|f| f.take(MAX_MEMORY).read_to_end(&mut text).is_ok())
-        {
-            self.told = serde_json::from_slice(&text).unwrap_or_default();
-        }
-        self.memory = Some(path);
+        self.told = Ledger::open(path);
         self
     }
 
-    fn remember(&self) {
-        if let Some(path) = &self.memory
-            && let Ok(text) = serde_json::to_vec(&self.told)
-        {
-            let _ = write_atomic(path, &text, 0o600);
-        }
+    /// The receipts for events since last asked, by their place in `out`.
+    pub fn take_receipts(&mut self) -> Vec<(usize, Receipt)> {
+        std::mem::take(&mut self.receipts)
     }
 
     /// Which checks are due at `now_ms`; those are taken as done, but for
@@ -504,15 +479,24 @@ impl MacSystem {
             e = e.with_field("last_check", d.clone());
         }
         out.push(e);
-        let before = self.told.clone();
-        if n == 0 {
-            self.told = Told::default();
-        } else if self.told.count != Some(n) || due(now_ms, self.told.said_ms, DAY_MS) {
-            self.told.count = Some(n);
-            self.waiting(device, now_ms, &format!("{n} macOS update(s) waiting"), out);
+        // no count says nothing; none waiting forgets the count only, as
+        // the list may still name updates
+        if p.available == Some(0) {
+            self.told.forget("count");
         }
-        if self.told != before {
-            self.remember();
+        if n == 0 {
+            return;
+        }
+        let count = self.told.known("count");
+        let said_ms = count
+            .iter()
+            .chain(self.told.known("list").iter())
+            .map(|f| f.at_ms)
+            .max();
+        let what = n.to_string();
+        if count.is_none_or(|f| f.what != what) || said_ms.is_none_or(|t| due(now_ms, t, DAY_MS)) {
+            let msg = format!("{n} macOS update(s) waiting");
+            self.waiting(device, now_ms, "count", what, &msg, out);
         }
     }
 
@@ -524,38 +508,48 @@ impl MacSystem {
         list: &[Update],
         out: &mut Vec<Event>,
     ) {
-        let before = self.told.clone();
         if list.is_empty() {
-            self.told.list = None;
-        } else {
-            let mut all: Vec<String> = list
-                .iter()
-                .map(|u| format!("{}{}", u.label, if u.restart { "*" } else { "" }))
-                .collect();
-            all.sort();
-            let key = super::cut(&all.join("\n"), 4096).to_string();
-            // the list is the better news: said even if the prefs were today
-            if self.told.list.as_ref() != Some(&key) || due(now_ms, self.told.list_ms, DAY_MS) {
-                let names: Vec<&str> = list.iter().take(5).map(|u| u.label.as_str()).collect();
-                let restart = list.iter().any(|u| u.restart);
-                let msg = format!(
-                    "{} macOS update(s) waiting{}: {}",
-                    list.len(),
-                    if restart { " (restart needed)" } else { "" },
-                    names.join(", ")
-                );
-                self.told.list = Some(key);
-                self.told.list_ms = now_ms;
-                self.waiting(device, now_ms, &msg, out);
-            }
+            self.told.forget("list");
+            return;
         }
-        if self.told != before {
-            self.remember();
+        let mut all: Vec<String> = list
+            .iter()
+            .map(|u| format!("{}{}", u.label, if u.restart { "*" } else { "" }))
+            .collect();
+        all.sort();
+        let key = super::cut(&all.join("\n"), 4096).to_string();
+        // the list is the better news: said even if the prefs were today
+        if self
+            .told
+            .known("list")
+            .is_none_or(|f| f.what != key || due(now_ms, f.at_ms, DAY_MS))
+        {
+            let names: Vec<&str> = list.iter().take(5).map(|u| u.label.as_str()).collect();
+            let restart = list.iter().any(|u| u.restart);
+            let msg = format!(
+                "{} macOS update(s) waiting{}: {}",
+                list.len(),
+                if restart { " (restart needed)" } else { "" },
+                names.join(", ")
+            );
+            self.waiting(device, now_ms, "list", key, &msg, out);
         }
     }
 
-    fn waiting(&mut self, device: &str, now_ms: i64, msg: &str, out: &mut Vec<Event>) {
-        self.told.said_ms = now_ms;
+    fn waiting(
+        &mut self,
+        device: &str,
+        now_ms: i64,
+        key: &str,
+        what: String,
+        msg: &str,
+        out: &mut Vec<Event>,
+    ) {
+        let fact = Fact {
+            what,
+            at_ms: now_ms,
+        };
+        self.receipts.push((out.len(), self.told.tell(key, fact)));
         out.push(
             ev(
                 device,
@@ -655,6 +649,10 @@ impl Poll for MacSystem {
 
     fn interval(&self) -> Duration {
         self.interval
+    }
+
+    fn receipts(&mut self) -> Vec<(usize, Receipt)> {
+        self.take_receipts()
     }
 
     fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
