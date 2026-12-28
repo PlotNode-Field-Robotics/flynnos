@@ -21,7 +21,7 @@ fn line(t: i64, msg: &str) -> Event {
 fn said(out: &[Out], msg: &str) -> Vec<u64> {
     out.iter()
         .filter_map(|o| match o {
-            Out::Event(e) if e.message == msg => Some(u64::from(e.count)),
+            Out::Event(e) if e.message == msg => Some(e.count),
             _ => None,
         })
         .collect()
