@@ -11,6 +11,8 @@
 //! restart loop warning.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +20,11 @@ use kora_core::planner::Units;
 use kora_core::reality::MAX_UNITS;
 
 use kora_core::{Event, Severity, Source};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::Poll;
 use crate::state_report::{StateInventory, UnitsSeen};
-use crate::util::run_cmd;
+use crate::util::{due, run_cmd, write_atomic};
 
 /// A list of units and when it was made, unix ms.
 type Listed = (BTreeSet<String>, i64);
@@ -247,6 +249,9 @@ pub struct UnitState {
     pub result: String,
     /// How many times systemd restarted it.
     pub restarts: u64,
+    /// When it last changed state, as systemd words it: another value is
+    /// another failure.
+    pub since: String,
 }
 
 #[derive(Deserialize)]
@@ -328,8 +333,8 @@ pub fn unit_name_ok(u: &str) -> bool {
         })
 }
 
-/// Parse `systemctl show -p Id,ActiveState,Result,NRestarts`: blocks of
-/// `Key=value` lines separated by blank lines.
+/// Parse `systemctl show -p Id,ActiveState,Result,NRestarts` (and the state
+/// change stamps): blocks of `Key=value` lines separated by blank lines.
 pub fn parse_show(text: &str) -> Vec<UnitState> {
     let mut out = Vec::new();
     let mut cur = UnitState::default();
@@ -350,6 +355,10 @@ pub fn parse_show(text: &str) -> Vec<UnitState> {
                 "ActiveState" => cur.active = v.to_string(),
                 "Result" => cur.result = v.to_string(),
                 "NRestarts" => cur.restarts = v.parse().unwrap_or(0),
+                "StateChangeTimestamp" | "StateChangeTimestampMonotonic" => {
+                    cur.since.push_str(v);
+                    cur.since.push(';');
+                }
                 _ => {}
             }
         }
@@ -366,6 +375,19 @@ pub fn parse_oneshots(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// A unit still failed is said again after this long.
+const FAILED_AGAIN_MS: i64 = 24 * 3600 * 1000;
+/// Largest memory of failed units read back.
+const MAX_MEMORY: u64 = 256 * 1024;
+
+/// What was last said of a failed unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Said {
+    result: String,
+    since: String,
+    at_ms: i64,
+}
+
 /// What the poller remembers between polls.
 #[derive(Debug, Default)]
 pub struct Tracker {
@@ -373,6 +395,11 @@ pub struct Tracker {
     restarts: BTreeMap<String, VecDeque<(i64, u64)>>,
     looping: BTreeSet<String>,
     first: bool,
+    /// The failed units already told, and when.
+    said: BTreeMap<String, Said>,
+    written: BTreeMap<String, Said>,
+    /// Where `said` is kept, so a restart does not tell it again.
+    memory: Option<PathBuf>,
 }
 
 impl Tracker {
@@ -382,6 +409,31 @@ impl Tracker {
         Tracker {
             first: true,
             ..Tracker::default()
+        }
+    }
+
+    /// Keep what was told of failed units in `path` across restarts
+    /// (FT-1393). A file that is gone or damaged means nothing was told.
+    #[must_use]
+    pub fn with_memory(mut self, path: PathBuf) -> Tracker {
+        let mut text = Vec::new();
+        if std::fs::File::open(&path)
+            .is_ok_and(|f| f.take(MAX_MEMORY).read_to_end(&mut text).is_ok())
+        {
+            self.said = serde_json::from_slice(&text).unwrap_or_default();
+        }
+        self.written.clone_from(&self.said);
+        self.memory = Some(path);
+        self
+    }
+
+    fn save(&mut self) {
+        let Some(path) = &self.memory else { return };
+        if self.said != self.written
+            && let Ok(text) = serde_json::to_vec(&self.said)
+            && write_atomic(path, &text, 0o600).is_ok()
+        {
+            self.written.clone_from(&self.said);
         }
     }
 
@@ -399,26 +451,45 @@ impl Tracker {
         for u in units {
             seen.insert(u.id.clone());
             let failed = u.active == "failed";
-            if failed && self.failed.insert(u.id.clone()) {
+            let new_here = failed && self.failed.insert(u.id.clone());
+            // told less than a day ago, and it is still that same failure
+            let told = self.said.get(&u.id).is_some_and(|s| {
+                s.result == u.result && s.since == u.since && !due(now_ms, s.at_ms, FAILED_AGAIN_MS)
+            });
+            // a unit that fails while watched is always news; one found
+            // failed or still failed only when it was not told lately
+            if failed && ((new_here && !self.first) || !told) {
                 let result = if u.result.is_empty() {
                     "failed"
                 } else {
                     &u.result
                 };
-                out.push(
-                    Event::new(
-                        device,
-                        Source::Systemd,
-                        now_ms,
-                        Severity::Error,
-                        format!("Failed with result '{result}'."),
-                    )
-                    .with_unit(u.id.clone())
-                    .with_field("unit_scope", "system")
-                    .with_field("seen_by", "systemctl")
-                    .with_field("result", result.to_string()),
-                );
-            } else if !failed && self.failed.remove(&u.id) {
+                let mut e = Event::new(
+                    device,
+                    Source::Systemd,
+                    now_ms,
+                    Severity::Error,
+                    format!("Failed with result '{result}'."),
+                )
+                .with_unit(u.id.clone())
+                .with_field("unit_scope", "system")
+                .with_field("seen_by", "systemctl")
+                .with_field("result", result.to_string());
+                if !new_here {
+                    e = e.with_field("again", "yes");
+                }
+                out.push(e);
+                let said = Said {
+                    result: u.result.clone(),
+                    since: u.since.clone(),
+                    at_ms: now_ms,
+                };
+                self.said.insert(u.id.clone(), said);
+            }
+            if !failed {
+                self.said.remove(&u.id);
+            }
+            if !failed && self.failed.remove(&u.id) {
                 out.push(
                     Event::new(
                         device,
@@ -433,6 +504,10 @@ impl Tracker {
                 );
             }
             let hist = self.restarts.entry(u.id.clone()).or_default();
+            // a clock set back starts the history again (FT-1722)
+            if hist.back().is_some_and(|(t, _)| *t > now_ms) {
+                hist.clear();
+            }
             hist.push_back((now_ms, u.restarts));
             while hist.front().is_some_and(|(t, _)| now_ms - *t > window_ms) && hist.len() > 1 {
                 hist.pop_front();
@@ -462,6 +537,8 @@ impl Tracker {
         self.failed.retain(|u| seen.contains(u));
         self.restarts.retain(|u, _| seen.contains(u));
         self.looping.retain(|u| seen.contains(u));
+        self.said.retain(|u, _| seen.contains(u));
+        self.save();
         self.first = false;
     }
 }
@@ -587,7 +664,9 @@ impl Systemd {
                 self.systemctl.clone(),
                 "show".into(),
                 "--no-pager".into(),
-                "--property=Id,ActiveState,Result,NRestarts,Type,Names,RemainAfterExit".into(),
+                "--property=Id,ActiveState,Result,NRestarts,Type,Names,RemainAfterExit,\
+                 StateChangeTimestamp,StateChangeTimestampMonotonic"
+                    .into(),
                 "--".into(),
             ];
             argv.extend(chunk.iter().cloned());
@@ -804,6 +883,13 @@ impl Systemd {
                 Err(e)
             }
         }
+    }
+
+    /// Keep what was told of failed units in `path` (FT-1393).
+    #[must_use]
+    pub fn with_memory(mut self, path: PathBuf) -> Systemd {
+        self.tracker = std::mem::take(&mut self.tracker).with_memory(path);
+        self
     }
 
     /// Keep the restart counts of each poll in `facts` (FT-1566).

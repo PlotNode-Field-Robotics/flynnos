@@ -1009,3 +1009,20 @@ fn timers_are_read_from_systemctl_show() {
     // a backup whose timer does not say so is reported as the job
     assert_eq!(t[0].report_as(), "backup-home.service");
 }
+
+/// FT-1722: a last run stamped by a clock 48 hours ahead does not push the
+/// time the job is late by those 48 hours.
+#[test]
+fn a_job_is_still_missed_after_its_run_was_stamped_by_a_wrong_clock() {
+    let mut r = rig("wrongclock");
+    let now = T0 + 10 * DAY;
+    run_timer(&mut r, "nas-backup.timer", DAY, T0, now, i64::MAX);
+    let ahead = now + 2 * DAY;
+    r.look(ahead, &[timer("nas-backup.timer", ahead)]);
+    let mut t = now;
+    while t < now + 45 * HOUR {
+        r.look(t, &[timer("nas-backup.timer", ahead)]);
+        t += 5 * MIN;
+    }
+    assert_eq!(r.open("backup_silent"), 1, "{:?}", r.said);
+}

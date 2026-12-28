@@ -140,6 +140,7 @@ fn a_crash_loop_is_named_whichever_way_it_shows() {
         active: "activating".into(),
         result: "exit-code".into(),
         restarts: n,
+        since: String::new(),
     };
     t.update("DV-0", 1_000, &[unit(0)], 3, 600_000, &mut out);
     t.update("DV-0", 31_000, &[unit(8)], 3, 600_000, &mut out);

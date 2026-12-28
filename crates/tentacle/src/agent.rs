@@ -434,7 +434,9 @@ fn build_collectors(
                     c.systemd.restart_threshold,
                     Duration::from_secs(c.systemd.restart_window_s.max(60)),
                 );
-                let sd = sd.with_facts(facts.clone());
+                let sd = sd
+                    .with_facts(facts.clone())
+                    .with_memory(state_dir.join("systemd.failed"));
                 let sd = match &state {
                     Some(st) => sd.with_state(st.clone()),
                     None => sd,
@@ -590,12 +592,15 @@ fn build_collectors(
     }
     if c.mac_system.enabled {
         v.push((
-            Box::new(Polled(collectors::mac_system::MacSystem::new(
-                secs(c.mac_system.interval_s, 300),
-                c.mac_system.launchd_labels.clone(),
-                c.mac_system.restart_threshold,
-                Duration::from_secs(c.mac_system.restart_window_s),
-            ))),
+            Box::new(Polled(
+                collectors::mac_system::MacSystem::new(
+                    secs(c.mac_system.interval_s, 300),
+                    c.mac_system.launchd_labels.clone(),
+                    c.mac_system.restart_threshold,
+                    Duration::from_secs(c.mac_system.restart_window_s),
+                )
+                .with_memory(state_dir.join("mac_system.waiting")),
+            )),
             c.mac_system.max_events_per_min,
         ));
     }

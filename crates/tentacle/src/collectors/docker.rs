@@ -200,7 +200,7 @@ impl StopFilter {
                 let asked = self
                     .killed
                     .remove(&name)
-                    .is_some_and(|t| now_ms - t <= STOP_WINDOW_MS);
+                    .is_some_and(|t| (0..=STOP_WINDOW_MS).contains(&(now_ms - t)));
                 if asked {
                     match e.fields.get("exit_code").map(String::as_str) {
                         Some("0") => {}
@@ -234,7 +234,8 @@ impl StopFilter {
         let names: Vec<String> = self
             .held
             .iter()
-            .filter(|(_, (at, _))| *at <= now_ms)
+            // further off than the wait: the clock was set back (FT-1722)
+            .filter(|(_, (at, _))| *at <= now_ms || at.saturating_sub(now_ms) > RECREATE_WAIT_MS)
             .map(|(n, _)| n.clone())
             .collect();
         names

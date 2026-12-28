@@ -356,3 +356,17 @@ fn a_mac_gets_no_memory_trend_and_linux_still_does() {
     assert_eq!(memory_trends(Some("macos")), 0);
     assert!(memory_trends(None) > 0);
 }
+
+/// FT-1722: a clock set back neither holds a die for hours nor takes a
+/// later one for a stop that was asked for.
+#[test]
+fn a_clock_set_back_does_not_hold_a_die() {
+    let ahead = T0 + 48 * HOUR;
+    let mut f = StopFilter::default();
+    f.push(docker("kill", None, Some("9")), ahead);
+    assert!(f.push(docker("die", Some("137"), None), ahead).is_empty());
+    assert!(!die_of(&f.due(T0)).fields.contains_key("recreated"));
+    f.push(docker("kill", None, Some("15")), ahead);
+    let out = f.push(docker("die", Some("143"), None), T0);
+    assert!(!die_of(&out).fields.contains_key("requested_stop"));
+}

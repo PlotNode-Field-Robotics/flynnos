@@ -35,7 +35,7 @@ use kora_core::detect::{
 };
 use kora_core::drain::Change;
 use kora_core::names::clean_name;
-use kora_core::planned::{FIELD_AFTER_WINDOW, FIELD_PLANNED, Window};
+use kora_core::planned::{FIELD_AFTER_WINDOW, FIELD_PLANNED, MAX_WINDOW_MS, Window};
 use kora_core::planner::{
     FIELD_CLEAN_REMOVAL, FIELD_STOP_TIMEOUT, FIELD_TIMER_JOB, FIELD_UPDATE_STARTED_MS,
     PlannerState, SuppressReason, Units, confirm_checks_for,
@@ -53,6 +53,7 @@ use crate::collectors::metrics::{
 use crate::collectors::standing;
 use crate::conditions::{self, Conditions, DiskSample, FIELD_MOUNT_KEY, Said};
 use crate::config::RunMode;
+use crate::util::due;
 
 /// What comes out of the pipeline. Short-lived (handed straight to the
 /// spool), so the size difference between the variants does not matter.
@@ -288,6 +289,8 @@ pub struct Deferred {
     end_ms: i64,
 }
 
+/// How far a window's writer's clock may be ahead of this one's.
+const WINDOW_SLACK_MS: i64 = 5 * 60 * 1000;
 /// Most quieted events held for the end of a window.
 const MAX_DEFERRED: usize = 16;
 
@@ -612,6 +615,9 @@ impl Pipeline {
 
     /// Run one collected event through the pipeline.
     pub fn process(&mut self, raw: Event, now_ms: i64) -> Vec<Out> {
+        // a clock set back: the warm-up is counted from now, not from a
+        // time still to come (FT-1722)
+        self.started_ms = self.started_ms.min(now_ms);
         self.stats.events_in += 1;
         let mut outs = Vec::new();
         // the disk sample's mount before scrubbing: kept here, never sent
@@ -792,7 +798,7 @@ impl Pipeline {
         // findings made here (new template, trend) are stamped too
         self.stamp(&mut e, now_ms);
         if let Some(p) = self.pending.get_mut(&e.fingerprint) {
-            if now_ms - p.opened_ms < self.s.dedup_window_ms {
+            if !due(now_ms, p.opened_ms, self.s.dedup_window_ms) {
                 if p.repeats == 0 {
                     p.first_repeat_ms = e.time_ms;
                 }
@@ -962,13 +968,18 @@ impl Pipeline {
     /// The window of an event the planned work ended: if the unit is still
     /// failed, say so again, as a plain event with no window on it.
     fn end_of_windows(&mut self, now_ms: i64, outs: &mut Vec<Out>) {
-        if self.deferred.iter().all(|d| d.end_ms > now_ms) {
+        // No window ends further ahead than the longest one: such an end was
+        // set by a clock since set back, and is due (FT-1722).
+        let over = |end_ms: i64| {
+            end_ms <= now_ms || end_ms.saturating_sub(now_ms) > MAX_WINDOW_MS + WINDOW_SLACK_MS
+        };
+        if !self.deferred.iter().any(|d| over(d.end_ms)) {
             return;
         }
         let due: Vec<Deferred> = {
             let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred)
                 .into_iter()
-                .partition(|d| d.end_ms <= now_ms);
+                .partition(|d| over(d.end_ms));
             self.deferred = keep;
             due
         };
@@ -1271,11 +1282,12 @@ impl Pipeline {
 
     /// Close every dedup window older than the window.
     pub fn tick(&mut self, now_ms: i64) -> Vec<Out> {
+        self.started_ms = self.started_ms.min(now_ms);
         let mut outs = Vec::new();
         let due: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, p)| now_ms - p.opened_ms >= self.s.dedup_window_ms)
+            .filter(|(_, p)| due(now_ms, p.opened_ms, self.s.dedup_window_ms))
             .map(|(k, _)| k.clone())
             .collect();
         for k in due {

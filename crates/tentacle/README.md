@@ -387,6 +387,12 @@ All report only: nothing is installed, restarted or repaired.
 - `smartctl` that cannot start or cannot open a drive on two polls in a row is
   reported as that, not as a stalled collector.
 
+**After a restart (FT-1393).** A unit already failed and macOS updates
+waiting are told once, again when they change or after a day. What was told is
+kept in the state folder (`systemd.failed`, `mac_system.waiting`); without it,
+or with it damaged, they are told again. A unit that fails anew is always told
+at once.
+
 ## PiKVM
 
 The PiKVM runs the normal Tentacle with a PiKVM profile. Its root file system is

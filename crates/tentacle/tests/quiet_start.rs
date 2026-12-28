@@ -48,12 +48,37 @@ impl Poll for WorksThenFails {
     }
 }
 
-/// Run a polled collector for a moment; what its state says afterwards.
-fn state_after(err: String) -> (bool, Option<String>) {
-    state_after_poll(Polled(Failing(err)))
+/// Asks for a stop in the middle of its last poll, so a test counts polls
+/// and never waits for a time to pass.
+struct StopAfter<P: Poll> {
+    poll: P,
+    polls_left: u32,
+    stop: Arc<AtomicBool>,
 }
 
-fn state_after_poll<P: Poll + 'static>(poll: Polled<P>) -> (bool, Option<String>) {
+impl<P: Poll> Poll for StopAfter<P> {
+    fn name(&self) -> &'static str {
+        self.poll.name()
+    }
+    fn interval(&self) -> Duration {
+        self.poll.interval()
+    }
+    fn poll(&mut self, device: &str, now_ms: i64, out: &mut Vec<Event>) -> Result<(), String> {
+        self.polls_left = self.polls_left.saturating_sub(1);
+        if self.polls_left == 0 {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        self.poll.poll(device, now_ms, out)
+    }
+}
+
+/// Run a polled collector once; what its state says afterwards.
+fn state_after(err: String) -> (bool, Option<String>) {
+    state_after_polls(Failing(err), 1)
+}
+
+/// What the state says after exactly `polls` polls.
+fn state_after_polls<P: Poll + 'static>(poll: P, polls: u32) -> (bool, Option<String>) {
     let (tx, _rx) = mpsc::sync_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let states: States = Arc::new(Mutex::new(BTreeMap::new()));
@@ -66,14 +91,13 @@ fn state_after_poll<P: Poll + 'static>(poll: Polled<P>) -> (bool, Option<String>
         Arc::clone(&states),
         Arc::new(AtomicU64::new(0)),
     );
-    let s2 = Arc::clone(&stop);
-    let t = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        s2.store(true, Ordering::Relaxed);
-    });
-    let mut poll = poll;
-    poll.run(&mut sink).unwrap();
-    t.join().unwrap();
+    Polled(StopAfter {
+        poll,
+        polls_left: polls,
+        stop,
+    })
+    .run(&mut sink)
+    .unwrap();
     let m = states.lock().unwrap();
     let st = m.get("smart").expect("a state");
     (st.ok, st.error.clone())
@@ -110,10 +134,14 @@ fn a_collector_that_worked_and_lost_its_program_is_stalled() {
         Duration::from_secs(2),
     )
     .expect_err("cannot start");
-    let (ok, why) = state_after_poll(Polled(WorksThenFails {
-        ok_polls: 2,
-        err: e.clone(),
-    }));
+    // two good polls, then three that cannot start the program
+    let (ok, why) = state_after_polls(
+        WorksThenFails {
+            ok_polls: 2,
+            err: e.clone(),
+        },
+        5,
+    );
     assert!(!ok, "it was there and is gone: that is a stall");
     assert_eq!(why.as_deref(), Some(e.as_str()));
 }

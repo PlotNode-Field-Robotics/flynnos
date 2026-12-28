@@ -480,3 +480,23 @@ fn a_hung_systemctl_at_the_end_is_reported_too() {
     assert_eq!(again.len(), 1, "{again:?}");
     assert!(again[0].message.contains("could not check"));
 }
+
+/// FT-1722: a window kept by a clock that was 48 hours ahead.
+#[test]
+fn a_window_from_a_wrong_clock_does_not_hold_a_failure_after_it_is_set_back() {
+    let d = tmp("clockback");
+    let ahead = T0 + 48 * 60 * MIN;
+    let w = window("device_job", &["failed.service"], ahead, ahead + 10 * MIN);
+    let m = write_marker(&d, &w.to_text(), 0o644);
+    let mut p = pipe(&d, Some(&m));
+    let now = ahead + 2 * MIN;
+    feed(&mut p, timeout_lines("failed.service", now), now);
+    let late = p.tick(T0);
+    let again = events(&late);
+    assert!(
+        again
+            .iter()
+            .any(|e| e.field(FIELD_AFTER_WINDOW) == Some("yes")),
+        "{again:?}"
+    );
+}
