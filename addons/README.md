@@ -75,6 +75,7 @@ visibility. The Yellow pulls with no credentials, so for each package, once:
    (for example `aarch64-addon-eg4-reader`, `amd64-addon-eg4-reader`,
    `aarch64-addon-eero-reader`, `amd64-addon-eero-reader`,
    `aarch64-addon-ecoflow-reader`, `amd64-addon-ecoflow-reader`,
+   `aarch64-addon-sok-reader`, `amd64-addon-sok-reader`,
    `aarch64-addon-flynnos-dashboards`, `amd64-addon-flynnos-dashboards`,
    `aarch64-addon-tentacle`, `amd64-addon-tentacle`).
 2. Danger Zone, **Change visibility**, choose **Public**, type the package name,

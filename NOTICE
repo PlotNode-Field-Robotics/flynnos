@@ -28,3 +28,7 @@ crates/ecoflow-reader (and its Home Assistant add-on in addons/ecoflow-reader) u
 protocol facts for the EcoFlow DELTA Pro's local Wi-Fi port, read from
 vwt12eh8/hassio-ecoflow (MIT) and rabits/ha-ef-ble (Apache-2.0). No source text
 was copied. Details and license texts: crates/ecoflow-reader/NOTICE.
+
+crates/sok-reader (and its Home Assistant add-on in addons/sok-reader) uses protocol
+facts for the PACE battery computer from Tertiush/bmspace and
+adlerweb/pace_bms_python. No source text was copied. Details: crates/sok-reader/NOTICE.
