@@ -1,5 +1,5 @@
 name: SOK Reader
-version: "0.1.0"
+version: "0.1.1"
 slug: sok_reader
 description: Reads a SOK 48 V battery over RS-232 (cells, charge, protections) and publishes it to Home Assistant through MQTT. Reads only.
 url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/sok-reader
