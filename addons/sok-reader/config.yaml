@@ -1,0 +1,27 @@
+name: SOK Reader
+version: "0.1.0"
+slug: sok_reader
+description: Reads a SOK 48 V battery over RS-232 (cells, charge, protections) and publishes it to Home Assistant through MQTT. Reads only.
+url: https://github.com/PlotNode-Field-Robotics/flynnos/tree/main/addons/sok-reader
+image: ghcr.io/plotnode-field-robotics/{arch}-addon-sok-reader
+arch:
+  - aarch64
+  - amd64
+startup: services
+boot: auto
+init: false
+# Maps the serial devices (including /dev/serial/by-id/...) into the add-on.
+uart: true
+# The add-on gets the broker's host and login from the Supervisor.
+services:
+  - mqtt:need
+options:
+  name: SOK battery
+  port: ""
+  address: 15
+  poll_interval_s: 10
+schema:
+  name: str
+  port: str
+  address: int(0,15)
+  poll_interval_s: int(5,3600)

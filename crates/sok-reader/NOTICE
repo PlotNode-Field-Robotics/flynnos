@@ -1,0 +1,8 @@
+sok-reader
+
+Protocol facts (frame layout, checksum, field order, status bits) for the PACE
+battery computer were read from these public projects; no source
+text was copied:
+
+- Tertiush/bmspace
+- adlerweb/pace_bms_python

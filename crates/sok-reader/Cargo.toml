@@ -1,0 +1,20 @@
+[package]
+name = "sok-reader"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Read-only reader for SOK 48 V batteries (PACE battery computer) over RS-232, published to MQTT with Home Assistant discovery. Packaged as the addons/sok-reader Home Assistant add-on."
+license.workspace = true
+
+[[bin]]
+name = "sok-reader"
+path = "src/main.rs"
+
+[dependencies]
+# The serial port (9600 8N1, locked to one process) and the logger. Path only.
+eg4-reader = { path = "../eg4-reader" }
+# MQTT client. Plain TCP only, as in eg4-reader: no TLS stack.
+rumqttc = { version = "0.25", default-features = false }
+# Options (options.json from Home Assistant) and the MQTT JSON payloads.
+serde_json = "1"

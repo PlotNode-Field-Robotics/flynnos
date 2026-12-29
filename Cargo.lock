@@ -2115,6 +2115,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sok-reader"
+version = "0.1.0"
+dependencies = [
+ "eg4-reader",
+ "rumqttc",
+ "serde_json",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

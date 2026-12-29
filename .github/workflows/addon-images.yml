@@ -3,7 +3,7 @@
 # prebuilt image instead of compiling on its CM4.
 #
 # Which images are built (the `changes` job, FT-479, FT-1627), per app:
-#   eg4-reader, eero-reader, ecoflow-reader, tentacle: the app's addons/<app>
+#   eg4-reader, eero-reader, ecoflow-reader, sok-reader, tentacle: the app's addons/<app>
 #   folder, its crate and (transitively) the crates it names with `path =`, the
 #   root Cargo.toml, Cargo.lock, rust-toolchain.toml, .cargo/, .dockerignore and
 #   this workflow. flynnos-dashboards (no compile step): its addons folder,
@@ -91,7 +91,7 @@ jobs:
           set -euo pipefail
           # app and path names have no spaces: word splitting is intended below
           # ADD AN APP: its folder name here.
-          apps="eg4-reader eero-reader ecoflow-reader flynnos-dashboards tentacle"
+          apps="eg4-reader eero-reader ecoflow-reader sok-reader flynnos-dashboards tentacle"
           # every directory the app's image is built from: its add-on folder,
           # its crate, and (transitively) the crates it names with `path =`
           inputs() {
