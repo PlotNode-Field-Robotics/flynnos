@@ -188,21 +188,30 @@ fn serve(cfg: &Config, broker: &Broker) {
                 Err(e) => Err(Error::Line(e.to_string())),
             },
         };
+        // free the port between polls, so `--once` works beside the service
+        if let Some(p) = &mut port {
+            p.release();
+        }
         let now = mqtt.announce.load(Ordering::SeqCst);
-        if now != announced {
-            announced = now;
+        let again = now != announced;
+        announced = now;
+        if again {
             for (t, p) in entities::discovery(cfg) {
                 mqtt.send(&t, &p);
             }
-            // first this one: what the last run left behind must not look live
-            mqtt.send(&avail, word(link.up));
-            mqtt.send(BRIDGE, "online");
         }
         // the state goes first, so "online" never shows an old one
         match &result {
             Ok((a, s)) => mqtt.send(&state, &entities::state(a, s).to_string()),
             Err(e) if link.failed == 0 => log::warn(&format!("{}: {e}", cfg.name)),
             Err(e) => log::debug(&format!("{}: {e}", cfg.name)),
+        }
+        if again {
+            // a new connection starts from what this poll said: the retained
+            // state may be from before an outage or from the last run
+            link.up = result.is_ok();
+            mqtt.send(&avail, word(link.up));
+            mqtt.send(BRIDGE, "online");
         }
         match link.see(result.is_ok()) {
             Change::Up => {
@@ -218,7 +227,10 @@ fn serve(cfg: &Config, broker: &Broker) {
         if link.failed > 0 && link.failed.is_multiple_of(REOPEN_EVERY) {
             port = None;
         }
-        std::thread::sleep(cfg.poll.saturating_sub(started.elapsed()));
+        // a new connection does not wait for the next poll
+        while started.elapsed() < cfg.poll && mqtt.announce.load(Ordering::SeqCst) == announced {
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 }
 
