@@ -7,6 +7,9 @@ use serde_json::{Map, Value, json};
 /// Birth and last-will topic of the add-on ("online" / "offline", retained).
 pub const BRIDGE: &str = "sok_reader/status";
 pub const PREFIX: &str = "homeassistant";
+/// Shown when no protection is on. Not "None": Home
+/// Assistant reads that word as "no value".
+const NOTHING: &str = "OK";
 
 pub fn state_topic(slug: &str) -> String {
     format!("sok_reader/{slug}/state")
@@ -57,7 +60,7 @@ pub fn state(a: &Analog, s: &Status) -> Value {
     put(
         "protection",
         json!(if prot.is_empty() {
-            "None".into()
+            NOTHING.into()
         } else {
             prot.join(", ")
         }),
@@ -72,7 +75,7 @@ pub fn state(a: &Analog, s: &Status) -> Value {
     put(
         "balancing_cells",
         json!(if cells.is_empty() {
-            "None".into()
+            "No cell".into()
         } else {
             cells.join(", ")
         }),
@@ -262,6 +265,13 @@ mod tests {
         }
         assert_eq!(st.as_object().unwrap().len(), entities().len());
         assert_eq!(st["cell_gap"], 33);
+        assert_eq!(st["balancing_cells"], "No cell");
+        // Home Assistant shows a state of "None" as unknown
+        assert!(st.as_object().unwrap().values().all(|v| v != "None"));
+        let mut calm = payload(sample::STATUS).unwrap();
+        calm[29] = 0;
+        let calm = Status::decode(&calm).unwrap();
+        assert_eq!(state(&a, &calm)["protection"], "OK");
         assert_eq!(st["protection"], "Cell voltage too high");
         assert_eq!(
             (&st["charging_allowed"], &st["full"]),
