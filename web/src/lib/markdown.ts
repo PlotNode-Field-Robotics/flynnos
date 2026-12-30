@@ -43,6 +43,8 @@ export interface BlockOptions {
    * as plain text, as before.
    */
   figures?: boolean;
+  /** Keep the line ends inside a paragraph or a quote (comments are typed as lines). */
+  breaks?: boolean;
 }
 
 /** A whole line that is one picture: `![caption](file:name.jpg)`. Bounded, like every pattern here. */
@@ -165,10 +167,12 @@ export function blocks(src: string, opts: BlockOptions = {}): Block[] {
   let quote: string[] = [];
   let drawn = 0;
 
+  const joined = (ls: string[]): Span[] =>
+    opts.breaks ? ls.flatMap((l, i): Span[] => (i ? [{ t: 'br' }, ...inline(l)] : inline(l))) : inline(ls.join(' '));
   const flush = () => {
-    if (para.length) out.push({ t: 'p', spans: inline(para.join(' ')) });
+    if (para.length) out.push({ t: 'p', spans: joined(para) });
     if (list) out.push({ t: list.kind, items: list.items });
-    if (quote.length) out.push({ t: 'quote', spans: inline(quote.join(' ')) });
+    if (quote.length) out.push({ t: 'quote', spans: joined(quote) });
     para = [];
     list = null;
     quote = [];

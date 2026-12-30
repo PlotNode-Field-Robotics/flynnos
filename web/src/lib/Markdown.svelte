@@ -16,7 +16,8 @@
     marking,
     pictures,
     wide = false,
-    ids = false,
+    ids = true,
+    breaks = false,
   }: {
     source: string;
     /** Gives each heading the id `anchor` + its place, for links to it. */
@@ -40,11 +41,13 @@
     pictures?: Pictures;
     /** No 640 px cap: the article reader sets the measure itself. */
     wide?: boolean;
-    /** Ticket ids, decision ids and bare web addresses in the words are links (FT-1677). */
+    /** Record ids and bare web addresses in the words are links (FT-1677, FT-2010). */
     ids?: boolean;
+    /** Each line of a paragraph stays a line, for text typed as lines (comments). */
+    breaks?: boolean;
   } = $props();
   const idOf = (i: number) => (anchor === undefined ? undefined : `${anchor}${i}`);
-  const list = $derived(blocks(source, { figures: pictures !== undefined }));
+  const list = $derived(blocks(source, { figures: pictures !== undefined, breaks }));
 
   type Placed = { b: Block; i: number };
   /** The blocks as boxes of parts. The first box and the first part of a box may have no heading. */
@@ -63,6 +66,16 @@
 </script>
 
 {#snippet note(x: { n: number; id: string })}<button type="button" class="nn" data-n={x.n} data-note={x.id} aria-label={`Note ${x.n}`}></button>{/snippet}
+
+<!-- a list item; a leading `[ ]` or `[x]` is drawn as a tick box (not where marks count the characters) -->
+{#snippet item(it: Span[], key: string)}
+  {@const first = it[0]}
+  {@const box = !marking && first?.t === 'text' ? /^\[([ xX])\](?: |$)/.exec(first.text) : null}
+  {#if box && first?.t === 'text'}
+    <span class="tick" role="img" aria-label={box[1] === ' ' ? 'Not done' : 'Done'}>{box[1] === ' ' ? '☐' : '☑'}</span>
+    {@render spans([{ t: 'text', text: first.text.slice(box[0].length) }, ...it.slice(1)], key)}
+  {:else}{@render spans(it, key)}{/if}
+{/snippet}
 
 <!-- one line: a space between the tags would be a space in the text, and the places in it would be wrong -->
 {#snippet runs(ps: Piece[], inside: boolean)}
@@ -117,8 +130,8 @@
     {:else if b.level === 2}<h3 id={idOf(i)}>{@render spans(b.spans, groupKey(i))}</h3>
     {:else}<h4 id={idOf(i)}>{#if dot}<i class="dot" data-tone={dot} aria-hidden="true"></i>{/if}{@render spans(b.spans, groupKey(i))}</h4>{/if}
   {:else if b.t === 'p'}<p>{@render spans(b.spans, groupKey(i))}</p>
-  {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render spans(it, groupKey(i, j))}</li>{/each}</ul>
-  {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render spans(it, groupKey(i, j))}</li>{/each}</ol>
+  {:else if b.t === 'ul'}<ul>{#each b.items as it, j (j)}<li>{@render item(it, groupKey(i, j))}</li>{/each}</ul>
+  {:else if b.t === 'ol'}<ol>{#each b.items as it, j (j)}<li>{@render item(it, groupKey(i, j))}</li>{/each}</ol>
   {:else if b.t === 'quote'}<blockquote>{@render spans(b.spans, groupKey(i))}</blockquote>
   {:else if b.t === 'table'}
     <!-- a wide table scrolls inside its own box; the box takes the keyboard so arrow keys can scroll it -->

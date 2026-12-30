@@ -1,4 +1,4 @@
-// Ticket ids, decision ids and web addresses inside plain text (FT-1677).
+// Record ids (tickets, decisions, Codex pages and the rest) and web addresses inside plain text (FT-1677).
 // The text stays text: it is only cut into pieces, and a piece that is one of
 // these carries where it goes. Nothing is read as markup.
 
@@ -14,7 +14,7 @@ export interface LinkPart {
 
 // an address first, so an id inside one stays part of it (an over-long one is
 // taken whole and left as text, never linked cut short: safeHref)
-const FIND = /(https?:\/\/[^\s<>"'`]+)|(?<![\w-])((?:FT|F|D)-[0-9]{1,12})(?![\w-])/gi;
+const FIND = /(https?:\/\/[^\s<>"'`]+)|(?<![\w-])((?:FT|CDX|AS|DV|RL|SU|NT|OL|CP|PJ|PE|CT|VT|F|D)-[0-9]{1,12})(?![\w-])/gi;
 
 // characters that are not seen (direction marks, joiners) can make one site read like another
 const HIDDEN = /\p{Cf}/u;
