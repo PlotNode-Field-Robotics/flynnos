@@ -177,7 +177,24 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SendError, Sender, channel, sync_channel};
 
-use regex::{Captures, Regex};
+use regex::{Captures, Regex, RegexBuilder};
+
+/// The most memory one pattern's lazy DFA may cache, per direction and per
+/// set of caches (FT-1913). The `regex` crate's own figure is 2 MiB, which
+/// over these ~45 patterns lets one set grow to tens of MiB. A full cache is
+/// cleared and filled again, or the search goes to a slower engine: what
+/// matches is the same, only the speed differs
+/// (`tests/scrub_small_cache.rs`, `examples/scrub_memory.rs`).
+pub const DFA_CACHE_BYTES: usize = 256 * 1024;
+
+static DFA_LIMIT: AtomicUsize = AtomicUsize::new(DFA_CACHE_BYTES);
+
+/// Use another cache limit, to compare and to measure. Only takes effect
+/// before anything in this process has scrubbed.
+#[doc(hidden)]
+pub fn set_dfa_cache_bytes(bytes: usize) {
+    DFA_LIMIT.store(bytes, Ordering::Relaxed);
+}
 
 /// Scrubber settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,7 +529,13 @@ fn compiled() -> &'static Patterns {
     P.get_or_init(|| {
         // These patterns are fixed and tested; a failure to compile is a
         // programming error caught by every test run.
-        let r = |s: &str| Regex::new(s).expect("scrubber pattern compiles");
+        let limit = DFA_LIMIT.load(Ordering::Relaxed);
+        let r = |s: &str| {
+            RegexBuilder::new(s)
+                .dfa_size_limit(limit)
+                .build()
+                .expect("scrubber pattern compiles")
+        };
         // A value after a secret key: a double-quoted string (escapes
         // allowed), a single-quoted string, a bare word, or an opening
         // quote that is never closed. Bare values are capped at
