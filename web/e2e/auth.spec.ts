@@ -122,3 +122,13 @@ test('a slow session check asks nobody to sign in until it has answered (FT-2010
   release();
   await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
 });
+
+test('a session check that never answers still shows the sign-in button (FT-2010)', async ({ page }) => {
+  await page.clock.install();
+  // never answered
+  await page.route('**/api/v1/auth/security', () => new Promise<void>(() => {}));
+  await page.goto('/');
+  await expect(page.getByText('Checking the door')).toBeVisible();
+  await page.clock.fastForward(7000);
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+});
