@@ -298,7 +298,7 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
             format!("kind=stage status={status} group={group}"),
         ));
     }
-    for l in schema.link_types() {
+    for l in schema.link_table().rules() {
         v.push(Item::new(
             "link-type",
             l.name.clone(),
