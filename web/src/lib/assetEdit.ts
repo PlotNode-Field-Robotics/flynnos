@@ -3,7 +3,7 @@
 // the page read. The page is never sent a serial or a plate, so those two boxes
 // start empty and an empty one changes nothing: typing replaces what is kept.
 
-import { amountOf, asks } from './assets';
+import { allows, amountOf } from './assets';
 import type { ItemResponse } from './item';
 import { tagsOf } from './ticketEdit';
 
@@ -32,6 +32,49 @@ export function formOf(item: ItemResponse): AssetForm {
   return form;
 }
 
+/** What each box is called, for a message about it. */
+const LABELS: Record<keyof AssetForm, string> = {
+  name: 'Name',
+  type: 'Type',
+  lifecycle: 'Lifecycle',
+  make: 'Make',
+  model: 'Model',
+  serial: 'Serial number',
+  plate: 'Licence plate',
+  tire_size: 'Tire size',
+  fuel: 'Fuel',
+  battery_profile: 'Battery profile',
+  purchase_date: 'Bought on',
+  warranty_end: 'Warranty ends',
+  price: 'Price',
+  currency: 'Currency',
+  tags: 'Tags',
+  notes: 'Notes',
+};
+
+/**
+ * The open form moved onto a newer copy of the item: a box that was not touched
+ * takes the new value, a touched one keeps what was typed. `both` names the
+ * boxes changed on both sides, which the next save would write over.
+ */
+export function rebase(form: AssetForm, opened: AssetForm, now: AssetForm): { form: AssetForm; both: string[] } {
+  const out = { ...form };
+  const both: string[] = [];
+  for (const k of Object.keys(LABELS) as (keyof AssetForm)[]) {
+    if (form[k] === opened[k]) out[k] = now[k];
+    else if (now[k] !== opened[k] && now[k] !== form[k]) both.push(LABELS[k]);
+  }
+  return { form: out, both };
+}
+
+/** The hidden boxes and type-bound fields a change of type takes away, by name. */
+export function dropped(before: AssetForm, after: AssetForm): string[] {
+  if (before.type === after.type) return [];
+  return (['plate', 'tire_size', 'fuel', 'battery_profile'] as const)
+    .filter((f) => allows(f, before.type) && !allows(f, after.type) && (f === 'plate' || before[f] !== ''))
+    .map((f) => (f === 'plate' ? 'any stored licence plate' : LABELS[f].toLowerCase()));
+}
+
 /**
  * The update that takes the item from `before` to `after`, pinned to `v`;
  * null when nothing changed. An emptied field is unset (never the name).
@@ -41,15 +84,23 @@ export function assetUpdate(id: string, v: string, before: AssetForm, after: Ass
   const unset: string[] = [];
   for (const f of [...PLAIN, ...HIDDEN]) {
     const now = f === 'notes' ? after[f] : after[f].trim();
-    if (now === before[f] || !asks(f, after.type)) continue;
+    if (!allows(f, after.type)) {
+      // the new type does not take it: it goes in the same write, or the server
+      // refuses the whole save. A plate is never read, so it is unset unseen.
+      if (before.type !== after.type && allows(f, before.type) && (f === 'plate' || before[f] !== '')) unset.push(f);
+      continue;
+    }
+    if (now === before[f]) continue;
     if (now) set[f] = now;
     else if (f !== 'name') unset.push(f);
   }
-  const amount = amountOf(after.price);
+  const currency = after.currency.trim().toUpperCase();
   if (after.price.trim() === '') {
     if (before.price) unset.push('price');
-  } else if (amount && (amount !== before.price || after.currency.trim().toUpperCase() !== before.currency)) {
-    set.price = { amount, currency: after.currency.trim().toUpperCase() };
+  } else if (after.price !== before.price || currency !== before.currency) {
+    // only when touched: a stored price is never rewritten by a save of something else
+    const amount = amountOf(after.price, currency);
+    if (amount) set.price = { amount, currency };
   }
   const tags = tagsOf(after.tags);
   if (JSON.stringify(tags) !== JSON.stringify(tagsOf(before.tags))) {

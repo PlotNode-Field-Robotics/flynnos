@@ -30,8 +30,25 @@ const TYPE_FIELDS: Record<string, readonly string[]> = {
 /** Is `field` asked for an asset of this type? */
 export const asks = (field: string, type: string): boolean => TYPE_FIELDS[field]?.includes(type) ?? true;
 
-/** "1,234.5" or "$100" as the server's amount ("1234.50"); null when it is not one. */
-export function amountOf(text: string): string | null {
-  const m = /^\$?\s*(\d+)(?:\.(\d{1,2}))?$/.exec(text.replace(/,/g, '').trim());
-  return m ? `${m[1]}.${(m[2] ?? '').padEnd(2, '0')}` : null;
+/** May an asset of this type keep `field`? One with no type yet may keep any. */
+export const allows = (field: string, type: string): boolean => type === '' || asks(field, type);
+
+/** How many decimals the server wants for a currency (0 for JPY, 3 for KWD). */
+function decimalsOf(currency: string): number {
+  try {
+    return new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2;
+  } catch {
+    return 2;
+  }
+}
+
+/** "1,234.5" or "$100" as the server's amount ("1234.50"); null when it is not one in that currency. */
+export function amountOf(text: string, currency = 'USD'): string | null {
+  const m = /^\$?\s*(\d+)(?:\.(\d+))?$/.exec(text.replace(/,/g, '').trim());
+  if (!m) return null;
+  const places = decimalsOf(currency.trim().toUpperCase() || 'USD');
+  const fraction = m[2] ?? '';
+  if (fraction.length > places) return null;
+  const whole = (m[1] ?? '0').replace(/^0+(?=\d)/, '');
+  return places === 0 ? whole : `${whole}.${fraction.padEnd(places, '0')}`;
 }
