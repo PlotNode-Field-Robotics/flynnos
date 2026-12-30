@@ -7,6 +7,7 @@
 //! Every path is relative to [`Paths`], so tests point the source at a
 //! directory of synthetic files.
 
+use crate::limits::ServiceLimits;
 use crate::model::{Backup, CpuTimes, Disk, Memory, NetIf, OsInfo, ProcRow, TopProcs};
 use crate::parse;
 use crate::source::{Cmd, RunError, Runner, Source, disk_usage, page_size};
@@ -367,6 +368,10 @@ impl Source for LinuxSource {
         self.path("run/systemd/timesync/synchronized")
             .exists()
             .then_some(true)
+    }
+
+    fn service_limits(&mut self) -> Option<ServiceLimits> {
+        crate::limits::read(&self.paths.root, read_small)
     }
 }
 
