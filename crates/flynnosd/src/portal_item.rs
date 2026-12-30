@@ -819,6 +819,14 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
     let near = Ref::item(here, 1);
     let mut out = Vec::new();
     for (ty, ends) in OFFERED {
+        let mut ends = ends.to_vec();
+        // an asset also relates to other assets and to devices (FT-2012)
+        if here == flynnos_assets::kinds::ASSET_PREFIX && ty == "relates" {
+            ends.extend([
+                flynnos_assets::kinds::ASSET_PREFIX,
+                flynnos_records::kinds::DEVICE_PREFIX,
+            ]);
+        }
         let Some(rule) = table.get(ty).filter(|r| r.set_by == SetBy::Link) else {
             continue;
         };
@@ -3482,6 +3490,18 @@ mod tests {
         let (v, n) = article_view();
         let out = render(&article_schema(), &v, n, 0).unwrap();
         assert!(out.get("link_choices").is_none());
+    }
+
+    #[test]
+    fn an_asset_may_also_relate_to_assets_and_devices() {
+        let ends = |here: &str| {
+            link_choices(&LinkTable::standard(), here)
+                .into_iter()
+                .find(|c| c["ty"] == "relates")
+                .map(|c| c["ends"].clone())
+        };
+        assert_eq!(ends("AS"), Some(json!(["FT", "CDX", "AS", "DV"])));
+        assert_eq!(ends("FT"), Some(json!(["FT", "CDX"])));
     }
 
     #[test]

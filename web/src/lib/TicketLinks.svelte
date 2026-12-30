@@ -159,7 +159,7 @@
 {#if canLink && open === 'link'}
   <form class="box" aria-label="Add link" data-testid="link-form" onsubmit={addLink}>
     {#if !far}
-      <ItemSearch items={linkable(items, item)} label="Ticket, article or asset" focus note={already} onpick={pick} />
+      <ItemSearch items={linkable(items, item)} label={item.link_choices?.some((c) => c.ends.includes('DV')) ? 'Ticket, article, asset or device' : 'Ticket, article or asset'} focus note={already} onpick={pick} />
     {:else}
       <div class="far" data-testid="link-far">
         <KindIcon kind={far.kind} size={14} />

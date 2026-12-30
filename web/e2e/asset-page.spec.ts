@@ -9,7 +9,7 @@ const field = (name: string, value: unknown) => ({ name, type: 'text', value, pr
 
 type Asset = { v: string; fields: ReturnType<typeof field>[]; attachments: unknown[] };
 
-async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof field>[] = []) {
+async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof field>[] = [], others: string[] = []) {
   const detail = structuredClone(newState().detail) as Record<string, unknown>;
   detail['AS-1'] = {
     id: 'AS-1',
@@ -24,12 +24,16 @@ async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof fie
     parent: null,
     children: [],
     links: [],
-    link_choices: [{ ty: 'about', dir: 'in', says: 'subject of', ends: ['FT'] }],
+    link_choices: [
+      { ty: 'about', dir: 'in', says: 'subject of', ends: ['FT'] },
+      ...(others.length > 0 ? [{ ty: 'relates', dir: 'out', says: 'relates to', ends: ['FT', 'CDX', 'AS', 'DV'] }] : []),
+    ],
     attachments: [],
     history: [],
     asset: { meters: [{ name: 'runtime', unit: 'h', kind: 'counter', value: 12, at: '2026-01-02' }], location: null, log: [], devices: [] },
   };
-  const state = await openShell(page, '/', { detail } as never);
+  const found = others.map((id) => ({ id, kind: id.startsWith('DV') ? 'device' : 'asset', title: `Synthetic ${id}`, status: null, tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 1 }));
+  const state = await openShell(page, '/', { detail, items: [...newState().items, ...found] } as never);
   const asset = (state.detail as Record<string, unknown>)['AS-1'] as Asset;
   await page.goto('/i/AS-1');
   const panel = page.getByTestId('asset-panel');
@@ -184,4 +188,24 @@ test('a ticket is linked to an asset and unlinked', async ({ page }) => {
   await expect(page.getByTestId('save-note')).toHaveText('Link removed.');
   const planned = state.commands.filter((c) => c.mode === 'plan').flatMap((c) => c.ops as { op: string }[]);
   expect(planned.map((o) => o.op)).toEqual(['link', 'unlink']);
+});
+
+test('an asset is linked to another asset and to a device', async ({ page }) => {
+  const { state } = await openAsset(page, 'tool', [], ['AS-2', 'DV-1']);
+  const area = (page.viewportSize()?.width ?? 0) >= 1100 ? page.locator('[data-ticket-pane]') : page.getByRole('main');
+  await area.getByRole('tab', { name: /^Links/ }).click();
+  const links = area.getByRole('tabpanel');
+  for (const id of ['AS-2', 'DV-1']) {
+    await links.getByTestId('add-link').click();
+    const form = links.getByTestId('link-form');
+    await form.getByRole('searchbox', { name: 'Ticket, article, asset or device' }).fill(id);
+    await form.getByRole('button', { name: new RegExp(id) }).click();
+    await form.getByRole('button', { name: 'Save link' }).click();
+    await expect(links.getByRole('button', { name: new RegExp(`^Remove link: .*${id}$`) })).toBeVisible();
+  }
+  const planned = state.commands.filter((c) => c.mode === 'plan').flatMap((c) => c.ops as Record<string, unknown>[]);
+  expect(planned).toEqual([
+    { op: 'link', from: 'AS-1', type: 'relates', to: 'AS-2' },
+    { op: 'link', from: 'AS-1', type: 'relates', to: 'DV-1' },
+  ]);
 });
