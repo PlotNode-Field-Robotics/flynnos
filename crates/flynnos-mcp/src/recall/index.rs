@@ -7,6 +7,11 @@
 //! each status-update item. Each keeps its parent id, kind, anchor and the
 //! time its text was recorded.
 //!
+//! After the first build only what changed is indexed again
+//! ([`Source::gather_since`], [`Index::apply`]). A change to the entity
+//! directory (a new device or article title) builds the whole index anew,
+//! because every passage's mentions depend on it.
+//!
 //! A passage keeps no copy of its text: the ledger view already holds it, so
 //! [`text_of`] reads it again for the few passages an answer shows. Words are
 //! numbers into one shared list ([`super::words`]).
@@ -136,7 +141,7 @@ pub struct ItemInfo {
 }
 
 /// A name an entity answers to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     pub text: String,
     words: Vec<String>,
@@ -181,7 +186,7 @@ impl Name {
 }
 
 /// A thing a question can name.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entity {
     /// `DV-4`, or `tag:devices`
     pub key: String,
@@ -203,6 +208,8 @@ pub struct Index {
     pub items: BTreeMap<u64, ItemInfo>,
     pub entities: Vec<Entity>,
     words: Lexicon,
+    /// the words of all passages together
+    total_len: u64,
     avg_len: f64,
     /// first lower-case word of a name -> (entity, name)
     by_word: HashMap<String, Vec<(usize, usize)>>,
@@ -216,6 +223,8 @@ pub struct Source {
     seq: u64,
     entities: Vec<Entity>,
     live: BTreeMap<u64, &'static str>,
+    /// the items gathered again; None for a whole build
+    changed: Option<BTreeSet<u64>>,
     items: Vec<SourceItem>,
 }
 
@@ -514,10 +523,34 @@ impl Source {
     /// whether a write (an item's creation, a comment) came from an outside
     /// source.
     pub fn gather(view: &View, outside: &dyn Fn(&Meta) -> bool) -> Source {
+        Self::collect(view, outside, entities(view), None)
+    }
+
+    /// Copy only what changed since `ix` was built. When the entity directory
+    /// changed, or the ledger went back, this is a whole build again.
+    pub fn gather_since(view: &View, outside: &dyn Fn(&Meta) -> bool, ix: &Index) -> Source {
+        let entities = entities(view);
+        let changed =
+            (view.last_seq >= ix.seq && entities == ix.entities).then(|| changed_since(view, ix));
+        Self::collect(view, outside, entities, changed)
+    }
+
+    /// How many items are indexed again; None for a whole build.
+    pub fn changed(&self) -> Option<usize> {
+        self.changed.as_ref().map(BTreeSet::len)
+    }
+
+    fn collect(
+        view: &View,
+        outside: &dyn Fn(&Meta) -> bool,
+        entities: Vec<Entity>,
+        changed: Option<BTreeSet<u64>>,
+    ) -> Source {
         let mut source = Source {
             seq: view.last_seq,
-            entities: entities(view),
+            entities,
             live: BTreeMap::new(),
+            changed: None,
             items: Vec::new(),
         };
         for it in view.items.values() {
@@ -531,6 +564,9 @@ impl Source {
                 _ => "item",
             };
             source.live.insert(it.id, seen_as);
+            if changed.as_ref().is_some_and(|c| !c.contains(&it.id)) {
+                continue;
+            }
             if private_kind(&it.kind) {
                 continue;
             }
@@ -606,8 +642,57 @@ impl Source {
                 passages,
             });
         }
+        source.changed = changed;
         source
     }
+}
+
+/// The items whose passages or links may differ from what `ix` holds: those
+/// written or commented on since, both ends of a link added or removed, and,
+/// for an item that was voided or brought back, whatever names or links it.
+fn changed_since(view: &View, ix: &Index) -> BTreeSet<u64> {
+    let since = ix.seq;
+    let mut out: BTreeSet<u64> = view
+        .items
+        .values()
+        .filter(|it| it.history.last().is_some_and(|h| h.seq > since))
+        .map(|it| it.id)
+        .collect();
+    out.extend(
+        view.comments
+            .iter()
+            .filter(|(_, list)| list.last().is_some_and(|c| c.seq > since))
+            .map(|(id, _)| *id),
+    );
+    for r in view.links.records() {
+        if r.seq > since || r.removed.as_ref().is_some_and(|x| x.seq > since) {
+            out.extend([id_of_ref(&r.from), id_of_ref(&r.to)].into_iter().flatten());
+        }
+    }
+    let came_or_went: BTreeSet<u64> = out
+        .iter()
+        .copied()
+        .filter(|id| view.items.get(id).is_some_and(|it| !it.voided) != ix.live.contains_key(id))
+        .collect();
+    if !came_or_went.is_empty() {
+        for &id in &came_or_went {
+            out.extend(view.links_out(id).iter().filter_map(|l| id_of_ref(&l.to)));
+            out.extend(view.backlinks(id).iter().filter_map(|l| id_of_ref(&l.from)));
+        }
+        // a status update names items without a link
+        out.extend(
+            view.items
+                .values()
+                .filter(|it| {
+                    strs(it, "items")
+                        .iter()
+                        .filter_map(|x| parse_ref(x))
+                        .any(|x| came_or_went.contains(&x))
+                })
+                .map(|it| it.id),
+        );
+    }
+    out
 }
 
 impl Index {
@@ -633,19 +718,86 @@ impl Index {
             items: BTreeMap::new(),
             entities,
             words: Lexicon::default(),
+            total_len: 0,
             avg_len: 1.0,
             by_word,
             live: source.live,
         };
-        for mut item in source.items {
-            for p in item.passages {
-                ix.push(item.id, p, &mut item.info);
-            }
-            ix.items.insert(item.id, item.info);
-        }
-        let total: u64 = ix.passages.iter().map(|p| u64::from(p.len)).sum();
-        ix.avg_len = (total as f64 / ix.passages.len().max(1) as f64).max(1.0);
+        ix.add(source.items);
         ix
+    }
+
+    /// Bring the index to the position of `source`: the changed items' old
+    /// passages go and their new ones come. A whole build replaces it all.
+    pub fn apply(&mut self, source: Source) {
+        let Some(changed) = &source.changed else {
+            *self = Index::from_source(source);
+            return;
+        };
+        let (words, total_len) = (&mut self.words, &mut self.total_len);
+        self.passages.retain(|p| {
+            let gone = changed.contains(&p.item);
+            if gone {
+                words.remove(&p.terms);
+                *total_len -= u64::from(p.len);
+            }
+            !gone
+        });
+        self.items.retain(|id, _| !changed.contains(id));
+        self.seq = source.seq;
+        self.live = source.live;
+        self.add(source.items);
+    }
+
+    fn add(&mut self, items: Vec<SourceItem>) {
+        for mut item in items {
+            for p in item.passages {
+                self.push(item.id, p, &mut item.info);
+            }
+            self.items.insert(item.id, item.info);
+        }
+        self.avg_len = (self.total_len as f64 / self.passages.len().max(1) as f64).max(1.0);
+    }
+
+    /// Everything a question can see, in a fixed order, to compare an updated
+    /// index with a whole build.
+    #[cfg(test)]
+    pub fn dump(&self, view: &View) -> String {
+        let mut p: Vec<String> = self
+            .passages
+            .iter()
+            .map(|p| {
+                format!(
+                    "{:?} {:?}",
+                    (
+                        p.item,
+                        p.class,
+                        p.part,
+                        &p.anchor,
+                        &p.heading,
+                        p.recorded_ms
+                    ),
+                    (
+                        p.state,
+                        p.outside,
+                        p.len,
+                        &p.mentions,
+                        &p.ids,
+                        self.words.spelled(&p.terms),
+                        text_of(view, self.seq, p)
+                    ),
+                )
+            })
+            .collect();
+        p.sort();
+        format!(
+            "{} {} {:?} {:?}\n{}",
+            self.seq,
+            self.avg_len,
+            self.items,
+            self.live,
+            p.join("\n")
+        )
     }
 
     fn push(&mut self, item: u64, passage: SourcePassage, info: &mut ItemInfo) {
@@ -668,6 +820,7 @@ impl Index {
         }
         indexed.push_str(&r.text);
         let (terms, len) = self.words.add(text::terms(&indexed));
+        self.total_len += u64::from(len.max(1));
         let mentions: BTreeSet<usize> = self.names_in(&indexed).into_iter().map(|m| m.0).collect();
         let mut ids = ids_in(&indexed);
         ids.remove(&item);

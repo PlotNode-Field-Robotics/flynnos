@@ -63,6 +63,28 @@ impl Lexicon {
         id
     }
 
+    /// Take one passage's words off the passage counts, when it is re-indexed.
+    /// A word no passage holds any more keeps its number.
+    pub fn remove(&mut self, counts: &Counts) {
+        for c in counts.0.iter() {
+            let df = &mut self.df[c.word as usize];
+            *df = df.saturating_sub(1);
+        }
+    }
+
+    /// The words of one passage with how often each is there, by word.
+    #[cfg(test)]
+    pub fn spelled(&self, counts: &Counts) -> std::collections::BTreeMap<&str, (u32, u32)> {
+        self.ids
+            .iter()
+            .filter_map(|(w, &id)| {
+                counts
+                    .times(id)
+                    .map(|t| (&**w, (t, self.passages_with(id))))
+            })
+            .collect()
+    }
+
     /// The number of `word`, if any passage ever held it.
     pub fn get(&self, word: &str) -> Option<u32> {
         self.ids.get(word).copied()
@@ -94,5 +116,7 @@ mod tests {
         assert_eq!(b.times(pump), None);
         assert_eq!((l.passages_with(pump), l.passages_with(valve)), (1, 2));
         assert_eq!(l.get("tank"), None);
+        l.remove(&a);
+        assert_eq!((l.passages_with(pump), l.passages_with(valve)), (0, 1));
     }
 }
