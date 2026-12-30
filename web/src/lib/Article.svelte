@@ -413,7 +413,7 @@
             >
             <span class="rv-state" data-testid="review-state">
               {#if r.state === 'checked'}
-                {#if r.read}Checked: you read version {r.read}{#if r.read_at}&nbsp;on {day.format(new Date(r.read_at))}{/if}{#if r.read < r.v}, and only you have changed it since{/if}.{:else}Checked: every version is yours.{/if}
+                {#if r.read}Checked: you read version {r.read}{#if r.read_at}&nbsp;on {day.format(new Date(r.read_at))}{/if}{#if r.read < r.v}, and no one else has changed the text since{/if}.{:else}Checked: all the text is yours.{/if}
               {:else if r.read}
                 <strong>Changed since you read it</strong>: you read version {r.read}; {(r.agents ?? []).join(', ') || 'someone else'} changed it from version {r.since ?? r.read + 1}.
               {:else}

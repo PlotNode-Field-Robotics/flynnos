@@ -2330,6 +2330,7 @@ mod tests {
                 text("notes"),
                 sensitive("secret"),
                 text("import_key"),
+                text("cover"),
                 FieldSpec::new(
                     "claims",
                     FieldType::List {
@@ -2493,6 +2494,27 @@ mod tests {
         assert_eq!(out["fields"], json!([]));
         assert_eq!(a["type"], "note");
         assert_eq!(a["tags"], json!(["solar"]));
+    }
+
+    /// The Codex list cuts its cards from this view, so the chosen cover has
+    /// to be in it (FT-2008).
+    #[test]
+    fn the_chosen_cover_reaches_the_page_and_the_list_card() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        v.items
+            .get_mut(&id)
+            .unwrap()
+            .fields
+            .insert("cover".into(), json!("front.png"));
+        assert_eq!(
+            render(&s, &v, id, 0).unwrap()["article"]["cover"],
+            "front.png"
+        );
+        assert_eq!(
+            render_card(&s, &v, id).unwrap()["article"]["cover"],
+            "front.png"
+        );
     }
 
     #[test]
