@@ -18,6 +18,7 @@
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
+  import { noticeCount } from './lib/notifications.svelte';
   import { clearKept } from './lib/offlineArticles';
   import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
@@ -160,7 +161,7 @@
   });
   $effect(() => {
     if (!signedIn) return;
-    return paintChrome(lightNow(), place);
+    return paintChrome(lightNow(), place, noticeCount());
   });
   $effect(() => {
     const seq = status.lastSeq;

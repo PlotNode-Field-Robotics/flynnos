@@ -3,8 +3,8 @@ import { DRAWER_BELOW, expect, openMenu, test } from './fixtures';
 import { mockApi, newState, type MockState } from './mockapi';
 
 // FT-2022: a row is cleared from the list with its ×, or all at once. Nothing
-// about the ticket changes and the bell's number still counts it. Synthetic
-// data only.
+// about the ticket changes; the number on the bell and in the tab title counts
+// only what is not cleared. Synthetic data only.
 
 type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -16,9 +16,9 @@ const ROWS = [
 ];
 
 /** Two waiting items; the mock keeps what `mark_seen` said, as the server does. */
-async function start(page: Page) {
+async function start(page: Page, targets: Obj[] = []) {
   const state: MockState = newState({ signedIn: true });
-  (state.home.health as Obj).devices = { worst: null, checked: 0, off: 0, targets: [] };
+  (state.home.health as Obj).devices = { worst: null, checked: targets.length, off: 0, targets };
   state.home.digest = { ...state.home.digest, needs_flynn: { total: 2, rows: ROWS.map((r) => ({ ...r })) } };
   await mockApi(page, state);
   const writes: Obj[] = [];
@@ -41,23 +41,26 @@ async function openList(page: Page) {
   await expect(list(page)).toBeVisible();
 }
 
-/** The bell's number, read from the menu. */
-async function expectBell(page: Page, n: string) {
-  if ((page.viewportSize()?.width ?? 0) < DRAWER_BELOW) {
-    await page.goto('/notes');
-    await expect((await openMenu(page)).getByTestId('bell-count')).toContainText(n);
-    await page.keyboard.press('Escape');
-    await openList(page);
-  } else await expect(page.getByTestId('bell-count').first()).toContainText(n);
+/** The number on the bell and in the tab title; 0: neither shows one. */
+async function expectNumber(page: Page, n: number) {
+  if (n === 0) {
+    await expect(page.getByTestId('bell-count')).toHaveCount(0);
+    await expect(page).not.toHaveTitle(/^\(/);
+    return;
+  }
+  await expect(page).toHaveTitle(new RegExp(`^\\(${n}\\) `));
+  // the drawer's bubble is only there while the menu is open
+  if ((page.viewportSize()?.width ?? 0) >= DRAWER_BELOW) await expect(page.getByTestId('bell-count').first()).toContainText(String(n));
 }
 
-test('clear one: only that row goes, no ticket is written and the count stays', async ({ page }) => {
+test('clear one: only that row goes, no ticket is written and the number drops', async ({ page }) => {
   const writes = await start(page);
+  await expectNumber(page, 2);
   await list(page).getByRole('button', { name: 'Clear notification: FT-960 Synthetic lamp' }).click();
   await expect(row(page, 'FT-960')).toHaveCount(0);
   await expect(row(page, 'FT-961')).toHaveCount(1);
   await expect(list(page)).toContainText('1 cleared from this list, still waiting.');
-  await expectBell(page, '2');
+  await expectNumber(page, 1);
   // written once the time for Undo is over, and it is only the seen marker
   await expect.poll(() => writes.length, { timeout: 15_000 }).toBeGreaterThan(0);
   expect(writes.flatMap((w) => w.ops)).toEqual([{ op: 'mark_seen', items: { 'FT-960': 'v:2' } }]);
@@ -68,9 +71,11 @@ test('clear all, then Undo: everything comes back and nothing is written', async
   await list(page).getByRole('button', { name: 'Clear all' }).click();
   await expect(row(page, 'FT-960')).toHaveCount(0);
   await expect(row(page, 'FT-961')).toHaveCount(0);
+  await expectNumber(page, 0);
   await list(page).getByRole('button', { name: 'Undo clear' }).click();
   await expect(row(page, 'FT-960')).toHaveCount(1);
   await expect(row(page, 'FT-961')).toHaveCount(1);
+  await expectNumber(page, 2);
   expect(writes).toEqual([]);
 });
 
@@ -82,6 +87,7 @@ test('a reload keeps it cleared, and Show cleared still finds it', async ({ page
   await openList(page);
   await expect(list(page)).toContainText('2 cleared from this list');
   await expect(row(page, 'FT-960')).toHaveCount(0);
+  await expectNumber(page, 0);
   await list(page).getByRole('button', { name: 'Show cleared' }).click();
   await expect(list(page).getByTestId('notices-cleared')).toContainText('FT-960 Synthetic lamp');
 });
@@ -94,4 +100,14 @@ test('the × works from the keyboard and is big enough to tap', async ({ page })
   await x.focus();
   await page.keyboard.press('Enter');
   await expect(row(page, 'FT-961')).toHaveCount(0);
+});
+
+test('a device row cleared here lowers the number here; Home still says it is down', async ({ page }) => {
+  await start(page, [{ id: 'dev-a', name: 'Synthetic router', state: 'down', word: 'Down', important: true }]);
+  await expectNumber(page, 3);
+  await list(page).getByRole('button', { name: 'Clear notification: Synthetic router: Down' }).click();
+  await expectNumber(page, 2);
+  await page.goto('/');
+  await expect(page.getByTestId('the-line')).toContainText('Synthetic router');
+  await expectNumber(page, 2);
 });
