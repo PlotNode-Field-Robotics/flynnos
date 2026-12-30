@@ -228,7 +228,6 @@ export interface ItemComment {
   body: string;
 }
 
-/** GET /api/v1/items/{id} */
 /** One meter of an asset with its latest reading (none yet: no `value`). */
 export interface AssetMeter {
   name: string;
@@ -245,12 +244,13 @@ export interface AssetView {
   meters: AssetMeter[];
   /** Where it is now; null when it was never placed. */
   location: { place: ItemPeer | null; since: string | null; source: string | null; confirmed: boolean | null } | null;
-  /** The items about it, newest change first. */
+  /** The items about it, newest change first, at most 10. */
   log: ItemPeer[];
   /** The device records that are this asset. */
   devices: ItemPeer[];
 }
 
+/** GET /api/v1/items/{id} */
 export interface ItemResponse {
   id: string;
   kind: string;

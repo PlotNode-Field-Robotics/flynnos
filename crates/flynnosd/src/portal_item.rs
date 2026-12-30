@@ -927,10 +927,13 @@ fn asset_of(schema: &dyn Schema, v: &View, it: &ItemState, now: i64) -> Value {
         .filter_map(|id| peer_of(id.as_str()?))
         .collect();
     let me = display(it.id);
+    let ids = |n| flynnos_items::ids::make_id(flynnos_records::kinds::DEVICE_PREFIX, n);
     let devices: Vec<Value> = v
         .items
-        .values()
-        .filter(|d| d.kind == "device" && !d.voided)
+        .range(ids(1).unwrap_or(u64::MAX)..)
+        .take_while(|(n, _)| Some(**n) <= ids(flynnos_items::ids::MAX_NUM))
+        .map(|(_, d)| d)
+        .filter(|d| !d.voided)
         .filter(|d| d.fields.get("asset").and_then(Value::as_str) == Some(me.as_str()))
         .filter_map(|d| peer(schema, v, d.id))
         .take(MAX_RELATED)
@@ -2906,7 +2909,7 @@ mod tests {
     }
 
     #[test]
-    fn an_asset_answer_has_its_meters_place_log_devices_and_choices_but_no_serial() {
+    fn an_asset_answer_has_its_meters_place_log_devices_and_choices_but_nothing_sensitive() {
         let t = Tron::boot(
             MemStore::new(),
             flynnos_mcp::default_plugins(&flynnos_platform::HomeZone::default()).unwrap(),
@@ -2917,16 +2920,22 @@ mod tests {
         .unwrap();
         let agent = Principal::mcp("desk-a", "desk-a-s1");
         let ops = json!([
-            {"op": "create", "kind": "place", "as": "$p", "fields": {"name": "Synthetic shed"}},
+            {"op": "create", "kind": "place", "as": "$p",
+             "fields": {"name": "Synthetic shed", "geo": {"lat": 11.111222, "lon": 22.222333}}},
             {"op": "create", "kind": "asset", "as": "$a",
-             "fields": {"name": "Synthetic pump", "serial": "SYNTH-SERIAL-1"}},
+             "fields": {"name": "Synthetic pump", "type": "vehicle", "serial": "SYNTH-SERIAL-1",
+                        "plate": "SYNTH-PLATE-2", "external_ids": {"vin": "SYNTH-VIN-3"},
+                        "import": {"source": "ha", "external_id": "SYNTH-IMPORT-4",
+                                   "seen_at": "2026-01-02"}}},
             {"op": "create", "kind": "device", "fields": {"name": "synthbox", "asset": "$a"}},
             {"op": "create", "kind": "task", "as": "$t",
              "fields": {"subject": "Oil the synthetic pump"}},
             {"op": "link", "from": "$t", "type": "about", "to": "$a"},
             {"op": "add_meter", "asset": "$a", "meter": "runtime", "unit": "h", "kind": "counter"},
             {"op": "record_meter", "asset": "$a", "meter": "runtime", "value": 12},
-            {"op": "locate", "asset": "$a", "place": "$p"}
+            {"op": "locate", "asset": "$a", "place": "$p"},
+            {"op": "record_location", "asset": "$a", "source": {"type": "device"},
+             "gps": {"lat": 33.333444, "lon": 44.444555}}
         ]);
         let plan = t
             .plan(&agent, &ops, None)
@@ -2949,7 +2958,19 @@ mod tests {
                 .any(|c| c["ty"] == "about" && c["dir"] == "in"),
             "{a}"
         );
-        assert!(!a.to_string().contains("SYNTH-SERIAL-1"), "{a}");
+        let all = a.to_string();
+        for secret in [
+            "SYNTH-SERIAL-1",
+            "SYNTH-PLATE-2",
+            "SYNTH-VIN-3",
+            "SYNTH-IMPORT-4",
+            "11.111222",
+            "22.222333",
+            "33.333444",
+            "44.444555",
+        ] {
+            assert!(!all.contains(secret), "{secret} in {a}");
+        }
     }
 
     #[test]
