@@ -417,7 +417,15 @@ impl Kora {
                 } else {
                     self.explain_field(&r.id)
                 };
-                incident_json(r, now_ms, ex)
+                let mut row = incident_json(r, now_ms, ex);
+                if ns != LAB {
+                    if let Some((what, todo)) = self.advice(r) {
+                        row["what"] = json!(what);
+                        row["todo"] = json!(todo);
+                    }
+                    row["snoozed_until"] = json!(self.phone_snoozed(&r.fingerprint, now_ms));
+                }
+                row
             })
             .collect();
         json!({"ns": if ns == LAB { LAB } else { REAL }, "open_only": open_only,

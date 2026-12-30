@@ -113,6 +113,16 @@ impl Class {
         }
     }
 
+    fn what_is_wrong(self) -> &'static str {
+        match self {
+            Class::Silent => "Not answering",
+            Class::Disk => "Disk trouble",
+            Class::Service => "A service is down",
+            Class::Full => "A disk is nearly full",
+            Class::Several => "The same problem on several devices",
+        }
+    }
+
     fn what_to_do(self) -> &'static str {
         match self {
             Class::Silent => "No sign of life for 10 minutes. Check its power and network.",
@@ -547,8 +557,23 @@ impl Kora {
         self.phone_save();
     }
 
-    /// Stop notices about an incident's problem for `hours`, or with `None`
-    /// until it clears (acknowledged).
+    /// The fixed words for an incident (the Portal page), for the kinds the
+    /// phone is told about: what is wrong and what to do.
+    pub(crate) fn advice(&self, r: &IncidentRecord) -> Option<(&'static str, &'static str)> {
+        Class::of(r, &self.cfg.sleepy_devices).map(|c| (c.what_is_wrong(), c.what_to_do()))
+    }
+
+    /// Until when notices about this problem are stopped, if they are.
+    pub(crate) fn phone_snoozed(&self, fingerprint: &str, now_ms: i64) -> Option<i64> {
+        lock_state(&self.phone)
+            .snoozed
+            .get(fingerprint)
+            .copied()
+            .filter(|t| *t > now_ms)
+    }
+
+    /// Stop notices about an incident's problem for `hours` (0: tell me
+    /// again), or with `None` until it clears (acknowledged).
     pub fn phone_snooze(
         &self,
         incident: &str,
@@ -563,7 +588,11 @@ impl Kora {
         let until = hours.map_or(i64::MAX, |h| {
             now_ms.saturating_add(i64::from(h.min(24 * 30)) * HOUR_MS)
         });
-        lock_state(&self.phone).snoozed.insert(key, until);
+        if hours == Some(0) {
+            lock_state(&self.phone).snoozed.remove(&key);
+        } else {
+            lock_state(&self.phone).snoozed.insert(key, until);
+        }
         self.phone_save();
         Ok(until)
     }

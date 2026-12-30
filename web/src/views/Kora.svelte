@@ -1,0 +1,180 @@
+<script lang="ts">
+  // Kora: what is wrong, on which device, what to do, since when. A phone
+  // notice links here as /kora?id=<incident>. Opening the link changes
+  // nothing: snoozing takes a tap. Every word about a problem comes from
+  // GET /api/v1/kora/incidents; the title is text from a device's log and is
+  // only ever text.
+  import { onMount } from 'svelte';
+  import { ageWords } from '../lib/loops';
+  import { getKora, snooze, type Incident } from '../lib/kora';
+  import { hrefFor, linkClick, route } from '../lib/router.svelte';
+
+  let data = $state<{ incidents: Incident[]; names: Record<string, string> } | null>(null);
+  let failed = $state(false);
+  let refused = $state(false);
+  let now = $state(Date.now());
+
+  // the newest answer wins
+  let seq = 0;
+
+  async function load() {
+    const mine = ++seq;
+    try {
+      const r = await getKora();
+      if (mine !== seq) return;
+      data = r;
+      failed = false;
+    } catch {
+      // a 401 already sent the person to sign-in (api.ts)
+      if (mine === seq) failed = true;
+    }
+  }
+
+  onMount(() => {
+    void load();
+    const tick = setInterval(() => {
+      now = Date.now();
+      if (document.visibilityState === 'visible') void load();
+    }, 60_000);
+    return () => clearInterval(tick);
+  });
+
+  async function quiet(id: string, hours: number | null) {
+    refused = false;
+    try {
+      await snooze(id, hours);
+      await load();
+    } catch {
+      refused = true;
+    }
+  }
+
+  const picked = $derived(new URLSearchParams(route.search).get('id'));
+  const one = $derived(data?.incidents.find((i) => i.id === picked));
+  // the ones Kora has advice for first
+  const open = $derived(
+    (data?.incidents ?? []).filter((i) => i.open).sort((a, b) => Number(!!b.what) - Number(!!a.what)),
+  );
+  const where = (i: Incident) => i.devices.map((d) => data?.names[d] ?? d).join(', ');
+  const since = (i: Incident) => `${ageWords(now - i.opened_ms)} ago`;
+</script>
+
+<div class="page">
+  <h1>Kora</h1>
+
+  {#if failed}
+    <div class="stale" role="alert" data-testid="stale">
+      <p>{data ? 'Cannot read the latest. What is below is out of date.' : 'Cannot read Kora. Nothing is shown.'}</p>
+      <button class="btn" type="button" onclick={() => void load()}>Try again</button>
+    </div>
+  {/if}
+
+  {#if !data}
+    {#if !failed}<p class="hint" role="status">Loading</p>{/if}
+  {:else if picked}
+    <p><a href={hrefFor('kora')} onclick={(e) => linkClick(e, 'kora')}>All problems</a></p>
+    {#if !one}
+      <p data-testid="gone">Kora no longer keeps this one.</p>
+    {:else}
+      <section class="card" data-testid="incident">
+        <h2>{one.what ?? 'A problem'}: {where(one)}</h2>
+        {#if !one.open}<p data-testid="closed">Kora no longer sees it.</p>{/if}
+        <dl>
+          <dt>What to do</dt>
+          <dd>{one.todo ?? 'Kora has no fixed advice for this one.'}</dd>
+          <dt>Since</dt>
+          <dd>{since(one)}</dd>
+          <dt>From the device</dt>
+          <dd class="raw">{one.title}</dd>
+        </dl>
+        {#if refused}<p role="alert">That did not work. Try again.</p>{/if}
+        {#if one.snoozed_until}
+          <p data-testid="snoozed">Phone notices about this are off.</p>
+          <button class="btn" type="button" onclick={() => void quiet(one.id, 0)}>Tell me again</button>
+        {:else if one.open}
+          <div class="row">
+            <button class="btn" type="button" onclick={() => void quiet(one.id, null)}>Got it</button>
+            <button class="btn" type="button" onclick={() => void quiet(one.id, 24)}>Snooze 1 day</button>
+            <button class="btn" type="button" onclick={() => void quiet(one.id, 168)}>Snooze 1 week</button>
+          </div>
+          <p class="hint">"Got it" stops phone notices until the problem clears. Nothing on the device changes.</p>
+        {/if}
+      </section>
+    {/if}
+  {:else if open.length === 0}
+    <p data-testid="none">Kora has no open problem.</p>
+  {:else}
+    <ul data-testid="problems">
+      {#each open as i (i.id)}
+        <li>
+          <a class="card" href={`/kora?id=${i.id}`}>
+            <strong>{i.what ?? i.title}</strong>
+            <span class="hint">{where(i)}, {since(i)}{i.snoozed_until ? ', snoozed' : ''}</span>
+          </a>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+</div>
+
+<style>
+  .page {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    max-width: 90ch;
+  }
+
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .card,
+  .stale {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-height: 44px;
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--radius);
+    background: var(--ink-2);
+    border: 1px solid var(--line);
+    color: inherit;
+    overflow-wrap: anywhere;
+  }
+
+  .stale {
+    border-color: var(--needs);
+    color: var(--needs);
+  }
+
+  dt,
+  .hint {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+  }
+
+  dd {
+    margin: 0 0 var(--sp-2);
+  }
+
+  .raw {
+    font-family: var(--font-mono);
+    font-size: var(--fs-s);
+  }
+
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+
+  .row .btn {
+    min-height: 44px;
+  }
+</style>
