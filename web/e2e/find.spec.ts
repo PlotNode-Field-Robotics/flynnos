@@ -274,3 +274,30 @@ test('with no connection the box says only titles are searched', async ({ page }
   await expect(dlg.locator('[data-find-card]')).toHaveCount(1);
   await expect(dlg.getByText('only ids, titles and tags')).toBeVisible();
 });
+
+test('a chosen filter is asked of the server and survives a reload', async ({ page }) => {
+  await openShell(page, '/search');
+  const asked: string[] = [];
+  await page.route('**/api/v1/search?*', (r) => {
+    asked.push(new URL(r.request().url()).search);
+    return r.fulfill({ json: { jump: null, groups: [] } });
+  });
+  const box = page.getByRole('searchbox', { name: 'Search' });
+  await box.fill('gasket');
+  await page.locator('[data-find-type="assets"]').click();
+  await page.locator('[data-find-state="open"]').click();
+  await expect(page).toHaveURL(/\/search\?in=assets&state=open$/);
+  await expect.poll(() => asked.at(-1)).toBe('?q=gasket&types=assets&state=open');
+  await page.reload();
+  await expect(page.locator('[data-find-type="assets"]')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('the / key opens Search, and is a plain character while typing', async ({ page }) => {
+  await openShell(page, '/');
+  await page.keyboard.press('/');
+  await expect(page).toHaveURL(/\/search$/);
+  const box = page.getByRole('searchbox', { name: 'Search' });
+  await expect(box).toBeFocused();
+  await page.keyboard.type('a/b');
+  await expect(box).toHaveValue('a/b');
+});

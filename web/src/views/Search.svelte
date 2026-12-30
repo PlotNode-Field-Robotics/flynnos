@@ -10,7 +10,7 @@
 
 <div class="page">
   <h1>Search</h1>
-  <div class="box"><FindPanel bind:this={panel} inputLabel="Search" /></div>
+  <div class="box"><FindPanel bind:this={panel} inputLabel="Search" keep /></div>
 </div>
 
 <style>

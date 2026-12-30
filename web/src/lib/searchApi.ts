@@ -48,14 +48,49 @@ const GROUPS: Record<string, string> = {
   gem: 'Help pages',
 };
 
+/** The kinds of result the box can be narrowed to, in the order shown. */
+export const TYPES = ['tickets', 'codex', 'decisions', 'notes', 'status', 'assets', 'devices', 'projects', 'gem'] as const;
+
+export interface Narrow {
+  /** One of TYPES, or '' for everything. */
+  type: string;
+  state: '' | 'open' | 'closed';
+}
+
+/** What an address such as `/search?in=assets&state=open` asks for. */
+export function narrowFrom(query: string): Narrow {
+  const q = new URLSearchParams(query);
+  const type = q.get('in') ?? '';
+  const state = q.get('state');
+  return {
+    type: (TYPES as readonly string[]).includes(type) ? type : '',
+    state: state === 'open' || state === 'closed' ? state : '',
+  };
+}
+
+/** The address that keeps a narrowing across a reload. */
+export function narrowHref(path: string, n: Narrow): string {
+  const q = new URLSearchParams();
+  if (n.type) q.set('in', n.type);
+  if (n.state) q.set('state', n.state);
+  const s = q.toString();
+  return s ? `${path}?${s}` : path;
+}
+
 export function groupLabel(type: string): string {
   return GROUPS[type] ?? 'Other';
 }
 
-export function searchServer(q: string, types: string[], signal: AbortSignal): Promise<SearchAnswer> {
+export function searchServer(
+  q: string,
+  types: string[],
+  state: Narrow['state'],
+  signal: AbortSignal,
+): Promise<SearchAnswer> {
   // encodeURIComponent, not URLSearchParams: the server reads `+` as itself
   const t = types.length ? `&types=${encodeURIComponent(types.join(','))}` : '';
-  return getJson<SearchAnswer>(`/search?q=${encodeURIComponent(q)}${t}`, signal);
+  const st = state ? `&state=${state}` : '';
+  return getJson<SearchAnswer>(`/search?q=${encodeURIComponent(q)}${t}${st}`, signal);
 }
 
 /** A snippet cut into plain and found pieces, to show without any HTML. */

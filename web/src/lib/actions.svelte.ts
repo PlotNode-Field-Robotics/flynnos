@@ -33,6 +33,8 @@ export interface ActionSpec {
    * only way: `touch` says where the control is.
    */
   shortcut?: string;
+  /** A second key for the same action, such as `/`. */
+  also?: string;
   touch: Touch;
   /** With `touch: 'menu'`: the key of the menu entry whose screen holds the button. */
   via?: string;
@@ -142,7 +144,7 @@ export function startShortcuts(): () => void {
     if (typing(e.target) || document.querySelector('dialog[open]:not([data-palette])')) return;
     if (e.key.length !== 1) return;
     const seq = pending ? `${pending} ${e.key}` : e.key;
-    const hit = live.find((a) => a.shortcut === seq);
+    const hit = live.find((a) => a.shortcut === seq || a.also === seq);
     if (hit) {
       e.preventDefault();
       clear();

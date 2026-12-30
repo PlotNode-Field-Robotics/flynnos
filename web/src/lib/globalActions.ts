@@ -51,9 +51,14 @@ export function registerGlobalActions(): () => void {
       id: 'nav.search',
       label: 'Go to Search',
       shortcut: 'g s',
+      also: '/',
       // the magnifying glass at the top right of every signed-in screen
       touch: 'button',
-      run: () => navigate('search'),
+      run: () => {
+        // already there: put the cursor back in the box
+        if (location.pathname === '/search') document.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
+        else navigate('search');
+      },
     },
     {
       id: 'nav.security',

@@ -5,24 +5,39 @@
   // commands) and as the Search screen (without). Nothing here invents a row:
   // every row is from the local index or the server's answer, and the footer
   // says how fresh the copy is.
+  import { onMount } from 'svelte';
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
   import { ApiFailure, confirmed, postJson } from './api';
   import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
   import { day, parseQuery, searchItems } from './find';
   import { itemHref, navigateHref, openItem } from './router.svelte';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
-  import { groupLabel, MAX_SEARCH, pieces, searchServer, type SearchAnswer, type SearchHit } from './searchApi';
+  import {
+    groupLabel,
+    MAX_SEARCH,
+    narrowFrom,
+    narrowHref,
+    pieces,
+    searchServer,
+    TYPES,
+    type Narrow,
+    type SearchAnswer,
+    type SearchHit,
+  } from './searchApi';
 
   let {
     commands = false,
     onrun,
     inputLabel = 'Find or capture',
+    keep = false,
   }: {
     /** Also list matching commands (the palette does; the Search screen does not). */
     commands?: boolean;
     /** Called just before a command runs (the palette closes itself). */
     onrun?: () => void;
     inputLabel?: string;
+    /** Keep the chosen filters in the address, so a reload keeps them. */
+    keep?: boolean;
   } = $props();
 
   let input: HTMLInputElement | undefined = $state();
@@ -43,23 +58,38 @@
   });
 
   const parsed = $derived(parseQuery(query));
-  const hits = $derived.by(() => {
-    void localIndex.version;
-    return searchItems(allItems(), parsed);
+  let narrow = $state<Narrow>({ type: '', state: '' });
+  onMount(() => {
+    if (keep) narrow = narrowFrom(location.search);
   });
+  function choose(next: Partial<Narrow>) {
+    narrow = { ...narrow, ...next };
+    if (keep) history.replaceState(history.state, '', narrowHref(location.pathname, narrow));
+  }
   const card = $derived<IndexItem | null>(hits[0] ?? null);
   const others = $derived(hits.slice(1));
 
   // ---- the server's search ----
-  let found = $state<{ q: string; answer: SearchAnswer } | null>(null);
+  let found = $state<{ key: string; answer: SearchAnswer } | null>(null);
   let searchState = $state<'idle' | 'searching' | 'offline' | 'failed'>('idle');
 
   const ask = $derived(parsed.scope === 'commands' || parsed.text.length < 2 || parsed.text.length > MAX_SEARCH ? '' : parsed.text);
-  const types = $derived(parsed.scope === 'tickets' ? 'tickets' : parsed.scope === 'notes' ? 'codex' : '');
+  // a typed prefix (t:, n:) says more than the chip
+  const types = $derived(parsed.scope === 'tickets' ? 'tickets' : parsed.scope === 'notes' ? 'codex' : narrow.type);
+  const asked = $derived(`${types} ${narrow.state} ${ask}`);
+  // The copy on this device cannot be narrowed, so a narrowed search shows the
+  // server's rows only; with no answer to be had, the copy's rows come back.
+  const narrowed = $derived(!!(narrow.type || narrow.state) && !!ask && searchState !== 'offline' && searchState !== 'failed');
+  const hits = $derived.by(() => {
+    void localIndex.version;
+    return narrowed ? [] : searchItems(allItems(), parsed);
+  });
 
   $effect(() => {
     const q = ask;
     const only = types;
+    const state = narrow.state;
+    const key = asked;
     if (!q) {
       found = null;
       searchState = 'idle';
@@ -70,9 +100,9 @@
     const wait = setTimeout(async () => {
       searchState = 'searching';
       try {
-        const answer = await searchServer(q, only ? [only] : [], ctl.signal);
+        const answer = await searchServer(q, only ? [only] : [], state, ctl.signal);
         if (ctl.signal.aborted) return;
-        found = { q, answer };
+        found = { key, answer };
         searchState = 'idle';
       } catch (e) {
         if (ctl.signal.aborted) return;
@@ -90,14 +120,14 @@
 
   // what the copy on this device already shows is not listed twice
   const groups = $derived.by(() => {
-    if (!found || found.q !== ask) return [];
+    if (!found || found.key !== asked) return [];
     const shown = new Set(hits.map((h) => h.id));
     return found.answer.groups
       .map((g) => ({ ...g, hits: g.hits.filter((h) => !shown.has(h.id)) }))
       .filter((g) => g.hits.length > 0);
   });
   // an id typed for an item the copy does not hold
-  const jump = $derived(found && found.q === ask && !card ? found.answer.jump : null);
+  const jump = $derived(found && found.key === asked && !card ? found.answer.jump : null);
 
   const cmds = $derived.by((): ActionSpec[] => {
     if (!commands || (parsed.scope !== 'all' && parsed.scope !== 'commands')) return [];
@@ -238,6 +268,18 @@
     />
   </label>
 
+  {#if ask || narrow.type || narrow.state}
+    <div class="narrow" role="group" aria-label="Narrow the search">
+      <button type="button" aria-pressed={!narrow.type} onclick={() => choose({ type: '' })}>All</button>
+      {#each TYPES as t (t)}
+        <button type="button" data-find-type={t} aria-pressed={narrow.type === t} onclick={() => choose({ type: narrow.type === t ? '' : t })}>{groupLabel(t)}</button>
+      {/each}
+      {#each ['open', 'closed'] as const as s (s)}
+        <button type="button" data-find-state={s} aria-pressed={narrow.state === s} onclick={() => choose({ state: narrow.state === s ? '' : s })}>{s === 'open' ? 'Open' : 'Closed'}</button>
+      {/each}
+    </div>
+  {/if}
+
   <div class="results">
     {#if card}
       <section class="card" aria-label="Best match" data-find-card={card.id}>
@@ -336,7 +378,7 @@
       </section>
     {/each}
 
-    {#if found && found.q === ask && found.answer.titles_only}
+    {#if found && found.key === asked && found.answer.titles_only}
       <p class="none">Only titles were searched: the server's search reached its memory limit.</p>
     {/if}
 
@@ -388,6 +430,29 @@
 
   .field {
     display: block;
+  }
+
+  /* one line that scrolls sideways, so a phone keeps its rows */
+  .narrow {
+    display: flex;
+    flex-shrink: 0;
+    gap: var(--sp-2);
+    overflow-x: auto;
+  }
+
+  .narrow button {
+    flex-shrink: 0;
+    min-height: 44px;
+    padding: 0 var(--sp-3);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    color: var(--text-dim);
+  }
+
+  .narrow button[aria-pressed='true'] {
+    border-color: var(--live);
+    color: var(--text);
   }
 
   input {
