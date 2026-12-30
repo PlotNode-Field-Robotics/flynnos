@@ -64,6 +64,8 @@ const BOOL_FLAGS: &[&str] = &[
     "--undo",
     "--worker",
     "--no-limits",
+    "--help",
+    "-h",
 ];
 
 #[derive(Debug, Default)]
@@ -329,7 +331,12 @@ fn run(args: &[String]) -> Res {
         return Ok(crate::gem_term::run(&args[1..]));
     }
     let a = Args::parse(args).map_err(|e| (2, e))?;
-    let cmd: Vec<&str> = a.pos.iter().map(String::as_str).collect();
+    // asking for help never runs the command it is asked about
+    let cmd: Vec<&str> = if a.flag("--help") || a.flag("-h") {
+        Vec::new()
+    } else {
+        a.pos.iter().map(String::as_str).collect()
+    };
     match cmd.as_slice() {
         [] | ["help"] => {
             print!("{USAGE}");
