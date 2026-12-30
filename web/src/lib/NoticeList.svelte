@@ -4,7 +4,7 @@
   // centred Notifications box (a big screen, Sidebar.svelte).
   import { noRowsText, noticesOpen, notices, type Notice } from './notifications.svelte';
   import NoticeActions from './NoticeActions.svelte';
-  import { acts, undoLast } from './noticeActions.svelte';
+  import { acts, undoChange } from './noticeActions.svelte';
   import { waited } from './noticeDays';
   import { navigate, openItem } from './router.svelte';
 
@@ -30,12 +30,12 @@
 </script>
 
 <div role="region" aria-label="Notifications">
-{#if acts.last}
+{#each acts.undos as u (u.id)}
   <p class="undo" role="status">
-    <span>{acts.last.text}</span>
-    <button type="button" class="btn" onclick={undoLast}>Undo</button>
+    <span>{u.text}</span>
+    <button type="button" class="btn" aria-label={`Undo ${u.id}`} onclick={() => undoChange(u.id)}>Undo</button>
   </p>
-{/if}
+{/each}
 {#if acts.failed}<p class="undo" role="alert">{acts.failed}</p>{/if}
 {#if rows.length > 0}
   <ul class="notices" data-testid="notices">

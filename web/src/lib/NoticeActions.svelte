@@ -3,7 +3,7 @@
   // and an Undo follows. Answering a question is Flynn's own act (RL-56), so
   // it goes through the same passkey check as on the question's page.
   import { acts, markDone, notNow } from './noticeActions.svelte';
-  import { dayIn } from './noticeDays';
+  import { dayIn, MAX_PUT_OFF_DAYS } from './noticeDays';
   import { refreshLight } from './light.svelte';
   import { answerQuestion, MAX_ANSWER, sayAnswer } from './questionAnswer';
   import { itemHref, openItem } from './router.svelte';
@@ -13,6 +13,11 @@
 
   let panel = $state<'' | 'later' | 'answer'>('');
   let words = $state('');
+  /** The choice he picked, by place in the list; sent only by the Send button. */
+  let picked = $state<number | null>(null);
+  const answerText = $derived(picked !== null ? (row.choices?.[picked] ?? '') : words);
+  /** The furthest day an item can be put off to, so nothing drops out of sight for long. */
+  const lastDay = dayIn(MAX_PUT_OFF_DAYS);
   let day = $state('');
   let answering = $state(false);
   let said = $state('');
@@ -57,16 +62,17 @@
   <div class="acts">
     <button type="button" class="btn" disabled={busy} onclick={() => notNow(row, dayIn(1))}>Tomorrow</button>
     <button type="button" class="btn" disabled={busy} onclick={() => notNow(row, dayIn(7))}>Next week</button>
-    <input type="date" aria-label="Put off until" min={dayIn(1)} bind:value={day} />
-    <button type="button" class="btn" disabled={busy || day < dayIn(1)} onclick={() => notNow(row, day)}>Until then</button>
+    <input type="date" aria-label="Put off until" min={dayIn(1)} max={lastDay} bind:value={day} />
+    <button type="button" class="btn" disabled={busy || day < dayIn(1) || day > lastDay} onclick={() => notNow(row, day)}>Until then</button>
   </div>
 {:else if panel === 'answer'}
   <div class="answer">
-    {#each row.choices ?? [] as c (c)}
-      <button type="button" class="btn choice" disabled={busy} onclick={() => answer(c)}>{c}</button>
+    {#each row.choices ?? [] as c, i (i)}
+      <button type="button" class="btn choice" disabled={busy} aria-pressed={picked === i} onclick={() => (picked = i)}>{c}</button>
     {/each}
-    <textarea rows="2" maxlength={MAX_ANSWER} aria-label="Your answer" placeholder="Or in your own words" bind:value={words}></textarea>
-    <button type="button" class="btn btn-primary" disabled={busy || !words.trim()} onclick={() => answer(words)}>Send answer</button>
+    <textarea rows="2" maxlength={MAX_ANSWER} aria-label="Your answer" placeholder="Or in your own words" bind:value={words} oninput={() => (picked = null)}></textarea>
+    {#if answerText.trim()}<p class="said" data-testid="answer-shown">Your answer: {answerText}</p>{/if}
+    <button type="button" class="btn btn-primary" disabled={busy || !answerText.trim()} onclick={() => answer(answerText)}>Send answer</button>
   </div>
 {/if}
 {#if said}<p class="said" role="status">{said}</p>{/if}
@@ -95,6 +101,10 @@
   .choice {
     white-space: normal;
     text-align: left;
+  }
+
+  .choice[aria-pressed='true'] {
+    border-color: var(--live);
   }
 
   .said {

@@ -39,7 +39,7 @@ test('a row says what to do and how long; Done hands it back and can be undone',
   await expect(list(page)).toContainText('FT-950 handed back.');
   await expect(list(page).locator('[data-notice="item:FT-950"]')).toHaveCount(0);
   expect(ops(state)).toContainEqual({ op: 'update', id: 'FT-950', expected_version: 'v:3', unset: ['waiting_on'], set: { status: 'todo' } });
-  await list(page).getByRole('button', { name: 'Undo' }).click();
+  await list(page).getByRole('button', { name: 'Undo FT-950' }).click();
   await expect(list(page).locator('[data-notice="item:FT-950"]')).toHaveCount(1);
   expect(ops(state).some((o) => o.op === 'undo')).toBe(true);
   // an undone tap leaves no note
@@ -66,4 +66,57 @@ test('an asked question offers its choices and own words, not Done', async ({ pa
   await list(page).getByRole('button', { name: 'Answer', exact: true }).click();
   await expect(list(page).getByRole('button', { name: 'Red' })).toBeVisible();
   await expect(list(page).getByRole('textbox', { name: 'Your answer' })).toBeVisible();
+});
+
+const LAMP2 = { ...TASK, id: 'FT-952', title: 'Synthetic second lamp', ask: 'Plug the other lamp in' };
+
+const row = (page: Page, id: string) => list(page).locator(`[data-notice="item:${id}"]`);
+const group = (page: Page, id: string) => list(page).getByRole('group', { name: `Actions for ${id}` });
+
+test('two rows acted on each keep their own Undo, and it hits its own item', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  waiting(state, [TASK, LAMP2]);
+  await openList(page, state);
+  await group(page, 'FT-950').getByRole('button', { name: 'Done' }).click();
+  await group(page, 'FT-952').getByRole('button', { name: 'Done' }).click();
+  await expect(list(page).getByRole('button', { name: 'Undo FT-950' })).toBeVisible();
+  await expect(list(page).getByRole('button', { name: 'Undo FT-952' })).toBeVisible();
+  await list(page).getByRole('button', { name: 'Undo FT-950' }).click();
+  await expect(list(page).getByRole('button', { name: 'Undo FT-950' })).toHaveCount(0);
+  await expect(list(page).getByRole('button', { name: 'Undo FT-952' })).toBeVisible();
+  expect(state.items.find((i) => i.id === 'FT-952')?.v).toBe('v:4');
+});
+
+test('a double click writes once', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  waiting(state, [TASK]);
+  await openList(page, state);
+  await group(page, 'FT-950').getByRole('button', { name: 'Done' }).dblclick();
+  await expect(list(page)).toContainText('FT-950 handed back.');
+  expect(ops(state).filter((o) => o.op === 'update')).toHaveLength(1);
+});
+
+test('an item that changed is said so, read again, and the next try works', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  waiting(state, [TASK]);
+  await openList(page, state);
+  await expect(row(page, 'FT-950')).toBeVisible();
+  state.items.find((i) => i.id === 'FT-950')!.v = 'v:4';
+  state.home.digest = { ...state.home.digest, needs_flynn: { total: 1, rows: [{ ...TASK, v: 'v:4', ask: 'Plug the lamp in the shed' }] } };
+  await group(page, 'FT-950').getByRole('button', { name: 'Done' }).click();
+  await expect(list(page).getByRole('alert')).toContainText('changed since this list was read');
+  await expect(row(page, 'FT-950')).toContainText('Plug the lamp in the shed');
+  await group(page, 'FT-950').getByRole('button', { name: 'Done' }).click();
+  await expect(list(page)).toContainText('FT-950 handed back.');
+});
+
+test('a failed write keeps the row and says why', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  waiting(state, [TASK]);
+  state.planRefuse = { status: 422, error: 'refused', problems: ['synthetic refusal'] };
+  await openList(page, state);
+  await group(page, 'FT-950').getByRole('button', { name: 'Done' }).click();
+  await expect(list(page).getByRole('alert')).toContainText('synthetic refusal');
+  await expect(row(page, 'FT-950')).toBeVisible();
+  await expect(list(page).getByRole('button', { name: 'Undo FT-950' })).toHaveCount(0);
 });

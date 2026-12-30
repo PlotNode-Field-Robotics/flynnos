@@ -1,5 +1,8 @@
 // The days of the waiting list (FT-2022). Pure code.
 
+/** The longest "Not now": after it the item is asked again (the bell stays truthful). */
+export const MAX_PUT_OFF_DAYS = 30;
+
 /** The local day `days` from now, as a date field holds it. */
 export function dayIn(days: number, now: Date = new Date()): string {
   const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);

@@ -15,8 +15,8 @@ Notifications is the one place that lists what waits on you. The bell at the bot
 
 - **Open the list.** On a phone the bell goes to this page, and Back in the top bar returns to where you were. On a wide screen it opens the same list in a box in the middle of the screen. Escape, the close button or a click outside closes the box.
 - **Read the rows.** The list has one row per waiting thing, in this order. First power changes that wait for your Face ID. Then tickets waiting on you, each as its id and title, one line of what you have to do and how long it has waited, with "N more waiting on you" opening Work if there are more than listed. Then "ARCADE needs a look" with the reason. Then each device that is down.
-- **Act on a ticket.** **Done** means your part is done: it stops waiting on you and goes back to the agents with a note. **Not now** puts it off until tomorrow, next week or a day you pick; it leaves the list until then. **Open** goes to its page. An asked question has **Answer** instead of Done: tap a choice or write your own, then pass Face ID or Touch ID.
-- **Take a tap back.** After Done or Not now, **Undo** stays for a few seconds at the top of the list.
+- **Act on a ticket.** **Done** means your part is done: it stops waiting on you and goes back to the agents with a note. **Not now** puts it off until tomorrow, next week or a day you pick, at most 30 days ahead; it leaves the list until then. **Open** goes to its page. An asked question has **Answer** instead of Done: pick a choice or write your own, read it back, press Send answer, then pass Face ID or Touch ID.
+- **Take a tap back.** After Done or Not now, **Undo** stays for a few seconds at the top of the list, one for each item you changed.
 - **Open a row.** A power change opens the approval page. A ticket opens its page. ARCADE and device rows open Home.
 - **Read the count.** The bubble counts every waiting thing, including tickets the list does not show.
 
@@ -28,7 +28,7 @@ The bubble says 3. You press the bell and see "Set Inverter A charge current to 
 
 ## When something goes wrong
 
-**A button fails:** a line says what happened and whether anything was saved. The row stays.
+**A button fails:** a line says what happened and whether anything was saved. The row stays. If the item changed since the list was read, the list reads it again; look, then press again.
 
 **Offline or the server is down:** the list shows the last readings it has, and a part it never read adds no row. If the last look failed and there is no row, it says "Could not check. Something may be waiting.", so look again when you are back online.
 
