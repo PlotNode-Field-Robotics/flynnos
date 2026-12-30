@@ -26,6 +26,15 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_OPS: usize = 200;
 pub const MAX_CREATES: usize = 50;
 pub const MAX_LINKS: usize = 100;
+/// Most links one item's own text makes ([`Schema::derived_links`]); what
+/// is named past them is not linked, and the plan warns. They do not count
+/// against [`MAX_LINKS`].
+pub const MAX_TEXT_LINKS: usize = 40;
+/// The `meta` of a link made from an item's text. No `link` op can write
+/// it (only an attachment takes meta), so an edit of the text removes only
+/// links this made, never one somebody made by hand.
+pub const TEXT_LINK_KEY: &str = "made_from";
+pub const TEXT_LINK_VALUE: &str = "text";
 /// Stand-in number for an item the batch creates, in link checks (real
 /// numbers never get this far).
 const NEW_BASE: u64 = 1_000_000_000_000;
@@ -4817,6 +4826,7 @@ impl<'a> Sim<'a> {
             self.handles.insert(h.clone(), idx);
             self.failed_handles.remove(h);
         }
+        let from_text = self.text_links(&ks, fields, path);
         for (li, (ty, t)) in ltgt.iter().enumerate() {
             self.lchanges.push(Change::Add {
                 at: format!("{path}/links/{li}"),
@@ -4825,6 +4835,7 @@ impl<'a> Sim<'a> {
                 to: *t,
             });
         }
+        let by_hand = ltgt.clone();
         self.effects.push(Effect::Create {
             idx,
             kind: kind.to_owned(),
@@ -4832,6 +4843,13 @@ impl<'a> Sim<'a> {
             parent: ptgt,
             links: ltgt,
         });
+        for (ty, to) in from_text {
+            let t = Tgt::Item(to);
+            // one the op asked for by hand stays a hand-made link
+            if !by_hand.iter().any(|(y, x)| y == ty && *x == t) {
+                self.add_text_link(path, Tgt::New(idx), ty, t);
+            }
+        }
         // made closed: a resolution, or a status of the kind's done or
         // canceled group, closes the item in the same op (FT-346)
         let closing = match (resolution, &given_status) {
@@ -5561,11 +5579,135 @@ impl<'a> Sim<'a> {
                 set: eff_set,
                 unset: eff_unset,
             });
+            self.sync_text_links(path, id, &ks, &it.fields);
             let mut row = json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes});
             if !mapped.is_empty() {
                 row["mapped"] = json!(mapped);
             }
             self.preview.push(row);
+        }
+    }
+
+    /// What an item's own fields name, of the items that exist and are not
+    /// voided, at most [`MAX_TEXT_LINKS`], with a warning when more are
+    /// named.
+    fn text_links(
+        &mut self,
+        ks: &KindSpec,
+        fields: &FieldMap,
+        path: &str,
+    ) -> Vec<(&'static str, u64)> {
+        let mut out: Vec<(&'static str, u64)> = self
+            .schema
+            .derived_links(ks, fields)
+            .into_iter()
+            .filter_map(|(ty, to)| Some((ty, parse_id(self.schema, &to).ok()?)))
+            .filter(|(_, n)| self.view.items.get(n).is_some_and(|it| !it.voided))
+            .collect();
+        if out.len() > MAX_TEXT_LINKS {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "links_capped",
+                message: format!(
+                    "the text names {} items; the first {MAX_TEXT_LINKS} are linked, the rest are not (the text is unchanged)",
+                    out.len()
+                ),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+            out.truncate(MAX_TEXT_LINKS);
+        }
+        out
+    }
+
+    fn add_text_link(&mut self, path: &str, from: Tgt, ty: &str, to: Tgt) {
+        match from {
+            Tgt::Item(id) => {
+                if let Some(c) = self.cur.get_mut(&id)
+                    && let Tgt::Item(n) = to
+                {
+                    c.links.push(Link {
+                        ty: ty.to_owned(),
+                        to: n,
+                    });
+                }
+                self.link_src.insert(self.effects.len(), id);
+            }
+            Tgt::New(n) => self.new[n].links.push((ty.to_owned(), to)),
+        }
+        self.lchanges.push(Change::Add {
+            at: path.to_owned(),
+            from,
+            ty: ty.to_owned(),
+            to,
+        });
+        self.effects.push(Effect::Link {
+            from,
+            ty: ty.to_owned(),
+            to,
+            extra: LinkExtra {
+                meta: Some(json!({ TEXT_LINK_KEY: TEXT_LINK_VALUE })),
+                ..LinkExtra::default()
+            },
+        });
+    }
+
+    /// Keep a changed item's text links in step with what it names now:
+    /// add the new ones, and remove those this made that are no longer
+    /// named. Does nothing when what is named has not changed.
+    fn sync_text_links(&mut self, path: &str, id: u64, ks: &KindSpec, before: &FieldMap) {
+        let Some(fields) = self.cur.get(&id).map(|c| c.fields.clone()) else {
+            return;
+        };
+        if self.schema.derived_links(ks, before) == self.schema.derived_links(ks, &fields) {
+            return;
+        }
+        let want = self.text_links(ks, &fields, path);
+        let stale: Vec<(u64, String, u64)> = ref_of_id(id)
+            .map(|r| {
+                self.view
+                    .links
+                    .out_of(&r)
+                    .into_iter()
+                    .filter(|l| {
+                        l.live()
+                            && !self.unlinked.contains(&l.no)
+                            && l.meta
+                                .as_ref()
+                                .and_then(|m| m.get(TEXT_LINK_KEY))
+                                .and_then(Value::as_str)
+                                == Some(TEXT_LINK_VALUE)
+                    })
+                    .filter_map(|l| Some((l.no, l.ty.clone(), id_of_ref(&l.to)?)))
+                    .filter(|(_, ty, to)| !want.iter().any(|(y, n)| *y == ty.as_str() && n == to))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (no, ty, to) in stale {
+            self.unlinked.insert(no);
+            if let Some(c) = self.cur.get_mut(&id) {
+                c.links.retain(|l| !(l.ty == ty && l.to == to));
+            }
+            self.lchanges.push(Change::Remove {
+                at: path.to_owned(),
+                from: Tgt::Item(id),
+                ty: ty.clone(),
+                to: Tgt::Item(to),
+            });
+            self.link_src.insert(self.effects.len(), id);
+            self.effects.push(Effect::Unlink {
+                id,
+                ty,
+                to,
+                lk: crate::ids::make_id(flynnos_links::LINK_PREFIX, no),
+            });
+        }
+        for (ty, to) in want {
+            let (f, t) = (Tgt::Item(id), Tgt::Item(to));
+            if to != id && !self.link_exists(f, ty, t, None) {
+                self.add_text_link(path, f, ty, t);
+            }
         }
     }
 
