@@ -161,67 +161,10 @@ const HOSTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Pages about a program that registers no commands, so they hold no sections:
-/// each is a page of its own (the owner's yes, 2026-12-30). Folder, id, and
-/// the text of their spec, as for a host.
-const PROGRAMS: &[(&str, &str, &str)] = &[
-    (
-        "command",
-        "tentacle",
-        "tentacle: Kora's probe on each device",
-    ),
-    (
-        "command",
-        "tentacle-act",
-        "tentacle-act: the root helper for signed orders",
-    ),
-    (
-        "command",
-        "tentacle-fleet",
-        "tentacle-fleet: updates every device's Tentacle",
-    ),
-    (
-        "command",
-        "flynnos-preview",
-        "flynnos-preview: thumbnails and text from stored files",
-    ),
-    (
-        "command",
-        "eg4-reader",
-        "eg4-reader: EG4 inverters to Home Assistant",
-    ),
-    (
-        "command",
-        "sok-reader",
-        "sok-reader: a SOK battery to Home Assistant",
-    ),
-    (
-        "command",
-        "eero-reader",
-        "eero-reader: the eero network to Home Assistant",
-    ),
-    (
-        "command",
-        "ecoflow-reader",
-        "ecoflow-reader: an EcoFlow power station to Home Assistant",
-    ),
-];
-
 /// The hosts as things to check, like any other page.
 pub fn hosts() -> Vec<Item> {
-    items(HOSTS)
-}
-
-/// Every page named in this file rather than registered by the code: the
-/// hosts and the program pages.
-pub fn listed() -> Vec<Item> {
-    let mut v = hosts();
-    v.extend(items(PROGRAMS));
-    v
-}
-
-fn items(list: &[(&'static str, &str, &str)]) -> Vec<Item> {
-    list.iter()
+    HOSTS
+        .iter()
         .map(|(kind, id, title)| Item::new(kind, *id, *title, format!("host: {title}")))
         .collect()
 }
@@ -324,22 +267,6 @@ mod tests {
         // a host never takes a thing's path, and paths differ without case
         let mut paths = BTreeSet::new();
         for i in things.iter().chain(&hosts()) {
-            assert!(paths.insert(i.path().to_lowercase()), "{}", i.path());
-        }
-    }
-
-    #[test]
-    fn a_program_page_holds_no_section_and_takes_no_other_path() {
-        let things = surface::collect();
-        let programs = items(PROGRAMS);
-        for p in &programs {
-            let used = things
-                .iter()
-                .any(|i| home(i).is_some_and(|(k, id)| format!("{k}/{id}") == p.key()));
-            assert!(!used, "{} holds sections: list it in HOSTS", p.key());
-        }
-        let mut paths = BTreeSet::new();
-        for i in things.iter().chain(&listed()) {
             assert!(paths.insert(i.path().to_lowercase()), "{}", i.path());
         }
     }

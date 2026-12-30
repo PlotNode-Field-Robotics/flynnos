@@ -45,7 +45,7 @@ fn find(items: &[surface::Item], key: &str) -> Result<surface::Item, String> {
     let hits: Vec<_> = items
         .iter()
         .cloned()
-        .chain(layout::listed())
+        .chain(layout::hosts())
         .filter(|i| i.key() == *key || i.id == *key)
         .collect();
     match hits.as_slice() {
