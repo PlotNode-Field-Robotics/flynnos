@@ -132,7 +132,7 @@
     </div>
 
     <!-- following the captured id closes the box; the link takes the keyboard itself -->
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div class="msg" role="status" aria-live="polite" onclick={(e) => e.defaultPrevented && close()}>
       {#if say && say.tone === 'ok'}<Linked text={say.words} />{/if}
     </div>
