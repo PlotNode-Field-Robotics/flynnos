@@ -2,7 +2,8 @@
   // The buttons of one waiting item (FT-2022). No confirm boxes: a tap acts,
   // and an Undo follows. Answering a question is Flynn's own act (RL-56), so
   // it goes through the same passkey check as on the question's page.
-  import { acts, dayIn, markDone, notNow } from './noticeActions.svelte';
+  import { acts, markDone, notNow } from './noticeActions.svelte';
+  import { dayIn } from './noticeDays';
   import { refreshLight } from './light.svelte';
   import { answerQuestion, MAX_ANSWER, sayAnswer } from './questionAnswer';
   import { itemHref, openItem } from './router.svelte';

@@ -4,7 +4,8 @@
   // centred Notifications box (a big screen, Sidebar.svelte).
   import { noRowsText, noticesOpen, notices, type Notice } from './notifications.svelte';
   import NoticeActions from './NoticeActions.svelte';
-  import { acts, undoLast, waited } from './noticeActions.svelte';
+  import { acts, undoLast } from './noticeActions.svelte';
+  import { waited } from './noticeDays';
   import { navigate, openItem } from './router.svelte';
 
   let { onopen }: { onopen?: () => void } = $props();
