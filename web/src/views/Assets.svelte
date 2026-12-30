@@ -4,6 +4,7 @@
   // GET /api/v1/assets; when it cannot be read the screen says so and keeps
   // the last answer marked out of date (RL-16).
   import { onMount } from 'svelte';
+  import AssetQueue from '../lib/AssetQueue.svelte';
   import { assetWord, getAssets, NO_FILTER, placeName, shownAssets, type AssetFilter, type AssetsResponse } from '../lib/assetList';
   import { blobHref } from '../lib/item';
   import { status } from '../lib/status.svelte';
@@ -98,16 +99,7 @@
       </select>
     </div>
 
-    {#if waiting.length > 0}
-      <section class="waiting" aria-label="Waiting for your confirm">
-        <h2>Waiting for your confirm ({waiting.length})</h2>
-        <ul>
-          {#each waiting as a (a.id)}
-            <li><a href={`/i/${a.id}`}>{a.name ?? a.id} <span class="mono">{a.id}</span></a></li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
+    <AssetQueue {waiting} onchanged={load} />
 
     <p class="hint" role="status" data-testid="count">
       {rows.length} of {data.total} asset{data.total === 1 ? '' : 's'}
@@ -147,17 +139,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
-  }
-
-  .waiting {
-    padding: var(--sp-3) var(--sp-4);
-    border-radius: var(--radius);
-    border: 1px solid var(--needs);
-  }
-
-  .waiting a {
-    display: inline-block;
-    min-height: 44px;
   }
 
   .hint,

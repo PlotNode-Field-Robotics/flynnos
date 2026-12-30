@@ -19,6 +19,7 @@ Assets lists your asset records, such as equipment you own. Each row shows the f
 - **Sort.** By name, last change, type or place.
 - **Open an asset.** Press its row.
 - **Confirm one.** Assets an agent entered are listed under Waiting for your confirm. Open one, press Check and confirm, pass Face ID or Touch ID to see its serial, plate and VIN, then press Confirm (a second touch). If something is wrong, press This is wrong and type the right value.
+- **Confirm many at once.** Press Show serial, plate and VIN under Waiting for your confirm: one passkey check shows them for up to 25 assets. Tick the right ones, or press This is wrong and type the right value, then press Confirm: one more check confirms the ticked set. An asset that changed in between is left out and named.
 
 ## Example
 

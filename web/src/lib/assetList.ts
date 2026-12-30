@@ -14,6 +14,10 @@ export interface AssetRow {
   confirm: string | null;
   /** It waits for the owner's confirm. */
   waiting?: boolean;
+  /** Which of serial, plate and vin are not yet checked. */
+  unchecked?: string[];
+  /** The version this row was read at. */
+  v?: string;
   make: string | null;
   model: string | null;
   tags: string[];

@@ -122,6 +122,8 @@ fn build(v: &View, schema: &dyn Schema) -> Value {
                 "lifecycle": text(a, "lifecycle"),
                 "confirm": text(a, "confirm"),
                 "waiting": flynnos_assets::computed::waits_for_owner(v, a),
+                // the names of the values not yet checked, never the values
+                "unchecked": flynnos_assets::computed::unchecked(v, a),
                 "v": flynnos_items::engine::version_token(a.version),
                 "make": text(a, "make"),
                 "model": text(a, "model"),
