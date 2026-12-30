@@ -27,6 +27,7 @@
   // above the text.
   import type { Snippet } from 'svelte';
   import ArticleHistory from './ArticleHistory.svelte';
+  import CoverSheet from './CoverSheet.svelte';
   import FileMore from './FileMore.svelte';
   import ForgetFile from './ForgetFile.svelte';
   import Lightbox from './Lightbox.svelte';
@@ -147,6 +148,9 @@
   const moreThumbs = $derived(Math.max(0, pics.all.length - 1 - THUMBS));
 
   let lightAt = $state(-1);
+  /** The sheet of 'Change picture' (the live item page only). */
+  let choosingCover = $state(false);
+  const canCover = $derived(pinnable && version !== '');
   /** 'Use as cover' (the live item page only): one update at the version on screen. */
   async function useAsCover(name: string) {
     try {
@@ -484,6 +488,11 @@
           <!-- no picture is attached: a plain tile says so, so the gap is visible (RL-16) -->
           <div class="nopic" data-testid="no-picture"><span class="glyph" aria-hidden="true">▣</span>No pictures attached</div>
         {/if}
+        {#if canCover}
+          <div class="change">
+            <button type="button" class="btn btn-quiet" data-testid="change-picture" onclick={() => (choosingCover = true)}>{pics.hero ? 'Change picture' : 'Add a picture'}</button>
+          </div>
+        {/if}
         <table>
           <tbody>
             <tr class="grp"><td colspan="2">About</td></tr>
@@ -672,7 +681,7 @@
   </div>
 </div>
 
-<Lightbox pics={pics.all} bind:at={lightAt} oncover={pinnable && version ? useAsCover : undefined} />
+<Lightbox pics={pics.all} bind:at={lightAt} oncover={canCover ? useAsCover : undefined} />
 <PdfViewer bind:file={pdfOpen} bind:page={pdfPage} why={pdfWhy} />
 
 <!-- the phone bar (C8): contents, claims, files and the camera, in thumb reach -->
@@ -706,6 +715,9 @@
     />
   {/if}
 </nav>
+{#if canCover}
+  {#key id}<CoverSheet bind:open={choosingCover} {id} {version} files={article.files} pics={pics.all} cover={article.cover ?? null} onchanged={() => onchanged?.()} />{/key}
+{/if}
 {#if version}
   <PhotoSheet {id} {version} body={article.body ?? ''} bind:file={photo} onadded={onreviewed} />
 {/if}
@@ -1026,6 +1038,16 @@
   .thumbs button:focus-visible {
     outline: 2px solid var(--live);
     outline-offset: -2px;
+  }
+
+  .change {
+    display: grid;
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .change button {
+    min-height: 44px;
   }
 
   .nopic {

@@ -98,7 +98,7 @@
         <span class="count">{at + 1} of {pics.length}</span>
         {#if pic.caption}<span class="cap">{pic.caption}</span>{/if}
         {#if oncover && at > 0}
-          <button class="btn btn-quiet" type="button" data-testid="use-cover" disabled={saving} onclick={() => void cover(pic.name)}>{saving ? 'Saving…' : 'Use as cover'}</button>
+          <button class="btn btn-quiet" type="button" data-testid="use-cover" title="No Face ID or Touch ID needed" disabled={saving} onclick={() => void cover(pic.name)}>{saving ? 'Saving…' : 'Use as cover'}</button>
         {/if}
       </p>
       {#if failed?.name === pic.name}<p class="bar" role="alert">{failed.why}</p>{/if}
@@ -175,6 +175,8 @@
 
   .bar {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
     align-items: center;
     gap: var(--sp-3);
     margin: var(--sp-2) 0 0;
@@ -273,7 +275,7 @@
     }
 
     .stage {
-      padding: 3.5rem var(--sp-2) var(--sp-4);
+      padding: 3.5rem var(--sp-2) calc(44px + var(--sp-4));
     }
 
     .x {
