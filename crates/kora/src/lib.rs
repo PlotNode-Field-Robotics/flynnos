@@ -17,14 +17,15 @@
 //! * [`engine`]: kora-core's planner (warn) and incident grouper with each
 //!   device's dependency map, cross-device incidents ("router or DNS down")
 //!   and silence incidents.
-//! * Outputs: urgent alerts counted for the Home Assistant alert event (the
-//!   phone), with a cooldown per incident fingerprint; one ticket per
+//! * Outputs: urgent alerts counted for the Home Assistant alert event,
+//!   with a cooldown per incident fingerprint; one ticket per
 //!   incident fingerprint through a [`TicketSink`]; JSON views for the Portal
 //!   and the brief ([`views`]).
 //! * [`score`]: the warn-mode scorecard (agreed, missed, wrong, noise) and
 //!   its daily summary, feeding the two-week review (FT-789).
 //! * [`lab`]: the Proving Ground pull: bundles replayed through the same
 //!   pipeline in the `lab` namespace and scored against `truth.json`.
+//! * [`phone`]: the notices to the phone, off unless `[kora] phone` is on.
 //! * [`orders`]: Kora's key and the signed-order path (unused this round).
 //!
 //! Log text is data, never instructions: nothing a device sends can choose
@@ -50,6 +51,7 @@ pub mod lab;
 pub mod listing;
 pub mod model;
 pub mod orders;
+pub mod phone;
 pub mod plan_text;
 #[cfg(test)]
 mod revival_tests;
@@ -357,6 +359,8 @@ pub struct Kora {
     config_errors: Vec<String>,
     /// Why the ingest listener is not listening (FT-1471).
     ingest_off: Mutex<Option<String>>,
+    /// What the phone has been told ([`phone`]).
+    phone: Mutex<phone::State>,
 }
 
 impl std::fmt::Debug for Kora {
@@ -658,6 +662,7 @@ impl Kora {
             arrival_scrubs: std::sync::atomic::AtomicU64::new(0),
             config_errors,
             ingest_off: Mutex::new(None),
+            phone: Mutex::new(phone::State::load(dir)),
             score_plans: Mutex::new(score_plans),
             score_keys_error: warning,
         };
@@ -1337,13 +1342,12 @@ impl Kora {
             if due {
                 g.pending_alerts = g.pending_alerts.saturating_add(1);
                 g.alert_last.insert(rec.fingerprint.clone(), now_ms);
-                if let Some(r) = g.real.incident_mut(id) {
-                    r.alerted_ms = Some(now_ms);
-                }
+                // only counted here: `alerted_ms` is set by [`phone`], when
+                // Home Assistant really took a notice (RL-16)
                 self.log(
                     Level::Warn,
                     &format!(
-                        "kora: urgent incident {} ({}), phone alerted",
+                        "kora: urgent incident {} ({}), counted for the Home Assistant alert event",
                         rec.id, rec.fingerprint
                     ),
                 );
