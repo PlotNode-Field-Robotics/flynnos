@@ -1,9 +1,10 @@
 # FlynnOS dashboard
 
 `flynnos.json` is the whole dashboard in storage-mode form (the object
-`lovelace/config/save` takes): five `sections` views (Overview, Power,
-Batteries, Network, Systems) made only of `custom:flynnos-*` cards, using real
-entity ids with defaults for this house. Nothing here is a made-up number.
+`lovelace/config/save` takes): seven `sections` views. Five (Overview, Power,
+Batteries, Network, Systems) are made only of `custom:flynnos-*` cards; History
+and Alerts use Home Assistant's own cards. They use real entity ids, apart from
+the private names below, with defaults for this house. Nothing here is a made-up number.
 
 ## Placeholders (honest, dashed)
 
@@ -15,7 +16,28 @@ that have a temperature sensor, plus a configured list with one entry, Caravan
 (the EG4 output feeds it today; change `buildings` and the power-flow
 `load_name` when that changes).
 
+## Private names
+
+The repository is public, so a few names in `flynnos.json` are placeholders
+like `@MEDIA_BOX@`:
+
+| Placeholder | What it stands for |
+|---|---|
+| `MEDIA_BOX` | the start of the media box's sensor names |
+| `HOUSE` | the start of the battery automations' names |
+| `PACK1` to `PACK6` | the ids of the six battery packs |
+
+The real values are in `/etc/flynnos/dashboard-values.json` on ARCADE, never in
+this repository. `values.example.json` shows its shape with made-up values.
+
 ## Deploy (Claude does this, over the websocket API; not run by CI)
+
+Never save `flynnos.json` as it is. Fill it first, on ARCADE, and save the
+result:
+
+```sh
+python3 dashboards/fill.py /etc/flynnos/dashboard-values.json > /tmp/flynnos-filled.json
+```
 
 1. Install and start the **FlynnOS Dashboards** app (copies the cards, fonts,
    theme). Reload themes so `flynnos-plotnode` appears.
@@ -32,7 +54,7 @@ that have a temperature sensor, plus a configured list with one entry, Caravan
 3. Create the dashboard once:
    `{"type":"lovelace/dashboards/create","url_path":"flynnos-home","title":"FlynnOS","icon":"mdi:hexagon-multiple-outline","show_in_sidebar":true,"require_admin":false,"mode":"storage"}`
    (Home Assistant refuses a dashboard URL without a hyphen. The live dashboard is `flynnos-home`, so the cards link to `/flynnos-home/power`.)
-4. Save the config: `{"type":"lovelace/config/save","url_path":"flynnos-home","config": <contents of flynnos.json>}`.
+4. Save the config: `{"type":"lovelace/config/save","url_path":"flynnos-home","config": <contents of the filled file>}`.
 5. Optional: set the `flynnos-plotnode` theme in the owner's profile
    (`frontend/set_user_data`, key `selectedTheme`, value `{"theme":"flynnos-plotnode","dark":true}`)
    or from Profile, Theme.

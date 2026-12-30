@@ -11,7 +11,12 @@ from playwright.sync_api import sync_playwright
 
 base, auth_file, dash_file, out, rows = sys.argv[1:6]
 auth = json.load(open(auth_file))
-dash = json.load(open(dash_file))
+# The dashboard holds placeholders for private names; the testbench fills them with
+# the made-up ones in values.example.json, as a deploy fills the real ones.
+folder = os.path.dirname(os.path.abspath(dash_file))
+sys.path.insert(0, folder)
+from fill import fill  # noqa: E402
+dash = json.loads(fill(open(dash_file).read(), json.load(open(os.path.join(folder, "values.example.json")))))
 os.makedirs(out, exist_ok=True)
 results = []
 # The url_path of the live dashboard on the owner's Home Assistant; the cards link into it.
