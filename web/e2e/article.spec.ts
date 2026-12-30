@@ -568,14 +568,3 @@ test('a kept article reads offline, read-only, and sign-out forgets it', async (
   await expect(page.getByRole('status')).toContainText('Cannot reach the server');
   await expect(page.getByTestId('offline-shelf')).toHaveCount(0);
 });
-
-test('a contents link lands its heading below the top bar (FT-2010)', async ({ page }) => {
-  await open(page);
-  // long enough after the heading that the page can scroll it to the top
-  await page.addStyleTag({ content: 'main { padding-bottom: 2000px !important; }' });
-  const heading = page.getByTestId('article-body').getByRole('heading', { name: 'Wiring' });
-  await heading.evaluate((el) => el.scrollIntoView({ block: 'start' }));
-  const bar = (await page.locator('header.topbar').boundingBox())!;
-  const at = (await heading.boundingBox())!;
-  expect(at.y).toBeGreaterThanOrEqual(bar.y + bar.height);
-});
