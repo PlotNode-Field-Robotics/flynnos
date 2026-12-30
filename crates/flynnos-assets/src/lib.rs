@@ -28,9 +28,7 @@ use computed::{OffsetFn, meter_defs, text};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
 use flynnos_items::schema::{FieldMap, KindSpec, LinkType, Problem, Schema, Warning};
-use kinds::{
-    ASSET, ASSET_PREFIX, LOCATION_METER, PLACE, PLACE_PREFIX, POWER_FIELDS, READING, VEHICLE_FIELDS,
-};
+use kinds::{ASSET, ASSET_PREFIX, LOCATION_METER, PLACE, PLACE_PREFIX, READING, TYPE_FIELDS};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -123,17 +121,18 @@ impl Schema for AssetSchema {
                 }
                 // per-type fields, judged when the type is known
                 if let Some(t) = s("type") {
-                    for (only, ty) in [(VEHICLE_FIELDS, "vehicle"), (POWER_FIELDS, "power")] {
-                        for f in only.iter().filter(|f| fields.contains_key(**f)) {
-                            if t != ty {
-                                out.push(
-                                    bad(
-                                        format!("{path}/{f}"),
-                                        format!("{f} is for a {ty}, and this asset is a {t}"),
-                                    )
-                                    .fix(format!("unset {f}, or set type {ty}")),
-                                );
-                            }
+                    for (f, types) in TYPE_FIELDS {
+                        if fields.contains_key(*f) && !types.contains(&t) {
+                            out.push(
+                                bad(
+                                    format!("{path}/{f}"),
+                                    format!(
+                                        "{f} is for a {}, and this asset is a {t}",
+                                        types.join(" or a ")
+                                    ),
+                                )
+                                .fix(format!("unset {f}, or set type {}", types[0])),
+                            );
                         }
                     }
                 }
@@ -428,7 +427,7 @@ impl Schema for AssetSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Assets AS-N: name*, handle, type ({}), lifecycle, make, model, notes, meter_defs; confirm unconfirmed|confirmed|ignored (unconfirmed hidden unless filter confirm). Places PL-N (get @places). Readings RD-N are append-only: apply {{\"ops\":[{{\"op\":\"record_meter\",\"asset\":\"AS-7\",\"meter\":\"odometer\",\"value\":104230}}]}}; locate {{asset, place}}; fix one with corrects. Ops take asset (id also works): add_meter {{asset, meter, unit, kind}}, record_meter, locate, record_location, assess {{asset, confidence, reason}}, confirm {{asset}}, ignore {{asset, reason}}, import_asset; more in get @meters. Computed: meters, location, log. Tickets link with about.",
+            "Model {}. Assets AS-N: name*, handle, type ({}), lifecycle, make, model, notes, tags, meter_defs; confirm unconfirmed|confirmed|ignored (unconfirmed hidden unless filter confirm). Places PL-N (get @places). Readings RD-N are append-only; fix one with corrects. Ops take asset (id also works): add_meter {{asset, meter, unit, kind}}, record_meter {{asset, meter, value}}, locate {{asset, place}}, record_location, assess {{asset, confidence, reason}}, confirm {{asset}}, ignore {{asset, reason}}, import_asset; more in get @meters. Computed: meters, location, log. Tickets link with about.",
             self.name(),
             kinds::TYPES.join("|")
         )
