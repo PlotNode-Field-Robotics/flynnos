@@ -580,3 +580,8 @@ test('an attached Markdown file opens in the page, an HTML one as words (FT-2010
   await files.getByRole('button', { name: 'Open page.html' }).click();
   await expect(files.locator('pre')).toHaveText('<b>not bold</b>');
 });
+
+test('a tag that repeats the area is drawn once (FT-2010)', async ({ page }) => {
+  await open(page, { ...article, article: { ...article.article, area: 'solar', tags: ['solar', 'bench'] } });
+  await expect(page.getByTestId('article-type').locator('..').getByText('solar', { exact: true })).toHaveCount(1);
+});

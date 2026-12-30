@@ -122,7 +122,9 @@
         out.push({ id: `${ANCHOR}${i}`, label, sub: false });
       }
     });
-    if (otherFiles.length || pics.all.length) out.push({ id: 'a-files', label: 'Files', sub: false });
+    // a text with its own "Files" heading would read as two of the same
+    const taken = out.some((s) => s.label.trim().toLowerCase() === 'files');
+    if (otherFiles.length || pics.all.length) out.push({ id: 'a-files', label: taken ? 'Attached files' : 'Files', sub: false });
     if (article.claims.length) out.push({ id: 'a-claims', label: `Claims (${article.claims.length})`, sub: false });
     out.push({ id: 'a-versions', label: 'History', sub: false });
     for (const t of tailSections) out.push({ ...t, sub: false });
@@ -386,7 +388,8 @@
         <span class="mono idn" data-testid="item-id">{id}</span>
         <span class="chip" data-testid="article-type">{article.type}</span>
         {#if article.area}<span class="chip">{article.area}</span>{/if}
-        {#each article.tags as t (t)}<span class="chip dash">{t}</span>{/each}
+        <!-- a tag that only repeats the area is not drawn twice ("solar solar") -->
+        {#each article.tags.filter((t) => t !== article.area) as t (t)}<span class="chip dash">{t}</span>{/each}
         {#if wholeApplies}<span class="chip" data-testid="article-applies">Applies to {wholeApplies}</span>{/if}
         {#if article.pinned}<span class="chip pin">Pinned</span>{/if}
         {#if article.changed_since_pin}<span class="chip" data-testid="changed-since-pin">changed since you pinned it, by {article.changed_since_pin}</span>{/if}
