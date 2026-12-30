@@ -11,6 +11,7 @@
 
 pub mod index;
 pub mod text;
+pub mod words;
 
 use crate::core::Core;
 use crate::result::{error, read_ok};
@@ -537,9 +538,9 @@ fn reason(ix: &Index, s: &Scored, asked: &Asked) -> String {
 }
 
 /// Where the excerpt starts: the first matched word, else the first name.
-fn first_match(ix: &Index, p: &Passage, asked: &Asked) -> usize {
+fn first_match(ix: &Index, passage: &str, asked: &Asked) -> usize {
     let mut at = usize::MAX;
-    for (off, w) in text::raw_words(&p.text) {
+    for (off, w) in text::raw_words(passage) {
         if let Some(t) = text::term(w)
             && asked.terms.contains(&t)
         {
@@ -548,9 +549,9 @@ fn first_match(ix: &Index, p: &Passage, asked: &Asked) -> usize {
         }
     }
     if at == usize::MAX
-        && let Some(&(_, _, a, _)) = ix.names_in(&p.text).first()
+        && let Some(&(_, _, a, _)) = ix.names_in(passage).first()
     {
-        at = text::raw_words(&p.text)[a].0;
+        at = text::raw_words(passage)[a].0;
     }
     if at == usize::MAX { 0 } else { at }
 }
@@ -654,7 +655,13 @@ where
         let mut hits = Vec::new();
         let mut more = Vec::new();
         let mut used = 0usize;
-        for s in &page {
+        // the index holds no text: read it again for the passages shown
+        let texts: Vec<String> = self.store.read(|v, _| {
+            page.iter()
+                .map(|s| index::text_of(v, &ix.passages[s.p]))
+                .collect()
+        });
+        for (s, passage) in page.iter().zip(&texts) {
             let p = &ix.passages[s.p];
             let info = ix.items.get(&p.item);
             let mut h = Map::new();
@@ -668,7 +675,7 @@ where
             h.insert("anchor".into(), json!(p.anchor));
             h.insert(
                 "excerpt".into(),
-                json!(text::excerpt(&p.text, first_match(&ix, p, &asked))),
+                json!(text::excerpt(passage, first_match(&ix, passage, &asked))),
             );
             h.insert("recorded".into(), json!(zone.date(p.recorded_ms)));
             h.insert("state".into(), json!(p.state));

@@ -7,6 +7,10 @@
 //! each status-update item. Each keeps its parent id, kind, anchor and the
 //! time its text was recorded.
 //!
+//! A passage keeps no copy of its text: the ledger view already holds it, so
+//! [`text_of`] reads it again for the few passages an answer shows. Words are
+//! numbers into one shared list ([`super::words`]).
+//!
 //! **Entities** are the names a question can use: devices (and the asset a
 //! device is), assets, Codex titles and tags, and aliases (a device's config
 //! id, an asset's handle). An all-capitals name such as `TABLE` matches only
@@ -18,6 +22,7 @@
 //! (Codex first, status updates last).
 
 use super::text::{self, Section};
+use super::words::{Counts, Lexicon};
 use flynnos_items::ids::{display, make_id};
 use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
 use serde_json::Value;
@@ -100,13 +105,15 @@ pub struct Passage {
     /// Where in the item: a heading slug, `c<no>` for a comment, ...
     pub anchor: String,
     pub heading: Option<String>,
-    pub text: String,
+    /// Which of the item's own passages this is (a comment: its number),
+    /// so [`text_of`] can find the text again.
+    pub part: u64,
     pub recorded_ms: i64,
     /// current, closed or historical
     pub state: &'static str,
     /// written by an outside source (a connector, a device), RL-52
     pub outside: bool,
-    terms: HashMap<String, u32>,
+    terms: Counts,
     len: u32,
     /// entities named in it (by name or alias, case rules applied)
     mentions: BTreeSet<usize>,
@@ -195,7 +202,7 @@ pub struct Index {
     pub passages: Vec<Passage>,
     pub items: BTreeMap<u64, ItemInfo>,
     pub entities: Vec<Entity>,
-    df: HashMap<String, u32>,
+    words: Lexicon,
     avg_len: f64,
     /// first lower-case word of a name -> (entity, name)
     by_word: HashMap<String, Vec<(usize, usize)>>,
@@ -224,6 +231,7 @@ struct SourcePassage {
     raw: Raw,
     state: &'static str,
     outside: bool,
+    part: u64,
     /// the title, on the item's first own passage
     head: String,
 }
@@ -454,6 +462,33 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
     out
 }
 
+/// The text of one passage, read again from `view`: what an excerpt is cut
+/// from. A passage with no text of its own (a ticket with no body) shows its
+/// title. Empty when the item or comment is gone since the index was built.
+pub fn text_of(view: &View, p: &Passage) -> String {
+    let Some(it) = view.items.get(&p.item).filter(|it| !it.voided) else {
+        return String::new();
+    };
+    let text = if p.class == Class::Comment {
+        view.comments
+            .get(&p.item)
+            .into_iter()
+            .flatten()
+            .find(|c| c.no == p.part)
+            .map(|c| c.body.clone())
+    } else {
+        usize::try_from(p.part)
+            .ok()
+            .and_then(|n| item_raws(it, p.class).into_iter().nth(n))
+            .map(|r| r.text)
+    };
+    match text {
+        Some(t) if t.trim().is_empty() && p.class != Class::Comment && p.part == 0 => title_of(it),
+        Some(t) => t,
+        None => String::new(),
+    }
+}
+
 /// The title an item shows under (a note with no title: its first line).
 fn title_of(it: &ItemState) -> String {
     if it.kind == flynnos_records::kinds::NOTE {
@@ -532,6 +567,7 @@ impl Source {
                         raw,
                         state,
                         outside: item_outside,
+                        part: n as u64,
                         head,
                     });
                 }
@@ -552,6 +588,7 @@ impl Source {
                     },
                     state,
                     outside: outside(&c.meta),
+                    part: c.no,
                     head: String::new(),
                 });
             }
@@ -587,7 +624,7 @@ impl Index {
             passages: Vec::new(),
             items: BTreeMap::new(),
             entities,
-            df: HashMap::new(),
+            words: Lexicon::default(),
             avg_len: 1.0,
             by_word,
             live: source.live,
@@ -610,6 +647,7 @@ impl Index {
             raw: r,
             state,
             outside,
+            part,
             head,
         } = passage;
         let head = head.as_str();
@@ -621,34 +659,19 @@ impl Index {
             indexed.push('\n');
         }
         indexed.push_str(&r.text);
-        let mut terms: HashMap<String, u32> = HashMap::new();
-        let mut len = 0u32;
-        for t in text::terms(&indexed) {
-            *terms.entry(t).or_default() += 1;
-            len += 1;
-        }
-        for t in terms.keys() {
-            *self.df.entry(t.clone()).or_default() += 1;
-        }
+        let (terms, len) = self.words.add(text::terms(&indexed));
         let mentions: BTreeSet<usize> = self.names_in(&indexed).into_iter().map(|m| m.0).collect();
         let mut ids = ids_in(&indexed);
         ids.remove(&item);
         info.mentions.extend(mentions.iter().copied());
         info.ids.extend(ids.iter().copied());
-        // a passage with no text of its own (a ticket with no body) shows
-        // its title
-        let shown = if r.text.trim().is_empty() {
-            head.to_owned()
-        } else {
-            r.text
-        };
         self.passages.push(Passage {
             item,
             kind,
             class,
             anchor: r.anchor,
             heading: r.heading,
-            text: shown,
+            part,
             recorded_ms: r.recorded_ms,
             state,
             outside,
@@ -717,9 +740,14 @@ impl Index {
         let mut score = 0.0;
         let mut matched = Vec::new();
         for (i, t) in terms.iter().enumerate() {
-            let Some(&tf) = p.terms.get(t) else { continue };
+            let Some(word) = self.words.get(t) else {
+                continue;
+            };
+            let Some(tf) = p.terms.times(word) else {
+                continue;
+            };
             let tf = f64::from(tf);
-            let df = self.df.get(t).copied().unwrap_or(1);
+            let df = self.words.passages_with(word);
             let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len);
             score += self.idf(df) * tf * (K1 + 1.0) / (tf + norm);
             matched.push(i);
