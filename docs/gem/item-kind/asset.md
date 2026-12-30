@@ -2,7 +2,7 @@
 id: asset
 kind: item-kind
 summary: A thing you own and look after, with its meters, where it is now and the work done to it
-spec_hash: 4472392d8d9713ae
+spec_hash: 92aaa395d190448a
 ---
 
 # asset
