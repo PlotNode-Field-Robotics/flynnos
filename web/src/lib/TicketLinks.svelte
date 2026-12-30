@@ -147,9 +147,12 @@
     {#if canLink}
       <button class="btn" type="button" data-testid="add-link" aria-expanded={open === 'link'} disabled={busy} onclick={() => (open === 'link' ? (open = null) : openLink())}>Add link</button>
     {/if}
-    <button class="btn" type="button" data-testid="set-parent" aria-expanded={open === 'parent'} disabled={busy} onclick={() => (open === 'parent' ? (open = null) : openParent())}
-      >{item.parent ? 'Change parent epic' : 'Set parent epic'}</button
-    >
+    <!-- an asset's parent is another asset, never an epic -->
+    {#if !item.asset}
+      <button class="btn" type="button" data-testid="set-parent" aria-expanded={open === 'parent'} disabled={busy} onclick={() => (open === 'parent' ? (open = null) : openParent())}
+        >{item.parent ? 'Change parent epic' : 'Set parent epic'}</button
+      >
+    {/if}
   </div>
 {/if}
 
