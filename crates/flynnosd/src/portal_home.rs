@@ -1525,7 +1525,7 @@ mod tests {
 
     #[test]
     fn focus_groups_follow_the_lanes_and_his_own_tickets() {
-        let mut b = Plugins::new();
+        let mut b = Plugins::builder();
         b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
             .unwrap();
         let t = Arc::new(
