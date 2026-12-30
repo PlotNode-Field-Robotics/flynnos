@@ -58,6 +58,13 @@
 //!   Attachments are links, never field values, so no sensitive field can
 //!   carry one.
 //!
+//! * **Assets** (`AS-n`, FT-2012): an `asset` section with what is worked
+//!   out from its readings (`meters`: each meter with its latest value;
+//!   `location`: the place and since when, never a map fix), `log` (the items
+//!   `about` it) and `devices` (the device records that name it). A sensitive
+//!   field (serial, plate, VIN) is left out as everywhere. Like a ticket, an
+//!   asset also gets `link_choices`.
+//!
 //! * **Codex articles** (`article`, `CDX-n`, FT-291): the answer also carries
 //!   an `article` section for the reader view: the body and notes as plain
 //!   Markdown *text* (the page draws it itself; the server never sends
@@ -791,10 +798,12 @@ fn changes_of(
     out
 }
 
-/// The link types a ticket's page offers, in the order shown, and the far
-/// ends each is offered for. The link table still has the last word: a pair
-/// it would refuse is left out ([`link_choices`]).
-const OFFERED: [(&str, &[&str]); 5] = [
+/// The link types a ticket's or an asset's page offers, in the order shown,
+/// and the far ends each is offered for. The link table still has the last
+/// word: a pair it would refuse is left out ([`link_choices`]), so `about`
+/// reads "is about" on a ticket and "subject of" on an asset.
+const OFFERED: [(&str, &[&str]); 6] = [
+    ("about", &["AS", "FT"]),
     ("blocks", &["FT"]),
     ("fixes", &["FT"]),
     ("relates", &["FT", "CDX"]),
@@ -884,6 +893,51 @@ fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Val
     out
 }
 
+/// The `asset` section of an asset's page: its meters with their latest
+/// values, where it is, the items about it and the devices that are it.
+fn asset_of(schema: &dyn Schema, v: &View, it: &ItemState, now: i64) -> Value {
+    let computed = schema.computed(v, it, now);
+    let latest = computed.get("meters");
+    let meters: Vec<Value> = flynnos_assets::computed::meter_defs(it)
+        .into_iter()
+        .map(|(name, (unit, kind))| {
+            let mut m = json!({"name": name, "unit": unit, "kind": kind});
+            if let Some(r) = latest.and_then(|l| l.get(&name)) {
+                m["value"] = r.get("value").map_or(Value::Null, clip_value);
+                m["at"] = r.get("at").cloned().unwrap_or(Value::Null);
+                m["reading"] = r.get("reading").cloned().unwrap_or(Value::Null);
+            }
+            m
+        })
+        .collect();
+    let peer_of = |id: &str| parse_id(schema, id).ok().and_then(|n| peer(schema, v, n));
+    let location = computed.get("location").map(|l| {
+        json!({
+            "place": l.get("place").and_then(Value::as_str).and_then(peer_of),
+            "since": l.get("since"),
+            "source": l.get("source"),
+            "confirmed": l.get("confirmed"),
+        })
+    });
+    let log: Vec<Value> = computed
+        .get("log")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|id| peer_of(id.as_str()?))
+        .collect();
+    let me = display(it.id);
+    let devices: Vec<Value> = v
+        .items
+        .values()
+        .filter(|d| d.kind == "device" && !d.voided)
+        .filter(|d| d.fields.get("asset").and_then(Value::as_str) == Some(me.as_str()))
+        .filter_map(|d| peer(schema, v, d.id))
+        .take(MAX_RELATED)
+        .collect();
+    json!({"meters": meters, "location": location, "log": log, "devices": devices})
+}
+
 /// The page's JSON for item `n`, or `None` when the page must say not found.
 pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> {
     let it = v.items.get(&n)?;
@@ -967,6 +1021,17 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         "claim": claim_of(v, n, now),
     });
     add_category_labels(&mut out, spec, it, &labels);
+    if it.kind == flynnos_assets::kinds::ASSET
+        && let Some(o) = out.as_object_mut()
+    {
+        let mut a = asset_of(schema, v, it, now);
+        scrub_value(&mut a, &hidden_prefixes(schema));
+        o.insert("asset".into(), a);
+        o.insert(
+            "link_choices".into(),
+            json!(link_choices(&table, flynnos_assets::kinds::ASSET_PREFIX)),
+        );
+    }
     if let Some(s) = spec.filter(|s| s.prefix == flynnos_tickets::kinds::PREFIX)
         && let Some(o) = out.as_object_mut()
     {
@@ -2841,6 +2906,53 @@ mod tests {
     }
 
     #[test]
+    fn an_asset_answer_has_its_meters_place_log_devices_and_choices_but_no_serial() {
+        let t = Tron::boot(
+            MemStore::new(),
+            flynnos_mcp::default_plugins(&flynnos_platform::HomeZone::default()).unwrap(),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(10_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let ops = json!([
+            {"op": "create", "kind": "place", "as": "$p", "fields": {"name": "Synthetic shed"}},
+            {"op": "create", "kind": "asset", "as": "$a",
+             "fields": {"name": "Synthetic pump", "serial": "SYNTH-SERIAL-1"}},
+            {"op": "create", "kind": "device", "fields": {"name": "synthbox", "asset": "$a"}},
+            {"op": "create", "kind": "task", "as": "$t",
+             "fields": {"subject": "Oil the synthetic pump"}},
+            {"op": "link", "from": "$t", "type": "about", "to": "$a"},
+            {"op": "add_meter", "asset": "$a", "meter": "runtime", "unit": "h", "kind": "counter"},
+            {"op": "record_meter", "asset": "$a", "meter": "runtime", "value": 12},
+            {"op": "locate", "asset": "$a", "place": "$p"}
+        ]);
+        let plan = t
+            .plan(&agent, &ops, None)
+            .unwrap_or_else(|r| panic!("{r:?}"));
+        t.apply(&agent, plan.n, "key-asset-0001")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let ItemAnswer::Found(a) = StoreItem::new(t.reader()).item("AS-1") else {
+            panic!("AS-1 missing")
+        };
+        assert_eq!(a["asset"]["meters"][0]["name"], "runtime", "{a}");
+        assert_eq!(a["asset"]["meters"][0]["value"], 12);
+        assert_eq!(a["asset"]["location"]["place"]["title"], "Synthetic shed");
+        assert_eq!(a["asset"]["log"][0]["id"], "FT-1");
+        assert_eq!(a["asset"]["devices"][0]["title"], "synthbox");
+        assert!(
+            a["link_choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["ty"] == "about" && c["dir"] == "in"),
+            "{a}"
+        );
+        assert!(!a.to_string().contains("SYNTH-SERIAL-1"), "{a}");
+    }
+
+    #[test]
     fn comments_are_sent_oldest_first_with_who_wrote_them() {
         let t = tron();
         let agent = Principal::mcp("desk-a", "desk-a-s1");
@@ -3328,6 +3440,7 @@ mod tests {
             })
             .collect();
         let want = [
+            ("is about", "out", "AS"),
             ("blocks", "out", "FT"),
             ("blocked by", "in", "FT"),
             ("fixes", "out", "FT"),
