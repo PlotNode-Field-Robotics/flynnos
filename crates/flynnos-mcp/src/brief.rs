@@ -3202,7 +3202,7 @@ fn over_budget_why(o: &Ordered, budget: usize) -> String {
         .map(|(k, n)| format!("{k} {n}"))
         .collect();
     format!(
-        "never cut, in tokens (budget {budget}): {}; the rest is one brief call away",
+        "never cut, in tokens (budget {budget}): {}; the rest is one brief call away (mode \"session\" is smallest)",
         top.join(", ")
     )
 }
