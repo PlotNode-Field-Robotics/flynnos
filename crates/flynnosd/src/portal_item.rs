@@ -63,7 +63,7 @@
 //!   `location`: the place and since when, never a map fix), `log` (the items
 //!   `about` it) and `devices` (the device records that name it). A sensitive
 //!   field (serial, plate, VIN) is left out as everywhere. Like a ticket, an
-//!   asset also gets `link_choices`.
+//!   asset also gets `link_choices`, and an article's are for assets only.
 //!
 //! * **Codex articles** (`article`, `CDX-n`, FT-291): the answer also carries
 //!   an `article` section for the reader view: the body and notes as plain
@@ -856,6 +856,23 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
     out
 }
 
+/// What an article's page may link: assets only (FT-2012). Its other links
+/// are still read there, not edited.
+fn article_choices(table: &LinkTable) -> Vec<Value> {
+    let asset = flynnos_assets::kinds::ASSET_PREFIX;
+    link_choices(table, flynnos_codex::kinds::PREFIX)
+        .into_iter()
+        .filter_map(|mut c| {
+            let ends = c["ends"].as_array()?;
+            let takes = ends.iter().any(|e| e == asset);
+            takes.then(|| {
+                c["ends"] = json!([asset]);
+                c
+            })
+        })
+        .collect()
+}
+
 fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Value> {
     let mut out = Vec::new();
     let ends = v
@@ -1042,6 +1059,11 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
             "link_choices".into(),
             json!(link_choices(&table, flynnos_assets::kinds::ASSET_PREFIX)),
         );
+    }
+    if spec.is_some_and(|s| s.prefix == flynnos_codex::kinds::PREFIX)
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("link_choices".into(), json!(article_choices(&table)));
     }
     if let Some(s) = spec.filter(|s| s.prefix == flynnos_tickets::kinds::PREFIX)
         && let Some(o) = out.as_object_mut()
@@ -3490,6 +3512,15 @@ mod tests {
         let (v, n) = article_view();
         let out = render(&article_schema(), &v, n, 0).unwrap();
         assert!(out.get("link_choices").is_none());
+    }
+
+    #[test]
+    fn an_article_may_link_assets_and_nothing_else() {
+        let choices = article_choices(&LinkTable::standard());
+        assert!(choices.iter().any(|c| c["ty"] == "relates"), "{choices:?}");
+        for c in &choices {
+            assert_eq!(c["ends"], json!(["AS"]), "{c}");
+        }
     }
 
     #[test]

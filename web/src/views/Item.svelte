@@ -1248,10 +1248,11 @@
         {#snippet tail()}
           {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}
           {#key item.id}<NotesAbout id={item.id} />{/key}
-          {#if linkCount}
+          {#if linkCount || item.link_choices?.length}
             <section aria-labelledby="h-links">
               <h2 id="h-links">Connected</h2>
-              <TicketLinks {item} />
+              {@render noteLine('links')}
+              {#key item.id}<TicketLinks {item} editable={!!item.link_choices?.length} busy={saving} save={saveLinks} />{/key}
             </section>
           {/if}
           <section aria-labelledby="h-history">
