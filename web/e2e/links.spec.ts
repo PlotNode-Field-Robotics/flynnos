@@ -40,7 +40,7 @@ test('a link is found by words, given a relation and saved; "blocked by" is writ
   const { state, area, panel } = await openLinks(page);
   await panel.getByTestId('add-link').click();
   const form = panel.getByTestId('link-form');
-  const find = form.getByRole('searchbox', { name: 'Ticket or article' });
+  const find = form.getByRole('searchbox', { name: 'Ticket, article or asset' });
   await expect(find).toBeFocused();
   // tickets and articles only, and never the ticket itself
   await find.fill('synthetic');
