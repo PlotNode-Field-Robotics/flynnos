@@ -2,7 +2,7 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: 7f85b5d5980f3390
+spec_hash: 774a77d20dfd10ff
 ---
 
 # apply
