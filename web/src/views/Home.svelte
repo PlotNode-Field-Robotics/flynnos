@@ -6,6 +6,7 @@
   // worked out from this device's clock when the page runs.
   import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
+  import AssetsWaiting from '../lib/AssetsWaiting.svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { sayError } from '../lib/auth';
   import { devicesSummary, getDevices, type DevicesResponse } from '../lib/devices';
@@ -248,6 +249,8 @@
 
     <!-- The widgets (FT-54): only the ones turned on, real values only -->
     <Tiles {health} {healthFailed} />
+
+    <AssetsWaiting />
 
     <section aria-labelledby="h-digest" class="block">
       <h2 id="h-digest">Since you last looked</h2>
