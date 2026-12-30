@@ -1410,7 +1410,7 @@ mod tests {
     #[test]
     fn a_waiting_row_says_what_to_do_since_when_and_where_it_goes_back() {
         let clock = Arc::new(ManualClock::new(1_000_000));
-        let mut b = Plugins::new();
+        let mut b = Plugins::builder();
         b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
             .unwrap();
         let t = Arc::new(
