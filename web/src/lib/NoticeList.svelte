@@ -6,10 +6,25 @@
   import NoticeActions from './NoticeActions.svelte';
   import { acts, undoChange } from './noticeActions.svelte';
   import { waited } from './noticeDays';
+  import { clear, cleared, commit, isCleared, prune, undoClear } from './noticeClear.svelte';
+  import { onMount } from 'svelte';
+  import { light } from './light.svelte';
   import { navigate, openItem } from './router.svelte';
 
   let { onopen }: { onopen?: () => void } = $props();
-  const rows = $derived(notices());
+  const all = $derived(notices());
+  const rows = $derived(all.filter((n) => !isCleared(n)));
+  const hidden = $derived(all.filter(isCleared));
+  let showHidden = $state(false);
+
+  // clears a reload left unwritten
+  onMount(() => {
+    if (!cleared.undo) void commit();
+  });
+
+  $effect(() => {
+    if (light.health && light.digest && !light.failed) prune(all);
+  });
 
   function closed() {
     noticesOpen.box = false;
@@ -30,6 +45,13 @@
 </script>
 
 <div role="region" aria-label="Notifications">
+{#if cleared.undo}
+  <p class="undo" role="status">
+    <span>Cleared {cleared.undo} from this list.</span>
+    <button type="button" class="btn" onclick={undoClear}>Undo clear</button>
+  </p>
+{/if}
+{#if cleared.failed}<p class="undo" role="alert">{cleared.failed}</p>{/if}
 {#each acts.undos as u (u.id)}
   <p class="undo" role="status">
     <span>{u.text}</span>
@@ -38,20 +60,44 @@
 {/each}
 {#if acts.failed}<p class="undo" role="alert">{acts.failed}</p>{/if}
 {#if rows.length > 0}
+  <div class="clear-all">
+    <button type="button" class="btn btn-quiet" onclick={() => clear(rows)}>Clear all</button>
+  </div>
   <ul class="notices" data-testid="notices">
     {#each rows as n (n.key)}
       <li>
+        <div class="head">
         <a class="notice" href={n.href} data-notice={n.key} onclick={(e) => open(e, n)}>
           <span class="n-title">{n.title}</span>
           {#if n.detail}<span class="n-detail">{n.detail}</span>{/if}
           {#if n.item?.since_ms}<span class="n-detail">{waited(n.item.since_ms)}</span>{/if}
         </a>
+        <button type="button" class="x" aria-label={`Clear notification: ${n.title}`} title="Clear" onclick={() => clear([n])}>×</button>
+        </div>
         {#if n.item?.v}<NoticeActions row={n.item} onopen={closed} />{/if}
       </li>
     {/each}
   </ul>
-{:else}
+{:else if hidden.length === 0}
   <p class="quiet">{noRowsText()}</p>
+{/if}
+{#if hidden.length > 0}
+  <p class="quiet">
+    {hidden.length} cleared from this list, still waiting.
+    <button type="button" class="btn btn-quiet" aria-expanded={showHidden} onclick={() => (showHidden = !showHidden)}>{showHidden ? 'Hide cleared' : 'Show cleared'}</button>
+  </p>
+  {#if showHidden}
+    <ul class="notices" data-testid="notices-cleared">
+      {#each hidden as n (n.key)}
+        <li>
+          <a class="notice" href={n.href} onclick={(e) => open(e, n)}>
+            <span class="n-title">{n.title}</span>
+            {#if n.detail}<span class="n-detail">{n.detail}</span>{/if}
+          </a>
+        </li>
+      {/each}
+    </ul>
+  {/if}
 {/if}
 </div>
 
@@ -66,7 +112,41 @@
     border-top: 1px solid var(--line);
   }
 
+  .head {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+  }
+
+  .x {
+    flex: none;
+    min-width: 44px;
+    min-height: 44px;
+    background: none;
+    border: 0;
+    color: var(--text-dim);
+    font-size: 1.4rem;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .x:hover {
+    color: var(--text);
+  }
+
+  .clear-all {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .clear-all .btn,
+  .quiet .btn {
+    min-height: 44px;
+  }
+
   .notice {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     align-items: flex-start;

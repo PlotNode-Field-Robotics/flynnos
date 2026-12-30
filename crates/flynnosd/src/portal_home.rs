@@ -411,15 +411,19 @@ fn status_back(it: &ItemState) -> Option<String> {
 /// the version to write against, what he has to do, since when, the status to
 /// hand it back in, and an asked question's choices. A field the kind marks
 /// sensitive is never read.
-fn add_waiting_detail(v: &View, schema: &dyn Schema, row: &mut Value) {
-    let Some(it) = row
+fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &BTreeMap<u64, u32>, row: &mut Value) {
+    let Some((n, it)) = row
         .get("id")
         .and_then(Value::as_str)
         .and_then(|s| flynnos_items::plan::parse_id(schema, s).ok())
-        .and_then(|n| v.items.get(&n))
+        .and_then(|n| v.items.get(&n).map(|it| (n, it)))
     else {
         return;
     };
+    // he cleared its notice at this version; a later change shows it again
+    if seen.get(&n).is_some_and(|m| *m >= it.version) {
+        row["cleared"] = json!(true);
+    }
     let spec = schema.kind(&it.kind);
     let plain = |f: &str| spec.and_then(|s| plain_str(s, it, f));
     row["v"] = json!(format!("v:{}", it.version));
@@ -446,7 +450,12 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, row: &mut Value) {
 
 /// What needs the owner (from the tickets plugin's own computation, through
 /// the schema's public `brief`) and the open loops.
-fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
+fn needs_and_loops(
+    v: &View,
+    schema: &dyn Schema,
+    seen: &BTreeMap<u64, u32>,
+    now: i64,
+) -> (Value, Value) {
     let sections = schema.brief(v, now, MAX_ROWS, None);
     let total = sections
         .get("needs_flynn_total")
@@ -461,7 +470,7 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
             .map_or(&[][..], Vec::as_slice),
     );
     for r in &mut rows {
-        add_waiting_detail(v, schema, r);
+        add_waiting_detail(v, schema, seen, r);
     }
     let total = total.saturating_sub(dropped as u64);
     let mut loops: Vec<(i64, u64, Value)> = v
@@ -570,6 +579,8 @@ where
         let reader = self.tron.reader();
         let schema = reader.schema().clone();
         let mark = self.tron.portal_seen(OWNER);
+        // read before the read model: marking takes these two the other way round
+        let seen = self.tron.seen(OWNER);
         reader.read(|v, now| {
             let head = head_of(v);
             // which window: a look-back asked for, else the one mark, else none
@@ -587,7 +598,7 @@ where
                 }
             };
             let mut out = build_digest(v, &*schema, from);
-            let (needs, loops) = needs_and_loops(v, &*schema, now);
+            let (needs, loops) = needs_and_loops(v, &*schema, &seen, now);
             let o = out.as_object_mut().expect("object");
             o.insert("mode".into(), json!(mode));
             o.insert("head".into(), json!(head));
@@ -1452,5 +1463,22 @@ mod tests {
         assert_eq!(rows[0]["since_ms"], 2_000_000);
         assert_eq!(rows[0]["back"], "doing");
         assert_eq!(rows[0]["v"], "v:3");
+        assert!(rows[0].get("cleared").is_none());
+        // clearing its notice marks the row and changes neither the count nor the item
+        let flynn = Principal::web_human(OWNER, "portal:s-test-1");
+        t.mark_seen(&flynn, &[(1, Some(3))]).unwrap();
+        let needs = home(&t).digest(&DigestQuery::default())["needs_flynn"].clone();
+        assert_eq!(needs["total"], 1);
+        assert_eq!(needs["rows"][0]["cleared"], true);
+        assert_eq!(needs["rows"][0]["v"], "v:3");
+        // a later change brings the notice back
+        clock.advance(1_000_000);
+        run(
+            "key-wait-0004",
+            json!([{"op":"update","id":"FT-1","expected_version":"v:3",
+                    "set":{"waiting_on":"owner: plug the other lamp in"}}]),
+        );
+        let rows = home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"].clone();
+        assert!(rows[0].get("cleared").is_none());
     }
 }

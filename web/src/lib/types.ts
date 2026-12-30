@@ -245,6 +245,8 @@ export interface NeedsRow {
   /** A question that waits for his answer, with its choices. */
   asked?: boolean;
   choices?: string[];
+  /** He cleared its notice at this version: still waiting, just not listed. */
+  cleared?: boolean;
 }
 
 export interface LoopRow {

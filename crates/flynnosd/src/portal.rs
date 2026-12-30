@@ -465,9 +465,33 @@ where
                 };
                 done(tron.apply(&me, n, &key), &tron.reader())
             }
+            // clearing notices (FT-2022): seen markers are a settings write,
+            // never an item change, and have their own inline path
+            (Mode::Apply, None) if flynnos_tron::Tron::<S>::is_seen_batch(&ops) => {
+                seen_reply(tron.mark_seen_inline(&me, &ops, &key))
+            }
             (Mode::Apply, None) => done(tron.apply_inline(&me, &ops, &key), &tron.reader()),
         }
     }
+}
+
+/// The answer to an inline `mark_seen`.
+fn seen_reply(
+    r: Result<Done<flynnos_tron::settings::SeenOut>, flynnos_items::store::Failure>,
+) -> CommandReply {
+    let (status, body) = match r {
+        Ok(Done::Applied(o)) => (StatusCode::OK, json!({"ok": true, "moved": o.moved})),
+        Ok(Done::Replay { .. }) => (StatusCode::OK, json!({"ok": true, "replayed": true})),
+        Ok(Done::Reused { .. }) => (
+            StatusCode::CONFLICT,
+            json!({"error": "idempotency_key_reused", "message": "that key was used for a different request; nothing was written", "problems": []}),
+        ),
+        Err(f) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": f.code, "message": f.message, "problems": f.problems.iter().map(|p| p.to_json()).collect::<Vec<_>>()}),
+        ),
+    };
+    CommandReply { status, body }
 }
 
 /// A plan's answer: its id, life, digest, counts, preview and warnings.
@@ -1316,6 +1340,24 @@ mod tests {
 
     fn problems(r: &CommandReply) -> Vec<Value> {
         r.body["problems"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_person_marks_a_notice_seen_without_changing_the_ticket() {
+        let t = t("seen");
+        let made = t.run(
+            "apply",
+            json!([{"op": "capture", "subject": "a synthetic notice"}]),
+            "key-seen-0001",
+        );
+        let id = made.body["created"][0].as_str().unwrap().to_owned();
+        let r = t.run(
+            "apply",
+            json!([{"op": "mark_seen", "items": {id: "v:1"}}]),
+            "key-seen-0002",
+        );
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["moved"], 1);
     }
 
     #[test]
