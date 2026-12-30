@@ -59,3 +59,28 @@ fn one_close_and_one_reopen_apply_inline() {
     assert!(err, "{sc}");
     assert_eq!(sc["error"]["code"], "not_supported", "{sc}");
 }
+
+/// FT-336: ids named without a state say which closed ones were left out,
+/// and `resolution` shows how a closed item ended.
+#[test]
+fn closed_ids_are_named_and_resolution_is_a_field() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = a.make_item("task", json!({"title":"one","status":"todo"}), "k-fl-0101");
+    a.ok(
+        "apply",
+        json!({"ops":[{"op":"close","id":id,"expected_version":"v:1"}],"idempotency_key":"k-fl-0102"}),
+    );
+    let r = a.ok("find", json!({"queries":[{"filter":{"id":{"in":[id]}}}]}));
+    assert_eq!(
+        r["results"][0]["closed_left_out"]["ids"][0],
+        json!(id),
+        "{r}"
+    );
+    let r = a.ok(
+        "find",
+        json!({"queries":[{"filter":{"id":{"in":[id]}},"state":"any","fields":["resolution"]}]}),
+    );
+    assert!(r["results"][0]["rows"][0]["resolution"].is_string(), "{r}");
+    assert!(r["results"][0].get("warnings").is_none(), "{r}");
+}

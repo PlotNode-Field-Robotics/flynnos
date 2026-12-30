@@ -1056,6 +1056,13 @@ where
         known.retain(|k| seen.insert(k.clone()));
         let mut out = Vec::new();
         for f in sel.iter().filter(|f| !known.contains(f)) {
+            // FT-336: the words of a close are a comment, not a field
+            if f == "closed_note" {
+                out.push(format!(
+                    "unknown field {f}: ignored; a closing note is a comment: read history {{ids}}"
+                ));
+                continue;
+            }
             out.push(match near_field(f, &known) {
                 Some(n) => format!("unknown field {f}: ignored; did you mean {n}?"),
                 // FT-953: several kinds are listed one by one, so a field is
@@ -1727,6 +1734,9 @@ where
             let mut matched_in: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
             // FT-944: text matches in kinds a query without kinds leaves out
             let mut others: BTreeMap<String, usize> = BTreeMap::new();
+            // FT-336: items named by id that the default state leaves out
+            let by_id = args.get("state").is_none() && filter.contains_key("id");
+            let mut closed_named: Vec<u64> = Vec::new();
             let id_only = text.is_empty()
                 && filter.len() == 1
                 && filter.contains_key("id")
@@ -1779,6 +1789,16 @@ where
                     .filter(|f| !filter.contains_key(f));
                 // a stage done by its status is closed for state (FT-904)
                 let closed = it.closed.is_some() || schema.settled(v, it);
+                if closed && by_id {
+                    let have = Some(self.pseudo(v, it, "id", now));
+                    let rank = flynnos_items::query::rank_of(&*schema, &it.kind, "id");
+                    let mut sink = Vec::new();
+                    if Self::cond(have.as_ref(), &filter["id"], rank, "/filter/id", &mut sink)
+                        && sink.is_empty()
+                    {
+                        closed_named.push(it.id);
+                    }
+                }
                 match state {
                     "open" if closed => continue,
                     "closed" if !closed => continue,
@@ -1958,6 +1978,25 @@ where
                     null_keys.join(", ")
                 ));
             }
+            // only an exact list of ids can miss one; `lt` or `ne` would
+            // name every closed item
+            if !closed_named.is_empty()
+                && state == "open"
+                && filter.get("id").is_some_and(|w| {
+                    w.is_string()
+                        || w.is_array()
+                        || w.as_object()
+                            .is_some_and(|m| m.keys().all(|k| k == "in" || k == "eq"))
+                })
+            {
+                let ids: Vec<String> = closed_named
+                    .iter()
+                    .take(20)
+                    .map(|i| id_str(self, v, *i))
+                    .collect();
+                o["closed_left_out"] = json!({"count": closed_named.len(), "ids": ids,
+                    "why": "state is open unless sent; send state any to see them"});
+            }
             if count_only {
                 return Ok(o);
             }
@@ -1983,6 +2022,11 @@ where
                             .and_then(|c| c.get(&f))
                             .cloned()
                             .unwrap_or(Value::Null)
+                    } else if f == "resolution" && !it.fields.contains_key(&f) {
+                        // FT-336: how a closed item ended, as get shows it
+                        it.closed
+                            .as_ref()
+                            .map_or(Value::Null, |c| json!(c.resolution))
                     } else {
                         self.shown(&f, it.fields.get(&f).cloned().unwrap_or(Value::Null))
                     };
@@ -2108,7 +2152,7 @@ where
         // names in fields that the rows cannot have are named, as get
         // names them (FT-571)
         let warnings = match &sel {
-            Some(l) if !count_only => self.field_warnings(l, kinds.as_deref(), &[]),
+            Some(l) if !count_only => self.field_warnings(l, kinds.as_deref(), &["resolution"]),
             _ => Vec::new(),
         };
         // what open means for a decision, which is never closed (FT-904)
