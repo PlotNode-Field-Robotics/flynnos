@@ -3,6 +3,7 @@
   // is, its meters and devices, a form for every field, and a button that adds
   // photos (on a phone it offers the camera).
   import { tick } from 'svelte';
+  import AssetSecrets from './AssetSecrets.svelte';
   import { assetWord, TYPE_HINTS, asks, amountOf } from './assets';
   import { assetUpdate, dropped, formOf, rebase, type AssetForm } from './assetEdit';
   import { blobHref, type ItemAttachment, type ItemResponse } from './item';
@@ -223,6 +224,8 @@
       </dd>
     {/if}
   </dl>
+
+  <AssetSecrets {item} />
 
   {#if form}
     <form bind:this={formEl} class="form" aria-label="Edit asset" onsubmit={save}>
