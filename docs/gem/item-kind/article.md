@@ -23,7 +23,7 @@ An article (`CDX-n`) is one thing the knowledge store (the Codex) knows: a manua
 | `need` | What you will need, such as a cable or a laptop: up to 30 texts of at most 200 characters |
 | `applies` | What the whole article applies to: `{model, hw_rev, firmware}`, each up to 80, 40 and 40 characters |
 | `claims` | What is claimed, up to 100. See below. |
-| `cover` | The attached picture shown as the cover in the Codex landing, by file name, up to 200 characters. Without it, or when no picture of that name is attached, the first picture attached. |
+| `cover` | The attached picture shown as the cover in the landing and on the page, by file name, up to 200 characters. Without it, or when no picture of that name is attached, the first picture attached. In the Portal: open a picture, then Use as cover. |
 | `pinned` | `true` makes the brief carry the article, so every agent reads it first. Only the owner sets it. |
 | `favorite` | Starred by the owner |
 | `reviewed` | The version Flynn last read (I've read it). Only he sets it, with `review_article`, and only to the version the article is at (rule `CDX-015`). |

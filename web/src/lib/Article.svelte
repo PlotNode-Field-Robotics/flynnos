@@ -42,6 +42,7 @@
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
   import { ApiFailure, postJson } from './api';
   import { newKey } from './bulk';
+  import { saveOp } from './ticketEdit';
   import { MARK, PROV, forgottenText, sizeText, type ArticleApplies, type ArticleClaim, type ArticleFile, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
   let {
@@ -129,7 +130,7 @@
 
   // pictures: the hero, the figures the text shows, then the other attached pictures
   const figures = $derived(list.flatMap((b): Figure[] => (b.t === 'figs' || b.t === 'gallery' ? b.items : [])));
-  const pics = $derived(pagePictures(article.files, figures, attachOrder));
+  const pics = $derived(pagePictures(article.files, figures, attachOrder, article.cover));
   const byName = $derived(filesByName(article.files));
   const otherFiles = $derived(article.files.filter((f) => !isPicture(f) || f.forgotten));
   /** The sheet of 'Forget this file' (FT-1554), offered on the item page only. */
@@ -146,6 +147,16 @@
   const moreThumbs = $derived(Math.max(0, pics.all.length - 1 - THUMBS));
 
   let lightAt = $state(-1);
+  /** 'Use as cover' (the live item page only): one update at the version on screen. */
+  async function useAsCover(name: string) {
+    try {
+      await saveOp({ op: 'update', id, expected_version: version, set: { cover: name } }, 'Flynn chose the cover picture in the Portal');
+    } finally {
+      // refused or not, the page is read again: a retry then has the current version
+      onchanged?.();
+    }
+    lightAt = -1;
+  }
   const openAt = (name: string) => {
     const i = pics.all.findIndex((p) => p.name.toLowerCase() === name.trim().toLowerCase());
     if (i >= 0) lightAt = i;
@@ -661,7 +672,7 @@
   </div>
 </div>
 
-<Lightbox pics={pics.all} bind:at={lightAt} />
+<Lightbox pics={pics.all} bind:at={lightAt} oncover={pinnable && version ? useAsCover : undefined} />
 <PdfViewer bind:file={pdfOpen} bind:page={pdfPage} why={pdfWhy} />
 
 <!-- the phone bar (C8): contents, claims, files and the camera, in thumb reach -->

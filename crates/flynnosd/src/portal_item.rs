@@ -1356,6 +1356,7 @@ fn article_of(
         "pinned": plain("pinned").and_then(Value::as_bool).unwrap_or(false),
         "favorite": plain("favorite").and_then(Value::as_bool).unwrap_or(false),
         "label": text("label", 20),
+        "cover": text("cover", 200),
         "files": files,
         "current": it.version,
         "versions": versions,
