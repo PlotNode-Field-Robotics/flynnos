@@ -435,6 +435,23 @@ where
         Value::Array(ops)
     }
 
+    /// An asset the person adds is confirmed as it is made (CLU AS-002, Flynn's
+    /// decision on FT-2012), unless the op says otherwise or carries an import.
+    fn confirm_own_adds(mut ops: Value) -> Value {
+        for op in ops.as_array_mut().into_iter().flatten() {
+            if op["op"] == "create"
+                && op["kind"] == "asset"
+                && let Some(fields) = op.get_mut("fields").and_then(Value::as_object_mut)
+                && !fields.contains_key("import")
+            {
+                fields
+                    .entry("confirm")
+                    .or_insert_with(|| json!("confirmed"));
+            }
+        }
+        ops
+    }
+
     /// The envelope as the signed-in person `writer` on `session`. The name
     /// is `flynn` and the session is the sign-in's own: the same person on
     /// the same session can apply what they planned. The channel is `web`
@@ -443,7 +460,7 @@ where
     fn run_as(&self, writer: &str, session: &str, env: CommandEnvelope) -> CommandReply {
         let me = Principal::web_human(writer, session);
         let tron = &self.core.tron;
-        let ops = self.with_reason(env.ops, env.reason.as_deref());
+        let ops = Self::confirm_own_adds(self.with_reason(env.ops, env.reason.as_deref()));
         let key = env.idempotency_key;
         // a plan id applies a plan that was checked when it was made
         if (env.mode == Mode::Plan || env.plan_id.is_none())

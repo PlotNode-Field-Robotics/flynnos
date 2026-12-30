@@ -20,7 +20,7 @@ Confirms a thing that was only suggested. Two plugins register this name, so wha
 
 An `update`:
 
-- **Asset:** `confirm` becomes `confirmed`, so it shows in plain reads. Owner or agent. An agent may confirm only an asset whose assessment is 0.9 or more, written by the owner, an agent or a person (`AS-002`); a connector never can (`AS-007`).
+- **Asset:** `confirm` becomes `confirmed`, so it shows in plain reads. Owner or agent. An agent may confirm only an asset whose assessment is 0.9 or more, written by the owner, an agent or a person (`AS-002`); a connector never can (`AS-007`). An asset added in the Portal by the signed-in person is confirmed as it is made and needs no `confirm`.
 - **Rule or instruction:** owner only. A proposed record becomes `live` (`confirmed` when it goes live at the switch), gets `confirmed_hash` of its content and the label `owner_confirmed` (`owner` if it had that label). `note` is kept as `confirm_note`.
 - **Procedure:** owner only. A proposed version becomes `live` with `confirmed_hash` set to its digest and `confirmed_by` set to who confirmed. The digest covers name, version, focus and files. A live version never changes (`RC-032`): a change is a new version.
 

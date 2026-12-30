@@ -41,10 +41,10 @@ Worked out on every read, never stored: `meters` (the latest reading of each met
 
 ## Review
 
-Every asset is `unconfirmed` until someone confirms it, and an import always arrives unconfirmed. Unconfirmed and ignored assets stay out of reads until a query filters on `confirm`. The brief lists the unconfirmed ones as `review`, most confident first.
+An asset you add yourself in the Portal is confirmed as it is made. Any other asset is `unconfirmed` until someone confirms it, and an import always arrives unconfirmed. Unconfirmed and ignored assets stay out of reads until a query filters on `confirm`. The brief lists the unconfirmed ones as `review`, most confident first.
 
 - `assess` records a confidence from 0 to 1 and needs a `reason`.
-- `confirm` is for the owner, or for an agent whose assessment says 0.9 or more (rule `AS-002`). An agent never assesses or confirms an asset it created itself, under any name used in the session that made it, unless the owner or a person wrote the review (rule `AS-011`); an import is not the agent's own. A connector can never assess or confirm (rule `AS-007`).
+- `confirm` is for the owner, or for an agent whose assessment says 0.9 or more (rule `AS-002`); the one exception is your own new asset in the Portal. An agent never assesses or confirms an asset it created itself, under any name used in the session that made it, unless the owner or a person wrote the review (rule `AS-011`); an import is not the agent's own. A connector can never assess or confirm (rule `AS-007`).
 - `ignore` needs a short `reason` unless the owner does it (rule `AS-006`).
 
 ## Example
