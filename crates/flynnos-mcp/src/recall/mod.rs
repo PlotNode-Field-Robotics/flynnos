@@ -9,6 +9,7 @@
 //! is therefore built from the ledger head it read; `coverage` says so. One
 //! cache is shared by every client of a service.
 
+mod day;
 pub mod index;
 pub mod text;
 pub mod words;
@@ -36,7 +37,7 @@ const RELATED_MAX: usize = 5;
 /// while it was made, before the last try holds the ledger.
 const RETRIES: usize = 2;
 /// Intents that are part of the design but not built yet.
-const LATER_INTENTS: [&str; 4] = ["decision", "timeline", "precedent", "current"];
+const LATER_INTENTS: [&str; 3] = ["decision", "precedent", "current"];
 /// Words that ask for a way of doing something.
 const PROCEDURE_CUES: [&str; 12] = [
     "how to",
@@ -612,6 +613,9 @@ where
             },
         };
         let asked_intent = args["intent"].as_str().unwrap_or("auto");
+        if asked_intent == "timeline" {
+            return self.day_view(args, &query, since, until, offset);
+        }
         let lower = query.to_lowercase();
         let (intent, note) = match asked_intent {
             "procedure" => ("procedure", None),

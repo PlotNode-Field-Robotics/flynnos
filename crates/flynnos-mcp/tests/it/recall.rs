@@ -287,7 +287,7 @@ fn budget_limit_cursor_and_later_intents() {
     );
     assert_eq!(out["coverage"]["truncated"], true);
     // intents not built yet answer as general, and say so
-    let out = r.recall(json!({"query": "TABLE", "intent": "timeline"}));
+    let out = r.recall(json!({"query": "TABLE", "intent": "precedent"}));
     assert_eq!(out["intent"], "general");
     assert!(out["note"].as_str().unwrap().contains("not built yet"));
     // bad input names the argument
@@ -392,4 +392,51 @@ fn a_word_only_in_one_note_finds_that_note_first_with_its_author() {
     let out = r.ok("recall", json!({"query": "quillback hinges"}));
     assert_eq!(out["hits"][0]["ref"], json!(nt), "{out}");
     assert_eq!(out["hits"][0]["state"], "archived", "{out}");
+}
+
+/// FT-2023: a day in order, read-only: the decision record, his words from a
+/// comment, the update, and the tickets closed and opened.
+#[test]
+fn a_timeline_is_a_day_in_order() {
+    let r = rig();
+    let day = HomeZone::default().date(1_796_472_000_000);
+    let ticket = r.create(
+        "task",
+        json!({"subject": "Synthetic lamp", "tags": ["x", "y"]}),
+    );
+    r.write(json!({"op": "comment", "id": ticket,
+        "body": format!("Flynn {day} 09:00: \"make it blue\"")}));
+    r.create(
+        "status_update",
+        json!({"title": "Lamp day", "body": "synthetic"}),
+    );
+    r.create(
+        "decision",
+        json!({"title": "Lamps are blue", "status": "decided", "decided_at": day,
+            "words": "blue please", "words_label": "relayed"}),
+    );
+    r.write(json!({"op": "close", "id": ticket, "expected_version": "v:1"}));
+    let types = |v: &Value| -> Vec<String> {
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let asked = json!({"query": "day", "intent": "timeline", "since": day, "until": day});
+    let out = r.recall(asked);
+    assert_eq!(
+        types(&out),
+        ["decision", "said", "update", "closed", "opened"],
+        "{out}"
+    );
+    assert_eq!(out["entries"][1]["source"], "from a comment");
+    assert_eq!(out["entries"][1]["text"], "\"make it blue\"");
+    // every word of another query must be in an entry
+    let out = r.recall(json!({"query": "lamp day", "intent": "timeline", "until": day}));
+    assert_eq!(types(&out), ["update"], "{out}");
+    // the rest of a cut answer is behind the cursor
+    let out = r.recall(json!({"query": "day", "intent": "timeline", "until": day, "limit": 2}));
+    assert_eq!(out["next_cursor"], "rc:2");
 }
