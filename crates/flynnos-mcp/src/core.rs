@@ -17,6 +17,9 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 mod memory;
+/// What the ledger and read model hold, for the memory budget test (FT-1913).
+#[doc(hidden)]
+pub use memory::holders as memory_holders;
 
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
 

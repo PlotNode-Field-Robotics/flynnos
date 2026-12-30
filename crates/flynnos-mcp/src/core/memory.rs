@@ -64,7 +64,7 @@ fn holder(count: usize, bytes: u64) -> Value {
 }
 
 /// What the ledger and the read model hold. Walks all of them.
-fn holders(v: &View, s: &disc::State) -> Value {
+pub fn holders(v: &View, s: &disc::State) -> Value {
     let payload: u64 = s.records().iter().map(|r| r.payload.len() as u64).sum();
     let mut journal = 0;
     let mut keys = 0;
