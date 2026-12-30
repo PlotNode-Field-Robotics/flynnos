@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: d69e4a1b8fb97cfb
+spec_hash: 246254cc143e69b8
 ---
 
 # plan
@@ -18,7 +18,7 @@ Checks a batch of changes without making any and shows what they would do. If th
 - `preview`: `"brief"` returns one row per change without bodies, notes or field values, for a big batch. A create shows `kind`, `subject`, `handle` and `parent`, but no id yet and no status or tags. An update names the fields it sets under `changed`, not their new values, so not the new status or tags (a change of `kind` shows `kind` and `status`, from and to). A close or reopen shows `status` from and to when it changes, a move `from_parent` and `to_parent`, `tag` and `untag` what they `add` and `remove`, a link `from`, `type` and `to`. A status word taken as the kind's own still shows under `mapped`. A row with warnings carries their codes; `warnings` and `counts` stay whole. `"full"` shows every `from` and `to` in full. Without either, a changed text longer than 120 characters is shown as lengths and the changed span.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `plan` is gated by the freshness gate once its planner has run.
 
-Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expected_version`, the `v` from a read. `tag`, `untag` and `link` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 200 ops, of which at most 50 creates and 100 links (the description says so too); `capture` ops count only against the 200. Every size refusal names all three limits, so a big import learns its batch size from the first one.
+Versions: `update`, `move`, `close`, `reopen` and `void` need `expected_version`, the `v` from a read. `tag`, `untag`, `link` and `unlink` do not. A later op on an item an earlier op of the same plan wrote may leave it out. A plan holds at most 200 ops, of which at most 50 creates and 100 links (the description says so too); `capture` ops count only against the 200. Every size refusal names all three limits, so a big import learns its batch size from the first one.
 
 `create` and `capture` take an item's fields at the top level or in a `fields` object; a common status word (`doing`, `done`, `blocked`) maps to the kind's own, and the preview row shows it under `mapped`. A `priority` or `severity` of `medium` is taken as `normal` and shown the same way. Each field's type, limits and enum values are in `get @kinds`.
 
