@@ -6,6 +6,7 @@
   // every row is from the local index or the server's answer, and the footer
   // says how fresh the copy is.
   import { onMount } from 'svelte';
+  import { isPlace, reveal } from './anchor';
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
   import { ApiFailure, confirmed, postJson } from './api';
   import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
@@ -214,12 +215,21 @@
     }
   }
 
-  // a help page is not an item: it opens at its own address
+  /** The part of its item a hit is in; a device's address takes none. */
+  const placeOf = (h: SearchHit) => (!h.href && !h.id.startsWith('DV-') && isPlace(h.anchor) ? h.anchor : null);
+  const hrefOf = (h: SearchHit) => {
+    const place = placeOf(h);
+    return h.href ?? (place ? `${itemHref(h.id)}#${place}` : itemHref(h.id));
+  };
+
+  // a help page opens at its own address, and a hit inside an item at that part
   function openHit(e: MouseEvent, h: SearchHit) {
-    if (!h.href) return openItem(e, h.id);
+    const place = placeOf(h);
+    if (!h.href && !place) return openItem(e, h.id);
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    navigateHref(h.href);
+    navigateHref(hrefOf(h));
+    if (place) reveal(place);
   }
 
   function run(a: ActionSpec) {
@@ -358,7 +368,7 @@
         <ul class="rows">
           {#each g.hits as h (h.id)}
             <li>
-              <a class="hit" href={h.href ?? itemHref(h.id)} data-find-row data-find-hit={h.id} onclick={(e) => {
+              <a class="hit" href={hrefOf(h)} data-find-row data-find-hit={h.id} onclick={(e) => {
                 onrun?.();
                 openHit(e, h);
               }}>

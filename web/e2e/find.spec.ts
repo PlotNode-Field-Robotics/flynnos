@@ -301,3 +301,27 @@ test('the / key opens Search, and is a plain character while typing', async ({ p
   await page.keyboard.type('a/b');
   await expect(box).toHaveValue('a/b');
 });
+
+test('a hit in a comment opens the item at that comment', async ({ page }) => {
+  await openShell(page, '/');
+  await page.route('**/api/v1/search?*', (r) =>
+    r.fulfill({
+      json: {
+        jump: null,
+        groups: [
+          {
+            type: 'tickets',
+            count: 1,
+            hits: [{ id: 'FT-26', kind: 'task', title: 'Synthetic pump', status: 'open', open: true, where: 'comment', anchor: 'c3', snippet: 'float switch', marks: [] }],
+          },
+        ],
+      },
+    }),
+  );
+  const { dlg, box } = await openFind(page);
+  await box.fill('float switch');
+  await dlg.locator('[data-find-hit="FT-26"]').click();
+  await expect(page).toHaveURL(/\/i\/FT-26#c3$/);
+  // the comment sits in a folded run of agent entries: it is opened and shown
+  await expect(page.locator('[data-comment="3"]')).toBeInViewport();
+});

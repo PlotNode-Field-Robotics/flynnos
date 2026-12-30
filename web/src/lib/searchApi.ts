@@ -14,6 +14,8 @@ export interface SearchHit {
   snippet: string;
   /** The found words in the snippet, as `[from, to]` string positions. */
   marks: [number, number][];
+  /** The part of the item the words are in: `c12`, or a heading's name. */
+  anchor?: string;
   /** An asset nobody has confirmed yet. */
   unconfirmed?: boolean;
   /** The page a hit opens, when it is not an item (a help page). */

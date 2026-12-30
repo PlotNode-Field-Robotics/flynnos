@@ -27,6 +27,7 @@
   import { untrack, tick } from 'svelte';
   import type { Attachment } from 'svelte/attachments';
   import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
+  import { isPlace, REVEAL, reveal } from '../lib/anchor';
   import Article from '../lib/Article.svelte';
   import ArticleEdit from '../lib/ArticleEdit.svelte';
   import BlockedMark from '../lib/BlockedMark.svelte';
@@ -850,6 +851,28 @@
   const linkCount = $derived(item ? (item.parent ? 1 : 0) + item.children.length + item.links.length : 0);
   const canHand = $derived(!!item && item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed);
 
+  /** Open the tab and the folded run that hold what an address points at. */
+  function unfold(anchor: string) {
+    if (anchor.startsWith('file-')) tab = 'files';
+    const no = /^c(\d+)$/.exec(anchor)?.[1];
+    if (!no) return;
+    tab = 'activity';
+    for (const r of rows) {
+      if ('run' in r && r.run.some((a) => a.comment?.no === Number(no))) runOpen[r.key] = true;
+    }
+  }
+  // once per item read: a later refresh does not scroll the page again
+  const readId = $derived(item?.id);
+  $effect(() => {
+    if (!readId) return;
+    const asked = (e: Event) => untrack(() => unfold((e as CustomEvent<string>).detail));
+    addEventListener(REVEAL, asked);
+    // a heading in any script comes percent-encoded
+    const anchor = location.hash.slice(1).replace(/(%[0-9A-F]{2})+/gi, (x) => decodeURIComponent(x));
+    if (isPlace(anchor)) untrack(() => reveal(anchor));
+    return () => removeEventListener(REVEAL, asked);
+  });
+
   function pickTab(t: Tab) {
     tab = t;
   }
@@ -951,7 +974,7 @@
 {#snippet actEntry(a: Act)}
   {#if a.comment}
     {@const c = a.comment}
-    <li class="cm" class:owner={c.prov === 'flynn'} data-testid="comment" data-prov={c.prov}>
+    <li class="cm" class:owner={c.prov === 'flynn'} data-comment={c.no} data-testid="comment" data-prov={c.prov}>
       <div class="h">
         <b class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{whoText(c)}</b> · {short.format(new Date(c.t))}
       </div>
