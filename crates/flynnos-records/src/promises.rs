@@ -12,6 +12,14 @@ use serde_json::{Value, json};
 const LATER_WORDS: &[&str] = &["later", "tomorrow", "todo"];
 const LATER_PHRASES: &[&[&str]] = &[&["next", "session"], &["next", "time"], &["will", "do"]];
 
+/// Words that say the line asks for nothing, so it puts nothing off (FT-336).
+const NOTHING_PHRASES: &[&[&str]] = &[
+    &["nothing", "needed"],
+    &["nothing", "is", "needed"],
+    &["no", "action", "needed"],
+    &["no", "action", "is", "needed"],
+];
+
 /// The lines of `body` that put work off with no FT-/OL- id on the line,
 /// trimmed, in order.
 pub fn later_lines(body: &str) -> Vec<String> {
@@ -34,7 +42,12 @@ pub fn later_lines(body: &str) -> Vec<String> {
                 && !p[1].is_empty()
                 && p[1].bytes().all(|b| b.is_ascii_digit())
         });
-        if later && !has_id {
+        let nothing = NOTHING_PHRASES.iter().any(|ph| {
+            words
+                .windows(ph.len())
+                .any(|w| w.iter().map(String::as_str).eq(ph.iter().copied()))
+        });
+        if later && !has_id && !nothing {
             out.push(line.trim().to_owned());
         }
     }
@@ -125,6 +138,13 @@ mod tests {
                 "Next session we look at it",
             ]
         );
+    }
+
+    #[test]
+    fn a_line_saying_nothing_is_needed_puts_nothing_off() {
+        assert!(later_lines("Maybe later. Nothing is needed now.").is_empty());
+        assert!(later_lines("No action needed until next time").is_empty());
+        assert_eq!(later_lines("I will do what is needed later").len(), 1);
     }
 
     #[test]
