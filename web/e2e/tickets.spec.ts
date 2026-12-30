@@ -1277,3 +1277,13 @@ test('Blocked on me lists as many tickets as Needs you, blocker or not (FT-1677)
   await page.goto('/views?smart=blocked-on-me');
   await expect(page.locator('[data-smart-note]')).toContainText('Blocked on me: 2 matches');
 });
+
+test('a row says who made the ticket (FT-2010)', async ({ page }) => {
+  const rows = [
+    { id: 'FT-71', kind: 'task', title: 'Synthetic ask', status: 'todo', tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 71, created_by: 'flynn' },
+    { id: 'FT-72', kind: 'task', title: 'Synthetic chore', status: 'todo', tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 72, created_by: 'desk-a' },
+  ];
+  await openShell(page, '/views?kind=task', { items: rows, head: 80 });
+  await expect(page.locator('[data-ticket="FT-71"]')).toContainText('by Flynn');
+  await expect(page.locator('[data-ticket="FT-72"]')).toContainText('by desk-a');
+});

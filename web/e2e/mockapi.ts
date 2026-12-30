@@ -297,6 +297,8 @@ export interface MockItem {
   area_label?: string;
   lane?: string;
   needs_you?: boolean;
+  /** Who made it (FT-2010). */
+  created_by?: string;
   /** The due, start and planned days (`2026-12-13`), for the list and the Tickets timeline (FT-668, FT-674). */
   due?: string;
   start?: string;

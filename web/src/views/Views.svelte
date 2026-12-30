@@ -1503,6 +1503,7 @@
       <KindIcon kind={i.kind} />
       {#if areaOf(i)}<span class="km">{areaOf(i)}</span>{/if}
       {#if waits && waits.trim() !== 'owner'}<span class="on">on: {waitingText(waits)}</span>{/if}
+      {#if i.createdBy}<span class="by" data-by={i.createdBy}>by {i.createdBy === 'flynn' ? 'Flynn' : i.createdBy}</span>{/if}
     </span>
     <span class="end">
       {#if i.priority && i.priority !== 'none'}<span class="pr p-{i.priority}">{i.priority}</span>{/if}
@@ -2288,12 +2289,14 @@
   }
 
   .km,
-  .on {
+  .on,
+  .by {
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .on {
+  .on,
+  .by {
     color: var(--text-faint);
   }
 
