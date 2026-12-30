@@ -360,7 +360,9 @@ fn a_session_brief_is_the_handle_and_the_safety_rules() {
                 "health",
                 "full",
                 // FT-977: the footer, when it says something to act on
-                "_footer"
+                "_footer",
+                // FT-336: the same in plain words
+                "_footer_means"
             ]
             .contains(k),
             "{k}: {b}"
