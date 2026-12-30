@@ -2265,6 +2265,12 @@ where
                 && let Some(o) = op.as_object_mut()
                 && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
             {
+                if t.get("op").and_then(Value::as_str) == Some("void")
+                    && !t.contains_key("reason")
+                    && let Some(n) = t.remove("note")
+                {
+                    t.insert("reason".into(), n);
+                }
                 let reason = t.remove("reason");
                 if reason.is_some() && o_has_reason {
                     problems.push(
@@ -2300,6 +2306,15 @@ where
                 {
                     o.insert("reason".into(), r);
                 }
+            }
+            // FT-336: a close's words go in `note`; a void, which has no
+            // comment of its own, takes `note` as its reason
+            if let Some(o) = op.as_object_mut()
+                && o.get("op").and_then(Value::as_str) == Some("void")
+                && !o.contains_key("reason")
+                && let Some(n) = o.remove("note")
+            {
+                o.insert("reason".into(), n);
             }
             if let Some(o) = op.as_object_mut()
                 && let Some(r) = o.remove("reason")

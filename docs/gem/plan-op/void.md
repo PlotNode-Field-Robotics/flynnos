@@ -15,6 +15,8 @@ Voids an item that should never have been made. It is hidden, not erased, and th
 - `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too).
 - `unlink` (optional): `true` also removes the item's links to and from other items in the same write, each one recorded like an `unlink`. Its attachment links go too; the files stay stored.
 
+- `note` (optional): the same as `reason`, so the word `close` takes works here too. Kept in the item's history, not written as a comment.
+
 ## What comes back
 
 A plan row with `open_children` (items under it that stay, with a hidden parent) and `dangling`, the links that stay stored until someone runs `unlink`. With `unlink`, the row lists the removed links under `unlinked` and an `unlink` row follows for each. Voiding a question ends the waits its `ask` set, as `close` does: the row lists them under `knock_ons`, `still_waiting` and `kept`. An agent's void of a question is refused (`locked`) when it would change a ticket another session has claimed; the owner is never refused. A warning `open_children` appears when there are open items under it, and a warning `void_is_final` once per plan says the item is hidden and how it comes back.

@@ -17,7 +17,7 @@ Either:
 
 Or the ends:
 
-- `id`: the end the link starts at. For `relates` either end will do.
+- `id` (or `from`, the word `link` uses): the end the link starts at. For `relates` either end will do. Send one of the two.
 - `type`: the link type.
 - `to`: the other end.
 
