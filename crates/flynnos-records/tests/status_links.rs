@@ -5,7 +5,7 @@
 use disc_store_file::MemStore;
 use flynnos_items::ManualClock;
 use flynnos_items::ids::display;
-use flynnos_items::plan::{MAX_TEXT_LINKS, parse_id};
+use flynnos_items::plan::{MAX_TEXT_LINKS, missing_text_links, parse_id};
 use flynnos_items::store::CounterRng;
 use flynnos_tron::{Done, Plugins, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
@@ -146,4 +146,33 @@ fn links_past_the_cap_are_left_out_with_a_warning() {
     let links = b.links("SU-1");
     assert_eq!(links.len(), MAX_TEXT_LINKS);
     assert!(!links.contains(&format!("references FT-{}", MAX_TEXT_LINKS + 1)));
+}
+
+/// What the backfill sends: a marked link op, taken only for what the text
+/// names.
+#[test]
+fn a_marked_link_needs_the_text_to_name_it() {
+    let mut b = Ledger::new();
+    b.run(tasks(2));
+    b.run(json!([status("FT-1")]));
+    let schema = b.t.reader().schema().clone();
+    let missing = |b: &Ledger| {
+        b.t.reader()
+            .read(|v, _| missing_text_links(&*schema, v).len())
+    };
+    assert_eq!(missing(&b), 0);
+    // as an update saved before there were text links
+    let n = b.id("SU-1");
+    let v = format!("v:{}", b.t.reader().read(|v, _| v.items[&n].version));
+    b.run(json!([
+        {"op":"unlink","id":"SU-1","type":"references","to":"FT-1","expected_version":v}
+    ]));
+    assert_eq!(missing(&b), 1);
+    let who = Principal::mcp("claude", "s1");
+    let marked = |to: &str| json!([{"op":"link","from":"SU-1","type":"references","to":to,"meta":{"made_from":"text"}}]);
+    assert!(b.t.plan(&who, &marked("FT-2"), None).is_err());
+    b.run(marked("FT-1"));
+    assert_eq!(missing(&b), 0);
+    b.edit("SU-1", "nothing named");
+    assert!(b.links("SU-1").is_empty());
 }

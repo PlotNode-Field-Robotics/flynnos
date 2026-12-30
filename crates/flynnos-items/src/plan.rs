@@ -35,6 +35,60 @@ pub const MAX_TEXT_LINKS: usize = 40;
 /// links this made, never one somebody made by hand.
 pub const TEXT_LINK_KEY: &str = "made_from";
 pub const TEXT_LINK_VALUE: &str = "text";
+
+fn is_text_link_meta(m: &Value) -> bool {
+    m.as_object().is_some_and(|m| {
+        m.len() == 1 && m.get(TEXT_LINK_KEY).and_then(Value::as_str) == Some(TEXT_LINK_VALUE)
+    })
+}
+
+/// What an item's fields name ([`Schema::derived_links`]), of the items that
+/// exist and are not voided: the first [`MAX_TEXT_LINKS`], and how many are
+/// named in all.
+fn named_text_links(
+    schema: &dyn Schema,
+    view: &View,
+    ks: &KindSpec,
+    fields: &FieldMap,
+) -> (Vec<(&'static str, u64)>, usize) {
+    let mut out: Vec<(&'static str, u64)> = schema
+        .derived_links(ks, fields)
+        .into_iter()
+        .filter_map(|(ty, to)| Some((ty, parse_id(schema, &to).ok()?)))
+        .filter(|(_, n)| view.items.get(n).is_some_and(|it| !it.voided))
+        .collect();
+    let named = out.len();
+    out.truncate(MAX_TEXT_LINKS);
+    (out, named)
+}
+
+/// The text links live items name and do not have yet, as `(from, type,
+/// to)` in id order: what a backfill makes (FT-2023). Reads only.
+pub fn missing_text_links(schema: &dyn Schema, view: &View) -> Vec<(u64, &'static str, u64)> {
+    let mut out = Vec::new();
+    for it in view.items.values().filter(|it| !it.voided) {
+        let Some(ks) = schema.kind(&it.kind) else {
+            continue;
+        };
+        let (named, _) = named_text_links(schema, view, ks, &it.fields);
+        if named.is_empty() {
+            continue;
+        }
+        let have = view.links_out(it.id);
+        out.extend(
+            named
+                .into_iter()
+                .filter(|(ty, to)| {
+                    *to != it.id
+                        && !have
+                            .iter()
+                            .any(|l| l.ty == *ty && id_of_ref(&l.to) == Some(*to))
+                })
+                .map(|(ty, to)| (it.id, ty, to)),
+        );
+    }
+    out
+}
 /// Stand-in number for an item the batch creates, in link checks (real
 /// numbers never get this far).
 const NEW_BASE: u64 = 1_000_000_000_000;
@@ -1152,18 +1206,19 @@ impl<'a> Parser<'a> {
             }
         }
         if let Some(m) = o.get("meta") {
-            let ok = m.as_object().is_some_and(|m| {
-                m.keys().all(|k| k == "filename" || k == "caption")
-                    && m.get("filename")
-                        .and_then(Value::as_str)
-                        .is_some_and(|f| flynnos_links::filename_ok(f).is_ok())
-                    && m.get("caption").is_none_or(|c| {
-                        c.as_str().is_some_and(|t| {
-                            t.chars().count() <= flynnos_links::MAX_CAPTION
-                                && flynnos_links::display_text_ok(t)
+            let ok = is_text_link_meta(m)
+                || m.as_object().is_some_and(|m| {
+                    m.keys().all(|k| k == "filename" || k == "caption")
+                        && m.get("filename")
+                            .and_then(Value::as_str)
+                            .is_some_and(|f| flynnos_links::filename_ok(f).is_ok())
+                        && m.get("caption").is_none_or(|c| {
+                            c.as_str().is_some_and(|t| {
+                                t.chars().count() <= flynnos_links::MAX_CAPTION
+                                    && flynnos_links::display_text_ok(t)
+                            })
                         })
-                    })
-            });
+                });
             if ok {
                 x.meta = Some(m.clone());
             } else {
@@ -5597,28 +5652,38 @@ impl<'a> Sim<'a> {
         fields: &FieldMap,
         path: &str,
     ) -> Vec<(&'static str, u64)> {
-        let mut out: Vec<(&'static str, u64)> = self
-            .schema
-            .derived_links(ks, fields)
-            .into_iter()
-            .filter_map(|(ty, to)| Some((ty, parse_id(self.schema, &to).ok()?)))
-            .filter(|(_, n)| self.view.items.get(n).is_some_and(|it| !it.voided))
-            .collect();
-        if out.len() > MAX_TEXT_LINKS {
+        let (out, named) = named_text_links(self.schema, self.view, ks, fields);
+        if named > out.len() {
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "links_capped",
                 message: format!(
-                    "the text names {} items; the first {MAX_TEXT_LINKS} are linked, the rest are not (the text is unchanged)",
-                    out.len()
+                    "the text names {named} items; the first {MAX_TEXT_LINKS} are linked, the rest are not (the text is unchanged)"
                 ),
                 score: None,
                 rule: None,
                 gem: None,
             });
-            out.truncate(MAX_TEXT_LINKS);
         }
         out
+    }
+
+    /// Whether the text of the existing item `from` names `to` as a link of
+    /// type `ty`: only such a link may say it was made from the text.
+    fn text_names(&self, from: Tgt, ty: &str, to: Tgt) -> bool {
+        let (Tgt::Item(f), Tgt::Item(t)) = (from, to) else {
+            return false;
+        };
+        let Some(it) = self.view.items.get(&f) else {
+            return false;
+        };
+        let Some(ks) = self.schema.kind(&it.kind) else {
+            return false;
+        };
+        named_text_links(self.schema, self.view, ks, &it.fields)
+            .0
+            .iter()
+            .any(|(y, n)| *y == ty && *n == t)
     }
 
     fn add_text_link(&mut self, path: &str, from: Tgt, ty: &str, to: Tgt) {
@@ -6472,6 +6537,17 @@ impl<'a> Sim<'a> {
                 None => return,
             },
         };
+        // the text-link mark is not an attachment's meta: it is taken only
+        // for a link the source's own text names
+        let marked = extra.meta.as_ref().is_some_and(is_text_link_meta);
+        if marked && (ext.is_some() || !self.text_names(f, ty, t)) {
+            self.err(
+                format!("{path}/meta"),
+                "invalid_argument",
+                "only a link the item's own text names can say it was made from the text",
+            );
+            return;
+        }
         let probs = flynnos_links::check::check_shape(
             &self.table,
             &self.ns,
@@ -6487,7 +6563,7 @@ impl<'a> Sim<'a> {
                     .as_ref()
                     .and_then(|m| m.get("filename"))
                     .and_then(Value::as_str),
-                has_meta: extra.meta.is_some(),
+                has_meta: extra.meta.is_some() && !marked,
             },
         );
         if !probs.is_empty() {
