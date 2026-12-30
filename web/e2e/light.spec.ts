@@ -149,7 +149,9 @@ test('the light is on every screen, not only Home', async ({ page }) => {
   await expect(page).toHaveTitle('(2) FlynnOS');
   await page.goto('/search');
   await expect(page.getByRole('main')).toBeVisible();
-  await expect(page).toHaveTitle('(2) FlynnOS');
+  await expect(page).toHaveTitle('(2) Search · FlynnOS');
+  await page.goto('/i/FT-1');
+  await expect(page).toHaveTitle('(2) FT-1 · FlynnOS');
   expect(state.urls.some((u) => u.includes('/api/v1/home/health'))).toBe(true);
 });
 
