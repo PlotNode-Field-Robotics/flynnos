@@ -4,7 +4,7 @@
   // GET /api/v1/assets; when it cannot be read the screen says so and keeps
   // the last answer marked out of date (RL-16).
   import { onMount } from 'svelte';
-  import { assetWord, getAssets, NO_FILTER, placeName, shownAssets, type AssetFilter, type AssetsResponse } from '../lib/assets';
+  import { assetWord, getAssets, NO_FILTER, placeName, shownAssets, type AssetFilter, type AssetsResponse } from '../lib/assetList';
   import { blobHref } from '../lib/item';
   import { status } from '../lib/status.svelte';
 
