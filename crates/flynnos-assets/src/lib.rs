@@ -129,7 +129,7 @@ impl Schema for AssetSchema {
                                 out.push(
                                     bad(
                                         format!("{path}/{f}"),
-                                        format!("{f} is for a {ty}, and this asset is a {t}"),
+                                        format!("{f} needs type {ty}; this asset is type {t}"),
                                     )
                                     .fix(format!("unset {f}, or set type {ty}")),
                                 );
@@ -303,6 +303,9 @@ impl Schema for AssetSchema {
     fn hidden_unless(&self, it: &ItemState) -> Option<String> {
         (it.kind == ASSET && text(it, "confirm").is_some_and(|c| c != "confirmed"))
             .then(|| "confirm".to_owned())
+    }
+    fn create_alias(&self, kind: &str, name: &str) -> Option<(&'static str, &'static str)> {
+        (kind == ASSET && name == "vin").then_some(("external_ids", "vin"))
     }
     fn append_only(&self, kind: &str) -> bool {
         kind == READING

@@ -1099,9 +1099,12 @@ where
                 &expanded,
                 comments.len(),
             )
-            .map_err(|r| match &paths {
-                Some(m) => crate::undo::remap_refused(r, m),
-                None => r,
+            .map_err(|r| {
+                let r = name_attach_blob(r, &expanded);
+                match &paths {
+                    Some(m) => crate::undo::remap_refused(r, m),
+                    None => r,
+                }
             })?;
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &undos);
@@ -1858,7 +1861,7 @@ where
                 &expanded,
                 comments.len(),
             )
-            .map_err(|r| ApplyErr::Refused(back(r)))?;
+            .map_err(|r| ApplyErr::Refused(back(name_attach_blob(r, &expanded))))?;
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &[]);
         }
@@ -2960,6 +2963,24 @@ fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Re
             ..Default::default()
         })
     }
+}
+
+/// The planner checks an `attach` as the link it makes; a refusal of its
+/// far end names `blob`, the field the caller sent.
+fn name_attach_blob(mut r: Refused, ops: &Value) -> Refused {
+    for p in &mut r.problems {
+        let attach = p
+            .path
+            .strip_prefix("/ops/")
+            .and_then(|x| x.strip_suffix("/to"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| ops.get(n))
+            .is_some_and(|o| o["op"] == "attach");
+        if attach {
+            p.path = format!("{}blob", p.path.trim_end_matches("to"));
+        }
+    }
+    r
 }
 
 /// The same words twice on one item in one batch are both written; say so

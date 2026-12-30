@@ -1976,6 +1976,35 @@ where
             "why": "the same ops with each item's current v filled in; look at current_state first, you still send the version yourself"}))
     }
 
+    /// One note for each asset this write added: it is unreviewed until it
+    /// is confirmed (by Flynn, or by another agent under AS-002), and where
+    /// its page is when the Portal has an address.
+    fn waiting_assets(&self, ids_created: &[String]) -> Vec<Value> {
+        let waiting: Vec<&String> = self.store.read(|v, _| {
+            ids_created
+                .iter()
+                .filter(|id| {
+                    v.items.values().any(|it| {
+                        it.kind == flynnos_assets::kinds::ASSET
+                            && it.fields.get("confirm") != Some(&json!("confirmed"))
+                            && id_str(self, v, it.id) == **id
+                    })
+                })
+                .collect()
+        });
+        waiting
+            .into_iter()
+            .map(|id| {
+                let mut w = json!({"path": "/ops", "code": "waits_for_confirm",
+                    "message": format!("{id} is added and unreviewed until Flynn (Face ID or Touch ID) or another agent under AS-002 confirms it")});
+                if let Some(u) = self.portal_url(id) {
+                    w["url"] = json!(u);
+                }
+                w
+            })
+            .collect()
+    }
+
     /// The exact `plan` call for ops `apply` refused to take without a plan
     /// (secrets masked as a re-plan masks them; none when a template would
     /// leak one).
@@ -2559,8 +2588,11 @@ where
                     data["comments"] = json!(comment_ids);
                     data["comment_items"] = json!(comment_pairs);
                 }
-                if !done.warnings.is_empty() {
-                    data["warnings"] = json!(done.warnings);
+                let waiting = self.waiting_assets(&ids_created);
+                let mut warnings = done.warnings;
+                warnings.extend(waiting);
+                if !warnings.is_empty() {
+                    data["warnings"] = json!(warnings);
                 }
                 if !c.replanned.is_empty() {
                     data["replanned"] =

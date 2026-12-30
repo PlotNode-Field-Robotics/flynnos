@@ -1342,8 +1342,13 @@ where
     /// The fields object of an item, limited to `sel` (or the summary fields).
     /// Is a field of this name Sensitive in any kind?
     pub(crate) fn is_sensitive_name(&self, name: &str) -> bool {
-        self.store.schema().kinds().iter().any(|k| {
-            k.field(name)
+        let schema = self.store.schema();
+        schema.kinds().iter().any(|k| {
+            // a create alias (`vin`) is as sensitive as the field it fills
+            let field = schema
+                .create_alias(&k.name, name)
+                .map_or(name, |(into, _)| into);
+            k.field(field)
                 .is_some_and(|f| flynnos_items::schema::is_sensitive(&f.ty))
         })
     }
