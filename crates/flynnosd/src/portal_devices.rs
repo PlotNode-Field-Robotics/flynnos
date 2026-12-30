@@ -24,7 +24,7 @@
 use crate::devices::LOOK_EVERY_S;
 use flynnos_devices::reach::{Reach, Verdict};
 use flynnos_items::ids::display;
-use flynnos_items::model::ItemState;
+use flynnos_items::model::{ItemState, View};
 use flynnos_portal_api::DeviceSource;
 use flynnos_tron::Tron;
 use flynnos_tron::interim::reach::job_id;
