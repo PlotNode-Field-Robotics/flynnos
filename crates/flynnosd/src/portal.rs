@@ -43,7 +43,7 @@ use flynnos_items::ids::display;
 use flynnos_mcp::{Core, Ident};
 use flynnos_portal_api::{
     ApiState, BuildInfo, CommandEnvelope, CommandReply, Commands, DenyAll, Hub, Limits, Mode,
-    OwnerPlanned, PortalAuth, StatusCode,
+    OwnerPlanned, PortalAuth, RevealAsset, StatusCode, reveal_action,
 };
 use flynnos_tron::Principal;
 use flynnos_tron::interim::{ApplyErr, ApplyOk, Done};
@@ -172,6 +172,25 @@ where
             .or_else(|| tron.forget_action(&me, n))
     }
 
+    fn reveal(
+        &self,
+        who: &Stamp,
+        proof: StepUp,
+        assets: &[RevealAsset],
+        auth_now: i64,
+    ) -> CommandReply {
+        let WhoPrincipal::Portal(p) = who.principal() else {
+            return forbidden();
+        };
+        let approved = proof.session_id() == p.session_id()
+            && proof.fresh(auth_now)
+            && proof.action() == reveal_action(p.session_id(), assets);
+        if !approved {
+            return forbidden();
+        }
+        self.read_hidden(assets)
+    }
+
     fn forget_read(&self, who: &Stamp, blob: &str) -> CommandReply {
         match who.principal() {
             WhoPrincipal::Portal(_) => self.read_file(blob),
@@ -237,6 +256,42 @@ impl<S: disc::Store> TronCommands<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// The hidden values of each asset at the version named; one that moved
+    /// on says `changed` and gives none. Read only, and never logged.
+    fn read_hidden(&self, assets: &[RevealAsset]) -> CommandReply {
+        let tron = &self.core.tron;
+        let schema = tron.reader().schema().clone();
+        let rows: Vec<Value> = tron.reader().read(|v, _| {
+            assets
+                .iter()
+                .map(|a| {
+                    let it = flynnos_items::plan::parse_id(&*schema, &a.id)
+                        .ok()
+                        .and_then(|id| v.items.get(&id))
+                        .filter(|i| i.kind == flynnos_assets::kinds::ASSET && !i.voided);
+                    let Some(it) = it else {
+                        return json!({"id": a.id, "changed": true});
+                    };
+                    if flynnos_items::engine::version_token(it.version) != a.version {
+                        return json!({"id": a.id, "changed": true});
+                    }
+                    let vin = it.fields.get("external_ids").and_then(|e| e.get("vin"));
+                    json!({
+                        "id": a.id,
+                        "version": a.version,
+                        "serial": it.fields.get("serial"),
+                        "plate": it.fields.get("plate"),
+                        "vin": vin,
+                    })
+                })
+                .collect()
+        });
+        CommandReply {
+            status: StatusCode::OK,
+            body: json!({"ok": true, "assets": rows}),
+        }
+    }
+
     /// Step-up part 1: plan as the owner on the web (TRON refuses every op
     /// a step-up may not run) and name the action the passkey must approve.
     fn owner_plan_as(
@@ -1477,6 +1532,49 @@ mod tests {
         let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
         let r = cmds.run_as("flynn", "portal:s-test-1", env);
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    }
+
+    #[test]
+    fn hidden_values_are_read_only_at_the_version_that_was_shown() {
+        let t = t("reveal");
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        t.cmds
+            .core
+            .tron
+            .apply_inline(
+                &agent,
+                &json!([{"op": "capture", "subject": "agent first"}]),
+                "key-rv-0001",
+            )
+            .unwrap();
+        let ops = json!([{"op": "create", "kind": "asset", "fields": {"name": "Synthetic truck",
+            "type": "vehicle", "serial": "SYNTH-SERIAL-1", "plate": "SYNTH-PLATE-2",
+            "external_ids": {"vin": "SYNTH-VIN-3"}}}]);
+        let plan = t.cmds.core.tron.plan(&agent, &ops, None).unwrap();
+        t.cmds
+            .core
+            .tron
+            .apply(&agent, plan.n, "key-rv-0002")
+            .unwrap();
+        let at = |version: &str| RevealAsset {
+            id: "AS-1".into(),
+            version: version.into(),
+        };
+        let shown = t.cmds.read_hidden(&[at("v:1")]).body;
+        assert_eq!(shown["assets"][0]["serial"], "SYNTH-SERIAL-1", "{shown}");
+        assert_eq!(shown["assets"][0]["plate"], "SYNTH-PLATE-2");
+        assert_eq!(shown["assets"][0]["vin"], "SYNTH-VIN-3");
+        for gone in [
+            at("v:2"),
+            RevealAsset {
+                id: "AS-9".into(),
+                version: "v:1".into(),
+            },
+        ] {
+            let r = t.cmds.read_hidden(std::slice::from_ref(&gone)).body;
+            assert_eq!(r["assets"][0]["changed"], true, "{r}");
+            assert!(!r.to_string().contains("SYNTH-"), "{r}");
+        }
     }
 
     #[test]
