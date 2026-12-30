@@ -2,7 +2,7 @@
 id: kora
 kind: web-screen
 summary: What is wrong on your devices, which one, what to do and since when, with a snooze for the phone notices
-spec_hash: 0000000000000000
+spec_hash: b65641d600b8dfbf
 ---
 
 # kora
