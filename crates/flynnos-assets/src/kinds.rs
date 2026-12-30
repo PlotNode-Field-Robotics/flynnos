@@ -80,10 +80,14 @@ pub fn external_key(source: &str) -> Option<&'static str> {
     }
 }
 
-/// Fields only a vehicle has.
-pub const VEHICLE_FIELDS: &[&str] = &["plate", "tire_size", "fuel"];
-/// Fields only a power asset has.
-pub const POWER_FIELDS: &[&str] = &["battery_profile"];
+/// The fields only some types take: the field, then those types. An asset
+/// with no type yet takes any of them.
+pub const TYPE_FIELDS: &[(&str, &[&str])] = &[
+    ("plate", &["vehicle", "trailer"]),
+    ("tire_size", &["vehicle", "trailer"]),
+    ("fuel", &["vehicle"]),
+    ("battery_profile", &["power", "battery"]),
+];
 
 fn text(max: usize) -> FieldType {
     FieldType::Text { max }
@@ -212,10 +216,10 @@ fn asset() -> KindSpec {
                 false,
                 "show it as a device in Home Assistant (default off; only a confirmed asset is shown)",
             ),
-            FieldSpec::new("plate", sensitive(text(20)), false, "vehicle only"),
-            FieldSpec::new("tire_size", text(40), false, "vehicle only"),
+            FieldSpec::new("plate", sensitive(text(20)), false, "vehicle or trailer"),
+            FieldSpec::new("tire_size", text(40), false, "vehicle or trailer"),
             FieldSpec::new("fuel", text(40), false, "vehicle only"),
-            FieldSpec::new("battery_profile", text(200), false, "power only"),
+            FieldSpec::new("battery_profile", text(200), false, "power or battery"),
             FieldSpec::new("tags", FieldType::SlugList { max_items: 20 }, false, "tags"),
         ],
     }

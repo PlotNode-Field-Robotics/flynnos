@@ -1384,3 +1384,26 @@ fn an_asset_takes_the_newer_types_and_tags() {
         json!([{"op":"create","kind":"asset","fields":{"name":"x","type":"spaceship"}}]),
     );
 }
+
+#[test]
+fn trailers_take_plate_and_tire_size_and_batteries_a_profile() {
+    let t = boot();
+    let a = agent();
+    t.create(
+        &a,
+        "asset",
+        json!({"name": "Test trailer", "type": "trailer", "plate": "SYNTH-1", "tire_size": "205/75R15"}),
+    );
+    t.create(
+        &a,
+        "asset",
+        json!({"name": "Test pack", "type": "battery", "battery_profile": "synthetic 48 V"}),
+    );
+    for fields in [
+        json!({"name": "x", "type": "trailer", "fuel": "diesel"}),
+        json!({"name": "x", "type": "solar_panel", "battery_profile": "no"}),
+        json!({"name": "x", "type": "battery", "plate": "SYNTH-2"}),
+    ] {
+        t.refused(&a, json!([{"op":"create","kind":"asset","fields":fields}]));
+    }
+}

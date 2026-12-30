@@ -28,8 +28,9 @@ An asset (`AS-n`) is a thing you own and look after: the truck, a charge control
 | `review` | `{confidence, reason, by, at}`: how sure an assessment was, from 0 to 1. Set by `assess`. |
 | `meter_defs` | Its meters, up to 30, each `{name, unit, kind}`. Add them with `add_meter`. |
 | `show_in_ha` | `true` shows it as a device in Home Assistant. Default is off, and only the owner may switch it on (rule `AS-010`). |
-| `plate`, `tire_size`, `fuel` | For a `vehicle` only. `plate` is sensitive. Another type is refused. |
-| `battery_profile` | For a `power` asset only, up to 200 characters |
+| `plate`, `tire_size` | For a `vehicle` or a `trailer`. `plate` is sensitive. Another type is refused. |
+| `fuel` | For a `vehicle` only |
+| `battery_profile` | For a `power` or `battery` asset, up to 200 characters. A `battery` is the pack itself; `power` is the gear that charges, converts or feeds it. |
 | `tags` | Up to 20 short tags (lower-case letters, digits, hyphens). The `tag` and `untag` ops work on them. |
 
 Sensitive fields show as `•••` in every read, and no filter or text search can use them.
