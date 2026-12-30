@@ -67,6 +67,46 @@ const HOSTS: &[(&str, &str, &str)] = &[
     ("command", "helpers", "Small helper programs"),
     (
         "command",
+        "tentacle",
+        "tentacle: Kora's probe on each device",
+    ),
+    (
+        "command",
+        "tentacle-act",
+        "tentacle-act: the root helper for signed orders",
+    ),
+    (
+        "command",
+        "tentacle-fleet",
+        "tentacle-fleet: updates every device's Tentacle",
+    ),
+    (
+        "command",
+        "flynnos-preview",
+        "flynnos-preview: thumbnails and text from stored files",
+    ),
+    (
+        "command",
+        "eg4-reader",
+        "eg4-reader: EG4 inverters to Home Assistant",
+    ),
+    (
+        "command",
+        "sok-reader",
+        "sok-reader: a SOK battery to Home Assistant",
+    ),
+    (
+        "command",
+        "eero-reader",
+        "eero-reader: the eero network to Home Assistant",
+    ),
+    (
+        "command",
+        "ecoflow-reader",
+        "ecoflow-reader: an EcoFlow power station to Home Assistant",
+    ),
+    (
+        "command",
         "flynnosd",
         "flynnosd: run it, look at it, and the options every command takes",
     ),
