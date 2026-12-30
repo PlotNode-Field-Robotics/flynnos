@@ -38,6 +38,7 @@ fn row(n: u64, title: &str) -> IndexRow {
         planned: None,
         blocked_by: vec![],
         other_blockers: 0,
+        unconfirmed: false,
     }
 }
 
@@ -64,6 +65,7 @@ fn gone(n: u64) -> IndexRow {
         planned: None,
         blocked_by: vec![],
         other_blockers: 0,
+        unconfirmed: false,
     }
 }
 
