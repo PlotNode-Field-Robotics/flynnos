@@ -1,6 +1,7 @@
 //! The [`Source`] trait the collector reads through, the injectable command
 //! [`Runner`], and the one `statvfs` call.
 
+use crate::limits::ServiceLimits;
 use crate::model::{Backup, CpuTimes, Disk, Memory, NetIf, OsInfo, TopProcs};
 use crate::throttle::Throttle;
 use std::io::Read;
@@ -37,6 +38,10 @@ pub trait Source: Send {
     }
     /// The newest Sea backup file (`None`: no backup folder here).
     fn backup(&mut self) -> Option<Backup> {
+        None
+    }
+    /// The service's own task and memory use and limits (Linux cgroup v2).
+    fn service_limits(&mut self) -> Option<ServiceLimits> {
         None
     }
 }
