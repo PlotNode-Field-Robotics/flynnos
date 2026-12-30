@@ -3,9 +3,17 @@
 //!
 //! **Only an allow-list is ever sent** ([`Class`]): an always-on device that
 //! went quiet, storage hardware trouble, a service the map expects that is
-//! not running, a disk that is nearly full, and one notice for a problem on
-//! several devices. Updates and restarts go into one short digest a day.
-//! Everything else stays in FlynnOS.
+//! not running, a disk that is nearly full, one notice for a problem on
+//! several devices, and anything else Kora rates urgent (the old alert event
+//! is off while this is on, so nothing urgent may be left without a way).
+//! Updates and restarts go into one short digest a day. Everything else stays
+//! in FlynnOS.
+//!
+//! **At night** (Flynn's rule, 2026-12-30) only a silent device, a disk
+//! fault, a problem on several devices and the FlynnOS service failing wake
+//! him. Kora runs inside `flynnosd`: while
+//! that is down she sends nothing. A dead FlynnOS is reported by the Home
+//! Assistant watcher (`flynnos_down_notice`), outside this program.
 //!
 //! **Before a notice goes:**
 //! * it has been open on every look for [`HOLD_MS`] (hardware trouble goes
@@ -67,6 +75,9 @@ const DISK: &[&str] = &[
     "fs_readonly",
     "usb_drive_dropped",
 ];
+/// The FlynnOS service; its restart loop wakes (a single failure it came back
+/// from does not).
+const CORE_UNIT: &str = "flynnosd.service";
 /// Playbooks of the daily digest, with the words for each.
 const DIGEST: &[(&str, &str)] = &[
     ("security_updates_waiting", "security updates waiting"),
@@ -97,18 +108,26 @@ pub enum Class {
     Service,
     Full,
     Several,
+    /// The FlynnOS service is in a restart loop but still comes up: a dead
+    /// one is reported from outside.
+    Core,
+    /// Urgent, and none of the above.
+    Urgent,
 }
 
 impl Class {
     /// Worth waking somebody.
     fn wakes(self) -> bool {
-        matches!(self, Class::Silent | Class::Disk | Class::Several)
+        matches!(
+            self,
+            Class::Silent | Class::Disk | Class::Several | Class::Core
+        )
     }
 
     /// Does the incident closing mean the problem is over? A hardware
     /// fault's incident closes when its lines stop, which proves nothing.
     fn can_clear(self) -> bool {
-        self != Class::Disk
+        !matches!(self, Class::Disk | Class::Urgent)
     }
 
     fn title(self, who: &str) -> String {
@@ -118,6 +137,8 @@ impl Class {
             Class::Service => format!("{who}: a service is down"),
             Class::Full => format!("{who}: a disk is nearly full"),
             Class::Several => format!("{who}: the same problem"),
+            Class::Urgent => format!("{who}: urgent problem"),
+            Class::Core => format!("{who}: FlynnOS is not staying up"),
         }
     }
 
@@ -128,6 +149,8 @@ impl Class {
             Class::Service => "A service is down",
             Class::Full => "A disk is nearly full",
             Class::Several => "The same problem on several devices",
+            Class::Core => "FlynnOS is not staying up",
+            Class::Urgent => "Urgent problem",
         }
     }
 
@@ -140,6 +163,8 @@ impl Class {
             Class::Service => "Something that should be running is not. Open Kora to see what.",
             Class::Full => "Free some space or add a disk.",
             Class::Several => "Check the router and internet first, then open Kora.",
+            Class::Urgent => "Kora rates a problem urgent. Open FlynnOS to see what it is.",
+            Class::Core => "The flynnosd service keeps failing. Check it on this device.",
         }
     }
 
@@ -154,10 +179,16 @@ impl Class {
             IncidentKind::Events => {
                 if DISK.iter().any(|p| has(p)) {
                     Some(Class::Disk)
+                } else if has("restart_loop")
+                    && r.events.iter().any(|e| e.message.starts_with(CORE_UNIT))
+                {
+                    Some(Class::Core)
                 } else if has(kora_core::expect::PLAYBOOK) {
                     Some(Class::Service)
                 } else if has("disk_full") {
                     Some(Class::Full)
+                } else if r.urgency == Urgency::Urgent {
+                    Some(Class::Urgent)
                 } else {
                     None
                 }
