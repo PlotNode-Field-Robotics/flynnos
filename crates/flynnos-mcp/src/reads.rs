@@ -1789,20 +1789,15 @@ where
                     .filter(|f| !filter.contains_key(f));
                 // a stage done by its status is closed for state (FT-904)
                 let closed = it.closed.is_some() || schema.settled(v, it);
-                if closed && by_id {
-                    let have = Some(self.pseudo(v, it, "id", now));
-                    let rank = flynnos_items::query::rank_of(&*schema, &it.kind, "id");
-                    let mut sink = Vec::new();
-                    if Self::cond(have.as_ref(), &filter["id"], rank, "/filter/id", &mut sink)
-                        && sink.is_empty()
-                    {
-                        closed_named.push(it.id);
-                    }
-                }
-                match state {
-                    "open" if closed => continue,
-                    "closed" if !closed => continue,
-                    _ => {}
+                let out_of_state = match state {
+                    "open" => closed,
+                    "closed" => !closed,
+                    _ => false,
+                };
+                // an id query still checks these, to say which ids the
+                // default state alone left out
+                if out_of_state && !by_id {
+                    continue;
                 }
                 if kinds.as_ref().is_some_and(|k| !k.contains(&it.kind)) {
                     continue;
@@ -1849,6 +1844,13 @@ where
                         }
                         Some(_) => {}
                     }
+                }
+                if ok && out_of_state {
+                    // only what state any would show
+                    if hidden_by.is_none() {
+                        closed_named.push(it.id);
+                    }
+                    continue;
                 }
                 if ok && let Some(f) = hidden_by {
                     *hidden.entry(f).or_default() += 1;
