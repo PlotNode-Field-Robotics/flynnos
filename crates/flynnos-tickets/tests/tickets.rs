@@ -547,6 +547,38 @@ fn a_parked_idea_does_not_wait_on_the_owner() {
     assert_eq!(count(), json!(4));
 }
 
+/// FT-2022: "Not now". A future `start` puts a ticket off: it does not wait
+/// on the owner until that day, then it does again.
+#[test]
+fn a_ticket_put_off_does_not_wait_on_the_owner_yet() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"plug it in","status":"waiting","waiting_on":"owner","start":"2999-01-01"}),
+    );
+    let due_again = t.create(
+        &a,
+        "task",
+        json!({"subject":"tap allow","status":"waiting","waiting_on":"owner","start":"2000-01-01"}),
+    );
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    assert_eq!(lane(&due_again), json!("needs_flynn"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(1));
+    t.run(
+        &a,
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"unset":["start"]}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+}
+
 #[test]
 fn lanes_follow_section_11() {
     let t = boot();
