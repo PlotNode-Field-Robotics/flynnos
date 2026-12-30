@@ -11,8 +11,9 @@
 //!
 //! **At night** (Flynn's rule, 2026-12-30) only a silent device, a disk
 //! fault, a problem on several devices and the FlynnOS service failing wake
-//! him. Kora runs inside `flynnosd`: while that is down she sends nothing, so
-//! a dead service has to be noticed from outside.
+//! him. Kora runs inside `flynnosd`: while
+//! that is down she sends nothing. A dead FlynnOS is reported by the Home
+//! Assistant watcher (`flynnos_down_notice`), outside this program.
 //!
 //! **Before a notice goes:**
 //! * it has been open on every look for [`HOLD_MS`] (hardware trouble goes
@@ -74,10 +75,9 @@ const DISK: &[&str] = &[
     "fs_readonly",
     "usb_drive_dropped",
 ];
-/// The FlynnOS service, and the playbooks that say it is down rather than
-/// that it failed once and came back.
+/// The FlynnOS service; its restart loop wakes (a single failure it came back
+/// from does not).
 const CORE_UNIT: &str = "flynnosd.service";
-const CORE: &[&str] = &["restart_loop", "expected_missing"];
 /// Playbooks of the daily digest, with the words for each.
 const DIGEST: &[(&str, &str)] = &[
     ("security_updates_waiting", "security updates waiting"),
@@ -108,7 +108,8 @@ pub enum Class {
     Service,
     Full,
     Several,
-    /// The FlynnOS service itself keeps failing: everything depends on it.
+    /// The FlynnOS service is in a restart loop but still comes up: a dead
+    /// one is reported from outside.
     Core,
     /// Urgent, and none of the above.
     Urgent,
@@ -166,7 +167,7 @@ impl Class {
             IncidentKind::Events => {
                 if DISK.iter().any(|p| has(p)) {
                     Some(Class::Disk)
-                } else if CORE.iter().any(|p| has(p))
+                } else if has("restart_loop")
                     && r.events.iter().any(|e| e.message.starts_with(CORE_UNIT))
                 {
                     Some(Class::Core)
