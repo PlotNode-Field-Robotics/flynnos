@@ -523,12 +523,28 @@ fn a_parked_idea_does_not_wait_on_the_owner() {
     assert!(!warned(
         json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"waiting_on":"later: after the roof"}}])
     ));
+    // unparking leaves a waiting status, so the planner drops `waiting_on`:
+    // the idea waits on him again only when it names him again
     t.run(
         &a,
         json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"status":"exploring"}}]),
     );
+    assert_eq!(lane(&parked), json!("in_progress"));
+    assert_eq!(count(), json!(2));
+    t.run(
+        &a,
+        json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"waiting_on":"owner: build it?"}}]),
+    );
     assert_eq!(lane(&parked), json!("needs_flynn"));
     assert_eq!(count(), json!(3));
+    // a ticket being worked on that names him still waits on him
+    let doing = t.create(
+        &a,
+        "task",
+        json!({"subject":"half done","status":"doing","waiting_on":"owner: one photo"}),
+    );
+    assert_eq!(lane(&doing), json!("needs_flynn"));
+    assert_eq!(count(), json!(4));
 }
 
 #[test]
