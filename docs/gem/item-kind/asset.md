@@ -2,7 +2,7 @@
 id: asset
 kind: item-kind
 summary: A thing you own and look after, with its meters, where it is now and the work done to it
-spec_hash: 56e625e2a19da2c5
+spec_hash: 4472392d8d9713ae
 ---
 
 # asset
@@ -15,7 +15,7 @@ An asset (`AS-n`) is a thing you own and look after: the truck, a charge control
 |---|---|
 | `name` | Required. What people call it, up to 120 characters. |
 | `handle` | A short unique name such as `kia` or `cc-2`: lower-case letters, digits and hyphens, up to 40. Two live assets cannot share one (rule `AS-001`). |
-| `type` | `vehicle`, `power`, `appliance`, `computer`, `network`, `phone`, `camera`, `generator`, `tool`, `home_system`, `property` or `software` |
+| `type` | `vehicle`, `power`, `appliance`, `computer`, `network`, `phone`, `camera`, `generator`, `tool`, `home_system`, `property`, `software`, `tv`, `furniture`, `trailer`, `drone`, `battery`, `solar_panel` or `other` (use `other` when none fits) |
 | `lifecycle` | `in_service` (the default), `stored`, `broken`, `retired` or `sold` |
 | `make`, `model` | The maker and the model, up to 100 characters each |
 | `serial` | The serial number. Sensitive. |
@@ -30,6 +30,7 @@ An asset (`AS-n`) is a thing you own and look after: the truck, a charge control
 | `show_in_ha` | `true` shows it as a device in Home Assistant. Default is off, and only the owner may switch it on (rule `AS-010`). |
 | `plate`, `tire_size`, `fuel` | For a `vehicle` only. `plate` is sensitive. Another type is refused. |
 | `battery_profile` | For a `power` asset only, up to 200 characters |
+| `tags` | Up to 20 short tags (lower-case letters, digits, hyphens). The `tag` and `untag` ops work on them. |
 
 Sensitive fields show as `•••` in every read, and no filter or text search can use them.
 

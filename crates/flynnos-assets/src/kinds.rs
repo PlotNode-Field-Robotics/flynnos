@@ -36,6 +36,13 @@ pub const TYPES: &[&str] = &[
     "home_system",
     "property",
     "software",
+    "tv",
+    "furniture",
+    "trailer",
+    "drone",
+    "battery",
+    "solar_panel",
+    "other",
 ];
 /// Where an asset is in its life. The first is a new asset's default.
 pub const LIFECYCLES: &[&str] = &["in_service", "stored", "broken", "retired", "sold"];
@@ -209,6 +216,7 @@ fn asset() -> KindSpec {
             FieldSpec::new("tire_size", text(40), false, "vehicle only"),
             FieldSpec::new("fuel", text(40), false, "vehicle only"),
             FieldSpec::new("battery_profile", text(200), false, "power only"),
+            FieldSpec::new("tags", FieldType::SlugList { max_items: 20 }, false, "tags"),
         ],
     }
 }

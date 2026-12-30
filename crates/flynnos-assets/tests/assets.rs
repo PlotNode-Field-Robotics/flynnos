@@ -1352,3 +1352,35 @@ fn asset_ops_take_ids_as_typed() {
     );
     assert_eq!(t.item(&t.created(&c)).fields["corrects"], json!(r));
 }
+
+#[test]
+fn an_asset_takes_the_newer_types_and_tags() {
+    let t = boot();
+    let types = [
+        "tv",
+        "furniture",
+        "trailer",
+        "drone",
+        "battery",
+        "solar_panel",
+        "other",
+    ];
+    for ty in types {
+        let id = t.create(&agent(), "asset", json!({"name": ty, "type": ty}));
+        assert_eq!(t.item(&id).fields["type"], json!(ty));
+    }
+    let id = t.create(
+        &agent(),
+        "asset",
+        json!({"name": "Synthetic shelf", "tags": ["shop"]}),
+    );
+    t.run(&agent(), json!([{"op":"tag","id":id,"tags":["spare"]}]));
+    assert_eq!(t.item(&id).fields["tags"], json!(["shop", "spare"]));
+    t.run(&agent(), json!([{"op":"untag","id":id,"tags":["shop"]}]));
+    assert_eq!(t.item(&id).fields["tags"], json!(["spare"]));
+    // a type outside the list is still refused
+    t.refused(
+        &agent(),
+        json!([{"op":"create","kind":"asset","fields":{"name":"x","type":"spaceship"}}]),
+    );
+}
