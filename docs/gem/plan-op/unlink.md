@@ -2,7 +2,7 @@
 id: unlink
 kind: plan-op
 summary: Take a link away, by its LK number or by its ends
-spec_hash: 98953f71babf8cc3
+spec_hash: ad4548c8c8086628
 ---
 
 # unlink

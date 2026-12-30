@@ -2,7 +2,7 @@
 id: void
 kind: plan-op
 summary: Hide an item as a mistake; it is not erased
-spec_hash: 2384f0989d0d1323
+spec_hash: 5d20e87588a630cd
 ---
 
 # void
@@ -14,8 +14,7 @@ Voids an item that should never have been made. It is hidden, not erased, and th
 - `id`: the item. A closed item may be voided.
 - `expected_version`: the `v` you read (see [update](../plan-op/update.md); `targets` and `where` work too).
 - `unlink` (optional): `true` also removes the item's links to and from other items in the same write, each one recorded like an `unlink`. Its attachment links go too; the files stay stored.
-
-- `note` (optional): the same as `reason`, so the word `close` takes works here too. Kept in the item's history, not written as a comment.
+- `note` (optional): the same as `reason`, so the word `close` takes works here too. Kept in the item's history, not written as a comment. Send `note` or `reason`, not both. In a `for_each` template the note takes no `{i}` or `{value}`.
 
 ## What comes back
 

@@ -2266,10 +2266,25 @@ where
                 && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
             {
                 if t.get("op").and_then(Value::as_str) == Some("void")
-                    && !t.contains_key("reason")
                     && let Some(n) = t.remove("note")
                 {
-                    t.insert("reason".into(), n);
+                    let tp = format!("{path}/template/note");
+                    if t.contains_key("reason") || o_has_reason {
+                        problems.push(note_and_reason(tp));
+                    } else if n.as_str().is_some_and(has_placeholder) {
+                        // the reason is one for the whole for_each, so a
+                        // placeholder would be stored as written
+                        problems.push(
+                            Problem::new(
+                                tp,
+                                "invalid_argument",
+                                "a void's note is one reason for the whole for_each, so it takes no {i} or {value}",
+                            )
+                            .fix("write words that fit every item, or send one void op per item"),
+                        );
+                    } else {
+                        t.insert("reason".into(), n);
+                    }
                 }
                 let reason = t.remove("reason");
                 if reason.is_some() && o_has_reason {
@@ -2311,10 +2326,13 @@ where
             // comment of its own, takes `note` as its reason
             if let Some(o) = op.as_object_mut()
                 && o.get("op").and_then(Value::as_str) == Some("void")
-                && !o.contains_key("reason")
                 && let Some(n) = o.remove("note")
             {
-                o.insert("reason".into(), n);
+                if o.contains_key("reason") {
+                    problems.push(note_and_reason(format!("{path}/note")));
+                } else {
+                    o.insert("reason".into(), n);
+                }
             }
             if let Some(o) = op.as_object_mut()
                 && let Some(r) = o.remove("reason")
@@ -3018,6 +3036,23 @@ fn comment_preview(p: &mut Planned, comments: &[(u64, String)], at: &[String]) {
             "body_chars": body.chars().count(),
         }));
     }
+}
+
+/// A void sent both `note` and `reason`: one field under two names (FT-336).
+fn note_and_reason(path: String) -> Problem {
+    Problem::new(
+        path,
+        "invalid_argument",
+        "note and reason name the same thing on a void; send one",
+    )
+}
+
+/// `{i}`, `{value}`, `{value.key}` or `{prev}` not written as `{{..}}`.
+fn has_placeholder(text: &str) -> bool {
+    ["{i}", "{value}", "{value.", "{prev}"].iter().any(|p| {
+        text.match_indices(p)
+            .any(|(i, _)| !text[..i].ends_with('{'))
+    })
 }
 
 #[cfg(test)]

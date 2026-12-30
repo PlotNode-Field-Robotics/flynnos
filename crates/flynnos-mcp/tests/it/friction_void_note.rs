@@ -41,10 +41,29 @@ fn void_takes_note_and_unlink_takes_from() {
         "apply",
         json!({"ops":[{"op":"link","from":x,"type":"blocks","to":y}],"idempotency_key":"k-vn-0013"}),
     );
-    a.ok(
+    let u = a.ok(
         "plan",
         json!({"ops":[{"op":"unlink","from":x,"type":"blocks","to":y}]}),
     );
+    a.ok(
+        "apply",
+        json!({"plan_id":u["plan_id"],"idempotency_key":"k-vn-0015"}),
+    );
+    let got = a.ok("get", json!({"ids":[x],"view":"full"}));
+    assert!(!got.to_string().contains("blocks"), "{got}");
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"void","id":y,"expected_version":"v:1","note":"a","reason":"b"}]}),
+    );
+    assert!(
+        err && sc.to_string().contains("name the same thing"),
+        "{sc}"
+    );
+    let (sc, err) = a.call(
+        "plan",
+        json!({"ops":[{"op":"for_each","values":[y.clone()],"template":{"op":"void","id":"{value}","expected_version":"v:1","note":"twin of {value}"}}]}),
+    );
+    assert!(err && sc.to_string().contains("takes no {i}"), "{sc}");
     let p = a.ok(
         "plan",
         json!({"ops":[{"op":"void","id":y,"expected_version":"v:1","note":"made twice"}]}),
