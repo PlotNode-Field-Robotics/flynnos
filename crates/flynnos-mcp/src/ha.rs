@@ -8,11 +8,11 @@ use crate::result::{error, read_ok};
 use flynnos_devices::mask::{MASK, Masker};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Machine;
-use flynnos_ha::lovelace;
 use flynnos_ha::{
     Failed, Ha, for_record, is_read_rest, is_read_tool, is_read_ws, keep_owner, key_owner,
     normal_path, tidy,
 };
+use flynnos_ha::{lovelace, patch};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -32,6 +32,22 @@ enum Ask<'a> {
     Rest(&'a str, &'a str),
     /// One card of a dashboard (FT-801).
     Card,
+    /// A few values of a saved config, by its REST path (FT-336).
+    Patch(&'a str),
+}
+
+/// The path of one saved automation, script or scene, with or without a
+/// method in front.
+fn config_path(name: &str) -> Option<&str> {
+    let p = match name.split_once(' ') {
+        Some((m, p)) => method(m).map(|_| p.trim_start())?,
+        None => name,
+    };
+    let id = ["automation", "script", "scene"]
+        .iter()
+        .find_map(|k| p.strip_prefix(&format!("/api/config/{k}/config/")))?;
+    let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    (!id.is_empty() && id.bytes().all(plain)).then_some(p)
 }
 
 /// Where the state before a change can be read, for what Home Assistant
@@ -225,6 +241,14 @@ where
         let ask = match what {
             "tools" => None,
             "card" => Some(Ask::Card),
+            "patch" => match config_path(name) {
+                Some(p) => Some(Ask::Patch(p)),
+                None => {
+                    return bad(
+                        "patch needs name: the config's path, like /api/config/automation/config/<id> (or script, or scene)",
+                    );
+                }
+            },
             _ if name.is_empty() => return bad("name says what to call; do tools lists the tools"),
             "tool" => Some(Ask::Tool(name)),
             "ws" => Some(Ask::Ws(name)),
@@ -263,6 +287,9 @@ where
         if matches!(ask, Some(Ask::Card)) {
             return self.ha_card(&ha, &m, args, &sent, who, &hide);
         }
+        if let Some(Ask::Patch(path)) = ask {
+            return self.ha_patch(&ha, &m, path, args, &sent, who, &hide);
+        }
 
         // the tool list is needed to list them, and to know what one does
         let tools = match &ask {
@@ -298,7 +325,7 @@ where
             },
             Ask::Ws(k) => is_read_ws(k, &sent),
             Ask::Rest(m, p) => is_read_rest(m, p),
-            Ask::Card => false,
+            Ask::Card | Ask::Patch(_) => false,
         };
         let run = || match &ask {
             Ask::Tool(n) => ha
@@ -317,7 +344,7 @@ where
                 let body = Value::Object(sent.clone());
                 ha.rest(m, p, (*m != "GET" && !sent.is_empty()).then_some(&body))
             }
-            Ask::Card => unreachable!("answered above"),
+            Ask::Card | Ask::Patch(_) => unreachable!("answered above"),
         };
         if reads {
             // FT-999: the states list comes short, matched on names only
@@ -523,6 +550,154 @@ where
                 self.ha_trouble(m, Some(no), &f)
             }
         }
+    }
+
+    /// `do patch` (FT-336): change named values of an automation, script or
+    /// scene. The config is read here, edited here and saved only if a fresh
+    /// read just before the save is the same, so nothing is retyped and
+    /// nothing else in it moves. Without `dry_run: false` it only shows.
+    #[allow(clippy::too_many_arguments)]
+    fn ha_patch(
+        &self,
+        ha: &Ha,
+        m: &Machine,
+        path: &str,
+        args: &Value,
+        sent: &Map<String, Value>,
+        who: &Ident,
+        hide: &Masker,
+    ) -> CallToolResult {
+        let bad = |s: &str| error("invalid_argument", s, json!({}), &[]);
+        let (edits, dry) = match patch::parse(sent) {
+            Ok(p) => p,
+            Err(e) => return bad(&e),
+        };
+        if Value::Object(sent.clone()).to_string().contains(MASK) {
+            return bad(
+                "an edit holds \"[masked]\": a value FlynnOS hid when it was read. Leave it out or ask Flynn",
+            );
+        }
+        let bytes = num(args, "max_bytes", BYTES_DEFAULT).clamp(1000, BYTES_MAX) as usize;
+        let why = args["why"].as_str().filter(|w| !w.trim().is_empty());
+        // only a save needs a writer and a why
+        let saver = if dry {
+            None
+        } else {
+            if let Some(r) = self.device_door(who, Scope::Write) {
+                return r;
+            }
+            let actor = match self.writer("home_assistant", who, true) {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+            let Some(why) = why else {
+                return bad("patch with dry_run false changes the config: say why");
+            };
+            Some((actor, why))
+        };
+        let old = match ha.rest("GET", path, None) {
+            Ok(v) => v,
+            Err(f) => return self.ha_trouble(m, None, &hidden(hide, f)),
+        };
+        // what is shown of a value is what a read would show of it
+        let seen = |v: &Value| hide.json(&tidy(v.clone(), None));
+        let shown_old = seen(&old);
+        let mut new = old.clone();
+        let made = match patch::apply(&mut new, &edits) {
+            Ok(d) => d,
+            Err(patch::Refused::Bad(e)) => return bad(&e),
+            Err(patch::Refused::Differs(at)) => {
+                return error(
+                    "conflict",
+                    format!("{at} does not hold the was you sent, so nothing was saved"),
+                    json!({"device": m.id, "at": at, "now": shown_old.pointer(&at),
+                        "untrusted_device_data": true}),
+                    &[],
+                );
+            }
+        };
+        if let Some(why) = patch::power_refusal(&old, &new, &made) {
+            return error("not_permitted", why, json!({"device": m.id}), &[]);
+        }
+        let stray = patch::outside(&old, &new, &made);
+        if !stray.is_empty() {
+            return error(
+                "illegal_state",
+                "the edits would change more than the places they name, so nothing was saved",
+                json!({"device": m.id, "also_changed": stray}),
+                &[],
+            );
+        }
+        let rows = |old: &Value, new: &Value| -> Value {
+            Value::Array(
+                made.iter()
+                    .map(|d| {
+                        let mut r = json!({"at": d.at()});
+                        if let Some(v) = d.before.as_deref().and_then(|p| old.pointer(p)) {
+                            r["before"] = v.clone();
+                        }
+                        if let Some(v) = d.after.as_deref().and_then(|p| new.pointer(p)) {
+                            r["after"] = v.clone();
+                        }
+                        r
+                    })
+                    .collect(),
+            )
+        };
+        let changed = output(&rows(&shown_old, &seen(&new)), bytes);
+        let Some((actor, why)) = saver.filter(|_| new != old) else {
+            return read_ok(json!({"device": m.id, "saved": false, "dry_run": dry,
+                "changed": changed,
+                "note": if new == old { "the config already holds these values" }
+                    else { "nothing was saved: to save, send again with dry_run false and why" }}));
+        };
+        let p = self.principal(&actor);
+        let label = hide.text(&format!(
+            "patch {path} {}",
+            rows(&for_record(old.clone()), &for_record(new.clone()))
+        ));
+        let no = match self
+            .tron
+            .sent_intent(&p, &m.id, "ha.change", &label, &hide.text(why))
+        {
+            Ok(n) => n,
+            Err(e) => {
+                return error(
+                    "unavailable",
+                    format!("the change could not be recorded ({e}), so it was not sent"),
+                    json!({"device": m.id}),
+                    &[],
+                );
+            }
+        };
+        // the check: what is there now is what was read
+        if ha.rest("GET", path, None).ok().as_ref() != Some(&old) {
+            let why = "the config changed, or could not be read again, after it was read";
+            self.tron.sent_outcome(&p, no, Some(false), why);
+            return error(
+                "conflict",
+                format!("{why}, so nothing was saved: send the same call again"),
+                json!({"device": m.id, "record": no}),
+                &[],
+            );
+        }
+        if let Err(f) = ha.rest("POST", path, Some(&new)) {
+            let f = hidden(hide, f);
+            self.tron
+                .sent_outcome(&p, no, (!f.sent).then_some(false), &f.message);
+            return self.ha_trouble(m, Some(no), &f);
+        }
+        self.tron.sent_outcome(&p, no, Some(true), "done");
+        let read_back = match ha.rest("GET", path, None) {
+            Ok(back) if back == new => json!("as sent"),
+            Ok(back) => json!({"differs_at": patch::differs(&new, &back),
+                "note": "Home Assistant keeps it differently than sent: read it"}),
+            Err(_) => json!("could not be read back: read it"),
+        };
+        read_ok(json!({"device": m.id, "record": no, "saved": true,
+            "changed": changed, "read_back": read_back,
+            // the whole config as it was, to put it back
+            "before": output(&shown_old, bytes)}))
     }
 
     fn ha_trouble(&self, m: &Machine, no: Option<u64>, f: &Failed) -> CallToolResult {

@@ -2,7 +2,7 @@
 id: home_assistant
 kind: mcp-tool
 summary: Do anything in Home Assistant, from any chat
-spec_hash: 01eb0989bb8ba6ed
+spec_hash: 9f9f4f6eafb91790
 ---
 
 # home_assistant
@@ -15,13 +15,14 @@ Nothing is blocked. Ask Flynn before changing solar or battery settings, before 
 
 ## What it needs
 
-`do` (required) picks one of five:
+`do` (required) picks one of six:
 
 - `tools`: the tools of Home Assistant's own MCP server, one line each, and whether each one changes something. With a `name`: that tool's arguments.
 - `tool`: runs one of those tools. They are the easy way for devices, areas, integrations, history and logs.
 - `ws`: any WebSocket command, the ones Home Assistant's own screens use. This is the way for dashboards (`lovelace/config`, `lovelace/config/save`), traces, backups, and apps (`supervisor/api`).
 - `rest`: any request of the REST API. Automations, scripts and scenes are saved this way.
 - `card`: changes one card of a dashboard, without sending the whole dashboard back. See "Change one card" below.
+- `patch`: changes named values of an automation, script or scene, without sending it back. See "Change a few values" below.
 
 The other arguments:
 
@@ -52,9 +53,20 @@ A view can be named by its `path` or `title` too: `views[media].cards[2]`. Cards
 
 The answer is short: `done` (`added`, `replaced` or `removed`), `path` with numbers only, `before` and `after` (each card's type and title), `old_card` (the whole card that was replaced or removed, so `add` can put it back), `cards_there` (how many cards that list held before and after) and `config_hash` of what was read and what was saved. Like any change it needs `why` and is recorded first.
 
+## Change a few values
+
+`patch` takes `name`, the config's path (`/api/config/automation/config/<id>`, or `script`, or `scene`), and `args`:
+
+- `edits`: up to 50 of `{"at": "/actions/0/delay", "value": 5, "was": 4}` or `{"at": "/conditions/1", "remove": true}`. `at` is a JSON pointer into the config as read; `-` as the last part adds to the end of a list. `was` is optional: when it is not what is there, nothing is saved (`conflict`). Edits may not overlap, and a list you remove from takes no other edit in the same call. `/id` is not edited.
+- `dry_run`: `true` when left out. The answer then shows each place `before` and `after` and nothing is saved. Send `false`, with `why`, to save.
+
+ARCADE reads the config, makes the edits, reads it again just before saving and saves only if it has not moved. After saving it reads once more: `read_back` says `as sent`, or where Home Assistant keeps it differently. `before` has the whole config as it was.
+
+**Power equipment.** If the config names a battery, inverter, EcoFlow, EG4, SOK, solar, generator or charger anywhere, or targets by `device_id`, `area_id`, `floor_id` or `label_id`, `patch` changes only words: an `alias`, a `description`, or the `message` or `title` of a `notify` step. Everything else is refused (`not_permitted`), thresholds in triggers and conditions included. It goes by names, so a plug with a neutral name is not recognised: the rule to ask Flynn first still holds.
+
 ## Save an automation
 
-Saving replaces the whole automation, so read it first. Its id is the `id` in its settings, not its entity id. For a new one, take an id nobody uses, such as the time in milliseconds. Home Assistant checks it and uses it at once.
+Saving replaces the whole automation, so read it first. To change a few values use `patch`. Its id is the `id` in its settings, not its entity id. For a new one, take an id nobody uses, such as the time in milliseconds. Home Assistant checks it and uses it at once.
 
 Home Assistant is only contacted on the home network, and one call may take up to a minute.
 
