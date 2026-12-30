@@ -278,13 +278,14 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "home_assistant",
             title: "Home Assistant",
-            description: "Everything in Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (name: its arguments). do tool: run one. do ws: WebSocket command, like trace/list. do rest: save an automation: \"POST /api/config/automation/config/<id>\". do patch (that path; script, scene too): change values, no retyping: {\"edits\":[{\"at\":\"/actions/0/delay\",\"value\":5,\"was\":4}]} shows the diff; dry_run false saves. do card: add/remove one dashboard card (name: url_path). Example: {\"do\":\"rest\",\"name\":\"GET /api/states\"}. Saving overwrites: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
+            description: "All of Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (name: arguments). do tool: run one. do ws: WebSocket command (trace/list). do rest: save an automation: \"POST /api/config/automation/config/<id>\". do patch (that path; script, scene too): change values, no retyping: {\"edits\":[{\"at\":\"/actions/0/delay\",\"value\":5,\"was\":4}]} shows the diff; dry_run false saves. do card: add/remove one dashboard card (name: url_path). Example: {\"do\":\"rest\",\"name\":\"GET /api/states\"}. Saves overwrite: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
             schema: obj(json!({
                 "do":{"enum":["tools","tool","ws","rest","card","patch"]},
                 "name":{"type":"string","maxLength":2000},
                 "args":{"type":"object"},
                 "why":{"type":"string","maxLength":200,"description":"Needed for changes."},
-                "match":{"type":"string","maxLength":120,"description":"Keep only list entries holding this text."},
+                "match":{"type":"string","maxLength":120,"description":"Keep list entries with this text."},
+                "fields":{"type":"array","description":"Pointers kept: /flow_id"},
                 "max_bytes":{"type":"integer"}
             }), vec!["do"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: true,

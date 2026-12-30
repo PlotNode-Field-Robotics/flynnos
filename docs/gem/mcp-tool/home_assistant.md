@@ -2,7 +2,7 @@
 id: home_assistant
 kind: mcp-tool
 summary: Do anything in Home Assistant, from any chat
-spec_hash: 9f9f4f6eafb91790
+spec_hash: bf0be94d63b1c3c5
 ---
 
 # home_assistant
@@ -30,6 +30,7 @@ The other arguments:
 - `args`: the tool's arguments, the other fields of the WebSocket command, or the body of the REST request.
 - `why`: needed for anything that is not plainly a read. A webhook counts as a change, also with `GET` and however its path is written. Up to 200 characters, kept with the record.
 - `match`: keeps only the list entries that hold this text, in any case. An empty list then means that no entry holds it. Use it on long lists such as all states; on `GET /api/states` it looks at the entity_id and the name only.
+- `fields`: up to 20 places to keep from the answer, as JSON pointers (`/flow_id`, `/result/0/id`; a bare name is one at the top). The answer holds each under its pointer and leaves the rest out, before any cut for size. On a list each entry is picked, unless the pointer starts with a number. A place that is not there is left out. It does not apply to `tools`, `card` or `patch`.
 - `max_bytes`: how much of the answer comes back, 12000 when left out, up to 200000.
 - `session`: your session handle, see [brief](../mcp-tool/brief.md).
 

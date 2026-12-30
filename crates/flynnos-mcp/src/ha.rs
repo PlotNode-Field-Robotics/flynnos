@@ -282,8 +282,14 @@ where
         };
         let bytes = num(args, "max_bytes", BYTES_DEFAULT).clamp(1000, BYTES_MAX) as usize;
         let only = args["match"].as_str();
+        let want = match wanted(&args["fields"]) {
+            Ok(w) => w,
+            Err(e) => return bad(e),
+        };
         let hide = Masker::new([ha.key().to_owned()]);
-        let give = |v: Value, only: Option<&str>| output(&hide.json(&tidy(v, only)), bytes);
+        // masked by key name first, then picked, then cut
+        let give =
+            |v: Value, only: Option<&str>| output(&hide.json(&select(tidy(v, only), &want)), bytes);
         if matches!(ask, Some(Ask::Card)) {
             return self.ha_card(&ha, &m, args, &sent, who, &hide);
         }
@@ -348,8 +354,8 @@ where
         };
         if reads {
             // FT-999: the states list comes short, matched on names only
-            let states =
-                matches!(ask, Ask::Rest("GET", p) if p.split('?').next() == Some("/api/states"));
+            let states = want.is_empty()
+                && matches!(ask, Ask::Rest("GET", p) if p.split('?').next() == Some("/api/states"));
             return match run() {
                 Ok(v) if states => {
                     let rows = short_states(&tidy(v, None), only);
@@ -732,6 +738,49 @@ fn hidden(hide: &Masker, f: Failed) -> Failed {
     }
 }
 
+/// The most `fields` one call takes.
+const MAX_FIELDS: usize = 20;
+
+/// `fields` as JSON pointers; a bare name is one at the top.
+fn wanted(v: &Value) -> Result<Vec<String>, &'static str> {
+    const HOW: &str = "fields is a list of up to 20 places, like [\"/flow_id\",\"/result/0/id\"]";
+    let list = match v {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(a) if a.len() <= MAX_FIELDS => a,
+        _ => return Err(HOW),
+    };
+    list.iter()
+        .map(|f| match f.as_str() {
+            Some(s) if s.starts_with('/') => Ok(s.to_owned()),
+            Some(s) if !s.is_empty() => Ok(format!("/{s}")),
+            _ => Err(HOW),
+        })
+        .collect()
+}
+
+/// Only the places asked for, each under its own name; a list is picked
+/// entry by entry unless the place starts with a number. A place that is not
+/// there is left out. Nothing asked: all of it.
+fn select(v: Value, want: &[String]) -> Value {
+    if want.is_empty() {
+        return v;
+    }
+    let pick = |v: &Value| {
+        Value::Object(
+            want.iter()
+                .filter_map(|p| Some((p.clone(), v.pointer(p)?.clone())))
+                .collect(),
+        )
+    };
+    let indexed = want
+        .iter()
+        .any(|p| p[1..].starts_with(|c: char| c.is_ascii_digit()));
+    match &v {
+        Value::Array(a) if !indexed => Value::Array(a.iter().map(pick).collect()),
+        _ => pick(&v),
+    }
+}
+
 /// Home Assistant's answer, marked as outside data and cut to `bytes`. A
 /// list is cut between entries and an object between keys, going into the
 /// first one that does not fit, so what is there is whole JSON, with
@@ -978,6 +1027,23 @@ mod tests {
             "unit": "%", "name": "Pack battery"})]
         );
         assert_eq!(short_states(&v, None).0.len(), 2);
+    }
+
+    #[test]
+    fn only_the_asked_fields_are_kept() {
+        let w = wanted(&json!(["flow_id", "/data/0"])).unwrap();
+        let v = json!({"flow_id": "f1", "data": [7, 8], "schema": "x".repeat(9000)});
+        assert_eq!(
+            select(v.clone(), &w),
+            json!({"/flow_id": "f1", "/data/0": 7})
+        );
+        assert_eq!(select(v.clone(), &[]), v);
+        let w = wanted(&json!(["id"])).unwrap();
+        assert_eq!(
+            select(json!([{"id": 1, "x": 2}, {"x": 3}]), &w),
+            json!([{"/id": 1}, {}])
+        );
+        assert!(wanted(&json!("id")).is_err() && wanted(&json!([1])).is_err());
     }
 
     #[test]
