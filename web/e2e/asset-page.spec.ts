@@ -1,5 +1,5 @@
 import { expect, openShell, test } from './fixtures';
-import { newState } from './mockapi';
+import { newRegistry, newState } from './mockapi';
 import type { Page } from '@playwright/test';
 
 // An asset's page (FT-2012): edit its fields, and the boxes for hidden ones.
@@ -8,6 +8,23 @@ import type { Page } from '@playwright/test';
 const field = (name: string, value: unknown) => ({ name, type: 'text', value, prov: 'agent' });
 
 type Asset = { v: string; fields: ReturnType<typeof field>[]; attachments: unknown[] };
+
+/** The mock's registry with the asset kind's two choice lists, as the server sends them. */
+function registry() {
+  const r = newRegistry();
+  r.kinds.push({
+    ...r.kinds[0]!,
+    name: 'asset',
+    prefix: 'AS',
+    label: 'Assets',
+    singular: 'asset',
+    fields: [
+      { name: 'type', type: 'select', required: false, options: ['vehicle', 'tool', 'other'] },
+      { name: 'lifecycle', type: 'select', required: false, options: ['in_service', 'stored', 'sold'] },
+    ],
+  });
+  return r;
+}
 
 async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof field>[] = []) {
   const detail = structuredClone(newState().detail) as Record<string, unknown>;
@@ -29,7 +46,7 @@ async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof fie
     history: [],
     asset: { meters: [{ name: 'runtime', unit: 'h', kind: 'counter', value: 12, at: '2026-01-02' }], location: null, log: [], devices: [] },
   };
-  const state = await openShell(page, '/', { detail } as never);
+  const state = await openShell(page, '/', { detail, registry: registry() } as never);
   const asset = (state.detail as Record<string, unknown>)['AS-1'] as Asset;
   await page.goto('/i/AS-1');
   const panel = page.getByTestId('asset-panel');
@@ -169,19 +186,45 @@ test('a photo is added, retried, refused for size, and removed', async ({ page }
 });
 
 test('a ticket is linked to an asset and unlinked', async ({ page }) => {
-  const { state } = await openAsset(page);
-  const area = (page.viewportSize()?.width ?? 0) >= 1100 ? page.locator('[data-ticket-pane]') : page.getByRole('main');
+  const { asset } = await openAsset(page);
+  // the mock's own link writer does not know `about`, so this test writes it
+  const links = (asset as Asset & { links: unknown[] }).links;
+  const sent: { op: string; [k: string]: unknown }[] = [];
+  await page.route('**/api/v1/command', async (route) => {
+    const env = route.request().postDataJSON() as { mode: string; ops?: typeof sent };
+    if (env.mode === 'plan') {
+      sent.push(...(env.ops ?? []));
+      return route.fulfill({ json: { ok: true, plan_id: 'pl-1', preview: [], warnings: [] } });
+    }
+    if (sent.at(-1)?.op === 'unlink') links.length = 0;
+    else links.push({ link: 'ln-1', ty: 'about', dir: 'in', says: 'subject of', removable: true, id: 'FT-1', kind: 'task', title: 'Synthetic task', status: 'open', closed: false });
+    return route.fulfill({ json: { ok: true, receipt: 'rc-1' } });
+  });
+  const area = page.getByRole('main');
   await area.getByRole('tab', { name: /^Links/ }).click();
-  const links = area.getByRole('tabpanel');
-  await links.getByTestId('add-link').click();
-  const form = links.getByTestId('link-form');
+  const tab = area.getByRole('tabpanel');
+  await tab.getByTestId('add-link').click();
+  const form = tab.getByTestId('link-form');
   await form.getByRole('searchbox').fill('ft-1');
   await form.getByRole('button', { name: /FT-1 / }).click();
   await form.getByRole('button', { name: 'Save link' }).click();
   await expect(page.getByTestId('save-note')).toHaveText('Link added.');
   page.on('dialog', (d) => void d.accept());
-  await links.getByRole('button', { name: /^Remove link: .*FT-1$/ }).click();
+  await tab.getByRole('button', { name: /^Remove link: .*FT-1$/ }).click();
   await expect(page.getByTestId('save-note')).toHaveText('Link removed.');
-  const planned = state.commands.filter((c) => c.mode === 'plan').flatMap((c) => c.ops as { op: string }[]);
-  expect(planned.map((o) => o.op)).toEqual(['link', 'unlink']);
+  expect(sent.map((o) => o.op)).toEqual(['link', 'unlink']);
+});
+
+test('a refused link save on an asset is said, not left on Adding', async ({ page }) => {
+  await openAsset(page);
+  await commands(page, { status: 422, body: { error: 'refused', problems: [{ message: 'a synthetic reason' }] } });
+  const area = page.getByRole('main');
+  await area.getByRole('tab', { name: /^Links/ }).click();
+  const tab = area.getByRole('tabpanel');
+  await tab.getByTestId('add-link').click();
+  const form = tab.getByTestId('link-form');
+  await form.getByRole('searchbox').fill('ft-1');
+  await form.getByRole('button', { name: /FT-1 / }).click();
+  await form.getByRole('button', { name: 'Save link' }).click();
+  await expect(page.getByTestId('save-note')).toContainText('a synthetic reason');
 });
