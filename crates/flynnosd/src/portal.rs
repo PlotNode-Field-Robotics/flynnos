@@ -292,6 +292,56 @@ where
         }
     }
 
+    /// In a list of asset confirms (TRON's one list, FT-2012), take out the
+    /// assets that changed since they were shown and name them. Any other
+    /// list, one over the cap, or one with a repeated id is left as it is
+    /// for TRON to refuse whole.
+    fn drop_stale_confirms(&self, list: Vec<Value>) -> (Vec<Value>, Vec<String>) {
+        fn named(o: &Value) -> Option<(&str, &str)> {
+            let shaped = o["op"] == "confirm"
+                && o.as_object().is_some_and(|m| {
+                    m.keys()
+                        .all(|k| matches!(k.as_str(), "op" | "id" | "expected_version" | "reason"))
+                });
+            if !shaped {
+                return None;
+            }
+            Some((o["id"].as_str()?, o["expected_version"].as_str()?))
+        }
+        let max = flynnos_tron::step_up::CONFIRM_BATCH_MAX;
+        let ids: std::collections::BTreeSet<&str> =
+            list.iter().filter_map(|o| Some(named(o)?.0)).collect();
+        // every op a well-shaped confirm of its own id, within the cap
+        if !(2..=max).contains(&list.len()) || ids.len() != list.len() {
+            return (list, Vec::new());
+        }
+        let tron = &self.core.tron;
+        let schema = tron.reader().schema().clone();
+        let stale: Vec<String> = tron.reader().read(|v, _| {
+            list.iter()
+                .filter_map(named)
+                .filter(|(id, version)| {
+                    flynnos_items::plan::parse_id(&*schema, id)
+                        .ok()
+                        .and_then(|n| v.items.get(&n))
+                        // only an asset is ever left out; anything else
+                        // stays in and refuses the list
+                        .filter(|it| it.kind == flynnos_assets::kinds::ASSET)
+                        .is_some_and(|it| {
+                            it.voided
+                                || flynnos_items::engine::version_token(it.version) != *version
+                        })
+                })
+                .map(|(id, _)| id.to_owned())
+                .collect()
+        });
+        let kept = list
+            .into_iter()
+            .filter(|o| !stale.iter().any(|id| o["id"] == id.as_str()))
+            .collect();
+        (kept, stale)
+    }
+
     /// Step-up part 1: plan as the owner on the web (TRON refuses every op
     /// a step-up may not run) and name the action the passkey must approve.
     fn owner_plan_as(
@@ -308,6 +358,14 @@ where
         let mut list = env.ops;
         if list.iter().any(|o| o["op"] == "accept_device") {
             list = self.accept_device_ops(&list)?;
+        }
+        let (list, dropped) = self.drop_stale_confirms(list);
+        if list.is_empty() && !dropped.is_empty() {
+            return Err(CommandReply {
+                status: StatusCode::CONFLICT,
+                body: json!({"error": "conflict", "dropped": dropped,
+                    "message": "every asset changed since it was shown; look again"}),
+            });
         }
         let ops = self.with_reason(list, env.reason.as_deref());
         if flynnos_tron::interim::forget::is_forget_set(&ops) {
@@ -327,10 +385,13 @@ where
             status: StatusCode::INTERNAL_SERVER_ERROR,
             body: json!({"error": "internal"}),
         })?;
-        Ok(OwnerPlanned {
-            action,
-            reply: plan_reply(&out),
-        })
+        let mut reply = plan_reply(&out);
+        if !dropped.is_empty()
+            && let Some(body) = reply.body.as_object_mut()
+        {
+            body.insert("dropped".into(), json!(dropped));
+        }
+        Ok(OwnerPlanned { action, reply })
     }
 
     /// `[{"op":"accept_device","id":"DV-4","expected_version":"v:2"}]`, with

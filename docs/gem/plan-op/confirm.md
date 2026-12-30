@@ -32,6 +32,10 @@ An `update`:
 - `conflict`: the `digest` named is not the procedure's digest, or the `expected_version` sent for a rule or instruction is not its current one (any change since, even a tag). Read the record again.
 - `not_found`: `id` is not a live asset, rule, instruction or procedure. An id made in the same plan (`$handle`) is refused for records.
 
+## In the Portal, with your passkey
+
+`confirm` is one of the few ops a passkey check runs as you. One check runs one op, with one exception (your yes, 2026-12-30): a list of 2 to 25 `confirm` ops on assets, each naming the version shown in `expected_version`, each asset once. A list with anything else in it, or a 26th op, is refused before the passkey prompt. Assets that changed before the check are left out and named. If one changes between the check and the write, the whole list is refused and nothing is written.
+
 ## Example
 
 ```json

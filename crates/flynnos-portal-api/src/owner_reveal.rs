@@ -23,8 +23,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// The most assets one touch shows.
-pub const MAX_REVEAL: usize = 50;
+/// The most assets one touch shows: as many as one touch confirms
+/// (TRON's `step_up::CONFIRM_BATCH_MAX`).
+pub const MAX_REVEAL: usize = 25;
 
 /// One asset, at the version the page showed.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
