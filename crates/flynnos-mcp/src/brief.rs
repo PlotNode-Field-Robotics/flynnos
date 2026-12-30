@@ -627,6 +627,13 @@ fn strings(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `health.why` is codes (no spaces), then these plain-words lines.
+fn add_limit_lines(why: &mut Value, lines: &[String]) {
+    if let Some(a) = why.as_array_mut() {
+        a.extend(lines.iter().map(|l| json!(l)));
+    }
+}
+
 /// The safety-strength rules, which every brief carries.
 fn safety_rules(rules: &[RuleRow]) -> Vec<RuleRow> {
     rules
@@ -789,6 +796,12 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// Plain words for the service's tasks or memory near their limits, from
+    /// the last published system reading (never collected by `brief`).
+    fn limit_lines(&self) -> Vec<String> {
+        recognizer::limits::warnings(&self.system.snapshot())
+    }
+
     /// Use this owner configuration for `brief` (goal, budget, rules, key).
     pub fn with_brief_cfg(mut self, cfg: BriefCfg) -> Self {
         self.brief_cfg = cfg;
@@ -1006,7 +1019,10 @@ where
         o.push("session", json!(sid));
         o.push("now_local", json!(self.local(now)));
         let missing_line = self.rule_gaps().1;
-        if safe != Safe::Yes || missing_line.is_some() {
+        let limit_lines = self.limit_lines();
+        if safe != Safe::Yes || missing_line.is_some() || !limit_lines.is_empty() {
+            let mut why = json!(why);
+            add_limit_lines(&mut why, &limit_lines);
             let mut health = json!({"safe": safe.as_str(), "why": why});
             if let Some(line) = missing_line {
                 health["rules_missing"] = json!(line);
@@ -1334,7 +1350,14 @@ where
             "no_safety_rules",
             "rule_waiting",
         ];
-        let why_list: Vec<&str> = order.iter().copied().filter(|w| why.contains(w)).collect();
+        let mut why_list = json!(
+            order
+                .iter()
+                .copied()
+                .filter(|w| why.contains(w))
+                .collect::<Vec<_>>()
+        );
+        add_limit_lines(&mut why_list, &self.limit_lines());
 
         // ---- focus
         let focus_id: Option<String> = g.focus.as_ref().and_then(|f| f.2.clone());
@@ -3104,6 +3127,16 @@ fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
             if let Some(x) = h.get(k) {
                 slim.insert(k.into(), x.clone());
             }
+        }
+        // the warning light stays on at any budget (FT-2016)
+        let lines: Vec<&Value> = h["why"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w.as_str().is_some_and(|w| w.contains(' ')))
+            .collect();
+        if !lines.is_empty() {
+            slim.insert("why".into(), json!(lines));
         }
         if slim.is_empty() {
             o.remove("health");

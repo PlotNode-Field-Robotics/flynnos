@@ -6,6 +6,7 @@
 //! "busy since the last sample" arithmetic sees exactly the scripted
 //! percentage when CPU is sampled every tick.
 
+use crate::limits::{Limit, ServiceLimits};
 use crate::model::{Backup, CpuTimes, Disk, Memory, NetIf, OsInfo, ProcRow, TopProcs};
 use crate::source::Source;
 use crate::throttle::Throttle;
@@ -36,6 +37,8 @@ pub struct FakeSource {
     pub top: Option<TopProcs>,
     /// The newest backup's date and its age in hours at each tick.
     pub backup: Option<(String, u64)>,
+    /// The service's own limits (`None`: not collected here).
+    pub limits: Option<ServiceLimits>,
     /// Uptime at the first tick.
     pub uptime_at_start_s: u64,
     idx: usize,
@@ -101,6 +104,13 @@ impl FakeSource {
                 total: 143,
             }),
             backup: Some(("2026-12-05".into(), 14)),
+            limits: Some(ServiceLimits {
+                tasks_current: Some(39),
+                tasks_max: Some(Limit::At(256)),
+                memory_current: Some(GIB / 4),
+                memory_high: Some(Limit::NoLimit),
+                memory_max: Some(Limit::At(GIB * 3 / 4)),
+            }),
             uptime_at_start_s: 12 * 86_400 + 4 * 3_600,
             idx: 0,
             started_ms: None,
@@ -206,6 +216,10 @@ impl Source for FakeSource {
 
     fn updates(&mut self) -> Option<u32> {
         self.updates
+    }
+
+    fn service_limits(&mut self) -> Option<ServiceLimits> {
+        self.limits
     }
 
     fn backup(&mut self) -> Option<Backup> {

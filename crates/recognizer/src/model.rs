@@ -1,5 +1,6 @@
 //! The values a source returns and the latest snapshot the collector keeps.
 
+use crate::limits::ServiceLimits;
 use crate::throttle::Throttle;
 
 /// What the schedule polls. Each metric has its own interval and phase so
@@ -19,10 +20,11 @@ pub enum Metric {
     TopProcs,
     Updates,
     Backup,
+    ServiceLimits,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 13] = [
+    pub const ALL: [Metric; 14] = [
         Metric::Cpu,
         Metric::Memory,
         Metric::Temp,
@@ -36,6 +38,7 @@ impl Metric {
         Metric::TopProcs,
         Metric::Updates,
         Metric::Backup,
+        Metric::ServiceLimits,
     ];
 
     pub fn name(self) -> &'static str {
@@ -53,6 +56,7 @@ impl Metric {
             Metric::TopProcs => "top_processes",
             Metric::Updates => "updates",
             Metric::Backup => "backup",
+            Metric::ServiceLimits => "service_limits",
         }
     }
 }
@@ -173,6 +177,7 @@ pub struct Snapshot {
     /// Packages the OS says it could upgrade.
     pub updates: Option<u32>,
     pub backup: Option<Backup>,
+    pub service_limits: Option<ServiceLimits>,
 }
 
 pub(crate) fn pct(part: u64, whole: u64) -> Option<f64> {

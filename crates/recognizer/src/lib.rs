@@ -2,7 +2,8 @@
 //!
 //! What the System panel of the main view shows: CPU, memory, disk, SoC
 //! temperature, Raspberry Pi power flags (now and since boot), uptime, OS,
-//! network links, failed systemd units and clock sync.
+//! network links, failed systemd units, clock sync and the service's own task
+//! and memory limits.
 //!
 //! The crate is split so almost all of it is pure and tested without a
 //! machine:
@@ -17,6 +18,7 @@
 //!   the injectable [`source::Runner`] for the few commands it runs.
 //! - [`linux`], [`macos`], [`fake`]: the sources. [`fake::FakeSource`] is the
 //!   virtual ARCADE twin used by tests and CI.
+//! - [`limits`]: the service's own cgroup use against its limits.
 //! - [`redact`]: interface and unit names reduced to what may leave the box.
 //! - [`collector`]: ties a source to a schedule and keeps the latest values
 //!   and their histories; [`collector::SystemStatus`] is the thread-safe
@@ -29,6 +31,7 @@
 
 pub mod collector;
 pub mod fake;
+pub mod limits;
 pub mod linux;
 pub mod macos;
 pub mod model;

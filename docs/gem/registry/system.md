@@ -7,7 +7,7 @@ spec_hash: 83ba7678b597f1ac
 
 # @system
 
-A health check of the box FlynnOS runs on: CPU, memory, disk, temperature, power, uptime, network links, failed services and clock sync, plus whether its backup and updates are current. It is read-only and cheap: it returns the last reading, so asking often costs nothing.
+A health check of the box FlynnOS runs on: CPU, memory, disk, temperature, power, uptime, network links, failed services and clock sync, plus whether its backup and updates are current and how close the FlynnOS service is to its own limits. It is read-only and cheap: it returns the last reading, so asking often costs nothing.
 
 ## What comes back
 
@@ -19,6 +19,7 @@ A health check of the box FlynnOS runs on: CPU, memory, disk, temperature, power
 | `top_processes` | the busiest processes, `by_cpu` and `by_mem`, with their short command names only, and `total` seen. `cpu_pct` is a share of one core since the last reading, so `by_cpu` is empty until the second one. |
 | `updates` | `{pending}`: packages the OS could upgrade, from a dry run. `null` where there is no package manager. |
 | `backup` | the newest backup file named `sea-YYYY-MM-DD.flynnosx` in `/var/backups/flynnos`: its `date` and `modified_ms`. Only names and times are read. `date: null` means the folder is empty; `backup: null` means there is no such folder here. |
+| `service_limits` | the FlynnOS service's own use against its limits, on Linux. `tasks` has `current`, `max`, `pct`; `memory` has `current_bytes`, `high_bytes`, `max_bytes`, `pct` (of `max_bytes`, else of `high_bytes`). A limit reads `"max"` when none is set. Memory use includes file cache. `null` when not read (also listed in `not_collected`). At 80% or more, `brief` says so in `health.why` and Portal Home shows the line. |
 | `devices` | `{configured}`: how many devices are configured. It does not contact them. `null` without the `devices:read` scope. |
 | `up` | the same list as [health](../registry/health.md). `null` without the scope or when no checker runs. |
 | `ledger` | `seq` and `head`, the chain head in full. |
