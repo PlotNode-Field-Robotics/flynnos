@@ -19,6 +19,7 @@
 //! - [`linux`], [`macos`], [`fake`]: the sources. [`fake::FakeSource`] is the
 //!   virtual ARCADE twin used by tests and CI.
 //! - [`limits`]: the service's own cgroup use against its limits.
+//! - [`memory`]: this process's own memory and its allocator's.
 //! - [`redact`]: interface and unit names reduced to what may leave the box.
 //! - [`collector`]: ties a source to a schedule and keeps the latest values
 //!   and their histories; [`collector::SystemStatus`] is the thread-safe
@@ -34,6 +35,7 @@ pub mod fake;
 pub mod limits;
 pub mod linux;
 pub mod macos;
+pub mod memory;
 pub mod model;
 pub mod parse;
 pub mod redact;

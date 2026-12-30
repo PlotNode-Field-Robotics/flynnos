@@ -16,6 +16,8 @@ use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
+mod memory;
+
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
 
 /// The fields the `get` work view adds to the summary's (FT-889).
@@ -217,6 +219,9 @@ pub struct Core<S: disc::Store> {
     /// `recall`'s index (FT-854), rebuilt when the ledger moves; shared by
     /// every client of this kernel.
     pub(crate) recall: crate::recall::Cache,
+    /// The last count of what holds memory, for `@system` (FT-1913); shared
+    /// like `recall`.
+    memory_sample: memory::Sample,
     /// Refused plans kept for `fix_draft` (FT-1643); shared like `recall`.
     pub(crate) drafts: crate::drafts::Drafts,
 }
@@ -332,6 +337,8 @@ where
         cfg: Config,
         activity: lightcycle::FeedConfig,
     ) -> Self {
+        let recall = crate::recall::Cache::default();
+        memory::register(&recall);
         Core {
             store: tron.reader(),
             tron,
@@ -360,7 +367,8 @@ where
             door_allow: None,
             procedure_loads: Arc::new(crate::loads::Loads::memory()),
             show: None,
-            recall: Default::default(),
+            recall,
+            memory_sample: Default::default(),
             drafts: Default::default(),
         }
     }
@@ -400,6 +408,7 @@ where
             procedure_loads: Arc::clone(&self.procedure_loads),
             show: self.show.clone(),
             recall: Arc::clone(&self.recall),
+            memory_sample: Arc::clone(&self.memory_sample),
             drafts: Arc::clone(&self.drafts),
         }
     }
@@ -970,6 +979,14 @@ where
                         .is_some_and(|l| l.iter().any(|f| f == "history"));
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                // the process that answers: flynnosd, or an MCP server of its
+                // own (`collector` says which)
+                if sel
+                    .as_ref()
+                    .is_none_or(|l| l.iter().any(|f| f == "memory_breakdown"))
+                {
+                    snap["memory_breakdown"] = self.memory_breakdown();
+                }
                 // seconds since each metric was read, against the snapshot's
                 // own time, instead of 13 epoch-ms numbers (FT-898); view
                 // full keeps the raw stamps
