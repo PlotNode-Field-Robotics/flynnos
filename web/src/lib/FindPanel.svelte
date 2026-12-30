@@ -336,6 +336,10 @@
       </section>
     {/each}
 
+    {#if found && found.q === ask && found.answer.titles_only}
+      <p class="none">Only titles were searched: the server's search reached its memory limit.</p>
+    {/if}
+
     {#if ask && searchState === 'offline'}
       <p class="none">Offline: only ids, titles and tags on this device are searched.</p>
     {:else if ask && searchState === 'failed'}

@@ -10,6 +10,8 @@ pub struct Lexicon {
     ids: HashMap<Box<str>, u32>,
     /// by word number
     df: Vec<u32>,
+    /// the letters of all words together
+    letters: usize,
 }
 
 /// One word of one passage: its number and how often it is there.
@@ -24,6 +26,11 @@ pub struct Count {
 pub struct Counts(Box<[Count]>);
 
 impl Counts {
+    /// About how much memory these counts take.
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.0) + 16
+    }
+
     /// How often word `word` is in this passage.
     pub fn times(&self, word: u32) -> Option<u32> {
         self.0
@@ -60,6 +67,7 @@ impl Lexicon {
         let id = u32::try_from(self.df.len()).unwrap_or(u32::MAX);
         self.ids.insert(word.into(), id);
         self.df.push(0);
+        self.letters += word.len();
         id
     }
 
@@ -83,6 +91,12 @@ impl Lexicon {
                     .map(|t| (&**w, (t, self.passages_with(id))))
             })
             .collect()
+    }
+
+    /// About how much memory the list takes.
+    pub fn bytes(&self) -> usize {
+        // one allocation, one table slot (with its spare room) and one count
+        self.letters + self.ids.len() * 52
     }
 
     /// Every word ever indexed, with its number.

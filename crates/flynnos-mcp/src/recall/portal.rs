@@ -179,6 +179,7 @@ fn answer(
         }));
     }
     Some(json!({
+        "titles_only": ix.titles_only,
         "jump": jump(v, asked),
         "groups": groups
             .into_iter()
@@ -292,10 +293,9 @@ where
             }
         }
         // writes keep changing what is shown: hold the ledger throughout
-        self.store.read(|v, _| {
-            let ix = Index::from_source(self.recall_source(v));
-            let (asked, ranked) = find(&ix, query);
-            answer(v, &ix, &asked, &ranked, types, open)
+        self.with_index_held(|v, ix| {
+            let (asked, ranked) = find(ix, query);
+            answer(v, ix, &asked, &ranked, types, open)
                 .unwrap_or_else(|| json!({"jump": null, "groups": []}))
         })
     }

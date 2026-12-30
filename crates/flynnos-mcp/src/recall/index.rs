@@ -116,6 +116,10 @@ impl Class {
     }
 }
 
+/// The most memory the index may take. The service has a hard limit
+/// (FT-1913), so past this it holds titles only and says so.
+pub const MAX_BYTES: usize = 48 << 20;
+
 /// One searchable unit.
 #[derive(Clone, Debug)]
 pub struct Passage {
@@ -136,6 +140,8 @@ pub struct Passage {
     /// written by an outside source (a connector, a device), RL-52
     pub outside: bool,
     terms: Counts,
+    /// only the item's title was indexed: the index reached its limit
+    title_only: bool,
     len: u32,
     /// entities named in it (by name or alias, case rules applied)
     mentions: BTreeSet<usize>,
@@ -234,6 +240,12 @@ pub struct Index {
     pub live: BTreeMap<u64, &'static str>,
     /// how many files had been forgotten
     forgotten: usize,
+    /// about the memory behind the passages and items
+    held: usize,
+    /// the limit, [`MAX_BYTES`] except in tests
+    cap: usize,
+    /// past the limit: titles only
+    pub titles_only: bool,
 }
 
 /// What a build needs from the ledger, copied out so the build itself can
@@ -401,6 +413,23 @@ fn raw_sections(md: &str, first: &str, at: i64) -> Vec<Raw> {
             },
         )
         .collect()
+}
+
+/// About the memory a passage takes beyond its own slot in the list.
+fn passage_bytes(p: &Passage) -> usize {
+    let text = |s: &str| s.len() + 16;
+    text(&p.kind)
+        + text(&p.anchor)
+        + p.heading.as_deref().map_or(0, text)
+        + p.terms.bytes()
+        + (p.mentions.len() + p.ids.len()) * 16
+}
+
+/// About the memory one item's entry takes.
+fn item_bytes(i: &ItemInfo) -> usize {
+    160 + i.title.len()
+        + i.tags.iter().map(|t| t.len() + 40).sum::<usize>()
+        + (i.linked.len() + i.mentions.len() + i.ids.len()) * 16
 }
 
 /// The fields of a kind that are searched as one passage, by name. Nothing
@@ -605,6 +634,10 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
 /// their item does not change them.
 pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
     let it = view.items.get(&p.item).filter(|it| !it.voided)?;
+    if p.title_only {
+        let written = it.history.last().is_some_and(|h| h.seq > seq);
+        return (!written).then(|| title_of(it));
+    }
     if p.class == Class::Comment {
         let body = &view
             .comments
@@ -880,6 +913,10 @@ fn changed_since(view: &View, ix: &Index) -> BTreeSet<u64> {
 impl Index {
     /// Build the index from what [`Source::gather`] copied.
     pub fn from_source(source: Source) -> Index {
+        Index::capped(source, MAX_BYTES)
+    }
+
+    fn capped(source: Source, cap: usize) -> Index {
         let entities = source.entities;
         let mut by_word: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (e, ent) in entities.iter().enumerate() {
@@ -905,6 +942,9 @@ impl Index {
             by_word,
             live: source.live,
             forgotten: source.forgotten,
+            held: 0,
+            cap,
+            titles_only: false,
         };
         ix.add(source.items);
         ix
@@ -914,19 +954,33 @@ impl Index {
     /// passages go and their new ones come. A whole build replaces it all.
     pub fn apply(&mut self, source: Source) {
         let Some(changed) = &source.changed else {
-            *self = Index::from_source(source);
+            // the old one is let go first, so there are never two in memory
+            let cap = self.cap;
+            self.passages = Vec::new();
+            self.words = Lexicon::default();
+            self.items = BTreeMap::new();
+            self.by_word = HashMap::new();
+            *self = Index::capped(source, cap);
             return;
         };
         let (words, total_len) = (&mut self.words, &mut self.total_len);
+        let held = &mut self.held;
         self.passages.retain(|p| {
             let gone = changed.contains(&p.item);
             if gone {
                 words.remove(&p.terms);
                 *total_len -= u64::from(p.len);
+                *held = held.saturating_sub(passage_bytes(p));
             }
             !gone
         });
-        self.items.retain(|id, _| !changed.contains(id));
+        self.items.retain(|id, info| {
+            let gone = changed.contains(id);
+            if gone {
+                *held = held.saturating_sub(item_bytes(info));
+            }
+            !gone
+        });
         self.seq = source.seq;
         self.live = source.live;
         self.forgotten = source.forgotten;
@@ -935,10 +989,75 @@ impl Index {
 
     fn add(&mut self, items: Vec<SourceItem>) {
         for mut item in items {
+            if self.titles_only {
+                item.passages.truncate(1);
+                for p in &mut item.passages {
+                    p.head = item.info.title.clone();
+                    p.raw.text = String::new();
+                    p.raw.heading = None;
+                    p.raw.anchor = String::new();
+                }
+            }
             for p in item.passages {
                 self.push(item.id, p, &mut item.info);
             }
+            self.held += item_bytes(&item.info);
             self.items.insert(item.id, item.info);
+            if !self.titles_only && self.bytes() > self.cap {
+                self.keep_titles_only();
+            }
+        }
+        self.avg_len = (self.total_len as f64 / self.passages.len().max(1) as f64).max(1.0);
+    }
+
+    /// About how much memory the index takes: what it holds, counted, not
+    /// what the allocator has set aside.
+    pub fn bytes(&self) -> usize {
+        let names: usize = self
+            .entities
+            .iter()
+            .map(|e| 160 + e.names.iter().map(|n| 2 * n.text.len() + 96).sum::<usize>())
+            .sum();
+        self.passages.len() * std::mem::size_of::<Passage>()
+            + self.held
+            + self.words.bytes()
+            + names
+            + self.live.len() * 40
+    }
+
+    /// Drop everything but each item's title: the index reached its limit.
+    fn keep_titles_only(&mut self) {
+        eprintln!(
+            "flynnos-mcp: the search index passed {} MB; only titles are indexed now",
+            self.cap >> 20
+        );
+        self.titles_only = true;
+        let old = std::mem::take(&mut self.passages);
+        self.words = Lexicon::default();
+        self.total_len = 0;
+        self.held = 0;
+        for info in self.items.values_mut() {
+            info.mentions.clear();
+            info.ids.clear();
+            self.held += item_bytes(info);
+        }
+        let mut seen = BTreeSet::new();
+        for mut p in old {
+            if !seen.insert(p.item) {
+                continue;
+            }
+            let title = self.items.get(&p.item).map_or("", |i| i.title.as_str());
+            let (terms, len) = self.words.add(text::terms(title));
+            p.terms = terms;
+            p.len = len.max(1);
+            p.title_only = true;
+            p.anchor = String::new();
+            p.heading = None;
+            p.mentions = BTreeSet::new();
+            p.ids = BTreeSet::new();
+            self.total_len += u64::from(p.len);
+            self.held += passage_bytes(&p);
+            self.passages.push(p);
         }
         self.avg_len = (self.total_len as f64 / self.passages.len().max(1) as f64).max(1.0);
     }
@@ -1010,7 +1129,7 @@ impl Index {
         ids.remove(&item);
         info.mentions.extend(mentions.iter().copied());
         info.ids.extend(ids.iter().copied());
-        self.passages.push(Passage {
+        let passage = Passage {
             item,
             kind,
             class,
@@ -1021,10 +1140,13 @@ impl Index {
             state,
             outside,
             terms,
+            title_only: self.titles_only,
             len: len.max(1),
             mentions,
             ids,
-        });
+        };
+        self.held += passage_bytes(&passage);
+        self.passages.push(passage);
     }
 
     /// The entity names in `s`: (entity, name, first word, past last word),
@@ -1445,5 +1567,135 @@ mod tests {
         assert!(n.exact_case && n.word_eq(0, "TABLE") && !n.word_eq(0, "table"));
         let m = Name::new("MacBook Pro", "name").unwrap();
         assert!(!m.exact_case && m.word_eq(0, "macbook"));
+    }
+
+    /// A made-up ledger's worth of text, at about the size of the real one.
+    /// Words are drawn so that a few are common and most are rare.
+    struct Made(u64);
+
+    impl Made {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) % n
+        }
+
+        fn words(&mut self, n: usize) -> String {
+            let mut out = String::new();
+            for _ in 0..n {
+                let a = self.below(40_000);
+                let w = a * self.below(40_000) / 40_000;
+                out.push_str(&format!("w{w:x}q "));
+            }
+            out
+        }
+
+        fn item(&mut self, id: u64, kind: &str, class: Class, each: &[usize]) -> SourceItem {
+            let title = self.words(8);
+            let passages = each
+                .iter()
+                .enumerate()
+                .map(|(n, &words)| SourcePassage {
+                    kind: kind.into(),
+                    class,
+                    raw: Raw {
+                        anchor: format!("section-{n}"),
+                        heading: Some("synthetic heading".into()),
+                        text: self.words(words),
+                        recorded_ms: 1,
+                    },
+                    state: "current",
+                    outside: false,
+                    part: n as u64,
+                    head: if n == 0 { title.clone() } else { String::new() },
+                })
+                .collect();
+            SourceItem {
+                id,
+                info: ItemInfo {
+                    title,
+                    tags: vec!["synthetic".into(), "scale".into()],
+                    ..ItemInfo::default()
+                },
+                passages,
+            }
+        }
+    }
+
+    /// 2,000 items, 6,800 comments, 250 status updates, 1,200 readings (which
+    /// have no text) and the records and files of the Portal's search.
+    fn todays_scale() -> Source {
+        let mut made = Made(7);
+        let mut items = Vec::new();
+        for id in 1..=1_700 {
+            // four comments to a ticket
+            let mut t = made.item(id, "task", Class::Ticket, &[60, 60, 60, 60]);
+            let comments = made.item(id, "comment", Class::Comment, &[150, 150, 150, 150]);
+            t.passages.extend(comments.passages);
+            items.push(t);
+        }
+        for id in 1_701..=1_740 {
+            items.push(made.item(id, "article", Class::Codex, &[150; 10]));
+        }
+        for id in 1_741..=1_990 {
+            items.push(made.item(id, "status_update", Class::Status, &[25; 25]));
+        }
+        for id in 1_991..=2_500 {
+            items.push(made.item(id, "asset", Class::Thing, &[30]));
+        }
+        for id in 2_501..=2_800 {
+            items.push(made.item(id, "task", Class::File, &[6]));
+        }
+        Source {
+            seq: 146_000,
+            entities: Vec::new(),
+            live: (1..=4_000).map(|id| (id, "item")).collect(),
+            forgotten: 0,
+            changed: None,
+            items,
+        }
+    }
+
+    /// Resident memory of this process, on Linux.
+    fn resident() -> Option<usize> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: usize = statm.split(' ').nth(1)?.parse().ok()?;
+        Some(pages * 4096)
+    }
+
+    #[test]
+    fn index_at_todays_scale_stays_under_its_limit() {
+        let before = resident();
+        let ix = Index::from_source(todays_scale());
+        let after = resident();
+        println!(
+            "index at today's scale: {} passages, {} bytes counted, resident {:?} -> {:?}",
+            ix.passages.len(),
+            ix.bytes(),
+            before,
+            after
+        );
+        assert!(!ix.titles_only, "{} bytes", ix.bytes());
+    }
+
+    #[test]
+    fn past_its_limit_the_index_keeps_titles_only() {
+        let full = Index::from_source(todays_scale());
+        let small = Index::capped(todays_scale(), 4 << 20);
+        assert!(small.titles_only);
+        // one passage an item, and far less memory
+        assert_eq!(small.passages.len(), small.items.len());
+        assert!(small.bytes() < full.bytes() / 4, "{}", small.bytes());
+        let (&id, info) = small.items.iter().next().expect("an item");
+        let word = text::terms(&info.title).into_iter().next().expect("a word");
+        let number = small.words.get(&word).expect("the title is indexed");
+        assert!(
+            small
+                .passages
+                .iter()
+                .any(|p| p.item == id && p.terms.times(number).is_some())
+        );
     }
 }

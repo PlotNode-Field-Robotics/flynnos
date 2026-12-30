@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 pub type Cache = Arc<Mutex<Option<Index>>>;
 
 pub const DEFAULT_LIMIT: usize = 8;
+/// What a search says when the index reached its memory limit.
+const TITLES_ONLY: &str = "Only titles were searched: the search index reached its memory limit.";
 pub const DEFAULT_BUDGET: usize = 1200;
 /// Characters per token for the budget of an answer (JSON with prose).
 const CHARS_PER_TOKEN: usize = 3;
@@ -784,7 +786,8 @@ where
             let mut out = Map::new();
             out.insert("query".into(), json!(query));
             out.insert("intent".into(), json!(intent));
-            if let Some(n) = &note {
+            let full = ix.titles_only.then_some(TITLES_ONLY);
+            if let Some(n) = note.as_deref().into_iter().chain(full).next() {
                 out.insert("note".into(), json!(n));
             }
             out.insert(
@@ -822,14 +825,12 @@ where
             }
         }
         ranked_now();
-        let (ix, asked, ranked, texts) = self.store.read(|v, _| {
-            let ix = Index::from_source(self.recall_source(v));
-            let (asked, ranked) = select(&ix);
-            // built from this very view, so every text is there
-            let texts = shown(v, &ix, &ranked).unwrap_or_default();
-            (ix, asked, ranked, texts)
-        });
-        render(&ix, asked, ranked, texts)
+        self.with_index_held(|v, ix| {
+            let (asked, ranked) = select(ix);
+            // the index is at this very view, so every text is there
+            let texts = shown(v, ix, &ranked).unwrap_or_default();
+            render(ix, asked, ranked, texts)
+        })
     }
 
     /// Whether a write came from an outside source (RL-52).
@@ -845,6 +846,41 @@ where
     /// Copy what a whole build of the index reads out of `v`.
     fn recall_source(&self, v: &View) -> Source {
         Source::gather(v, &|m: &flynnos_items::model::Meta| self.from_outside(v, m))
+    }
+
+    /// Bring the cached index to the ledger head and run `f` on both while
+    /// the ledger is held, for when writes keep changing what is shown. It
+    /// is the one index: a second would double the memory (FT-1913).
+    fn with_index_held<R>(&self, f: impl FnOnce(&View, &Index) -> R) -> R {
+        let mut cache = self
+            .recall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.store.read(|v, _| {
+            let ix = match cache.take() {
+                Some(mut ix) => {
+                    if ix.seq != v.last_seq {
+                        let outside = |m: &flynnos_items::model::Meta| self.from_outside(v, m);
+                        ix.apply(Source::gather_since(v, &outside, &ix));
+                    }
+                    ix
+                }
+                None => Index::from_source(self.recall_source(v)),
+            };
+            f(v, cache.insert(ix))
+        })
+    }
+
+    /// The index's size for `@system`: null before the first search, and
+    /// while one is using it.
+    pub(crate) fn search_index_figures(&self) -> Value {
+        let Ok(cache) = self.recall.try_lock() else {
+            return Value::Null;
+        };
+        cache.as_ref().map_or(Value::Null, |ix| {
+            json!({"index_bytes": ix.bytes(), "limit_bytes": index::MAX_BYTES,
+                "passages": ix.passages.len(), "titles_only": ix.titles_only})
+        })
     }
 
     /// Run `f` on the index at the ledger head. The cached one serves as it

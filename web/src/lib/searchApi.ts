@@ -29,6 +29,8 @@ export interface SearchGroup {
 export interface SearchAnswer {
   jump: { id: string; kind: string; title: string; status: string | null } | null;
   groups: SearchGroup[];
+  /** The server's index reached its memory limit. */
+  titles_only?: boolean;
 }
 
 /** The longest text the server takes. */
