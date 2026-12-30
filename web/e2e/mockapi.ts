@@ -2189,6 +2189,9 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       case 'GET /devices':
         if (await deny()) return;
         return json(route, state.devicesStatus, state.devices);
+      case 'GET /assets':
+        if (await deny()) return;
+        return json(route, 200, { total: 0, assets: [], places: [], types: [], lifecycles: [], place_types: [] });
       case 'GET /loops':
         if (await deny()) return;
         return json(route, state.loopsStatus, state.loops);
