@@ -16,6 +16,7 @@ pub mod words;
 use crate::core::Core;
 use crate::result::{error, read_ok};
 use crate::validate::ArgError;
+use flynnos_items::model::View;
 use index::{Class, Index, Passage, Source, Target};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
@@ -31,6 +32,9 @@ pub const DEFAULT_BUDGET: usize = 1200;
 const CHARS_PER_TOKEN: usize = 3;
 /// The most related ids shown on one hit.
 const RELATED_MAX: usize = 5;
+/// How many times an answer is ranked again because a shown item was written
+/// while it was made, before the last try holds the ledger.
+const RETRIES: usize = 2;
 /// Intents that are part of the design but not built yet.
 const LATER_INTENTS: [&str; 4] = ["decision", "timeline", "precedent", "current"];
 /// Words that ask for a way of doing something.
@@ -562,6 +566,12 @@ where
 {
     /// The `recall` tool.
     pub(crate) fn recall(&self, args: &Value) -> CallToolResult {
+        self.recall_with(args, || {})
+    }
+
+    /// `recall`, with a look for the test between ranking and reading the
+    /// text of what is shown.
+    fn recall_with(&self, args: &Value, mut ranked_now: impl FnMut()) -> CallToolResult {
         let query = args["query"].as_str().unwrap_or("").trim().to_owned();
         if query.is_empty() {
             return error(
@@ -635,32 +645,61 @@ where
             .map(str::to_owned)
             .collect();
         let zone = self.cfg.time_zone.clone();
-        // the ledger is not held while the index is built or ranked
-        let ix = self.recall_index(|| {});
-        let has = |id: u64| ix.live.get(&id).copied();
-        let asked = ask(&ix, &query, &named, &has);
-        let date_of = |ms: i64| zone.date(ms);
-        let ranked = rank(
-            &ix,
-            &asked,
-            &kinds,
-            procedure,
-            include_related,
-            since.as_deref(),
-            until.as_deref(),
-            &date_of,
-        );
+        let select = |ix: &Index| {
+            let has = |id: u64| ix.live.get(&id).copied();
+            let asked = ask(ix, &query, &named, &has);
+            let date_of = |ms: i64| zone.date(ms);
+            let ranked = rank(
+                ix,
+                &asked,
+                &kinds,
+                procedure,
+                include_related,
+                since.as_deref(),
+                until.as_deref(),
+                &date_of,
+            );
+            (asked, ranked)
+        };
+        // the index holds no text: it is read again for the passages shown.
+        // None when one of them was written after the index was made
+        let shown = |v: &View, ix: &Index, ranked: &Ranked| -> Option<Vec<String>> {
+            ranked
+                .hits
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|s| index::text_of(v, ix.seq, &ix.passages[s.p]))
+                .collect()
+        };
+        // the ledger is not held while the index is built or ranked, unless
+        // writes keep changing what is shown
+        let mut tries = 0;
+        let (ix, asked, ranked, texts) = loop {
+            if tries < RETRIES {
+                let ix = self.recall_index(|| {});
+                let (asked, ranked) = select(&ix);
+                ranked_now();
+                if let Some(texts) = self.store.read(|v, _| shown(v, &ix, &ranked)) {
+                    break (ix, asked, ranked, texts);
+                }
+                tries += 1;
+            } else {
+                ranked_now();
+                break self.store.read(|v, _| {
+                    let ix = Arc::new(Index::from_source(self.recall_source(v)));
+                    let (asked, ranked) = select(&ix);
+                    // built from this very view, so every text is there
+                    let texts = shown(v, &ix, &ranked).unwrap_or_default();
+                    (ix, asked, ranked, texts)
+                });
+            }
+        };
         let total = ranked.hits.len();
         let page: Vec<&Scored> = ranked.hits.iter().skip(offset).take(limit).collect();
         let mut hits = Vec::new();
         let mut more = Vec::new();
         let mut used = 0usize;
-        // the index holds no text: read it again for the passages shown
-        let texts: Vec<String> = self.store.read(|v, _| {
-            page.iter()
-                .map(|s| index::text_of(v, &ix.passages[s.p]))
-                .collect()
-        });
         for (s, passage) in page.iter().zip(&texts) {
             let p = &ix.passages[s.p];
             let info = ix.items.get(&p.item);
@@ -744,6 +783,19 @@ where
         read_ok(Value::Object(out))
     }
 
+    /// Copy what the index is built from out of `v`.
+    fn recall_source(&self, v: &View) -> Source {
+        let outside = |m: &flynnos_items::model::Meta| {
+            let role = v
+                .journal
+                .get(&m.rc)
+                .and_then(|j| j.blob.get("role"))
+                .and_then(Value::as_str);
+            self.brief_cfg.prov_of(role, &m.agent) == "outside"
+        };
+        Source::gather(v, &outside)
+    }
+
     /// The index at the ledger head: the cached one when the ledger has not
     /// moved since it was built, else a fresh build (kept for the next call).
     /// Only the copy of the source text is made under the ledger read; the
@@ -758,15 +810,7 @@ where
             if let Some(ix) = cache.as_ref().filter(|ix| ix.seq == v.last_seq) {
                 return Err(Arc::clone(ix));
             }
-            let outside = |m: &flynnos_items::model::Meta| {
-                let role = v
-                    .journal
-                    .get(&m.rc)
-                    .and_then(|j| j.blob.get("role"))
-                    .and_then(Value::as_str);
-                self.brief_cfg.prov_of(role, &m.agent) == "outside"
-            };
-            Ok(Source::gather(v, &outside))
+            Ok(self.recall_source(v))
         });
         match source {
             Err(current) => current,
@@ -839,5 +883,116 @@ mod tests {
         });
         // the write moved the ledger, so the next call builds again and sees it
         assert_eq!(core.recall_index(|| {}).live.len(), 1);
+    }
+
+    /// A write between ranking and reading the text: the answer is ranked
+    /// again, so excerpt, anchor and score are of one ledger position.
+    #[test]
+    fn a_write_while_an_answer_is_made_never_mixes_two_texts() {
+        let zone = HomeZone::default();
+        let tron = Tron::boot(
+            MemStore::new(),
+            crate::default_plugins(&zone).expect("the plugins load"),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_796_472_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let core = Core::new(
+            Arc::new(tron),
+            Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        );
+        let who = Ident {
+            actor: Some(Actor {
+                agent: "desk".into(),
+                session: "desk-conn".into(),
+            }),
+            door: Door::Local,
+            scopes: None,
+        };
+        let n = std::cell::Cell::new(0);
+        let write = |op: serde_json::Value| {
+            let call = |name: &str, args: serde_json::Value| {
+                let r = core.call(name, args.as_object().cloned(), &who);
+                let v = r.structured_content.unwrap_or_default();
+                assert!(!r.is_error.unwrap_or(false), "{name}: {v}");
+                v
+            };
+            n.set(n.get() + 1);
+            let p = call("plan", json!({"ops": [op]}));
+            call(
+                "apply",
+                json!({"plan_id": p["plan_id"], "idempotency_key": format!("k-mix-{:05}", n.get())}),
+            );
+        };
+        let task = |subject: &str, body: &str| {
+            write(
+                json!({"op": "create", "kind": "task", "reason": "synthetic tag",
+                "fields": {"subject": subject, "body": body, "category": "unsorted",
+                    "tags": ["synthetic", "test"], "priority": "low"}}),
+            );
+            core.store.read(|v, _| {
+                v.items
+                    .values()
+                    .filter(|i| i.kind == "task")
+                    .map(|i| {
+                        (
+                            flynnos_items::ids::display(i.id),
+                            flynnos_items::engine::version_token(i.version),
+                        )
+                    })
+                    .next_back()
+                    .unwrap()
+            })
+        };
+        let (pump, pump_v) = task("synthetic pump", "## Seal\nThe gasket leaks.");
+        let (valve, valve_v) = task("synthetic valve", "The gasket is new.");
+        let ask = json!({"query": "gasket"});
+        let answer = |seam: &mut dyn FnMut()| {
+            core.recall_with(&ask, seam)
+                .structured_content
+                .unwrap_or_default()
+        };
+        let mut once = false;
+        let out = answer(&mut || {
+            if !std::mem::replace(&mut once, true) {
+                write(
+                    json!({"op": "update", "id": pump, "expected_version": pump_v,
+                    "set": {"body": "## New first\nSomething else.\n## Seal\nThe gasket was changed."}}),
+                );
+                write(
+                    json!({"op": "void", "id": valve, "expected_version": valve_v,
+                    "reason": "synthetic"}),
+                );
+            }
+        });
+        let hits = out["hits"].as_array().cloned().unwrap_or_default();
+        assert_eq!(hits.len(), 1, "{out}");
+        assert_eq!(hits[0]["ref"], pump.as_str());
+        assert_eq!(hits[0]["anchor"], "seal");
+        assert_eq!(hits[0]["excerpt"], "The gasket was changed.", "{out}");
+        assert!(!out.to_string().contains(&valve), "{out}");
+
+        // writes that never stop: the last try holds the ledger and answers
+        let mut turn = 0;
+        let out = answer(&mut || {
+            if turn < super::RETRIES {
+                turn += 1;
+                let v = core.store.read(|v, _| {
+                    v.items
+                        .values()
+                        .find(|i| flynnos_items::ids::display(i.id) == pump)
+                        .map(|i| flynnos_items::engine::version_token(i.version))
+                });
+                write(json!({"op": "update", "id": pump, "expected_version": v,
+                    "set": {"body": format!("## Seal\nThe gasket, round {turn}.")}}));
+            }
+        });
+        assert_eq!(out["hits"][0]["excerpt"], "The gasket, round 2.", "{out}");
     }
 }

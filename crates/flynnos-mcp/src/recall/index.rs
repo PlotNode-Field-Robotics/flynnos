@@ -464,29 +464,37 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
 
 /// The text of one passage, read again from `view`: what an excerpt is cut
 /// from. A passage with no text of its own (a ticket with no body) shows its
-/// title. Empty when the item or comment is gone since the index was built.
-pub fn text_of(view: &View, p: &Passage) -> String {
-    let Some(it) = view.items.get(&p.item).filter(|it| !it.voided) else {
-        return String::new();
-    };
-    let text = if p.class == Class::Comment {
-        view.comments
-            .get(&p.item)
-            .into_iter()
-            .flatten()
-            .find(|c| c.no == p.part)
-            .map(|c| c.body.clone())
-    } else {
-        usize::try_from(p.part)
-            .ok()
-            .and_then(|n| item_raws(it, p.class).into_iter().nth(n))
-            .map(|r| r.text)
-    };
-    match text {
-        Some(t) if t.trim().is_empty() && p.class != Class::Comment && p.part == 0 => title_of(it),
-        Some(t) => t,
-        None => String::new(),
+/// title.
+///
+/// None when the view no longer says what was indexed at ledger position
+/// `seq`: the item was voided, or, for its own passages, written since. The
+/// caller then indexes again, so an excerpt never comes from a newer text
+/// than the score and the anchor. Comments are only ever added, so a write to
+/// their item does not change them.
+pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
+    let it = view.items.get(&p.item).filter(|it| !it.voided)?;
+    if p.class == Class::Comment {
+        let body = &view
+            .comments
+            .get(&p.item)?
+            .iter()
+            .find(|c| c.no == p.part)?
+            .body;
+        let shown = if body.trim().is_empty() { "" } else { body };
+        return Some(shown.to_owned());
     }
+    if it.history.last().is_some_and(|h| h.seq > seq) {
+        return None;
+    }
+    let n = usize::try_from(p.part).ok()?;
+    let text = item_raws(it, p.class).into_iter().nth(n)?.text;
+    Some(if !text.trim().is_empty() {
+        text
+    } else if p.part == 0 {
+        title_of(it)
+    } else {
+        String::new()
+    })
 }
 
 /// The title an item shows under (a note with no title: its first line).
@@ -910,6 +918,135 @@ fn entities(view: &View) -> Vec<Entity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// An item written at ledger position 1.
+    fn item(id: u64, kind: &str, fields: Value) -> ItemState {
+        let meta = Meta {
+            rc: 1,
+            t: 10,
+            agent: "desk".into(),
+            session: "s".into(),
+            wv: 0,
+        };
+        ItemState {
+            id,
+            kind: kind.into(),
+            fields: fields.as_object().cloned().unwrap_or_default(),
+            parent: None,
+            links: Vec::new(),
+            closed: None,
+            voided: false,
+            version: 1,
+            created: meta.clone(),
+            updated: meta,
+            history: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_passage_text_read_again_is_the_text_that_was_indexed() {
+        let long = format!(
+            "## Long\n\n{}\n\n{}",
+            "alpha ".repeat(300),
+            "omega ".repeat(300)
+        );
+        let made = [
+            ("FT-1", "task", json!({"subject": "empty body"})),
+            ("FT-2", "task", json!({"subject": "long one", "body": long})),
+            (
+                "FT-3",
+                "task",
+                json!({"subject": "accents", "body": "Caf\u{e9} na\u{ef}ve \u{65e5}\u{672c}"}),
+            ),
+            (
+                "F-1",
+                "decision",
+                json!({"question": "which pump", "outcome": "the small one",
+                    "body": "## Why\nIt is quiet.", "reading": "as heard"}),
+            ),
+            (
+                "SU-1",
+                "status_update",
+                json!({"title": "week", "body": "- first bullet\n- second bullet"}),
+            ),
+            ("NT-1", "note", json!({"body": "a note to keep"})),
+        ];
+        let mut view = View::default();
+        view.last_seq = 5;
+        for (name, kind, fields) in made {
+            let id = parse_ref(name).unwrap_or_else(|| panic!("{name}"));
+            view.items.insert(id, item(id, kind, fields));
+        }
+        let first = parse_ref("FT-1").unwrap_or_default();
+        view.comments.insert(
+            first,
+            vec![flynnos_items::model::Comment {
+                no: 7,
+                seq: 4,
+                item: first,
+                body: "a comment".into(),
+                meta: view.items[&first].created.clone(),
+            }],
+        );
+        let ix = Index::from_source(Source::gather(&view, &|_| false));
+        let shown: Vec<String> = ix
+            .passages
+            .iter()
+            .map(|p| text_of(&view, ix.seq, p).unwrap_or_else(|| panic!("{}", p.anchor)))
+            .collect();
+        for want in [
+            "empty body",
+            "a comment",
+            "which pump\nthe small one",
+            "It is quiet.",
+            "as heard",
+            "- first bullet",
+            "- second bullet",
+            "a note to keep",
+            "Caf\u{e9} na\u{ef}ve \u{65e5}\u{672c}",
+        ] {
+            assert!(
+                shown.iter().any(|t| t == want),
+                "{want:?} not in {shown:#?}"
+            );
+        }
+        // the long section is two parts, each with its own half
+        let parts: Vec<&String> = ix
+            .passages
+            .iter()
+            .zip(&shown)
+            .filter(|(p, _)| p.anchor.starts_with("long"))
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(parts.len(), 2, "{shown:#?}");
+        assert!(parts[0].starts_with("alpha") && parts[1].starts_with("omega"));
+
+        // written or voided since: no text rather than another one
+        let p = ix
+            .passages
+            .iter()
+            .find(|p| p.item == first && p.class == Class::Ticket)
+            .unwrap_or_else(|| panic!("FT-1"));
+        let c = ix
+            .passages
+            .iter()
+            .find(|p| p.class == Class::Comment)
+            .unwrap_or_else(|| panic!("comment"));
+        let mut later = item(first, "task", json!({"subject": "new"}));
+        later.history.push(flynnos_items::model::HistEntry {
+            version: 2,
+            seq: 6,
+            meta: later.created.clone(),
+            ev: Event::Voided {},
+        });
+        view.items.insert(first, later.clone());
+        assert_eq!(text_of(&view, ix.seq, p), None);
+        assert_eq!(text_of(&view, ix.seq, c).as_deref(), Some("a comment"));
+        later.voided = true;
+        view.items.insert(first, later);
+        assert_eq!(text_of(&view, ix.seq, c), None);
+    }
 
     #[test]
     fn ids_are_found_on_word_bounds() {
