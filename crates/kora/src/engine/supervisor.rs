@@ -6,6 +6,9 @@
 //! again after every restart, folds lines of the same shape into one, and
 //! never says "cleared" for what went away while it was off.
 //!
+//! The sample also counts the updates that wait (FT-2014): while there are
+//! any, one condition says so. Report only.
+//!
 //! A sample older than the newest one handled for its device (a batch that
 //! was held back) is not believed.
 
@@ -13,6 +16,8 @@ use super::*;
 
 /// The condition name, and the playbook's `check` field.
 const CHECK: &str = "ha_supervisor";
+/// The same for updates waiting.
+const UPDATE_CHECK: &str = "ha_update";
 /// Sample field, and what its names are.
 const LISTS: [(&str, &str); 3] = [
     ("open_issues", "issue"),
@@ -47,7 +52,8 @@ impl Engine {
     /// without a list (an older Tentacle, a failed read) changes nothing.
     pub(super) fn supervisor_sample(&mut self, e: &Event, now_ms: i64) -> Outcome {
         let mut out = Outcome::default();
-        if !LISTS.iter().any(|(field, _)| e.field(field).is_some()) {
+        let updates = e.field("updates").and_then(|v| v.parse::<u32>().ok());
+        if updates.is_none() && !LISTS.iter().any(|(field, _)| e.field(field).is_some()) {
             return out;
         }
         if self
@@ -58,6 +64,9 @@ impl Engine {
             return out;
         }
         self.sampled.insert(e.device.clone(), e.time_ms);
+        if let Some(n) = updates {
+            self.updates_waiting(e, n, now_ms, &mut out);
+        }
         for (field, what) in LISTS {
             let Some(list) = e.field(field) else {
                 continue;
@@ -108,5 +117,44 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// One condition while the count is above none.
+    fn updates_waiting(&mut self, e: &Event, n: u32, now_ms: i64, out: &mut Outcome) {
+        let subject = "updates";
+        let fingerprint = format!("{}{}:{UPDATE_CHECK}:{subject}", condition::PREFIX, e.device);
+        let s = if n == 1 { "" } else { "s" };
+        let said = format!("{n} Home Assistant update{s} waiting");
+        let open = self
+            .incidents
+            .values_mut()
+            .find(|r| r.is_open() && r.fingerprint == fingerprint);
+        match open {
+            // a count of none closes it only when the Supervisor itself was
+            // read: a failed read also counts none
+            Some(r) if n == 0 => {
+                if e.field("healthy").is_some() {
+                    r.closed_ms = Some(now_ms);
+                    r.last_ms = e.time_ms.max(r.opened_ms);
+                    self.dirty.insert(r.id.clone());
+                }
+            }
+            Some(r) => {
+                r.title = format!("{}: {said}", e.device);
+                r.cause.message = said;
+                r.last_ms = r.last_ms.max(e.time_ms);
+                r.unheard = Default::default();
+                self.dirty.insert(r.id.clone());
+            }
+            None if n == 0 => {}
+            None => {
+                let line = Event::new(&e.device, Source::App, e.time_ms, Severity::Info, said)
+                    .with_field("check", UPDATE_CHECK)
+                    .with_field("subject", subject);
+                let one = self.condition(&line, UPDATE_CHECK, subject, now_ms);
+                out.plans.extend(one.plans);
+                out.touched.extend(one.touched);
+            }
+        }
     }
 }

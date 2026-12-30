@@ -1313,6 +1313,40 @@ fn supervisor_rows(kora: &Kora) -> Vec<String> {
     })
 }
 
+#[test]
+fn home_assistant_updates_waiting_are_one_line_until_there_are_none() {
+    let dir = Tmp::new("haupdates");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let say = |n: i64, updates: &str, healthy: bool| {
+        let mut e = supervisor_sample(T0 + n * HOUR, "", "").with_field("updates", updates);
+        if healthy {
+            e = e.with_field("healthy", "true");
+        }
+        send(&kora, &k, "DV-6", vec![e], T0 + n * HOUR);
+    };
+    let titles = || {
+        kora.with_real(|e| {
+            e.incidents()
+                .filter(|r| r.is_open())
+                .map(|r| r.title.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    say(0, "0", true);
+    assert!(titles().is_empty());
+    say(1, "2", true);
+    say(2, "2", true);
+    assert_eq!(titles(), ["DV-6: 2 Home Assistant updates waiting"]);
+    say(3, "1", true);
+    assert_eq!(titles(), ["DV-6: 1 Home Assistant update waiting"]);
+    // nothing read: the count of none proves nothing
+    say(4, "0", false);
+    assert_eq!(titles().len(), 1);
+    say(5, "0", true);
+    assert!(titles().is_empty());
+}
+
 const SUPERVISOR_PREFIX: &str = "cond:DV-6:ha_supervisor:";
 const RPI: &str = "rpi_firmware_update_blocked";
 
