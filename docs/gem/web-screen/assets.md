@@ -18,6 +18,8 @@ Assets lists your asset records, such as equipment you own. Each row shows the f
 - **Filter.** By type, lifecycle, place (with the places inside it) and whether it is confirmed. Ignored assets show only when you choose Ignored.
 - **Sort.** By name, last change, type or place.
 - **Open an asset.** Press its row.
+- **Add one.** Press Add asset. Take or choose photos first, then give a name, type, place (or a new place), make, model, serial, dates, price and notes. A vehicle, trailer, battery or power asset also asks for its own fields.
+- **Add many.** Press Save and add another: the type and place stay, the rest empties.
 
 ## Example
 
