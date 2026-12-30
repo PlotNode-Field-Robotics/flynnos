@@ -122,7 +122,7 @@ test('a new type takes what it cannot have out in the same save, and says so fir
   await expect(form).toContainText('removes any stored licence plate and tire size and fuel');
   await form.getByRole('button', { name: 'Save' }).click();
   await expect(panel).toContainText('Saved.');
-  expect(sent).toEqual([{ op: 'update', id: 'AS-1', expected_version: 'v:3', set: { type: 'tool' }, unset: ['plate', 'tire_size', 'fuel'] }]);
+  expect(sent).toEqual([{ op: 'update', id: 'AS-1', expected_version: 'v:3', set: { type: 'tool' }, unset: ['fuel', 'plate', 'tire_size'] }]);
 });
 
 test('a refused save and a bad price are said where they can be seen', async ({ page }) => {
