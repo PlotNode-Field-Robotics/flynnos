@@ -76,6 +76,19 @@ fn codex_of(v: &flynnos_items::model::View, id: u64) -> Vec<Value> {
         .collect()
 }
 
+/// The asset a device record says it is (its `asset` field, FT-2012), as
+/// `{id, title}`; null when it names none that is there.
+fn asset_of(v: &View, it: &ItemState) -> Value {
+    let named = text(it, "asset");
+    v.items
+        .values()
+        .find(|a| a.kind == "asset" && !a.voided && display(a.id) == named)
+        .map_or(
+            Value::Null,
+            |a| json!({"id": named, "title": tame(text(a, "name"), TITLE_SHOWN, false)}),
+        )
+}
+
 pub struct StoreDevices<S: disc::Store>
 where
     S::Error: std::fmt::Debug,
@@ -148,7 +161,8 @@ where
 {
     fn view(&self) -> Value {
         let reader = self.tron.reader();
-        let (mut items, mut codex): (Vec<ItemState>, std::collections::BTreeMap<u64, Vec<Value>>) =
+        type ById<T> = std::collections::BTreeMap<u64, T>;
+        let (mut items, mut codex, mut assets): (Vec<ItemState>, ById<Vec<Value>>, ById<Value>) =
             reader.read(|v, _| {
                 let items: Vec<ItemState> = v
                     .items
@@ -162,7 +176,8 @@ where
                     .cloned()
                     .collect();
                 let codex = items.iter().map(|it| (it.id, codex_of(v, it.id))).collect();
-                (items, codex)
+                let assets = items.iter().map(|it| (it.id, asset_of(v, it))).collect();
+                (items, codex, assets)
             });
         items.sort_by_key(|it| it.id);
         let hide = self.reach.as_ref().map(|r| r.masker());
@@ -245,6 +260,7 @@ where
                     "last_used_ms": jobs.first().map(|j| j["at_ms"].clone()),
                     "jobs": jobs,
                     "codex": codex.remove(&it.id).unwrap_or_default(),
+                    "asset": assets.remove(&it.id).unwrap_or_default(),
                 })
             })
             .collect();
