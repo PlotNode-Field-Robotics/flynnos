@@ -17,7 +17,6 @@
     pictures,
     wide = false,
     ids = true,
-    breaks = false,
   }: {
     source: string;
     /** Gives each heading the id `anchor` + its place, for links to it. */
@@ -43,11 +42,9 @@
     wide?: boolean;
     /** Record ids and bare web addresses in the words are links (FT-1677, FT-2010). */
     ids?: boolean;
-    /** Each line of a paragraph stays a line, for text typed as lines (comments). */
-    breaks?: boolean;
   } = $props();
   const idOf = (i: number) => (anchor === undefined ? undefined : `${anchor}${i}`);
-  const list = $derived(blocks(source, { figures: pictures !== undefined, breaks }));
+  const list = $derived(blocks(source, { figures: pictures !== undefined }));
 
   type Placed = { b: Block; i: number };
   /** The blocks as boxes of parts. The first box and the first part of a box may have no heading. */

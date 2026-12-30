@@ -43,8 +43,6 @@ export interface BlockOptions {
    * as plain text, as before.
    */
   figures?: boolean;
-  /** Keep the line ends inside a paragraph or a quote (comments are typed as lines). */
-  breaks?: boolean;
 }
 
 /** A whole line that is one picture: `![caption](file:name.jpg)`. Bounded, like every pattern here. */
@@ -64,6 +62,13 @@ export function figureOf(line: string): Figure | null {
   return { file, caption: (m[1] ?? '').trim() };
 }
 
+/** A Markdown link's address, or null: one that does not go where it reads is refused too. */
+export function linkHref(src: string): string | null {
+  const href = safeHref(src);
+  if (!href || href.startsWith('/')) return href;
+  return !HIDDEN.test(src) && goesWhereItReads(href) ? href : null;
+}
+
 /** An address a link may point to: http(s), or an item, help or bench-guide page of ours. */
 export function safeHref(href: string): string | null {
   const h = href.trim();
@@ -74,10 +79,29 @@ export function safeHref(href: string): string | null {
   return null;
 }
 
+// characters that are not seen (direction marks, joiners) can make one site read like another
+export const HIDDEN = /\p{Cf}/u;
+
+/** Whether the site the text shows is where a browser would go. The platform's own parser decides. */
+export function goesWhereItReads(text: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  // right after `//` stands the host the parser found, and then the host ends
+  const start = `${url.protocol}//${url.hostname}`;
+  if (text.slice(0, start.length).toLowerCase() !== start.toLowerCase()) return false;
+  return ['', '/', '?', '#', ':'].includes(text.charAt(start.length));
+}
+
 // Every pattern is bounded, so a long run of unmatched markers costs at most
 // (length x bound) steps and can never freeze the page.
 const INLINE =
-  /`([^`]{1,300})`|\*\*([^*]{1,300})\*\*|(?<![\w*])\*([^*\s][^*]{0,299})\*(?![\w*])|\[([^[\]]{1,300})\]\(([^)\s]{1,500})\)/g;
+  /`([^`]{1,300})`|\*\*([^*]{1,300})\*\*|(?<![\w*])\*([^*\s][^*]{0,299})\*(?![\w*])|\[([^[\]]{1,300})\]\(([^)\s]{1,2000})\)/g;
 
 /** The longest piece handed to the inline pattern at once. */
 const CHUNK = 2000;
@@ -88,11 +112,27 @@ const MAX_COLS = 50;
 /** The most cells drawn in all tables of one body; rows past it are shown as plain text. */
 const MAX_CELLS = 20_000;
 
-/** Inline spans of one line or paragraph (long text is read in pieces). */
+/**
+ * Inline spans of one line or paragraph. Long text is read in pieces, cut at a
+ * space, and the plain text on both sides of a cut is joined again, so an id or
+ * an address is never read in halves (FT-2010).
+ */
 export function inline(src: string): Span[] {
   if (src.length <= CHUNK) return inlineChunk(src);
   const out: Span[] = [];
-  for (let at = 0; at < src.length; at += CHUNK) out.push(...inlineChunk(src.slice(at, at + CHUNK)));
+  for (let at = 0; at < src.length; ) {
+    let end = Math.min(src.length, at + CHUNK);
+    if (end < src.length) {
+      const space = src.lastIndexOf(' ', end - 1);
+      if (space > at + CHUNK / 2) end = space + 1;
+    }
+    for (const span of inlineChunk(src.slice(at, end))) {
+      const prev = out.at(-1);
+      if (span.t === 'text' && prev?.t === 'text') prev.text += span.text;
+      else out.push(span);
+    }
+    at = end;
+  }
   return out;
 }
 
@@ -106,7 +146,7 @@ function inlineChunk(src: string): Span[] {
     else if (m[2] !== undefined) out.push({ t: 'strong', text: m[2] });
     else if (m[3] !== undefined) out.push({ t: 'em', text: m[3] });
     else {
-      const href = safeHref(m[5] ?? '');
+      const href = linkHref(m[5] ?? '');
       // an unsafe address keeps its words and drops the link
       out.push(href ? { t: 'link', text: m[4] ?? '', href } : { t: 'text', text: m[4] ?? '' });
     }
@@ -167,12 +207,10 @@ export function blocks(src: string, opts: BlockOptions = {}): Block[] {
   let quote: string[] = [];
   let drawn = 0;
 
-  const joined = (ls: string[]): Span[] =>
-    opts.breaks ? ls.flatMap((l, i): Span[] => (i ? [{ t: 'br' }, ...inline(l)] : inline(l))) : inline(ls.join(' '));
   const flush = () => {
-    if (para.length) out.push({ t: 'p', spans: joined(para) });
+    if (para.length) out.push({ t: 'p', spans: inline(para.join(' ')) });
     if (list) out.push({ t: list.kind, items: list.items });
-    if (quote.length) out.push({ t: 'quote', spans: joined(quote) });
+    if (quote.length) out.push({ t: 'quote', spans: inline(quote.join(' ')) });
     para = [];
     list = null;
     quote = [];

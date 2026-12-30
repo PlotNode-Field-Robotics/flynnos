@@ -19,7 +19,7 @@ The item page shows one record at an address that never changes, so you can keep
 - **Close or reopen.** Close ticket finishes the ticket in the kind's own done status. Reopen brings it back to an open status.
 - **Read the connections.** Under the title, a ticket says what blocks it, and which parent it is part of. In descriptions, comments, notes and other long text, record ids (`FT-`, `CDX-`, `RL-` and the rest) and web addresses are links.
 - **Use the tabs.** Activity has the comments and the changes to status, priority, tags, kind and description, oldest first. Links shows the parent, the children and the links, with Add link and Set parent epic or Change parent epic; a closed ticket can only drop links. Files has Add file (or drop files on the page, up to 25 MB each), Read and Remove. History is every change and comment, newest first.
-- **Comment.** The box at the bottom takes a note and sends it with Comment or Cmd+Enter. Bold, lists and links written in Markdown show as such. Comments are never edited later.
+- **Comment.** The box at the bottom takes a note and sends it with Comment or Cmd+Enter. A comment shows as you typed it, spaces and line ends included; only **bold**, `code`, fenced blocks and links are read, and a link whose words differ from its address shows the site it goes to. Comments are never edited later.
 - **Open the more menu** (the three dots). Copy link copies the address. Hand to Claude, on an open ticket that is not an idea, sends Claude a note about it; the next brief lists it as waiting.
 
 A value with a dotted underline was written by an agent and is not confirmed yet. Accept or reject it in Review.

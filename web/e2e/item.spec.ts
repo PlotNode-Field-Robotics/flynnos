@@ -1080,6 +1080,32 @@ test('ids in a comment are links, lines stay lines, and Cmd+Enter sends (FT-2010
   await expect(added.getByRole('link', { name: 'CDX-1' })).toHaveAttribute('href', '/i/CDX-1');
   await expect(added.getByRole('link', { name: 'RL-16' })).toHaveAttribute('href', '/i/RL-16');
   await expect(added.locator('strong')).toHaveText('Synthetic');
-  await expect(added.locator('br')).toHaveCount(1);
-  expect(state.commands.length).toBeGreaterThan(0);
+  await expect(added).toContainText('first line about CDX-1\nsecond line', { useInnerText: true });
+  expect(state.commands.filter((c) => c.mode === 'apply').map((c) => c.ops)).toEqual([
+    [{ op: 'comment', id: 'FT-1', body: '**Synthetic** first line about CDX-1\nsecond line about RL-16' }],
+  ]);
+});
+
+test('a hostile and very long comment stays words (FT-2010)', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  const body = [
+    '<script>window.__pwned = 1</script>',
+    '<img src=x onerror="window.__pwned = 2">',
+    '[a](javascript:window.__pwned=3)',
+    '![i](https://t.test/img.png)',
+    'x'.repeat(50_000),
+    'the last line',
+  ].join('\n');
+  const box = area.getByPlaceholder('Add a comment…');
+  await box.fill(body);
+  await box.press('ControlOrMeta+Enter');
+  const added = area.getByTestId('comment').last();
+  await expect(added).toContainText('the last line');
+  await expect(added).toContainText('<script>window.__pwned = 1</script>');
+  await expect(added.locator('img, script, iframe')).toHaveCount(0);
+  const hrefs = await added.locator('a').evaluateAll((as) => as.map((a) => a.getAttribute('href') ?? ''));
+  expect(hrefs.filter((h) => !/^(https?:\/\/|\/)/.test(h))).toEqual([]);
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  expect(state.commands.filter((c) => c.mode === 'apply').map((c) => c.ops)).toEqual([[{ op: 'comment', id: 'FT-1', body }]]);
 });

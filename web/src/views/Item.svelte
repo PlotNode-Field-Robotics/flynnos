@@ -30,6 +30,7 @@
   import Article from '../lib/Article.svelte';
   import ArticleEdit from '../lib/ArticleEdit.svelte';
   import BlockedMark from '../lib/BlockedMark.svelte';
+  import CommentText from '../lib/CommentText.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
   import Linked from '../lib/Linked.svelte';
@@ -959,7 +960,7 @@
       <div class="h">
         <b class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{whoText(c)}</b> · {short.format(new Date(c.t))}
       </div>
-      <div class="cmbody"><Markdown source={c.body} breaks wide /></div>
+      <CommentText source={c.body} />
     </li>
   {:else if a.change}
     {@const h = a.change}
@@ -1057,6 +1058,16 @@
 {#snippet guessBadge(f: ItemField)}
   {#if guessKind(f) === 'guess'}<span class="badge" data-testid="ai-badge" title="An AI guess: an agent wrote this. Not confirmed yet.">AI · unconfirmed</span
     >{:else if guessKind(f) === 'unknown'}<span class="badge" data-testid="unknown-badge" title="Who wrote this is not known. Not confirmed.">unconfirmed</span>{/if}
+{/snippet}
+
+<!-- one row per entry, from the entries themselves: an entry's words can never make another row -->
+{#snippet checklist(f: ItemField)}
+  <ul class="checks">
+    {#each Array.isArray(f.value) ? f.value : [] as entry, i (i)}
+      {@const c = entry as { text?: unknown; done?: unknown }}
+      <li><span role="img" aria-label={c.done === true ? 'Done' : 'Not done'}>{c.done === true ? '☑' : '☐'}</span> <Linked text={String(c.text ?? '')} /></li>
+    {/each}
+  </ul>
 {/snippet}
 
 {#snippet markdown(f: ItemField)}
@@ -1482,7 +1493,7 @@
                 </button>
               {:else if wide(f) && (f.type === 'markdown' || f.type === 'checklist')}
                 <div class="v block" class:md={f.type === 'markdown'} data-field={f.name} data-prov={f.prov ?? undefined}>
-                  {#if f.type === 'markdown'}{@render markdown(f)}{:else}<Markdown source={fieldText(f).replace(/^/gm, '- ')} />{/if}
+                  {#if f.type === 'markdown'}{@render markdown(f)}{:else}{@render checklist(f)}{/if}
                 </div>
                 {#if names.includes(f.name)}
                   <button class="btn btn-quiet small" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>Edit</button>
@@ -2403,8 +2414,11 @@
     color: var(--up);
   }
 
-  .cmbody :global(.md > :last-child) {
-    margin-bottom: 0;
+  .checks {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    overflow-wrap: anywhere;
   }
 
   .run-line {
