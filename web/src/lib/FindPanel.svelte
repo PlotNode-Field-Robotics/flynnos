@@ -9,9 +9,9 @@
   import { ApiFailure, confirmed, postJson } from './api';
   import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
   import { day, parseQuery, searchItems } from './find';
-  import { itemHref, openItem } from './router.svelte';
+  import { itemHref, navigateHref, openItem } from './router.svelte';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
-  import { groupLabel, MAX_SEARCH, pieces, searchServer, type SearchAnswer } from './searchApi';
+  import { groupLabel, MAX_SEARCH, pieces, searchServer, type SearchAnswer, type SearchHit } from './searchApi';
 
   let {
     commands = false,
@@ -184,6 +184,14 @@
     }
   }
 
+  // a help page is not an item: it opens at its own address
+  function openHit(e: MouseEvent, h: SearchHit) {
+    if (!h.href) return openItem(e, h.id);
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    navigateHref(h.href);
+  }
+
   function run(a: ActionSpec) {
     onrun?.();
     void a.run();
@@ -308,14 +316,15 @@
         <ul class="rows">
           {#each g.hits as h (h.id)}
             <li>
-              <a class="hit" href={itemHref(h.id)} data-find-row data-find-hit={h.id} onclick={(e) => {
+              <a class="hit" href={h.href ?? itemHref(h.id)} data-find-row data-find-hit={h.id} onclick={(e) => {
                 onrun?.();
-                openItem(e, h.id);
+                openHit(e, h);
               }}>
                 <span class="line">
-                  <span class="id mono">{h.id}</span>
+                  {#if !h.href}<span class="id mono">{h.id}</span>{/if}
                   <span class="t">{h.title || h.id}</span>
                   {#if h.status}<span class="chip">{h.status}</span>{/if}
+                  {#if h.unconfirmed}<span class="chip">unconfirmed</span>{/if}
                 </span>
                 {#if h.snippet}
                   <span class="snippet">{#if h.where}<span class="where">{h.where}: </span>{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>

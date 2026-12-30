@@ -14,6 +14,10 @@ export interface SearchHit {
   snippet: string;
   /** The found words in the snippet, as `[from, to]` string positions. */
   marks: [number, number][];
+  /** An asset nobody has confirmed yet. */
+  unconfirmed?: boolean;
+  /** The page a hit opens, when it is not an item (a help page). */
+  href?: string;
 }
 
 export interface SearchGroup {
@@ -38,6 +42,8 @@ const GROUPS: Record<string, string> = {
   status: 'Status updates',
   assets: 'Assets',
   devices: 'Devices',
+  projects: 'Projects',
+  gem: 'Help pages',
 };
 
 export function groupLabel(type: string): string {

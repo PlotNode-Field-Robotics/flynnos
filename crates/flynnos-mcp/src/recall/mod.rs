@@ -68,6 +68,8 @@ fn aerr(p: &str, m: impl Into<String>) -> ArgError {
 struct Kinds {
     classes: BTreeSet<Class>,
     kinds: BTreeSet<String>,
+    /// the Portal's search, which also reads records' fields and files
+    portal: bool,
 }
 
 impl Kinds {
@@ -130,6 +132,9 @@ impl Kinds {
     }
 
     fn takes(&self, p: &Passage) -> bool {
+        if p.class.portal_only() {
+            return self.portal;
+        }
         self.all()
             || self.classes.contains(&p.class)
             || (p.class == Class::Ticket && self.kinds.contains(&p.kind))
@@ -542,6 +547,8 @@ fn class_label(c: Class) -> &'static str {
         Class::Comment => "comment",
         Class::Status => "status update",
         Class::Note => "note",
+        Class::Thing => "record",
+        Class::File => "file",
     }
 }
 
@@ -756,7 +763,12 @@ where
             let truncated = end < total || !more.is_empty();
             let mut coverage = Map::new();
             coverage.insert("kinds".into(), json!(kinds.searched()));
-            coverage.insert("passages".into(), json!(ix.passages.len()));
+            let searched = ix
+                .passages
+                .iter()
+                .filter(|p| !p.class.portal_only())
+                .count();
+            coverage.insert("passages".into(), json!(searched));
             coverage.insert("matched".into(), json!(total));
             coverage.insert(
                 "status_updates_matched".into(),

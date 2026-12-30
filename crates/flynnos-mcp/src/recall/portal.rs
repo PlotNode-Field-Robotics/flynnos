@@ -25,6 +25,7 @@ fn group_of(kind: &str) -> &'static str {
         "status_update" => "status",
         "asset" => "assets",
         "device" => "devices",
+        "project" | "stage" | "step" => "projects",
         k if flynnos_tickets::kinds::is_ticket(k) => "tickets",
         _ => "other",
     }
@@ -155,12 +156,16 @@ fn answer(
         let title = ix.items.get(&p.item).map_or("", |i| i.title.as_str());
         let passage = index::text_of(v, ix.seq, p)?;
         let (snippet, marks) = snippet(&passage, title, &found);
-        let place = if p.class == Class::Comment {
-            Some("comment")
-        } else {
-            p.heading.as_deref()
+        let place = match p.class {
+            Class::Comment => Some("comment"),
+            Class::File => Some("file"),
+            _ => p.heading.as_deref(),
         };
+        // an asset nobody has confirmed yet says so (F-008)
+        let unconfirmed =
+            it.kind == "asset" && field(it, "confirm").unwrap_or("unconfirmed") == "unconfirmed";
         group.hits.push(json!({
+            "unconfirmed": unconfirmed,
             "id": display(p.item),
             "kind": it.kind,
             "title": title,
@@ -182,6 +187,54 @@ fn answer(
     }))
 }
 
+/// Add the help (GEM) pages with these words. They are part of the program
+/// and searched where they are, so the index holds none of them.
+fn add_help(answer: &mut Value, query: &str, types: &[String], open: Option<bool>) {
+    // a page is neither open nor closed
+    if open.is_some() || (!types.is_empty() && !types.iter().any(|t| t == "gem")) {
+        return;
+    }
+    let room = if types.len() == 1 {
+        ONE_GROUP
+    } else {
+        PER_GROUP
+    };
+    let found = crate::gem_search::search(query);
+    let words = text::raw_words(query)
+        .into_iter()
+        .filter_map(|(_, w)| text::term(w))
+        .collect::<Vec<_>>();
+    let typed = |t: &str| words.iter().any(|w| w == t);
+    let hits: Vec<Value> = found["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(room)
+        .filter_map(|p| {
+            let (kind, slug) = (p["kind"].as_str()?, p["slug"].as_str()?);
+            let title = slug.replace(['_', '-'], " ");
+            let line = p["line"].as_str().unwrap_or("");
+            let (snippet, marks) = snippet(line, &title, &typed);
+            Some(json!({
+                "id": format!("{kind}/{slug}"),
+                "kind": "gem",
+                "title": title,
+                "status": null,
+                "open": true,
+                "href": format!("/help?p={kind}/{slug}"),
+                "snippet": snippet,
+                "marks": marks,
+            }))
+        })
+        .collect();
+    if hits.is_empty() {
+        return;
+    }
+    if let Some(groups) = answer["groups"].as_array_mut() {
+        groups.push(json!({"type": "gem", "count": found["count"], "hits": hits}));
+    }
+}
+
 /// The question worked out and ranked over `ix`.
 fn find(ix: &Index, query: &str) -> (Asked, Ranked) {
     let has = |id: u64| ix.live.get(&id).copied();
@@ -189,7 +242,10 @@ fn find(ix: &Index, query: &str) -> (Asked, Ranked) {
     let ranked = rank(
         ix,
         &asked,
-        &Kinds::default(),
+        &Kinds {
+            portal: true,
+            ..Kinds::default()
+        },
         false,
         true,
         None,
@@ -215,6 +271,13 @@ where
     /// keeps only open or only closed items. People records and Flynn's marks
     /// are never in the index.
     pub fn portal_search(&self, query: &str, types: &[String], open: Option<bool>) -> Value {
+        let mut out = self.portal_records(query, types, open);
+        add_help(&mut out, query, types, open);
+        out
+    }
+
+    /// The groups found in the ledger.
+    fn portal_records(&self, query: &str, types: &[String], open: Option<bool>) -> Value {
         for _ in 0..RETRIES {
             let out = self.with_index(
                 || {},
@@ -339,5 +402,112 @@ mod tests {
             core.portal_search("gasket", &[], Some(false))["groups"],
             json!([])
         );
+    }
+
+    #[test]
+    fn one_record_of_each_kind_is_found_and_private_fields_are_not() {
+        let zone = HomeZone::default();
+        let tron = Tron::boot(
+            MemStore::new(),
+            crate::default_plugins(&zone).expect("the plugins load"),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_796_472_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("fmpsearch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        let core = Core::new(
+            Arc::new(tron),
+            Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        )
+        .with_uploads(
+            crate::blobs::Uploads::new(
+                dir.join("blobs"),
+                &[dir.join("root")],
+                None,
+                crate::blobs::DEFAULT_QUOTA,
+            )
+            .unwrap(),
+        );
+        let who = Ident {
+            actor: Some(Actor {
+                agent: "desk".into(),
+                session: "desk-conn".into(),
+            }),
+            door: Door::Local,
+            scopes: None,
+        };
+        let call = |name: &str, args: Value| {
+            let r = core.call(name, args.as_object().cloned(), &who);
+            let v = r.structured_content.unwrap_or_default();
+            assert!(!r.is_error.unwrap_or(false), "{name}: {v}");
+            v
+        };
+        let up = call(
+            "upload",
+            json!({"files": [{"text": "synthetic", "filename": "a.txt"}],
+                "idempotency_key": "k-each-upload"}),
+        );
+        let blob = up["data"]["blobs"][0]["blob"].clone();
+        let p = call(
+            "plan",
+            json!({"ops": [
+                {"op": "create", "kind": "asset", "as": "$a", "fields": {"name": "Zebrawood skiff",
+                    "type": "generator", "make": "Quillfeather", "serial": "SERIALXQ7"}},
+                {"op": "create", "kind": "place", "fields": {"name": "Marmalade shed", "type": "room"}},
+                {"op": "create", "kind": "project", "fields": {"name": "synthetic project",
+                    "body": "Grow persimmons."}},
+                {"op": "create", "kind": "service", "fields": {"name": "Halibut hosting"}},
+                {"op": "create", "kind": "open_loop", "fields": {"text": "return the sousaphone"}},
+                {"op": "create", "kind": "person", "fields": {"full_name": "Ottoline Synthetic"}},
+                {"op": "create", "kind": "article", "fields": {"title": "synthetic manual",
+                    "claims": [{"text": "hold the kumquat button", "mark": "source-says",
+                        "source": "p. 1"}]}},
+                {"op": "attach", "id": "$a", "blob": blob, "filename": "xylophone-wiring.txt",
+                    "caption": "synthetic drawing"},
+            ]}),
+        );
+        call(
+            "apply",
+            json!({"plan_id": p["plan_id"], "idempotency_key": "k-each-apply"}),
+        );
+        for (word, group) in [
+            ("zebrawood", "assets"),
+            ("quillfeather", "assets"),
+            ("xylophone", "assets"),
+            ("marmalade", "other"),
+            ("persimmons", "projects"),
+            ("halibut", "other"),
+            ("sousaphone", "other"),
+            ("kumquat", "codex"),
+        ] {
+            let out = core.portal_search(word, &[], None);
+            assert_eq!(out["groups"][0]["type"], group, "{word}: {out}");
+        }
+        let out = core.portal_search("xylophone", &[], None);
+        let hit = &out["groups"][0]["hits"][0];
+        assert_eq!(hit["where"], "file", "{out}");
+        assert_eq!(hit["unconfirmed"], true, "{out}");
+        for word in ["SERIALXQ7", "Ottoline"] {
+            let out = core.portal_search(word, &[], None);
+            assert_eq!(out["groups"], json!([]), "{word}: {out}");
+        }
+        // recall, the agents' search, reads neither records' fields nor files
+        for word in ["quillfeather", "xylophone", "kumquat"] {
+            let out = call("recall", json!({"query": word}));
+            let hits = out["hits"].as_array().map_or(0, Vec::len);
+            assert_eq!(hits, 0, "{word}: {out}");
+        }
+        // the help pages are searched too
+        let out = core.portal_search("passkey", &["gem".into()], None);
+        assert_eq!(out["groups"][0]["type"], "gem", "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

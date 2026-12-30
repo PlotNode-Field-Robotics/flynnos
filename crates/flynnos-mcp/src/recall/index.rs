@@ -31,6 +31,7 @@ use super::text::{self, Section};
 use super::words::{Counts, Lexicon};
 use flynnos_items::ids::{display, make_id};
 use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
+use flynnos_links::Ref;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -45,6 +46,11 @@ pub enum Class {
     Status,
     /// a note (FT-867): Flynn's own words or an agent's, labelled by author
     Note,
+    /// the named fields of an asset, a project, a service and so on: for the
+    /// Portal's search only (FT-2011)
+    Thing,
+    /// an attached file's name and caption: for the Portal's search only
+    File,
 }
 
 impl Class {
@@ -67,7 +73,15 @@ impl Class {
             Class::Comment => "comment",
             Class::Status => "status_update",
             Class::Note => "note",
+            Class::Thing => "thing",
+            Class::File => "file",
         }
+    }
+
+    /// Searched by the Portal and not by `recall`. These are not in
+    /// [`Class::ALL`], the kinds a question may name.
+    pub fn portal_only(self) -> bool {
+        matches!(self, Class::Thing | Class::File)
     }
 
     /// Authority order for `procedure`: Codex, then decisions and rules,
@@ -76,8 +90,8 @@ impl Class {
         match self {
             Class::Codex => 0,
             Class::Decision | Class::Rule => 1,
-            Class::Ticket | Class::Note => 2,
-            Class::Comment => 3,
+            Class::Ticket | Class::Note | Class::Thing => 2,
+            Class::Comment | Class::File => 3,
             Class::Status => 4,
         }
     }
@@ -88,13 +102,15 @@ impl Class {
         match (self, procedure) {
             (Class::Codex, false) => 1.4,
             (Class::Decision | Class::Rule, false) => 1.2,
-            (Class::Ticket | Class::Note, false) => 1.0,
+            (Class::Ticket | Class::Note | Class::Thing, false) => 1.0,
             (Class::Comment, false) => 0.85,
+            (Class::File, false) => 0.7,
             (Class::Status, false) => 0.6,
             (Class::Codex, true) => 2.0,
             (Class::Decision | Class::Rule, true) => 1.5,
-            (Class::Ticket | Class::Note, true) => 1.0,
+            (Class::Ticket | Class::Note | Class::Thing, true) => 1.0,
             (Class::Comment, true) => 0.8,
+            (Class::File, true) => 0.6,
             (Class::Status, true) => 0.5,
         }
     }
@@ -216,6 +232,8 @@ pub struct Index {
     by_word: HashMap<String, Vec<(usize, usize)>>,
     /// every item that is not voided, with the kind a question sees it as
     pub live: BTreeMap<u64, &'static str>,
+    /// how many files had been forgotten
+    forgotten: usize,
 }
 
 /// What a build needs from the ledger, copied out so the build itself can
@@ -224,6 +242,7 @@ pub struct Source {
     seq: u64,
     entities: Vec<Entity>,
     live: BTreeMap<u64, &'static str>,
+    forgotten: usize,
     /// the items gathered again; None for a whole build
     changed: Option<BTreeSet<u64>>,
     items: Vec<SourceItem>,
@@ -350,7 +369,11 @@ fn state_of(it: &ItemState, class: Class) -> &'static str {
     }
     let gone = it.closed.is_some()
         || matches!(s(it, "status"), Some("rejected" | "withdrawn"))
-        || s(it, "state") == Some("retired");
+        || s(it, "state") == Some("retired")
+        || (it.kind == "asset"
+            && (matches!(s(it, "lifecycle"), Some("retired" | "sold"))
+                || s(it, "confirm") == Some("ignored")))
+        || (it.kind == "open_loop" && s(it, "state").is_some_and(|x| x != "open"));
     if gone { "closed" } else { "current" }
 }
 
@@ -377,6 +400,105 @@ fn raw_sections(md: &str, first: &str, at: i64) -> Vec<Raw> {
                 recorded_ms: at,
             },
         )
+        .collect()
+}
+
+/// The fields of a kind that are searched as one passage, by name. Nothing
+/// else of it is read, so a serial, a plate, a VIN, a position, an address or
+/// a price is never in the index. A person has no list here (RL-53).
+fn thing_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "asset" => &[
+            "handle",
+            "type",
+            "make",
+            "model",
+            "lifecycle",
+            "notes",
+            "tire_size",
+            "fuel",
+            "battery_profile",
+            "tags",
+        ],
+        "place" => &["type"],
+        "device" => &["job", "system"],
+        "project" => &["body"],
+        "stage" => &["goal", "exit", "blocked_note"],
+        "step" => &["note"],
+        "service" => &["provider", "plan", "limit_note"],
+        "open_loop" => &["closed_note"],
+        "checkpoint" => &["done", "next"],
+        _ => &[],
+    }
+}
+
+/// The text of an item's [`Class::Thing`] passage, or None when it has none.
+/// Empty when only its name is searched.
+fn thing_text(it: &ItemState) -> Option<String> {
+    let mut lines = Vec::new();
+    match it.kind.as_str() {
+        "article" => {
+            let claims = it.fields.get("claims").and_then(Value::as_array);
+            lines.extend(
+                claims
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .map(str::to_owned),
+            );
+            if lines.is_empty() {
+                return None;
+            }
+        }
+        "asset" | "place" | "device" | "project" | "stage" | "step" | "service" | "procedure"
+        | "open_loop" | "checkpoint" => {
+            for f in thing_fields(&it.kind) {
+                match it.fields.get(*f) {
+                    Some(Value::String(x)) => lines.push(x.clone()),
+                    Some(Value::Array(_)) => lines.extend(strs(it, f)),
+                    _ => {}
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(lines.join("\n"))
+}
+
+fn thing_anchor(it: &ItemState) -> &'static str {
+    if it.kind == "article" {
+        "claims"
+    } else {
+        "about"
+    }
+}
+
+/// One passage for each file on the item, by the number of its link: its name
+/// and caption. A forgotten file is left out.
+fn file_raws(view: &View, it: &ItemState) -> Vec<(u64, Raw)> {
+    view.attachments_of(it.id)
+        .into_iter()
+        .filter(|l| match &l.to {
+            Ref::Blob(hash) => !view.forgotten.contains_key(hash),
+            _ => false,
+        })
+        .filter_map(|l| {
+            let meta = |k: &str| l.meta.as_ref()?.get(k)?.as_str();
+            let text = [meta("filename"), meta("caption")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!text.is_empty()).then(|| {
+                let raw = Raw {
+                    anchor: format!("file-{}", l.no),
+                    heading: None,
+                    text,
+                    recorded_ms: l.at,
+                };
+                (l.no, raw)
+            })
+        })
         .collect()
 }
 
@@ -467,7 +589,7 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
                 out.push(one("top", String::new(), it.created.t));
             }
         }
-        Class::Comment => {}
+        Class::Comment | Class::Thing | Class::File => {}
     }
     out
 }
@@ -493,8 +615,21 @@ pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
         let shown = if body.trim().is_empty() { "" } else { body };
         return Some(shown.to_owned());
     }
+    if p.class == Class::File {
+        // the link may have been removed, or the file forgotten
+        let raw = file_raws(view, it).into_iter().find(|f| f.0 == p.part)?;
+        return Some(raw.1.text);
+    }
     if it.history.last().is_some_and(|h| h.seq > seq) {
         return None;
+    }
+    if p.class == Class::Thing {
+        let text = thing_text(it)?;
+        return Some(if text.trim().is_empty() {
+            title_of(it)
+        } else {
+            text
+        });
     }
     let n = usize::try_from(p.part).ok()?;
     let text = item_raws(it, p.class).into_iter().nth(n)?.text;
@@ -512,8 +647,15 @@ pub(super) fn title_of(it: &ItemState) -> String {
     if it.kind == flynnos_records::kinds::NOTE {
         return flynnos_records::note_title(it, 120);
     }
+    // the kinds whose one line is in another field
+    let own = match it.kind.as_str() {
+        "open_loop" | "step" => Some("text"),
+        "checkpoint" => Some("summary"),
+        _ => None,
+    };
     ["title", "subject", "name", "code"]
-        .iter()
+        .into_iter()
+        .chain(own)
         .find_map(|f| s(it, f))
         .unwrap_or("")
         .to_owned()
@@ -531,8 +673,11 @@ impl Source {
     /// changed, or the ledger went back, this is a whole build again.
     pub fn gather_since(view: &View, outside: &dyn Fn(&Meta) -> bool, ix: &Index) -> Source {
         let entities = entities(view);
-        let changed =
-            (view.last_seq >= ix.seq && entities == ix.entities).then(|| changed_since(view, ix));
+        // forgetting a file writes no item's history, so it is a whole build
+        let same = view.last_seq >= ix.seq
+            && entities == ix.entities
+            && view.forgotten.len() == ix.forgotten;
+        let changed = same.then(|| changed_since(view, ix));
         Self::collect(view, outside, entities, changed)
     }
 
@@ -551,6 +696,7 @@ impl Source {
             seq: view.last_seq,
             entities,
             live: BTreeMap::new(),
+            forgotten: view.forgotten.len(),
             changed: None,
             items: Vec::new(),
         };
@@ -573,7 +719,9 @@ impl Source {
             }
             let own = class_of(&it.kind);
             let comments = view.comments.get(&it.id).map_or(&[][..], Vec::as_slice);
-            if own.is_none() && comments.is_empty() {
+            let thing = thing_text(it);
+            let files = file_raws(view, it);
+            if own.is_none() && comments.is_empty() && thing.is_none() && files.is_empty() {
                 continue;
             }
             let title = title_of(it);
@@ -617,10 +765,43 @@ impl Source {
                     });
                 }
             }
-            let state = match own {
-                Some(c) if state_of(it, c) == "closed" => "closed",
+            if let Some(text) = thing {
+                // an article's claims: its title is on its first page passage
+                let head = if own.is_none() {
+                    title.clone()
+                } else {
+                    String::new()
+                };
+                passages.push(SourcePassage {
+                    kind: it.kind.clone(),
+                    class: Class::Thing,
+                    raw: Raw {
+                        anchor: thing_anchor(it).into(),
+                        heading: None,
+                        text,
+                        recorded_ms: it.updated.t,
+                    },
+                    state: state_of(it, Class::Thing),
+                    outside: item_outside,
+                    part: 0,
+                    head,
+                });
+            }
+            let state = match state_of(it, own.unwrap_or(Class::Thing)) {
+                "closed" => "closed",
                 _ => "current",
             };
+            for (part, raw) in files {
+                passages.push(SourcePassage {
+                    kind: it.kind.clone(),
+                    class: Class::File,
+                    raw,
+                    state,
+                    outside: item_outside,
+                    part,
+                    head: String::new(),
+                });
+            }
             for c in comments {
                 passages.push(SourcePassage {
                     kind: "comment".into(),
@@ -723,6 +904,7 @@ impl Index {
             avg_len: 1.0,
             by_word,
             live: source.live,
+            forgotten: source.forgotten,
         };
         ix.add(source.items);
         ix
@@ -747,6 +929,7 @@ impl Index {
         self.items.retain(|id, _| !changed.contains(id));
         self.seq = source.seq;
         self.live = source.live;
+        self.forgotten = source.forgotten;
         self.add(source.items);
     }
 
