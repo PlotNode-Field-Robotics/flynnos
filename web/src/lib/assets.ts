@@ -3,7 +3,7 @@
 // and sorted. Every word the kind takes comes from the server.
 
 import { getJson } from './api';
-import { codeWord } from './ticketEdit';
+import { codeWord, tagsOf } from './ticketEdit';
 
 export interface AssetRow {
   id: string;
@@ -107,4 +107,86 @@ export function shownAssets(data: AssetsResponse, f: AssetFilter): AssetRow[] {
     if (f.sort === 'place') return last(place(a), place(b)) || by(name(a), name(b));
     return by(name(a), name(b));
   });
+}
+
+/** A short hint under the type list, for the types whose name alone does not say. */
+export const TYPE_HINTS: Record<string, string> = {
+  power: 'Gear that charges, converts or feeds power: controller, inverter, UPS.',
+  battery: 'A battery or pack itself.',
+  generator: 'A fuel generator.',
+  appliance: 'A machine in the house: fridge, washer, microwave.',
+  home_system: 'Part of the house: well, septic, water heater, air conditioning.',
+  property: 'Land or a building.',
+  other: 'Use this when nothing else fits.',
+};
+
+/** The fields only some types take (crates/flynnos-assets/src/kinds.rs; the server refuses the rest). */
+const TYPE_FIELDS: Record<string, readonly string[]> = {
+  plate: ['vehicle', 'trailer'],
+  tire_size: ['vehicle', 'trailer'],
+  vin: ['vehicle', 'trailer'],
+  fuel: ['vehicle'],
+  battery_profile: ['power', 'battery'],
+};
+
+/** Is `field` asked for an asset of this type? */
+export const asks = (field: string, type: string): boolean => TYPE_FIELDS[field]?.includes(type) ?? true;
+
+/** The text fields of the add form, all as typed. */
+export interface AssetDraft {
+  name: string;
+  type: string;
+  /** A place id, `new` for one to be made, or '' for none. */
+  place: string;
+  newPlace: string;
+  make: string;
+  model: string;
+  serial: string;
+  purchase_date: string;
+  warranty_end: string;
+  price: string;
+  currency: string;
+  plate: string;
+  tire_size: string;
+  vin: string;
+  fuel: string;
+  battery_profile: string;
+  tags: string;
+  notes: string;
+}
+
+export const emptyDraft = (): AssetDraft => ({
+  name: '', type: '', place: '', newPlace: '', make: '', model: '', serial: '', purchase_date: '', warranty_end: '',
+  price: '', currency: 'USD', plate: '', tire_size: '', vin: '', fuel: '', battery_profile: '', tags: '', notes: '',
+});
+
+/** "1,234.5" or "$100" as the server's amount ("1234.50"); null when it is not one. */
+export function amountOf(text: string): string | null {
+  const m = /^\$?\s*(\d+)(?:\.(\d{1,2}))?$/.exec(text.replace(/,/g, '').trim());
+  return m ? `${m[1]}.${(m[2] ?? '').padEnd(2, '0')}` : null;
+}
+
+/** The ops that make the asset the form describes, with its place; one change, all or nothing. */
+export function addOps(d: AssetDraft): Record<string, unknown>[] {
+  const fields: Record<string, unknown> = { name: d.name.trim() };
+  const put = (name: keyof AssetDraft) => {
+    const v = d[name].trim();
+    if (v && asks(name, d.type)) fields[name] = v;
+  };
+  for (const f of ['type', 'make', 'model', 'serial', 'purchase_date', 'warranty_end', 'plate', 'tire_size', 'fuel', 'battery_profile', 'notes'] as const) put(f);
+  if (d.vin.trim() && asks('vin', d.type)) fields.external_ids = { vin: d.vin.trim() };
+  const amount = amountOf(d.price);
+  if (amount) fields.price = { amount, currency: d.currency.trim().toUpperCase() };
+  const tags = tagsOf(d.tags);
+  if (tags.length > 0) fields.tags = tags;
+
+  const ops: Record<string, unknown>[] = [];
+  let place = d.place;
+  if (place === 'new') {
+    place = d.newPlace.trim() ? '$place' : '';
+    if (place) ops.push({ op: 'create', kind: 'place', as: '$place', fields: { name: d.newPlace.trim() } });
+  }
+  ops.push({ op: 'create', kind: 'asset', as: '$asset', fields });
+  if (place) ops.push({ op: 'locate', asset: '$asset', place });
+  return ops;
 }
