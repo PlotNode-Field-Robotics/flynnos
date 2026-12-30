@@ -4,6 +4,7 @@
 // Undo stays for a few seconds; the note for the agents is written only when
 // that time is over, so an undone tap leaves no note behind.
 
+import { SvelteMap } from 'svelte/reactivity';
 import { ApiFailure, Unconfirmed } from './api';
 import { undo } from './bulk';
 import { light, refreshLight, reloadLight } from './light.svelte';
@@ -30,7 +31,7 @@ interface Held {
 }
 
 /** What can still be taken back, by item id: two rows never share a slot. */
-const held = new Map<string, Held>();
+const held = new SvelteMap<string, Held>();
 
 function drop(id: string) {
   const w = light.digest?.needs_flynn;
