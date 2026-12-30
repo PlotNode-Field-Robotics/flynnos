@@ -1352,3 +1352,58 @@ fn asset_ops_take_ids_as_typed() {
     );
     assert_eq!(t.item(&t.created(&c)).fields["corrects"], json!(r));
 }
+
+#[test]
+fn an_asset_takes_the_newer_types_and_tags() {
+    let t = boot();
+    let types = [
+        "tv",
+        "furniture",
+        "trailer",
+        "drone",
+        "battery",
+        "solar_panel",
+        "other",
+    ];
+    for ty in types {
+        let id = t.create(&agent(), "asset", json!({"name": ty, "type": ty}));
+        assert_eq!(t.item(&id).fields["type"], json!(ty));
+    }
+    let id = t.create(
+        &agent(),
+        "asset",
+        json!({"name": "Synthetic shelf", "tags": ["shop"]}),
+    );
+    t.run(&agent(), json!([{"op":"tag","id":id,"tags":["spare"]}]));
+    assert_eq!(t.item(&id).fields["tags"], json!(["shop", "spare"]));
+    t.run(&agent(), json!([{"op":"untag","id":id,"tags":["shop"]}]));
+    assert_eq!(t.item(&id).fields["tags"], json!(["spare"]));
+    // a type outside the list is still refused
+    t.refused(
+        &agent(),
+        json!([{"op":"create","kind":"asset","fields":{"name":"x","type":"spaceship"}}]),
+    );
+}
+
+#[test]
+fn trailers_take_plate_and_tire_size_and_batteries_a_profile() {
+    let t = boot();
+    let a = agent();
+    t.create(
+        &a,
+        "asset",
+        json!({"name": "Test trailer", "type": "trailer", "plate": "SYNTH-1", "tire_size": "205/75R15"}),
+    );
+    t.create(
+        &a,
+        "asset",
+        json!({"name": "Test pack", "type": "battery", "battery_profile": "synthetic 48 V"}),
+    );
+    for fields in [
+        json!({"name": "x", "type": "trailer", "fuel": "diesel"}),
+        json!({"name": "x", "type": "solar_panel", "battery_profile": "no"}),
+        json!({"name": "x", "type": "battery", "plate": "SYNTH-2"}),
+    ] {
+        t.refused(&a, json!([{"op":"create","kind":"asset","fields":fields}]));
+    }
+}
