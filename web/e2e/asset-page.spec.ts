@@ -39,6 +39,14 @@ test('an asset is edited on its page; only what changed is sent', async ({ page 
   const panel = page.getByTestId('asset-panel');
   await expect(panel).toContainText('No place yet');
   await expect(panel).toContainText('12 h');
+
+  // a lower counter value asks why before it is recorded
+  await panel.getByLabel('New reading of runtime').fill('5');
+  await panel.getByRole('button', { name: 'Record' }).click();
+  await expect(panel.getByRole('alert')).toContainText('lower than the last reading');
+  await panel.getByRole('button', { name: 'The counter was reset' }).click();
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  expect(sent.splice(0)).toEqual([{ op: 'record_meter', asset: 'AS-1', meter: 'runtime', value: 5, reset: true }]);
   await panel.getByRole('button', { name: 'Edit' }).click();
   const form = panel.getByRole('form', { name: 'Edit asset' });
   await expect(form.getByLabel('New serial number')).toHaveValue('');

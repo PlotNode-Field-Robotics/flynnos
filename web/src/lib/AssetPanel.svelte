@@ -2,6 +2,8 @@
   // What an asset's page has besides its fields and links (FT-2012): where it
   // is, its meters and devices, a form for every field, and a button that adds
   // photos (on a phone it offers the camera).
+  import AssetMeters from './AssetMeters.svelte';
+  import AssetMove from './AssetMove.svelte';
   import { assetWord, TYPE_HINTS, asks, amountOf } from './assets';
   import { assetUpdate, formOf, type AssetForm } from './assetEdit';
   import type { ItemResponse } from './item';
@@ -98,10 +100,6 @@
         No place yet
       {/if}
     </dd>
-    {#each view.meters as m (m.name)}
-      <dt>{m.name}</dt>
-      <dd>{m.value ?? 'Not read yet'}{m.value != null && m.unit !== 'text' ? ` ${m.unit}` : ''}{m.at ? ` · ${m.at.slice(0, 10)}` : ''}</dd>
-    {/each}
     {#if view.devices.length > 0}
       <dt>Device</dt>
       <dd>
@@ -109,6 +107,9 @@
       </dd>
     {/if}
   </dl>
+
+  <AssetMove {item} ondone={onchanged} />
+  <AssetMeters {item} ondone={onchanged} />
 
   {#if form}
     <form class="form" aria-label="Edit asset" onsubmit={save}>
