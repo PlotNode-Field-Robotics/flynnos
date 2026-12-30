@@ -25,33 +25,60 @@ const NOTHING_PHRASES: &[&[&str]] = &[
 pub fn later_lines(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in body.lines() {
-        let words: Vec<String> = line
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        let later = words.iter().any(|w| LATER_WORDS.contains(&w.as_str()))
-            || words.windows(2).any(|p| {
-                LATER_PHRASES
-                    .iter()
-                    .any(|ph| p[0] == ph[0] && p[1] == ph[1])
-            });
-        // an id is `FT` or `OL` then a number (FT-12, ol 3)
-        let has_id = words.windows(2).any(|p| {
+        // an id anywhere on the line covers it
+        let has_id = words_of(line).windows(2).any(|p| {
+            // `FT` or `OL` then a number (FT-12, ol 3)
             (p[0] == "ft" || p[0] == "ol")
                 && !p[1].is_empty()
                 && p[1].bytes().all(|b| b.is_ascii_digit())
         });
-        let nothing = NOTHING_PHRASES.iter().any(|ph| {
-            words
-                .windows(ph.len())
-                .any(|w| w.iter().map(String::as_str).eq(ph.iter().copied()))
+        // each clause is judged alone, so "nothing is needed" in one never
+        // hides a promise in the next (FT-336)
+        let puts_off = clauses(line).iter().any(|c| {
+            let words = words_of(c);
+            says_later(&words) && !asks_nothing(&words)
         });
-        if later && !has_id && !nothing {
+        if puts_off && !has_id {
             out.push(line.trim().to_owned());
         }
     }
     out
+}
+
+fn words_of(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The clauses of a line: split at `. ; : ! ? , ( )`, long dashes and a
+/// hyphen standing between spaces.
+fn clauses(line: &str) -> Vec<String> {
+    line.replace(" - ", ";")
+        .replace(" -- ", ";")
+        .split([
+            '.', ';', ':', '!', '?', ',', '(', ')', '\u{2013}', '\u{2014}',
+        ])
+        .map(str::to_owned)
+        .collect()
+}
+
+fn says_later(words: &[String]) -> bool {
+    words.iter().any(|w| LATER_WORDS.contains(&w.as_str()))
+        || words.windows(2).any(|p| {
+            LATER_PHRASES
+                .iter()
+                .any(|ph| p[0] == ph[0] && p[1] == ph[1])
+        })
+}
+
+fn asks_nothing(words: &[String]) -> bool {
+    NOTHING_PHRASES.iter().any(|ph| {
+        words
+            .windows(ph.len())
+            .any(|w| w.iter().map(String::as_str).eq(ph.iter().copied()))
+    })
 }
 
 /// The plan warning text for `lines`, at most five quoted.
@@ -141,10 +168,25 @@ mod tests {
     }
 
     #[test]
-    fn a_line_saying_nothing_is_needed_puts_nothing_off() {
-        assert!(later_lines("Maybe later. Nothing is needed now.").is_empty());
+    fn a_clause_saying_nothing_is_needed_puts_nothing_off() {
+        assert!(later_lines("Nothing is needed until later.").is_empty());
         assert!(later_lines("No action needed until next time").is_empty());
-        assert_eq!(later_lines("I will do what is needed later").len(), 1);
+    }
+
+    #[test]
+    fn a_promise_beside_nothing_needed_still_warns() {
+        for line in [
+            "Nothing is needed now. I'll fix the bell tomorrow.",
+            "Nothing needed from you; will do the migration tomorrow.",
+            "No action needed, I will do the rest next session.",
+            "TODO: rotate the key. Nothing is needed from Flynn.",
+            "We changed nothing. Needed: redo it tomorrow.",
+            "Nothing is needed now, I will look later.",
+            "Nothing is needed - will do it later",
+            "I will do what is needed later",
+        ] {
+            assert_eq!(later_lines(line), vec![line], "{line}");
+        }
     }
 
     #[test]
