@@ -290,11 +290,13 @@ AmbientCapabilities=
 IPAddressDeny=any
 IPAddressAllow=localhost
 {allow}
-# Resources, for a 2 GB box shared with Home Assistant: throttle at 640 MB,
-# hard stop at 768 MB.
+# Memory: throttle at 640 MB, hard stop at 768 MB.
 MemoryHigh=640M
 MemoryMax=768M
-TasksMax=64
+# Threads and child processes together. One device call takes about five (its
+# request thread, ssh and three pipe threads), eight run at once, and the
+# service's own threads and a burst of requests come on top (FT-2016).
+TasksMax=512
 LimitNOFILE=4096
 
 [Install]

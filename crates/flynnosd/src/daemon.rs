@@ -162,11 +162,23 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
             .name("device-look".into())
             .spawn(move || {
                 let mut judge = crate::up::DeviceJudge::default();
+                let mut one_by_one = false;
                 loop {
                     let list = tron
                         .reader()
                         .read(|v, _| flynnos_mcp::reach::ready_machines(v));
-                    reach.look(&list, crate::up::now_ms());
+                    let short = reach.look(&list, crate::up::now_ms());
+                    if short != one_by_one {
+                        one_by_one = short;
+                        if short {
+                            logging::warn(
+                                "device look: cannot start a thread, looking one device at a time",
+                                &[],
+                            );
+                        } else {
+                            logging::info("device look: all devices at once again", &[]);
+                        }
+                    }
                     let listed = tron
                         .reader()
                         .read(|v, _| crate::up::Listed::read(v, &targets));
