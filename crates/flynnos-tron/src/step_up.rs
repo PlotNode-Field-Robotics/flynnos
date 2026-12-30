@@ -10,7 +10,7 @@
 //!
 //! | op | shape | what it is |
 //! |---|---|---|
-//! | `confirm` | `{"op":"confirm","id":"AS-n"}` (+ `reason`) | confirm a card in the Review stack: an asset, whatever its assessment (CLU AS-002 lets the owner) |
+//! | `confirm` | `{"op":"confirm","id":"AS-n"}` (+ `expected_version`, `reason`) | confirm an asset, whatever its assessment (CLU AS-002 lets the owner); with `expected_version`, only as it was shown (FT-2012) |
 //! | `undo` | `{"op":"undo","receipt":"rc-n"}` (+ `reason`) | undo a change an agent made (the receipt's stamped role is `agent`), inside the usual undo window |
 //! | `add_category` | `{"op":"add_category","code":"home","label":"Home"}` (+ `reason`) | add a top-level ticket category (an area); CLU TK-010 lets only the owner (FT-685) |
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
@@ -81,6 +81,17 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
     // the one `update` a step-up runs, apart from an accept: a pin
     if name == "update" {
         return pin_target(o);
+    }
+    // a confirm may name the version that was shown (FT-2012)
+    if name == "confirm" && o.contains_key("expected_version") {
+        let extra = o
+            .keys()
+            .any(|k| !matches!(k.as_str(), "op" | "id" | "expected_version" | "reason"));
+        let text = |k: &str| Some(o.get(k)?.as_str()?.to_owned());
+        return match extra {
+            true => None,
+            false => Some(("confirm", vec![text("id")?, text("expected_version")?])),
+        };
     }
     let (op, keys): (_, &[&str]) = match name {
         "confirm" => ("confirm", &["id"]),
@@ -338,13 +349,13 @@ pub(crate) fn check(
     }
 }
 
-/// The conflict of a pin, unpin or answer whose item is no longer at the
+/// The conflict of a pin, unpin, answer or confirm whose item is no longer at the
 /// version that was shown.
 pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option<Problem> {
     let [op] = ops.as_array()?.as_slice() else {
         return None;
     };
-    let ("pin" | "unpin" | "answer", target) = op_target(op)? else {
+    let ("pin" | "unpin" | "answer" | "confirm", target) = op_target(op)? else {
         return None;
     };
     let [id, shown, ..] = target.as_slice() else {

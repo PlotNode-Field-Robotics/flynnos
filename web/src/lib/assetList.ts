@@ -12,6 +12,8 @@ export interface AssetRow {
   lifecycle: string | null;
   /** unconfirmed, confirmed or ignored. */
   confirm: string | null;
+  /** It waits for the owner's confirm. */
+  waiting?: boolean;
   make: string | null;
   model: string | null;
   tags: string[];

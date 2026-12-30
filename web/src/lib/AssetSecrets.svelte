@@ -1,12 +1,17 @@
 <script lang="ts">
   // Serial, plate and VIN of one asset, shown after Face ID or Touch ID
   // (FT-2012). They leave the screen when the page is hidden or left, or the
-  // asset changes, and are never stored.
+  // asset changes, and are never stored. An asset that waits is checked here:
+  // look at the values, then confirm with a second touch, or say one is wrong.
   import { reveal, type Hidden } from './assetProof';
+  import { asOwner } from './auth';
   import type { ItemResponse } from './item';
   import { failText } from './ticketEdit';
 
-  let { item }: { item: ItemResponse } = $props();
+  let { item, onwrong, onconfirmed }: { item: ItemResponse; onwrong: () => void; onconfirmed: () => unknown } = $props();
+
+  const waiting = $derived(!!item.asset?.waiting);
+  let wrong = $state(false);
 
   let shown = $state.raw<{ v: string; row: Hidden } | null>(null);
   let busy = $state(false);
@@ -24,6 +29,24 @@
     document.addEventListener('visibilitychange', hide);
     return () => document.removeEventListener('visibilitychange', hide);
   });
+
+  /** A second touch, for the version whose values are on screen. */
+  async function confirmIt() {
+    if (busy || !shown || shown.v !== item.v) return;
+    busy = true;
+    error = '';
+    try {
+      await asOwner({ op: 'confirm', id: item.id, expected_version: shown.v }, 'confirmed on the asset page');
+      shown = null;
+      wrong = false;
+      await onconfirmed();
+    } catch (err) {
+      if (err instanceof DOMException) error = 'The passkey check did not finish, so nothing was confirmed.';
+      else error = failText(err);
+    } finally {
+      busy = false;
+    }
+  }
 
   async function show() {
     if (busy) return;
@@ -44,6 +67,9 @@
 </script>
 
 <div class="secrets" data-testid="asset-secrets">
+  {#if waiting}
+    <p class="bad">Waiting for your confirm. Check what this page says, then the hidden values.</p>
+  {/if}
   {#if row}
     {#if values.length === 0}
       <p>No serial number, plate or VIN is stored.</p>
@@ -55,10 +81,27 @@
         {/each}
       </dl>
     {/if}
+    {#if waiting}
+      <div class="acts">
+        <button class="btn btn-primary" type="button" disabled={busy} onclick={() => void confirmIt()}>Confirm</button>
+        <button
+          class="btn"
+          type="button"
+          disabled={busy}
+          onclick={() => {
+            wrong = true;
+            onwrong();
+          }}>This is wrong</button
+        >
+      </div>
+    {/if}
     <button class="btn" type="button" onclick={() => (shown = null)}>Hide</button>
   {:else}
-    <button class="btn" type="button" disabled={busy} onclick={() => void show()}>Show serial, plate and VIN</button>
+    <button class="btn" class:btn-primary={waiting} type="button" disabled={busy} onclick={() => void show()}>
+      {waiting ? 'Check and confirm' : 'Show serial, plate and VIN'}
+    </button>
   {/if}
+  {#if wrong && waiting}<p>Type the right value in the form and save. It stays unconfirmed until you confirm it.</p>{/if}
   {#if error}<p class="bad" role="alert">{error}</p>{/if}
 </div>
 
@@ -67,6 +110,12 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
+    gap: var(--sp-2);
+  }
+
+  .acts {
+    display: flex;
+    flex-wrap: wrap;
     gap: var(--sp-2);
   }
 

@@ -108,3 +108,60 @@ fn a_fresh_passkey_confirms_a_guess_as_the_owner_on_the_web() {
         assert_eq!(r.problems[0].code, "not_permitted", "{ops}: {r:?}");
     }
 }
+
+/// FT-2012: an agent's serial waits for the passkey; a later agent change
+/// makes it wait again; a confirm of an older version is refused.
+#[test]
+fn an_agents_serial_waits_for_the_owner_and_again_after_a_change() {
+    let t = boot();
+    let agent = Principal::mcp("claude", "s1");
+    let me = Principal::web_owner("flynn", "portal:s-1", CRED);
+    run(
+        &t,
+        &agent,
+        json!([{"op":"create","kind":"asset","fields":{"name":"Synthetic drill","serial":"SYNTH-SERIAL-1"}}]),
+        "k-add-1",
+    );
+    let waits = |t: &Tron<MemStore>| {
+        t.reader().read(|v, _| {
+            let it = v.items.values().find(|i| i.kind == "asset").unwrap();
+            (
+                flynnos_assets::computed::waits_for_owner(v, it),
+                flynnos_assets::computed::unchecked(v, it),
+                format!("v:{}", it.version),
+            )
+        })
+    };
+    let (waiting, unchecked, v1) = waits(&t);
+    assert!(waiting);
+    assert_eq!(unchecked, vec!["serial"]);
+    // nobody but the owner records a check
+    let r = t
+        .plan(
+            &agent,
+            &json!([{"op":"update","id":"AS-1","expected_version":v1,"set":{"checked":"2026-01-01"}}]),
+            None,
+        )
+        .unwrap_err();
+    assert!(format!("{:?}", r.problems).contains("AS-012"), "{r:?}");
+    let confirm = |v: &str| json!([{"op":"confirm","id":"AS-1","expected_version":v}]);
+    run(&t, &me, confirm(&v1), "k-ok-1");
+    let (waiting, unchecked, v2) = waits(&t);
+    assert!(!waiting && unchecked.is_empty());
+    // the agent changes the serial: it waits again
+    run(
+        &t,
+        &agent,
+        json!([{"op":"update","id":"AS-1","expected_version":v2,"set":{"serial":"SYNTH-SERIAL-2"}}]),
+        "k-edit-1",
+    );
+    let (waiting, unchecked, v3) = waits(&t);
+    assert!(waiting);
+    assert_eq!(unchecked, vec!["serial"]);
+    // a confirm of what was shown before the change is refused
+    let r = t.plan(&me, &confirm(&v2), None).unwrap_err();
+    assert_eq!(r.problems[0].code, "conflict", "{r:?}");
+    // confirming again, though it says confirmed already
+    run(&t, &me, confirm(&v3), "k-ok-2");
+    assert!(!waits(&t).0);
+}

@@ -18,6 +18,7 @@ Assets lists your asset records, such as equipment you own. Each row shows the f
 - **Filter.** By type, lifecycle, place (with the places inside it) and whether it is confirmed. Ignored assets show only when you choose Ignored.
 - **Sort.** By name, last change, type or place.
 - **Open an asset.** Press its row.
+- **Confirm one.** Assets an agent entered are listed under Waiting for your confirm. Open one, press Check and confirm, pass Face ID or Touch ID to see its serial, plate and VIN, then press Confirm (a second touch). If something is wrong, press This is wrong and type the right value.
 
 ## Example
 

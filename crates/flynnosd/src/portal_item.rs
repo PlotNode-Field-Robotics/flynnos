@@ -938,7 +938,14 @@ fn asset_of(schema: &dyn Schema, v: &View, it: &ItemState, now: i64) -> Value {
         .filter_map(|d| peer(schema, v, d.id))
         .take(MAX_RELATED)
         .collect();
-    json!({"meters": meters, "location": location, "log": log, "devices": devices})
+    json!({
+        "meters": meters,
+        "location": location,
+        "log": log,
+        "devices": devices,
+        "waiting": flynnos_assets::computed::waits_for_owner(v, it),
+        "unchecked": flynnos_assets::computed::unchecked(v, it),
+    })
 }
 
 /// The page's JSON for item `n`, or `None` when the page must say not found.

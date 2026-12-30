@@ -31,7 +31,7 @@ test('hidden values show only after the passkey check and go when hidden', async
     link_choices: [],
     attachments: [],
     history: [],
-    asset: { meters: [], location: null, log: [], devices: [] },
+    asset: { meters: [], location: null, log: [], devices: [], waiting: true, unchecked: ['serial'] },
   };
   await openShell(page, '/', { detail } as never);
   const asked: unknown[] = [];
@@ -45,11 +45,23 @@ test('hidden values show only after the passkey check and go when hidden', async
   await page.goto('/i/AS-1');
   const panel = page.getByTestId('asset-secrets');
   await expect(panel).not.toContainText('SYNTH');
-  await panel.getByRole('button', { name: 'Show serial, plate and VIN' }).click();
+  await panel.getByRole('button', { name: 'Check and confirm' }).click();
   await expect(panel).toContainText('SYNTH-SERIAL-1');
   await expect(panel).toContainText('SYNTH-VIN-3');
   await expect(panel).not.toContainText('Licence plate');
   expect(asked).toEqual([{ assets: [{ id: 'AS-1', version: 'v:3' }] }]);
+  const planned: unknown[] = [];
+  await page.route('**/api/v1/owner/begin', (r) => {
+    planned.push(...(r.request().postDataJSON() as { ops: unknown[] }).ops);
+    return r.fulfill({ json: { ok: true, plan_id: 'pl-1', preview: [], step_up: { challenge_id: 'ch-2', publicKey: { challenge: 'AAAA', rpId: 'localhost', userVerification: 'required', allowCredentials: [] } } } });
+  });
+  await page.route('**/api/v1/owner/finish', (r) => r.fulfill({ json: { ok: true, receipt: 'rc-1' } }));
+  await panel.getByRole('button', { name: 'This is wrong' }).click();
+  await expect(page.getByRole('form', { name: 'Edit asset' })).toBeVisible();
+  await panel.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(() => planned).toEqual([{ op: 'confirm', id: 'AS-1', expected_version: 'v:3' }]);
+  await expect(panel).not.toContainText('SYNTH');
+  await panel.getByRole('button', { name: 'Check and confirm' }).click();
   await panel.getByRole('button', { name: 'Hide' }).click();
   await expect(panel).not.toContainText('SYNTH');
 });

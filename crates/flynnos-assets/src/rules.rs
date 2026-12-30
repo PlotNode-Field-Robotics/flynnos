@@ -456,12 +456,32 @@ fn no_self_vouching(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     (confirms && !by_person).then(|| Witness::at("confirm"))
 }
 
+/// AS-012 (FT-2012): `checked` is the owner's passkey confirm of the asset as
+/// it was. Which serial, plate or VIN is unconfirmed is worked out from it, so
+/// nobody else writes or clears it.
+pub const AS_012: Rule = Rule {
+    id: "AS-012",
+    rev: 1,
+    says: "Only the owner records that an asset was checked",
+    fix: "leave checked alone; the owner confirms the asset in the Portal",
+    gem: "rules/AS-012",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[ASSET], &["checked"]),
+    check: Check::Change(only_owner_records_a_check),
+};
+
+fn only_owner_records_a_check(c: &Change<'_>) -> Option<Witness> {
+    (c.role != Role::Owner).then(|| Witness::at("checked"))
+}
+
 /// The pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "assets",
         rules: vec![
             AS_001, AS_002, AS_003, AS_004, AS_005, AS_006, AS_007, AS_008, AS_009, AS_010, AS_011,
+            AS_012,
         ],
     }
 }

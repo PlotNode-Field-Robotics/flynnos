@@ -764,6 +764,15 @@ fn set_confirm(ctx: &OpCtx<'_>, op: &Value, to: &str) -> Result<Value, Vec<Probl
         return Err(errs);
     }
     let a = asset_of(ctx, &o)?;
+    // the owner's confirm also records the check, so it may be said again:
+    // an agent may have changed the serial or the plate since
+    if to == "confirmed" && ctx.who.role() == Role::Owner {
+        return Ok(update(
+            &o,
+            a,
+            json!({"confirm": to, "checked": when_text(ctx.now)}),
+        ));
+    }
     if text(a, "confirm") == Some(to) {
         return Err(vec![Problem::new(
             format!("{}/id", ctx.path),
@@ -793,7 +802,7 @@ fn ignore(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
 }
 
 /// Fields an import may not set: the review is Claude's and the owner's.
-const IMPORT_RESERVED: &[&str] = &["confirm", "review", "import"];
+const IMPORT_RESERVED: &[&str] = &["confirm", "review", "import", "checked"];
 
 fn import_asset(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;

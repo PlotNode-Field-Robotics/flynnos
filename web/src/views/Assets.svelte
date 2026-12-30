@@ -50,6 +50,7 @@
   });
 
   const rows = $derived(data ? shownAssets(data, filter) : []);
+  const waiting = $derived(data ? data.assets.filter((a) => a.waiting) : []);
 </script>
 
 <div class="page">
@@ -97,6 +98,17 @@
       </select>
     </div>
 
+    {#if waiting.length > 0}
+      <section class="waiting" aria-label="Waiting for your confirm">
+        <h2>Waiting for your confirm ({waiting.length})</h2>
+        <ul>
+          {#each waiting as a (a.id)}
+            <li><a href={`/i/${a.id}`}>{a.name ?? a.id} <span class="mono">{a.id}</span></a></li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+
     <p class="hint" role="status" data-testid="count">
       {rows.length} of {data.total} asset{data.total === 1 ? '' : 's'}
     </p>
@@ -135,6 +147,17 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+
+  .waiting {
+    padding: var(--sp-3) var(--sp-4);
+    border-radius: var(--radius);
+    border: 1px solid var(--needs);
+  }
+
+  .waiting a {
+    display: inline-block;
+    min-height: 44px;
   }
 
   .hint,

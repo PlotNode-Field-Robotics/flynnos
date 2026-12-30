@@ -225,7 +225,10 @@
     {/if}
   </dl>
 
-  <AssetSecrets {item} />
+  <AssetSecrets {item} onwrong={() => !form && edit()} onconfirmed={async () => {
+    await onchanged();
+    await keepUp();
+  }} />
 
   {#if form}
     <form bind:this={formEl} class="form" aria-label="Edit asset" onsubmit={save}>
