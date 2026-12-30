@@ -440,3 +440,31 @@ fn a_timeline_is_a_day_in_order() {
     let out = r.recall(json!({"query": "day", "intent": "timeline", "until": day, "limit": 2}));
     assert_eq!(out["next_cursor"], "rc:2");
 }
+
+/// FT-2023: one part across updates, and an update with no such heading is
+/// said to have none.
+#[test]
+fn a_timeline_gives_one_part_of_each_update() {
+    let r = rig();
+    let day = HomeZone::default().date(1_796_472_000_000);
+    r.create(
+        "status_update",
+        json!({"title": "one", "body": "**Blocked**\n- the lamp\n**Next**\n- paint"}),
+    );
+    r.create(
+        "status_update",
+        json!({"title": "two", "body": "nothing to head"}),
+    );
+    let out = r.recall(json!({"query": "part:blocked", "intent": "timeline", "until": day}));
+    assert_eq!(
+        out["part"],
+        json!({"name": "blocked", "updates": 2, "had": 1})
+    );
+    assert_eq!(out["entries"][0]["text"], "- the lamp");
+    assert_eq!(out["entries"][1]["had"], false, "{out}");
+    let (_, err) = r.call(
+        "recall",
+        json!({"query": "part:blockd", "intent": "timeline"}),
+    );
+    assert!(err);
+}

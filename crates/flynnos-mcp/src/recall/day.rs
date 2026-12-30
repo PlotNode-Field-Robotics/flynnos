@@ -3,6 +3,7 @@
 //! status updates, tickets closed and opened, and what was merged and went
 //! live. Read-only, one pass over the ledger's view.
 
+use super::parts::{PARTS, part_of};
 use super::{CHARS_PER_TOKEN, aerr};
 use crate::core::Core;
 use crate::result::{error, read_ok};
@@ -20,6 +21,8 @@ const TEXT_MAX: usize = 300;
 const QUOTE_WINDOW: usize = 700;
 /// How near the name the date of his words stands, in bytes.
 const DATE_REACH: usize = 60;
+/// The longest text of one part of an update, in characters.
+const PART_MAX: usize = 1200;
 /// The queries that keep every entry.
 const EVERYTHING: [&str; 3] = ["*", "all", "day"];
 /// Said with every day that reads comments.
@@ -222,11 +225,26 @@ where
             .map_or(DAY_BUDGET, |n| n as usize);
         let limit = args["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
         let lower = query.to_lowercase();
-        let words: Vec<&str> = if EVERYTHING.contains(&lower.as_str()) {
-            Vec::new()
-        } else {
-            lower.split_whitespace().collect()
+        // `part:blocked` asks for that part of every status update, exactly
+        let (asked, mut words): (Vec<&str>, Vec<&str>) = lower
+            .split_whitespace()
+            .partition(|w| w.starts_with("part:"));
+        let part = match asked.as_slice() {
+            [] => None,
+            [one] => PARTS.into_iter().find(|p| one[5..] == **p),
+            _ => None,
         };
+        if part.is_none() && !asked.is_empty() {
+            return error(
+                "invalid_argument",
+                "a query takes one part: of done, decided, next, blocked, loops",
+                json!({}),
+                &[aerr("/query", "like \"part:blocked\"")],
+            );
+        }
+        if words.len() == 1 && EVERYTHING.contains(&words[0]) {
+            words.clear();
+        }
         let (range, mut entries) = self.store.read(|v, now| {
             let today = self.cfg.time_zone.date(now);
             let from = since.clone().or_else(|| until.clone());
@@ -245,6 +263,7 @@ where
                 &[aerr("/since", "send since on or before until")],
             );
         }
+        let had = part.map(|p| self.keep_part(&mut entries, p));
         entries.retain(|e| {
             let text = format!("{} {}", display(e.id), e.text).to_lowercase();
             words.iter().all(|w| text.contains(w))
@@ -274,6 +293,12 @@ where
         out.insert("from".into(), json!(range.from));
         out.insert("to".into(), json!(range.to));
         out.insert("counts".into(), json!(counts));
+        if let (Some(p), Some((updates, had))) = (part, had) {
+            out.insert(
+                "part".into(),
+                json!({"name": p, "updates": updates, "had": had}),
+            );
+        }
         out.insert("entries".into(), Value::Array(shown));
         out.insert("note".into(), json!(SHAPE_NOTE));
         out.insert("truncated".into(), json!(end < total));
@@ -281,6 +306,35 @@ where
             out.insert("next_cursor".into(), json!(format!("rc:{end}")));
         }
         read_ok(Value::Object(out))
+    }
+
+    /// Keep only the status updates, each with the text of `part` in place
+    /// of its title and `had` saying whether a heading named it. Returns how
+    /// many updates there are and how many had it.
+    fn keep_part(&self, entries: &mut Vec<Entry>, part: &str) -> (usize, usize) {
+        entries.retain(|e| e.what == What::Update);
+        let mut had = 0;
+        self.store.read(|v, _| {
+            for e in entries.iter_mut() {
+                let body = v
+                    .items
+                    .get(&e.id)
+                    .and_then(|it| it.fields.get("body"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let found = part_of(body, part);
+                had += usize::from(found.is_some());
+                e.more.insert("title".into(), json!(e.text));
+                e.more.insert("had".into(), json!(found.is_some()));
+                let mut text = found.unwrap_or_default();
+                if let Some((at, _)) = text.char_indices().nth(PART_MAX) {
+                    text.truncate(at);
+                    text.push('…');
+                }
+                e.text = text;
+            }
+        });
+        (entries.len(), had)
     }
 
     fn day_entries(&self, v: &View, range: &Range) -> Vec<Entry> {

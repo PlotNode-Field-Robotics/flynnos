@@ -11,6 +11,7 @@
 
 mod day;
 pub mod index;
+mod parts;
 pub mod text;
 pub mod words;
 

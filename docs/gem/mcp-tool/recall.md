@@ -44,6 +44,14 @@ Each day lists the decision records first, then `said` (Flynn's words quoted in 
 
 A `said` entry is matched by its shape, so it can be missed: the comment has `Flynn`, a date and time near it, and a quoted string, like `Flynn 2026-12-30 15:43: "..."`. A decision record is the firmer source. A ticket reopened and closed again shows only the last close.
 
+### One part of each update
+
+Add `part:done`, `part:decided`, `part:next`, `part:blocked` or `part:loops` to the query to get only the status updates, each with the text under that heading. `had: false` means the update has no such heading, which does not mean there was nothing: read it. Headings are read as written (`**Done since 13:40**`, `**Blocked**`, `## Next`, `Loops: ...`); other headings, such as "Sent back", are not parts.
+
+```
+recall {"query": "part:blocked", "intent": "timeline", "since": "2026-12-28", "until": "2026-12-30"}
+```
+
 ## When it fails
 
 - `invalid_argument` on `/query`: it is empty.
