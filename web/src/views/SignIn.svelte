@@ -1,5 +1,6 @@
 <script lang="ts">
-  // The sign-in page. The passkey button is on screen from the first paint.
+  // The sign-in page. The passkey button shows as soon as the session check has
+  // answered: during a slow check a signed-in person is not asked to sign in (FT-2010).
   // Sign-in is discoverable: nobody types a name; the phone offers the passkey
   // it holds for this site and asks for Face ID.
   import AuthFrame from '../lib/AuthFrame.svelte';
@@ -42,9 +43,11 @@
     <span class="pulse" aria-hidden="true"></span>{line}
   </p>
   <div class="actions">
-    <button class="btn btn-primary" type="button" disabled={busy} onclick={go}>
-      {busy ? 'Waiting for your passkey' : 'Sign in with a passkey'}
-    </button>
+    {#if status.auth !== 'checking'}
+      <button class="btn btn-primary" type="button" disabled={busy} onclick={go}>
+        {busy ? 'Waiting for your passkey' : 'Sign in with a passkey'}
+      </button>
+    {/if}
     {#if status.auth === 'unreachable'}
       <button class="btn" type="button" onclick={() => void checkSession()}>Try again</button>
     {/if}
