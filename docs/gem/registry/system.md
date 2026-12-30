@@ -38,7 +38,7 @@ A health check of the box FlynnOS runs on: CPU, memory, disk, temperature, power
 | `allocator` | from the C library: `arena_bytes` taken from the system, `in_use_bytes`, `free_kept_bytes` (freed but not given back) and `mapped_bytes` (large blocks of their own). `null` with another C library. |
 | `holders` | counts and bytes of the big things: `ledger_records` (bytes of record contents), `journal_entries`, `device_actions`, `items` (current fields), `item_history_entries`, `comments`, `articles` (a part of `items`), `idempotency_keys`. Bytes are the size of the text kept, not of the memory around it, which is larger. |
 | `holders_age_s` | how old that count is. It is taken again at most every 5 minutes. |
-| `scrubber` | `cache_sets`: threads that keep the secret scrubber's working memory. |
+| `scrubber` | `cache_sets`: how many sets of the secret scrubber's working memory have been made. |
 | `search_index` | `copies` built now, their `passages` and `text_bytes`. |
 | `kora_files` | how many files Kora keeps and their size on disk. |
 

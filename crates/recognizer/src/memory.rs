@@ -77,18 +77,6 @@ impl ProcessMemory {
     }
 }
 
-/// The names of this process's threads (`/proc/self/task/*/comm`). `None`
-/// where there is no `/proc`.
-pub fn thread_names() -> Option<Vec<String>> {
-    let tasks = std::fs::read_dir("/proc/self/task").ok()?;
-    Some(
-        tasks
-            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
-            .map(|n| n.trim_end().to_owned())
-            .collect(),
-    )
-}
-
 /// What glibc's allocator holds, over all its arenas (`mallinfo2`): bytes
 /// taken from the system, in use, free but kept, and in separate mappings.
 /// `None` with another C library. It takes each arena's lock once.

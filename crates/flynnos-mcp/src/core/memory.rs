@@ -154,18 +154,12 @@ impl<S: disc::Store> Core<S> {
             }
         };
         drop(last);
-        let threads = recognizer::memory::thread_names();
-        // the scrubber keeps one set of pattern caches on each of these
-        let scrubber = threads.map(|t| {
-            let sets = t.iter().filter(|n| n.starts_with("scrub")).count();
-            json!({"cache_sets": sets})
-        });
         json!({
             "process": recognizer::memory::ProcessMemory::of_this_process().map(|m| m.json()),
             "allocator": recognizer::memory::allocator(),
             "holders": held,
             "holders_age_s": at.elapsed().as_secs(),
-            "scrubber": scrubber,
+            "scrubber": {"cache_sets": kora_core::scrub::cache_sets()},
             "search_index": search_index(),
             "kora_files": self
                 .planned_dir
