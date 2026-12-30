@@ -50,6 +50,7 @@ pub mod portal_marks;
 pub mod portal_notes;
 pub mod portal_registry;
 pub mod portal_review;
+pub mod portal_search;
 pub mod portal_show;
 pub mod portal_smart;
 pub mod portal_status;

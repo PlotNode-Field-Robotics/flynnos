@@ -578,6 +578,7 @@ fn guard_core(rt: &Runtime) -> Arc<Core<FileStore>> {
             time_zone: rt.config.time_zone.clone(),
         },
     );
+    let core = core.with_recall_cache(Arc::clone(&rt.recall));
     let ledger = rt.dirs.data.join(crate::store::STORE_FILE);
     let core = match ledger.parent() {
         Some(d) => match flynnos_mcp::blobs::Uploads::new(
@@ -690,6 +691,10 @@ pub fn start(
     // sign-in, when a host names it; otherwise DenyAll stays the gate
     if let Some(auth) = rt.portal_auth.as_ref() {
         let core = guard_core(rt);
+        // one search over everything written (FT-2011)
+        state = state.with_search(Arc::new(crate::portal_search::PortalSearch(Arc::clone(
+            &core,
+        ))));
         // the same viewer as the uploads: size variants of pictures (FT-1028)
         let viewer = core.viewer.clone();
         state = state

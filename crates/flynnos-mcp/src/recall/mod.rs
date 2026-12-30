@@ -11,6 +11,7 @@
 
 pub mod index;
 pub mod matching;
+mod portal;
 pub mod text;
 pub mod words;
 

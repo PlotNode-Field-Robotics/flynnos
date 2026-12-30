@@ -508,7 +508,7 @@ pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
 }
 
 /// The title an item shows under (a note with no title: its first line).
-fn title_of(it: &ItemState) -> String {
+pub(super) fn title_of(it: &ItemState) -> String {
     if it.kind == flynnos_records::kinds::NOTE {
         return flynnos_records::note_title(it, 120);
     }
