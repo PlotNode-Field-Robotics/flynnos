@@ -228,3 +228,13 @@ test('a refused link save on an asset is said, not left on Adding', async ({ pag
   await form.getByRole('button', { name: 'Save link' }).click();
   await expect(page.getByTestId('save-note')).toContainText('a synthetic reason');
 });
+
+test('a typed VIN is sent alone, for the server to keep the other ids', async ({ page }) => {
+  const { panel, form } = await openAsset(page, 'vehicle');
+  const sent = await commands(page);
+  await panel.getByRole('button', { name: 'Edit' }).click();
+  await form.getByLabel('New VIN').fill('SYNTH-VIN-9');
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(panel).toContainText('Saved.');
+  expect(sent).toEqual([{ op: 'update', id: 'AS-1', expected_version: 'v:3', set: { external_ids: { vin: 'SYNTH-VIN-9' } } }]);
+});

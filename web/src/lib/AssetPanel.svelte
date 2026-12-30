@@ -265,6 +265,13 @@
           <small>A stored one is kept hidden. Leave empty to keep it.</small>
         </label>
       {/if}
+      {#if asks('vin', form.type)}
+        <label class="field">
+          <span>New VIN</span>
+          <input type="text" maxlength="200" autocomplete="off" autocapitalize="characters" bind:value={form.vin} />
+          <small>A stored one is kept hidden. Leave empty to keep it.</small>
+        </label>
+      {/if}
       {#if asks('tire_size', form.type)}<label class="field"><span>Tire size</span><input type="text" maxlength="40" autocomplete="off" bind:value={form.tire_size} /></label>{/if}
       {#if asks('fuel', form.type)}<label class="field"><span>Fuel</span><input type="text" maxlength="40" autocomplete="off" bind:value={form.fuel} /></label>{/if}
       {#if asks('battery_profile', form.type)}<label class="field"><span>Battery profile</span><input type="text" maxlength="200" autocomplete="off" bind:value={form.battery_profile} /></label>{/if}

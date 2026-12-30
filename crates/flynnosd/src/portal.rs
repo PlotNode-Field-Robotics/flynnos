@@ -551,6 +551,37 @@ where
         Value::Array(ops)
     }
 
+    /// The Portal is never sent an asset's `external_ids`, so the VIN it types
+    /// arrives alone, and writing it as sent would drop the ids an import
+    /// keeps there (FT-2012). An update of them therefore keeps every key it
+    /// does not name. The op's `expected_version` still pins what was read.
+    fn keep_other_ids(&self, mut ops: Value) -> Value {
+        let tron = &self.core.tron;
+        let schema = tron.reader().schema().clone();
+        for op in ops.as_array_mut().into_iter().flatten() {
+            if op["op"] != "update" || !op["set"]["external_ids"].is_object() {
+                continue;
+            }
+            let Some(n) = op["id"]
+                .as_str()
+                .and_then(|id| flynnos_items::plan::parse_id(&*schema, id).ok())
+            else {
+                continue;
+            };
+            let kept = tron.reader().read(|v, _| {
+                v.items
+                    .get(&n)
+                    .filter(|it| it.kind == flynnos_assets::kinds::ASSET)
+                    .and_then(|it| it.fields.get("external_ids")?.as_object().cloned())
+            });
+            if let (Some(mut all), Some(given)) = (kept, op["set"]["external_ids"].as_object()) {
+                all.extend(given.clone());
+                op["set"]["external_ids"] = Value::Object(all);
+            }
+        }
+        ops
+    }
+
     /// The envelope as the signed-in person `writer` on `session`. The name
     /// is `flynn` and the session is the sign-in's own: the same person on
     /// the same session can apply what they planned. The channel is `web`
@@ -560,6 +591,7 @@ where
         let me = Principal::web_human(writer, session);
         let tron = &self.core.tron;
         let ops = self.with_reason(env.ops, env.reason.as_deref());
+        let ops = self.keep_other_ids(ops);
         let key = env.idempotency_key;
         // a plan id applies a plan that was checked when it was made
         if (env.mode == Mode::Plan || env.plan_id.is_none())

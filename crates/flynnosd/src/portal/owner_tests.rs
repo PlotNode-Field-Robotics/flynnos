@@ -1419,3 +1419,25 @@ fn a_list_of_only_changed_assets_is_refused_before_the_check() {
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(r.body["dropped"], json!([a, b]));
 }
+
+/// FT-2012: the Portal types a VIN alone; the ids an import kept stay, and
+/// none of them comes back in the answer.
+#[test]
+fn a_vin_typed_on_the_portal_keeps_the_other_ids() {
+    let t = rig();
+    let ops = json!([{"op":"create","kind":"asset","fields":{"name":"Synthetic truck",
+        "type":"vehicle","external_ids":{"ha_device":"SYNTH-HA-1"}}}]);
+    as_agent(&t, ops, "k-truck-1");
+    let body = json!({"v": 1, "mode": "apply", "idempotency_key": "k-vin-0001", "ops": [
+        {"op":"update","id":"AS-1","expected_version": version(&t, "AS-1"),
+         "set":{"external_ids":{"vin":"SYNTH-VIN-1"}}}]});
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    let r = t.cmds.run_as("flynn", t.me.session_id(), env);
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(!r.body.to_string().contains("SYNTH-HA-1"), "{:?}", r.body);
+    let ids = t.cmds.core.tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "asset").unwrap();
+        it.fields["external_ids"].clone()
+    });
+    assert_eq!(ids, json!({"ha_device":"SYNTH-HA-1","vin":"SYNTH-VIN-1"}));
+}
