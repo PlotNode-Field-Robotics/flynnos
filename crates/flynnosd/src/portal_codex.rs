@@ -305,6 +305,21 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_cover_falls_back_and_a_newer_version_is_followed() {
+        let mut p = page();
+        p["article"]["cover"] = json!("front.png");
+        // the server groups a name's versions: the row holds the newest
+        p["attachments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"filename": "front.png"}));
+        p["article"]["files"][1]["blob"] = json!(format!("blob:sha256:{}", "e".repeat(64)));
+        assert_eq!(card(&p, None, "a")["hero"]["hex"], "e".repeat(64));
+        p["article"]["files"][1]["forgotten"] = json!({"at": 1});
+        assert_eq!(card(&p, None, "a")["hero"]["name"], "back.jpg");
+    }
+
+    #[test]
     fn no_picture_means_no_hero() {
         let mut p = page();
         p["article"]["files"] =
