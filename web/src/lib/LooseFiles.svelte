@@ -11,7 +11,7 @@
   import { listLoose, MAX_SET, type LooseFile, type LooseList } from './forget';
   import { sizeText } from './item';
   import LooseView from './LooseView.svelte';
-  import { viewKind } from './looseView';
+  import { viewKind } from './looseKind';
   import { itemHref } from './router.svelte';
 
   let { onchanged }: { /** Read the page behind again. */ onchanged: () => void } = $props();

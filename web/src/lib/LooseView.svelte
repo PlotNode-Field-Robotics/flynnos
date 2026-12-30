@@ -1,7 +1,8 @@
 <script lang="ts">
   // One loose file opened in the page (FT-2010); see lib/looseView.ts.
   import Markdown from './Markdown.svelte';
-  import { looseHref, loosePageHref, loosePages, looseText, type ViewKind } from './looseView';
+  import type { ViewKind } from './looseKind';
+  import { looseHref, loosePageHref, loosePages, looseText } from './looseView';
 
   let { hex, name, kind }: { hex: string; name: string; kind: ViewKind } = $props();
 
