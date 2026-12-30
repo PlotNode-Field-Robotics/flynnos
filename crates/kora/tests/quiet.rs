@@ -1683,3 +1683,25 @@ fn an_urgent_problem_off_the_list_still_reaches_the_phone() {
     kora.phone_tick(noon + 30 * MIN, &phone);
     assert_eq!(phone.titles(), ["bench: urgent problem"]);
 }
+
+#[test]
+fn the_flynnos_service_looping_wakes_at_night_and_another_service_waits() {
+    for (unit, told) in [("flynnosd.service", true), ("a.service", false)] {
+        let t = Tmp::new("phonecore");
+        let kora = open(t.path(), phone_on, MIDNIGHT);
+        let night = MIDNIGHT + 23 * HOUR;
+        let k = enrol(&kora, "DV-4", night);
+        let msg = format!("{unit}: Start request repeated too quickly.");
+        let e = Event::new("DV-4", Source::Systemd, night, Severity::Error, msg).with_unit(unit);
+        send(&kora, &k, "DV-4", vec![e], night);
+        let phone = Phone::default();
+        kora.phone_tick(night, &phone);
+        kora.phone_tick(night + 10 * MIN, &phone);
+        let want: &[&str] = if told {
+            &["bench: FlynnOS is not staying up"]
+        } else {
+            &[]
+        };
+        assert_eq!(phone.titles(), want, "{unit}");
+    }
+}

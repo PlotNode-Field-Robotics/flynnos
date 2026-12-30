@@ -9,6 +9,11 @@
 //! Updates and restarts go into one short digest a day. Everything else stays
 //! in FlynnOS.
 //!
+//! **At night** (Flynn's rule, 2026-12-30) only a silent device, a disk
+//! fault, a problem on several devices and the FlynnOS service failing wake
+//! him. Kora runs inside `flynnosd`: while that is down she sends nothing, so
+//! a dead service has to be noticed from outside.
+//!
 //! **Before a notice goes:**
 //! * it has been open on every look for [`HOLD_MS`] (hardware trouble goes
 //!   at once);
@@ -69,6 +74,10 @@ const DISK: &[&str] = &[
     "fs_readonly",
     "usb_drive_dropped",
 ];
+/// The FlynnOS service, and the playbooks that say it is down rather than
+/// that it failed once and came back.
+const CORE_UNIT: &str = "flynnosd.service";
+const CORE: &[&str] = &["restart_loop", "expected_missing"];
 /// Playbooks of the daily digest, with the words for each.
 const DIGEST: &[(&str, &str)] = &[
     ("security_updates_waiting", "security updates waiting"),
@@ -99,6 +108,8 @@ pub enum Class {
     Service,
     Full,
     Several,
+    /// The FlynnOS service itself keeps failing: everything depends on it.
+    Core,
     /// Urgent, and none of the above.
     Urgent,
 }
@@ -106,7 +117,10 @@ pub enum Class {
 impl Class {
     /// Worth waking somebody.
     fn wakes(self) -> bool {
-        matches!(self, Class::Silent | Class::Disk | Class::Several)
+        matches!(
+            self,
+            Class::Silent | Class::Disk | Class::Several | Class::Core
+        )
     }
 
     /// Does the incident closing mean the problem is over? A hardware
@@ -123,6 +137,7 @@ impl Class {
             Class::Full => format!("{who}: a disk is nearly full"),
             Class::Several => format!("{who}: the same problem"),
             Class::Urgent => format!("{who}: urgent problem"),
+            Class::Core => format!("{who}: FlynnOS is not staying up"),
         }
     }
 
@@ -136,6 +151,7 @@ impl Class {
             Class::Full => "Free some space or add a disk.",
             Class::Several => "Check the router and internet first, then open Kora.",
             Class::Urgent => "Kora rates a problem urgent. Open FlynnOS to see what it is.",
+            Class::Core => "The flynnosd service keeps failing. Check it on this device.",
         }
     }
 
@@ -150,6 +166,10 @@ impl Class {
             IncidentKind::Events => {
                 if DISK.iter().any(|p| has(p)) {
                     Some(Class::Disk)
+                } else if CORE.iter().any(|p| has(p))
+                    && r.events.iter().any(|e| e.message.starts_with(CORE_UNIT))
+                {
+                    Some(Class::Core)
                 } else if has(kora_core::expect::PLAYBOOK) {
                     Some(Class::Service)
                 } else if has("disk_full") {
