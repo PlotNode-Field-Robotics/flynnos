@@ -1,10 +1,13 @@
 <script lang="ts">
-  // One loose file opened in the page (FT-2010); see lib/looseView.ts.
+  // One stored file opened in the page (FT-2010); see lib/looseKind.ts. A file on
+  // no page is read from the owner's address; an attached one (words only: an
+  // article draws its own pictures and PDF pages) from the file's address.
+  import { blobHref } from './item';
   import Markdown from './Markdown.svelte';
   import type { ViewKind } from './looseKind';
-  import { looseHref, loosePageHref, loosePages, looseText } from './looseView';
+  import { looseHref, loosePageHref, loosePages, fileText } from './looseView';
 
-  let { hex, name, kind }: { hex: string; name: string; kind: ViewKind } = $props();
+  let { hex, name, kind, attached = false }: { hex: string; name: string; kind: ViewKind; attached?: boolean } = $props();
 
   let open = $state(false);
   let words = $state<string | null>(null);
@@ -16,7 +19,7 @@
     failed = false;
     try {
       if (kind === 'pdf') pages = await loosePages(hex);
-      else if (kind !== 'picture') words = await looseText(hex);
+      else if (kind !== 'picture') words = await fileText(attached ? blobHref(hex) : looseHref(hex));
     } catch {
       failed = true;
     }

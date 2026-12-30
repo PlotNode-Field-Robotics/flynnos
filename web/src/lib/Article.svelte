@@ -30,6 +30,8 @@
   import FileMore from './FileMore.svelte';
   import ForgetFile from './ForgetFile.svelte';
   import Lightbox from './Lightbox.svelte';
+  import LooseView from './LooseView.svelte';
+  import { viewKind } from './looseKind';
   import PdfViewer from './PdfViewer.svelte';
   import PhotoSheet from './PhotoSheet.svelte';
   import PinArticle from './PinArticle.svelte';
@@ -551,6 +553,10 @@
                     {/if}
                     {#if f.forgotten}<span class="hint">{forgottenText(f.forgotten.at)}</span>{/if}
                     {#if f.caption}<span class="cap">{f.caption}</span>{/if}
+                    {#if hex}
+                      {@const kind = viewKind(f.mime, f.name, f.size)}
+                      {#if kind === 'text' || kind === 'markdown'}<LooseView {hex} name={f.name} {kind} attached />{/if}
+                    {/if}
                     {#if hex && isPdf(f)}<button type="button" class="linkish read" data-testid="pdf-read" onclick={() => openPdf(f)}>Read it here</button>{/if}
                     <span class="hint">
                       {sizeText(f.size)} ·

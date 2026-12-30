@@ -1,4 +1,4 @@
-// The bytes of a file that is on no ticket or page, for showing it (FT-2010).
+// The bytes of a stored file, for showing it in the page (FT-2010).
 // What is shown, and how, is lib/looseKind.ts.
 
 import { BUILD_HEADER, BUILD_ID } from './api';
@@ -13,8 +13,9 @@ async function get(url: string): Promise<Response> {
   return res;
 }
 
-export async function looseText(hex: string): Promise<string> {
-  return (await get(looseHref(hex))).text();
+/** The words of a file, from its download address (loose or attached). */
+export async function fileText(url: string): Promise<string> {
+  return (await get(url)).text();
 }
 
 /** How many pages the PDF has, by drawing its first one. */
