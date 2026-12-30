@@ -276,6 +276,14 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
             .mentioning(k.fields.iter().map(|f| f.name.clone())),
         );
     }
+    for status in flynnos_projects::kinds::PROJECT_STATUSES {
+        v.push(Item::new(
+            "status",
+            format!("project.{status}"),
+            format!("status `{status}` of `project`"),
+            format!("kind=project status={status} group=stored"),
+        ));
+    }
     for k in flynnos_tickets::kinds::KINDS {
         for (status, group) in k.statuses {
             v.push(Item::new(
