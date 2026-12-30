@@ -207,7 +207,7 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         .map(|t| clip(t, MAX_TITLE_CHARS));
     row.status = plain_str(spec, it, "status").map(|s| clip(s, MAX_TAG_CHARS));
     let date = |f: &str| plain_str(spec, it, f).map(|s| clip(s, MAX_DATE_CHARS));
-    // absent means unconfirmed, as `find` reads it
+    // absent means unconfirmed, as @places reads it
     row.unconfirmed = it.kind == flynnos_assets::kinds::ASSET
         && spec.field("confirm").is_some_and(|f| !is_sensitive(&f.ty))
         && !matches!(
@@ -1385,6 +1385,7 @@ mod tests {
             ..q
         });
         assert!(delta.rows.iter().all(|r| !r.id.starts_with("PE-")));
+        assert!(delta.rows.iter().all(|r| !r.id.starts_with("RD-")));
         assert!(
             delta
                 .rows
@@ -1411,7 +1412,6 @@ mod tests {
         };
         assert!(row(1).unconfirmed, "absent means unconfirmed");
         assert!(!row(2).unconfirmed);
-        assert!(UNLISTED_KINDS.contains(&"reading"));
     }
 
     struct Fp(Vec<KindSpec>);
