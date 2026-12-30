@@ -504,6 +504,25 @@ fn a_parked_idea_does_not_wait_on_the_owner() {
             .clone()
     };
     assert_eq!(count(), json!(2));
+    // the writer is told, at create and at update
+    let warned = |ops: Value| {
+        t.tron
+            .plan(&a, &ops, None)
+            .unwrap()
+            .planned
+            .warnings
+            .iter()
+            .any(|w| w.code == "parked_not_waiting")
+    };
+    assert!(warned(
+        json!([{"op":"create","kind":"idea","fields":{"subject":"another","status":"parked","waiting_on":"Flynn"}}])
+    ));
+    assert!(warned(
+        json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"priority":"low"}}])
+    ));
+    assert!(!warned(
+        json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"waiting_on":"later: after the roof"}}])
+    ));
     t.run(
         &a,
         json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"status":"exploring"}}]),

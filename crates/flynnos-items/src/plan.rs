@@ -5381,6 +5381,10 @@ impl<'a> Sim<'a> {
         if self.r.problems.len() > n0 {
             return;
         }
+        self.warnings.extend(
+            self.schema
+                .update_warnings(&ks, &merged, &format!("{path}/set")),
+        );
         // start after due, planned outside start..due: a warning (FT-964)
         if ["start", "planned", "due"]
             .iter()
