@@ -223,14 +223,14 @@ fn notice(tag: &str, title: &str, message: &str, level: &str, url: Option<&str>)
         data["url"] = json!(u);
         data["actions"] = json!([
             {"action": "URI", "title": "Open", "uri": u},
-            {"action": "URI", "title": "Snooze", "uri": format!("{u}?do=snooze")},
+            {"action": "URI", "title": "Snooze", "uri": format!("{u}&do=snooze")},
         ]);
     }
     json!({"title": title, "message": message, "data": data})
 }
 
 fn url_of(portal: Option<&str>, incident: &str) -> Option<String> {
-    portal.map(|p| format!("{p}/kora/{incident}"))
+    portal.map(|p| format!("{p}/kora?id={incident}"))
 }
 
 fn tag_of(key: &str) -> String {
@@ -625,7 +625,7 @@ mod tests {
         assert!(look(&mut st, &f, T0, NOON).is_empty());
         assert!(look(&mut st, &f, T0 + HOLD_MS - 1, NOON).is_empty());
         let out = look(&mut st, &f, T0 + HOLD_MS, NOON);
-        assert_eq!(out[0].0["data"]["url"], "https://p/kora/inc-a");
+        assert_eq!(out[0].0["data"]["url"], "https://p/kora?id=inc-a");
         assert_eq!(send_all(&mut st, out, T0 + HOLD_MS), ["box: not answering"]);
         assert!(look(&mut st, &f, T0 + HOUR_MS, NOON).is_empty());
         let out = look(&mut st, &f, T0 + HOLD_MS + 4 * HOUR_MS, NOON);
