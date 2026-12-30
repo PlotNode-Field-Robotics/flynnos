@@ -24,8 +24,11 @@
 //!   does not keep a slot.
 //!
 //! `GET /api/v1/owner/files/{hex}` is the same download for a file that is on
-//! no item ([`BlobSource::unattached`], FT-1554): same gate and headers, no
-//! query, never inline.
+//! no item ([`BlobSource::unattached`], FT-1554): same gate and headers, never
+//! inline. Its one query is `?page=N&w=...`, a PDF page drawn as a PNG
+//! ([`BlobSource::unattached_page`], FT-2010). The Portal shows such a file by
+//! reading the bytes and drawing them itself (text as text, pictures in an
+//! `img`); the headers here do not change for that.
 //!
 //! **Size variants (Codex C1, FT-1028).** `?w=400` or `?w=1200` (the only
 //! query this route takes, see [`VARIANT_WIDTHS`]) asks for a picture scaled
@@ -131,6 +134,13 @@ pub trait BlobSource: Send + Sync + 'static {
     /// Always a download (`show` false); `NotFound` for every other hash.
     fn unattached(&self, _hex: &str) -> BlobAnswer {
         BlobAnswer::NotFound
+    }
+
+    /// Page `page` of a PDF that is on no item, drawn `width` wide, so the
+    /// owner can look at it in the page (FT-2010). The same files as
+    /// [`BlobSource::unattached`]; `NotFound` for every other hash.
+    fn unattached_page(&self, _hex: &str, _page: u32, _width: u32) -> PageAnswer {
+        PageAnswer::NotFound
     }
 
     /// The picture with this hash scaled to `width` (one of
@@ -331,8 +341,8 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             json!({"error": "bad_hash", "message": "a file id is 64 lowercase hex digits"}),
         )
     } else if let Some(q) = req.uri().query() {
-        // a file on no item has no previews
-        match wanted(q).filter(|_| !loose) {
+        // a file on no item has PDF pages only, no size variants
+        match wanted(q).filter(|w| !loose || matches!(w, Wanted::Page(..))) {
             None => reply(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "bad_query", "message": "the query is w=400 or w=1200, or page=N&w=400 or page=N&w=1200"}),
@@ -341,7 +351,11 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
                 // the slot is held while the worker runs, even when the client goes away
                 match tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    source.page(&hex, n, w)
+                    if loose {
+                        source.unattached_page(&hex, n, w)
+                    } else {
+                        source.page(&hex, n, w)
+                    }
                 })
                 .await
                 {

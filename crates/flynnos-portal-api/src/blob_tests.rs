@@ -92,6 +92,19 @@ impl BlobSource for Fixed {
         })
     }
 
+    fn unattached_page(&self, hex: &str, page: u32, width: u32) -> PageAnswer {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("loose {hex}?page={page}&w={width}"));
+        if hex == PDF_HASH && page == 1 {
+            let png = b"\x89PNG\r\n\x1a\nloose".to_vec();
+            PageAnswer::Png { png, pages: 1 }
+        } else {
+            PageAnswer::NotFound
+        }
+    }
+
     fn variant(&self, hex: &str, width: u32) -> VariantAnswer {
         self.asked.lock().unwrap().push(format!("{hex}?w={width}"));
         match hex {
@@ -497,4 +510,21 @@ async fn a_page_query_with_another_spelling_is_refused_before_the_worker() {
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{q}");
     }
     assert!(r.src.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_loose_file_has_pdf_pages_and_no_other_query() {
+    let r = rigged().await;
+    let at = |q: &str| format!("/api/v1/owner/files/{PDF_HASH}?{q}");
+    let resp = send(&r.app, get(&at("page=1&w=1200"), Some(&r.cookie))).await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(h(&resp, "content-type"), "image/png");
+    assert_eq!(h(&resp, "x-content-type-options"), "nosniff");
+    assert_eq!(h(&resp, "x-page-count"), "1");
+    let resp = send(&r.app, get(&at("w=400"), Some(&r.cookie))).await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        *r.src.asked.lock().unwrap(),
+        vec![format!("loose {PDF_HASH}?page=1&w=1200")]
+    );
 }

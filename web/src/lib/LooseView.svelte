@@ -1,0 +1,85 @@
+<script lang="ts">
+  // One loose file opened in the page (FT-2010); see lib/looseView.ts.
+  import Markdown from './Markdown.svelte';
+  import { looseHref, loosePageHref, loosePages, looseText, type ViewKind } from './looseView';
+
+  let { hex, name, kind }: { hex: string; name: string; kind: ViewKind } = $props();
+
+  let open = $state(false);
+  let words = $state<string | null>(null);
+  let pages = $state(0);
+  let page = $state(1);
+  let failed = $state(false);
+
+  async function load() {
+    failed = false;
+    try {
+      if (kind === 'pdf') pages = await loosePages(hex);
+      else if (kind !== 'picture') words = await looseText(hex);
+    } catch {
+      failed = true;
+    }
+  }
+
+  function toggle() {
+    open = !open;
+    if (open) void load();
+  }
+</script>
+
+<button type="button" class="btn btn-quiet" aria-expanded={open} aria-label={`${open ? 'Close' : 'Open'} ${name}`} onclick={toggle}>{open ? 'Close' : 'Open'}</button>
+{#if open}
+  <div class="view" data-testid="loose-view">
+    {#if failed}
+      <p role="alert">It cannot be shown here. Download it instead.</p>
+    {:else if kind === 'picture'}
+      <img src={looseHref(hex)} alt={name} onerror={() => (failed = true)} />
+    {:else if kind === 'pdf'}
+      {#if pages === 0}
+        <p class="hint" role="status">Loading the file.</p>
+      {:else}
+        <p class="turn">
+          <button type="button" class="btn btn-quiet" disabled={page <= 1} onclick={() => (page -= 1)}>Previous page</button>
+          <span>Page {page} of {pages}</span>
+          <button type="button" class="btn btn-quiet" disabled={page >= pages} onclick={() => (page += 1)}>Next page</button>
+        </p>
+        <img src={loosePageHref(hex, page)} alt={`Page ${page} of ${name}`} onerror={() => (failed = true)} />
+      {/if}
+    {:else if words === null}
+      <p class="hint" role="status">Loading the file.</p>
+    {:else if kind === 'markdown'}
+      <Markdown source={words} ids />
+    {:else}
+      <pre>{words}</pre>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .view {
+    max-height: 70dvh;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: var(--sp-3);
+  }
+
+  img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+  }
+
+  pre {
+    margin: 0;
+    white-space: pre-wrap;
+    font: var(--fs-xs) var(--font-mono);
+  }
+
+  .turn {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    align-items: center;
+  }
+</style>

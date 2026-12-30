@@ -10,6 +10,8 @@
   import ForgetFiles from './ForgetFiles.svelte';
   import { listLoose, MAX_SET, type LooseFile, type LooseList } from './forget';
   import { sizeText } from './item';
+  import LooseView from './LooseView.svelte';
+  import { viewKind } from './looseView';
   import { itemHref } from './router.svelte';
 
   let { onchanged }: { /** Read the page behind again. */ onchanged: () => void } = $props();
@@ -121,7 +123,11 @@
                   <p>taken off <a href={itemHref(f.from.item)}>{f.from.item}</a></p>
                 {/if}
                 {#each f.older ?? [] as id (id)}<p>An older version of <a href={itemHref(id)}>{id}</a> uses this.</p>{/each}
-                {#if !f.name_hidden}<a href={`/api/v1/owner/files/${hexOf(f)}`} download>Download to look at it</a>{/if}
+                {#if !f.name_hidden}
+                  {@const kind = viewKind(f.mime, f.names[0] ?? '', f.size)}
+                  {#if kind}<LooseView hex={hexOf(f)} name={f.names[0] ?? 'the file'} {kind} />{/if}
+                  <a href={`/api/v1/owner/files/${hexOf(f)}`} download>Download to look at it</a>
+                {/if}
                 {#if !choosing}<FileMore name={f.names[0] ?? `the file of ${sizeText(f.size)}`} onforget={() => sheet?.open(hexOf(f))} />{/if}
               </li>
             {/each}
