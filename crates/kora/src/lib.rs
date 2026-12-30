@@ -616,6 +616,13 @@ impl Kora {
         for w in real.open_warnings.iter().chain(lab.open_warnings.iter()) {
             log(Level::Warn, w);
         }
+        let (phone_state, unread) = phone::State::load(dir);
+        if let Some(e) = unread {
+            log(
+                Level::Warn,
+                &format!("kora: phone state unreadable, started empty: {e}"),
+            );
+        }
         let (score_plans, warning) = score::Book::load(dir);
         if let Some((w, _)) = &warning {
             log(Level::Warn, w);
@@ -662,7 +669,7 @@ impl Kora {
             arrival_scrubs: std::sync::atomic::AtomicU64::new(0),
             config_errors,
             ingest_off: Mutex::new(None),
-            phone: Mutex::new(phone::State::load(dir)),
+            phone: Mutex::new(phone_state),
             score_plans: Mutex::new(score_plans),
             score_keys_error: warning,
         };
@@ -1333,7 +1340,9 @@ impl Kora {
                     .devices
                     .iter()
                     .all(|d| self.cfg.sleepy_devices.contains(d)));
-        if self.cfg.alerts && urgent && rec.is_open() {
+        // with phone notices on, only those go: never two buzzes for one
+        // problem, should the old alert automation be installed
+        if self.cfg.alerts && !self.cfg.phone && urgent && rec.is_open() {
             let cooldown = i64::from(self.cfg.alert_cooldown_min).saturating_mul(60_000);
             let due = g
                 .alert_last
