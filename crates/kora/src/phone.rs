@@ -3,9 +3,11 @@
 //!
 //! **Only an allow-list is ever sent** ([`Class`]): an always-on device that
 //! went quiet, storage hardware trouble, a service the map expects that is
-//! not running, a disk that is nearly full, and one notice for a problem on
-//! several devices. Updates and restarts go into one short digest a day.
-//! Everything else stays in FlynnOS.
+//! not running, a disk that is nearly full, one notice for a problem on
+//! several devices, and anything else Kora rates urgent (the old alert event
+//! is off while this is on, so nothing urgent may be left without a way).
+//! Updates and restarts go into one short digest a day. Everything else stays
+//! in FlynnOS.
 //!
 //! **Before a notice goes:**
 //! * it has been open on every look for [`HOLD_MS`] (hardware trouble goes
@@ -97,6 +99,8 @@ pub enum Class {
     Service,
     Full,
     Several,
+    /// Urgent, and none of the above.
+    Urgent,
 }
 
 impl Class {
@@ -108,7 +112,7 @@ impl Class {
     /// Does the incident closing mean the problem is over? A hardware
     /// fault's incident closes when its lines stop, which proves nothing.
     fn can_clear(self) -> bool {
-        self != Class::Disk
+        !matches!(self, Class::Disk | Class::Urgent)
     }
 
     fn title(self, who: &str) -> String {
@@ -118,6 +122,7 @@ impl Class {
             Class::Service => format!("{who}: a service is down"),
             Class::Full => format!("{who}: a disk is nearly full"),
             Class::Several => format!("{who}: the same problem"),
+            Class::Urgent => format!("{who}: urgent problem"),
         }
     }
 
@@ -130,6 +135,7 @@ impl Class {
             Class::Service => "Something that should be running is not. Open Kora to see what.",
             Class::Full => "Free some space or add a disk.",
             Class::Several => "Check the router and internet first, then open Kora.",
+            Class::Urgent => "Kora rates a problem urgent. Open FlynnOS to see what it is.",
         }
     }
 
@@ -148,6 +154,8 @@ impl Class {
                     Some(Class::Service)
                 } else if has("disk_full") {
                     Some(Class::Full)
+                } else if r.urgency == Urgency::Urgent {
+                    Some(Class::Urgent)
                 } else {
                     None
                 }

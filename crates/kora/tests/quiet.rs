@@ -1606,15 +1606,19 @@ fn the_digest_leaves_out_what_is_over() {
     let at = MIDNIGHT + 8 * HOUR;
     let waiting = updates("DV-4", "1 macOS update(s) waiting: A", at);
     send(&kora, &k, "DV-4", vec![waiting], at);
+    // while it is open, the digest says it
+    let phone = Phone::default();
+    kora.phone_tick(MIDNIGHT + 9 * HOUR, &phone);
+    assert_eq!(phone.titles(), ["Kora today"]);
     kora.with_real_mut(|e| {
         let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
         for id in ids {
             e.incident_mut(&id).unwrap().closed_ms = Some(at);
         }
     });
-    let phone = Phone::default();
-    kora.phone_tick(MIDNIGHT + 9 * HOUR, &phone);
-    assert_eq!(phone.calls(), 0, "{:?}", phone.titles());
+    // the next morning it is over, and is not said again
+    kora.phone_tick(MIDNIGHT + DAY + 9 * HOUR, &phone);
+    assert_eq!(phone.calls(), 1, "{:?}", phone.titles());
 }
 
 #[test]
@@ -1655,4 +1659,27 @@ fn a_reopened_incident_stands_on_its_own_again() {
             .collect()
     });
     assert_eq!(again, [(1, None)]);
+}
+
+#[test]
+fn an_urgent_problem_off_the_list_still_reaches_the_phone() {
+    let t = Tmp::new("phoneurgent");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    let k = enrol(&kora, "DV-4", noon);
+    fail(&kora, &k, "DV-4", "a.service", noon);
+    let phone = Phone::default();
+    // a failed unit alone is not on the list
+    kora.phone_tick(noon, &phone);
+    kora.phone_tick(noon + 10 * MIN, &phone);
+    assert_eq!(phone.calls(), 0, "{:?}", phone.titles());
+    kora.with_real_mut(|e| {
+        let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
+        for id in ids {
+            e.incident_mut(&id).unwrap().urgency = kora_core::wire::Urgency::Urgent;
+        }
+    });
+    kora.phone_tick(noon + 20 * MIN, &phone);
+    kora.phone_tick(noon + 30 * MIN, &phone);
+    assert_eq!(phone.titles(), ["bench: urgent problem"]);
 }

@@ -179,9 +179,9 @@ cross_min_devices = 2
 
 Value: true or false, default false; send Kora's short list of problems to the phone as Home Assistant companion app notices (needs phone_service)
 
-The one switch for phone notices. Off, nothing is sent. On, only these reach the phone: an always-on device that went quiet, a storage hardware or file system fault, a service your dependency map expects that is not running, a disk that is nearly full, and one notice when several devices have the same problem.
+The one switch for phone notices. Off, nothing is sent. On, only these reach the phone: an always-on device that went quiet, a storage hardware or file system fault, a service your dependency map expects that is not running, a disk that is nearly full, one notice when several devices have the same problem, and any other problem Kora rates urgent (that one waits for morning if it starts at night).
 
-A problem must have been there for 10 minutes first (a hardware fault goes at once), and nothing but a hardware fault is sent while somebody is working on the device (an update, a reboot, a job of the device tool) or for 10 minutes after. There is one notice per problem, a reminder after 4 hours (a day for a service or a full disk), and a quiet "Cleared" when it is over. A hardware fault gets no "Cleared", because its log lines stopping proves nothing. From 22:00 to 07:00 only a quiet device, a hardware fault and a problem on several devices are sent. At most 6 notices go in an hour ("Cleared" and the digest count too), then one summary. A send Home Assistant does not confirm is tried again, waiting longer each time. Updates, held packages, restarts needed and disks filling up come as one digest a day, between 08:30 and noon.
+A problem must have been there for 10 minutes first (a hardware fault goes at once), and nothing but a hardware fault is sent while somebody is working on the device (an update, a reboot, a job of the device tool) or for 10 minutes after. There is one notice per problem, a reminder after 4 hours (a day for a service or a full disk), and a quiet "Cleared" when it is over. A hardware fault or an "urgent problem" gets no "Cleared", because its log lines stopping proves nothing. From 22:00 to 07:00 only a quiet device, a hardware fault and a problem on several devices are sent. At most 6 notices go in an hour ("Cleared" and the digest count too), then one summary. A send Home Assistant does not confirm is tried again, waiting longer each time. Updates, held packages, restarts needed and disks filling up come as one digest a day, between 08:30 and noon.
 
 The words are fixed and name the device as FlynnOS records it; no log text is sent. Put devices that are often off on purpose in `sleepy_devices` or `off_on_purpose`, or their silence will reach the phone.
 
@@ -216,9 +216,9 @@ portal_url = "https://portal.example"
 ```
 
 ### kora.alerts
-<!-- gem: config-key/flynnosd.kora.alerts | 8408210d0df27bf3 -->
+<!-- gem: config-key/flynnosd.kora.alerts | 7e0ec65017c882a2 -->
 
-Value: true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event
+Value: true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event; not raised while phone is on
 
 Sends urgent incidents and silent Tentacles to the phone, as the Home Assistant alert event `something_down` (needs `[ha_export]` on). The event carries a count only, never a device name or log text.
 
