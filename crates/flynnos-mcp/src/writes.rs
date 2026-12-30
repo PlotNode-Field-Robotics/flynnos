@@ -316,6 +316,16 @@ where
         at: &mut Vec<String>,
         leaky: &mut bool,
     ) {
+        // add_asset's `ids` is `external_ids`, masked whole: left unfilled,
+        // the text is refused as no object rather than stored
+        if op["op"] == "add_asset"
+            && let Some(ids) = op.get_mut("ids")
+        {
+            *ids = json!(SENSITIVE_PLACEHOLDER);
+            let mut parts = base.to_vec();
+            parts.push("ids".into());
+            at.push(pointer(&parts));
+        }
         for key in ["set", "fields"] {
             let Some(m) = op.get_mut(key).and_then(Value::as_object_mut) else {
                 continue;
@@ -2590,7 +2600,11 @@ where
                 }
                 let waiting = self.waiting_assets(&ids_created);
                 let mut warnings = done.warnings;
-                warnings.extend(waiting);
+                if !waiting.is_empty() {
+                    // the plan's note, said again with the id and the page
+                    warnings.retain(|w| w["code"] != json!("waits_for_confirm"));
+                    warnings.extend(waiting);
+                }
                 if !warnings.is_empty() {
                     data["warnings"] = json!(warnings);
                 }

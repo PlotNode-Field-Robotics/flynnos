@@ -55,6 +55,12 @@ pub struct OpCtx<'a> {
 /// position in the batch, so every problem keeps its `/ops/N` pointer).
 pub type OpHandler = fn(&OpCtx<'_>, &Value) -> Result<Value, Vec<Problem>>;
 
+/// What a handler returns, in place of one core op, when its op stands for
+/// several (`add_asset`): `{"op": EXPAND, "ops": [[path under the request
+/// op, op], ...]}`. Each op then goes through the batch as if it had been
+/// sent: the same caps, plugin handlers, planner and rules.
+pub const EXPAND: &str = "@expand";
+
 /// One op a plugin handles.
 #[derive(Clone)]
 pub struct OpSpec {

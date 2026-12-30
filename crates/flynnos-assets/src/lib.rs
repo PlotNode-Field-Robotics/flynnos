@@ -6,9 +6,9 @@
 //! - **rules** ([`rules`]): CLU rules `AS-n`: handles are unique, only the
 //!   owner confirms a low-confidence asset, readings never change, a reading
 //!   fits its asset and meter, a correction names the same meter;
-//! - **ops** ([`ops`]): `add_meter`, `record_meter`, `locate`,
+//! - **ops** ([`ops`]): `add_asset`, `add_meter`, `record_meter`, `locate`,
 //!   `record_location`, `assess`, `confirm`, `ignore`, `import_asset`, each
-//!   turned into one core op;
+//!   turned into one core op (`add_asset` into several);
 //! - **reads**: computed `meters`, `location`, `log` on an asset and
 //!   `corrected_by` on a reading ([`computed`]); registries `@places` and
 //!   `@meters`; the brief's `review` section.

@@ -103,6 +103,8 @@ struct Expanded {
     comment_paths: Vec<String>,
     /// a `for_each` of comments was expanded (FT-1731)
     comment_each: bool,
+    /// the request ops that stand for several ops (`add_asset`)
+    added: Vec<String>,
 }
 
 pub(crate) enum KeyState {
@@ -1072,6 +1074,7 @@ where
             comments,
             comment_paths,
             comment_each,
+            added,
         } = match self.expand(who, ops, &mut left) {
             Ok(x) => x,
             Err(r) => {
@@ -1109,6 +1112,7 @@ where
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
+        planned.warnings.extend(waits_for_confirm(&added));
         // the planner counts its own ops against the cap; a for_each of
         // comments is expanded outside it, so both are counted here
         let max = flynnos_items::plan::MAX_OPS;
@@ -1780,6 +1784,7 @@ where
             paths,
             comments,
             comment_paths,
+            added,
             ..
         } = self
             .expand(who, ops, &mut None)
@@ -1865,6 +1870,7 @@ where
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &[]);
         }
+        planned.warnings.extend(waits_for_confirm(&added));
         self.judge_plan(who, &mut planned, &reasons)
             .map_err(ApplyErr::Refused)?;
         planned
@@ -2237,6 +2243,7 @@ where
                 comments: Vec::new(),
                 comment_paths: Vec::new(),
                 comment_each: false,
+                added: Vec::new(),
             });
         };
         let mut comments = Vec::new();
@@ -2250,6 +2257,7 @@ where
         // where each op of `out` sat in the request
         let mut paths: Vec<String> = Vec::with_capacity(list.len());
         let mut undos = Vec::new();
+        let mut added = Vec::new();
         // the fields each item has had set or unset by earlier ops of this
         // batch: a plugin op builds its update from the state before the
         // batch, so one that sets such a field again would drop the earlier
@@ -2566,6 +2574,29 @@ where
             }
             let reason = reasons.get(&i).map(String::as_str);
             match self.plugin_op(who, &name, &op, list, &out, &path, reason) {
+                Ok(many) if many["op"] == crate::plugin::EXPAND => {
+                    paths.pop();
+                    plugin_ops.insert(i, name);
+                    for x in many["ops"].as_array().into_iter().flatten() {
+                        let at = format!("{path}{}", x[0].as_str().unwrap_or(""));
+                        let mut sub = x[1].clone();
+                        let sub_name = sub["op"].as_str().unwrap_or("").to_owned();
+                        if self.plugins.is_op(&sub_name) {
+                            match self.plugin_op(who, &sub_name, &sub, list, &out, &at, reason) {
+                                Ok(core) => sub = core,
+                                Err(ps) => problems.extend(ps),
+                            }
+                        } else if sub_name == "attach" {
+                            self.default_filename(&mut sub, who);
+                        } else if sub_name == "link" {
+                            self.default_link_filename(&mut sub, who);
+                        }
+                        note_written(&mut written, &sub);
+                        paths.push(at);
+                        out.push(sub);
+                    }
+                    added.push(path);
+                }
                 Ok(core) => {
                     if let Some((id, fields)) = update_fields(&core)
                         && let Some(f) = fields
@@ -2601,7 +2632,8 @@ where
                 ops: Value::Array(out),
                 reasons,
                 plugin_ops,
-                paths: (!undos.is_empty() || taken_out).then_some(paths),
+                paths: (!undos.is_empty() || taken_out || !added.is_empty()).then_some(paths),
+                added,
                 undos,
                 comments,
                 comment_paths,
@@ -2746,7 +2778,15 @@ where
             (Some(id), _) if id.starts_with('$') => all
                 .iter()
                 .find(|o| o.get("as").and_then(Value::as_str) == Some(id))
-                .and_then(|o| o.get("kind").and_then(Value::as_str))
+                .and_then(|o| {
+                    // an expanding op (add_asset) names no kind: the first
+                    // one it is registered for is what it makes
+                    o.get("kind").and_then(Value::as_str).or_else(|| {
+                        let n = o.get("op")?.as_str()?;
+                        let spec = self.plugins.ops().iter().find(|s| s.op == n)?;
+                        spec.kinds.first().copied()
+                    })
+                })
                 .map(str::to_owned),
             (Some(id), _) => {
                 let n = flynnos_items::plan::parse_id(schema, id)
@@ -2829,7 +2869,9 @@ where
             (spec.handler)(&ctx, op)
         })?;
         match core.get("op").and_then(Value::as_str) {
-            Some(c) if crate::plugin::CORE_OPS.contains(&c) => Ok(core),
+            Some(c) if c == crate::plugin::EXPAND || crate::plugin::CORE_OPS.contains(&c) => {
+                Ok(core)
+            }
             _ => Err(vec![Problem::new(
                 path.to_owned(),
                 "internal_error",
@@ -2981,6 +3023,20 @@ fn name_attach_blob(mut r: Refused, ops: &Value) -> Refused {
         }
     }
     r
+}
+
+/// The plan's note on each asset `add_asset` adds: it is not confirmed yet.
+fn waits_for_confirm(added: &[String]) -> Vec<flynnos_items::schema::Warning> {
+    added
+        .iter()
+        .map(|path| {
+            flynnos_items::schema::Warning::new(
+                path.clone(),
+                "waits_for_confirm",
+                "added as unreviewed until Flynn (Face ID or Touch ID) or another agent under AS-002 confirms it; apply gives its id and page link",
+            )
+        })
+        .collect()
 }
 
 /// The same words twice on one item in one batch are both written; say so
