@@ -309,3 +309,31 @@ fn unknown_fields_are_named_by_find_and_get_alike() {
     );
     assert!(f["results"][0].get("warnings").is_none());
 }
+
+// FT-1187: the work view shows the last comment only, and now says what
+// reads the others
+#[test]
+fn an_item_with_more_comments_names_the_call_that_reads_them() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let id = cap(&d, "many comments", "k-rl-1187");
+    d.ok(
+        "comment",
+        json!({"id": id, "body": "first", "idempotency_key": "k-rl-1187a"}),
+    );
+    let one = d.ok("get", json!({"ids": [id], "view": "work"}));
+    assert!(
+        one["items"][0]["comments"].get("read_all").is_none(),
+        "{one}"
+    );
+    d.ok(
+        "comment",
+        json!({"id": id, "body": "second", "idempotency_key": "k-rl-1187b"}),
+    );
+    let two = d.ok("get", json!({"ids": [id], "view": "work"}));
+    assert_eq!(
+        two["items"][0]["comments"]["read_all"]["arguments"]["id"],
+        json!(id),
+        "{two}"
+    );
+}
