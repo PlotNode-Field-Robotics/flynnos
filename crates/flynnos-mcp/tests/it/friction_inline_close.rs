@@ -69,7 +69,7 @@ fn closed_ids_are_named_and_resolution_is_a_field() {
     let id = a.make_item("task", json!({"title":"one","status":"todo"}), "k-fl-0101");
     a.ok(
         "apply",
-        json!({"ops":[{"op":"close","id":id,"expected_version":"v:1"}],"idempotency_key":"k-fl-0102"}),
+        json!({"ops":[{"op":"close","id":id,"expected_version":"v:1","resolution":"done"}],"idempotency_key":"k-fl-0102"}),
     );
     let r = a.ok("find", json!({"queries":[{"filter":{"id":{"in":[id]}}}]}));
     assert_eq!(
@@ -81,6 +81,6 @@ fn closed_ids_are_named_and_resolution_is_a_field() {
         "find",
         json!({"queries":[{"filter":{"id":{"in":[id]}},"state":"any","fields":["resolution"]}]}),
     );
-    assert!(r["results"][0]["rows"][0]["resolution"].is_string(), "{r}");
+    assert_eq!(r["results"][0]["rows"][0]["resolution"], "done", "{r}");
     assert!(r["results"][0].get("warnings").is_none(), "{r}");
 }
