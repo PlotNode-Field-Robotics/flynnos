@@ -2,7 +2,7 @@
 id: @system
 kind: registry
 summary: Health of the box FlynnOS runs on: CPU, memory, disk, power, backup
-spec_hash: 83ba7678b597f1ac
+spec_hash: 4fe5bb8f0b340a75
 ---
 
 # @system
