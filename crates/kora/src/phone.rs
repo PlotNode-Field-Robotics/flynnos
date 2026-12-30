@@ -176,6 +176,18 @@ struct Fact {
     /// Device names, from their records.
     who: String,
     devices: Vec<String>,
+    urgency: Urgency,
+}
+
+/// The longest notices about one problem stay stopped, "Got it" included.
+const SNOOZE_MAX_H: u32 = 24 * 30;
+
+/// Stopped notices: until when, and how bad it was then. Worse ends it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Snooze {
+    until_ms: i64,
+    urgency: Urgency,
+    devices: usize,
 }
 
 /// A notice that went.
@@ -196,8 +208,8 @@ pub(crate) struct State {
     sent: BTreeMap<String, Sent>,
     /// When each problem last cleared (the alert cooldown).
     cleared: BTreeMap<String, i64>,
-    /// Problem to the time it is quiet until.
-    snoozed: BTreeMap<String, i64>,
+    /// Problem to the stop put on its notices.
+    snoozed: BTreeMap<String, Snooze>,
     /// When the notices of the last hour went.
     hour: Vec<i64>,
     more_ms: i64,
@@ -300,7 +312,18 @@ fn plan(
     // notice for several devices is no longer told by itself, but goes on
     let alive = |k: &str| open.contains(k) || now.alive.contains(k);
     // a snooze ends by its time, or with its problem
-    st.snoozed.retain(|k, until| now.ms < *until && alive(k));
+    st.snoozed.retain(|k, s| now.ms < s.until_ms && alive(k));
+    // worse than when it was stopped: told again, at once
+    for f in facts {
+        if st
+            .snoozed
+            .get(&f.key)
+            .is_some_and(|s| f.urgency > s.urgency || f.devices.len() > s.devices)
+        {
+            st.snoozed.remove(&f.key);
+            st.sent.remove(&f.key);
+        }
+    }
     // a hardware fault's notice is remembered for a day after it went
     st.sent
         .retain(|k, s| alive(k) || s.class.can_clear() || now.ms.saturating_sub(s.at_ms) < DAY_MS);
@@ -513,6 +536,7 @@ impl Kora {
                     class,
                     who,
                     devices: r.devices.clone(),
+                    urgency: r.urgency,
                 },
             );
         }
@@ -554,6 +578,16 @@ impl Kora {
     /// Called after [`Kora::tick`]; the send is outside every lock.
     pub fn phone_tick(&self, now_ms: i64, sink: &dyn PhoneSink) {
         let Some(service) = self.cfg.phone_service.as_deref().filter(|_| self.cfg.phone) else {
+            // switched off: a stop from before must not mute anything later
+            let had = {
+                let mut st = lock_state(&self.phone);
+                let had = !st.snoozed.is_empty();
+                st.snoozed.clear();
+                had
+            };
+            if had {
+                self.phone_save_or_warn();
+            }
             return;
         };
         let (facts, digest, alive) = self.phone_facts();
@@ -590,7 +624,7 @@ impl Kora {
                     }
                     went(&mut lock_state(&self.phone), done, now_ms);
                     // at once: a restart must not send it again
-                    self.phone_save();
+                    self.phone_save_or_warn();
                     self.log(
                         Level::Info,
                         &format!("kora: phone notice handed to Home Assistant: {title}"),
@@ -615,7 +649,7 @@ impl Kora {
                 }
             }
         }
-        self.phone_save();
+        self.phone_save_or_warn();
     }
 
     /// The fixed words for an incident (the Portal page), for the kinds the
@@ -624,46 +658,90 @@ impl Kora {
         Class::of(r, &self.cfg.sleepy_devices).map(|c| (c.what_is_wrong(), c.what_to_do()))
     }
 
+    /// Are phone notices switched on?
+    pub(crate) fn phone_on(&self) -> bool {
+        self.cfg.phone && self.cfg.phone_service.is_some()
+    }
+
     /// Until when notices about this problem are stopped, if they are.
     pub(crate) fn phone_snoozed(&self, fingerprint: &str, now_ms: i64) -> Option<i64> {
+        if !self.phone_on() {
+            return None;
+        }
         lock_state(&self.phone)
             .snoozed
             .get(fingerprint)
-            .copied()
+            .map(|s| s.until_ms)
             .filter(|t| *t > now_ms)
     }
 
     /// Stop notices about an incident's problem for `hours` (0: tell me
-    /// again), or with `None` until it clears (acknowledged).
+    /// again), or with `None` as long as it lasts ("Got it"); 30 days at
+    /// most. For a member of a problem on several devices, that notice stops
+    /// too. An error when notices are off or the stop could not be saved.
     pub fn phone_snooze(
         &self,
         incident: &str,
         hours: Option<u32>,
         now_ms: i64,
     ) -> Result<i64, String> {
-        let key = lock(&self.inner)
-            .real
-            .incident(incident)
-            .map(|r| r.fingerprint.clone())
-            .ok_or("no such incident")?;
-        let until = hours.map_or(i64::MAX, |h| {
-            now_ms.saturating_add(i64::from(h.min(24 * 30)) * HOUR_MS)
-        });
-        if hours == Some(0) {
-            lock_state(&self.phone).snoozed.remove(&key);
-        } else {
-            lock_state(&self.phone).snoozed.insert(key, until);
+        if !self.phone_on() {
+            return Err("phone notices are off, so there is nothing to stop".into());
         }
-        self.phone_save();
+        let hours = hours.unwrap_or(SNOOZE_MAX_H).min(SNOOZE_MAX_H);
+        let until = now_ms.saturating_add(i64::from(hours) * HOUR_MS);
+        let stops: Vec<(String, Snooze)> = {
+            let g = lock(&self.inner);
+            let r = g.real.incident(incident).ok_or("no such incident")?;
+            let several = r
+                .cross
+                .as_deref()
+                .and_then(|x| g.real.incident(x))
+                .filter(|x| x.urgency == Urgency::Urgent);
+            std::iter::once(r)
+                .chain(several)
+                .map(|r| {
+                    let s = Snooze {
+                        until_ms: until,
+                        urgency: r.urgency,
+                        devices: r.devices.len(),
+                    };
+                    (r.fingerprint.clone(), s)
+                })
+                .collect()
+        };
+        let before = {
+            let mut st = lock_state(&self.phone);
+            let before = st.snoozed.clone();
+            for (key, s) in stops {
+                if hours == 0 {
+                    st.snoozed.remove(&key);
+                } else {
+                    st.snoozed.insert(key, s);
+                }
+            }
+            before
+        };
+        if let Err(e) = self.phone_save() {
+            lock_state(&self.phone).snoozed = before;
+            return Err(format!("could not be saved, so nothing changed: {e}"));
+        }
+        self.log(
+            Level::Info,
+            &format!("kora: phone notices for {incident} stopped for {hours} hour(s)"),
+        );
         Ok(until)
     }
 
-    fn phone_save(&self) {
+    fn phone_save(&self) -> Result<(), String> {
         // held over the write: two writers must not cross
         let st = lock_state(&self.phone);
-        if let Ok(bytes) = serde_json::to_vec(&*st)
-            && let Err(e) = files::write_atomic(&self.dir.join(FILE), &bytes)
-        {
+        let bytes = serde_json::to_vec(&*st).map_err(|e| e.to_string())?;
+        files::write_atomic(&self.dir.join(FILE), &bytes).map_err(|e| e.to_string())
+    }
+
+    fn phone_save_or_warn(&self) {
+        if let Err(e) = self.phone_save() {
             self.log(Level::Warn, &format!("kora: phone state not saved: {e}"));
         }
     }
@@ -687,6 +765,7 @@ mod tests {
             class,
             who: "box".into(),
             devices: vec!["DV-1".into()],
+            urgency: Urgency::Normal,
         }
     }
 
@@ -780,7 +859,14 @@ mod tests {
         };
         assert!(plan(&mut st, &f, &busy, &[], &at(T0), None).is_empty());
         assert!(plan(&mut st, &f, &busy, &[], &at(T0 + HOLD_MS), None).is_empty());
-        st.snoozed.insert("a".into(), T0 + DAY_MS);
+        st.snoozed.insert(
+            "a".into(),
+            Snooze {
+                until_ms: T0 + DAY_MS,
+                urgency: Urgency::Normal,
+                devices: 1,
+            },
+        );
         assert!(look(&mut st, &f, T0 + HOUR_MS, NOON).is_empty());
         st.snoozed.clear();
         assert_eq!(look(&mut st, &f, T0 + HOUR_MS, NOON).len(), 1);

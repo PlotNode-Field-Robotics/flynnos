@@ -14,6 +14,8 @@ export interface Incident {
   what?: string;
   todo?: string;
   snoozed_until?: number | null;
+  /** Part of one notice for several devices. */
+  shared_notice?: boolean;
   /** When Home Assistant last took a phone notice about it. */
   alerted_ms: number | null;
 }
@@ -22,17 +24,29 @@ interface Health {
   devices: { device: string; name: string | null }[];
 }
 
-export async function getKora(): Promise<{ incidents: Incident[]; names: Record<string, string> }> {
-  const [list, health] = await Promise.all([
+export interface Kora {
+  incidents: Incident[];
+  names: Record<string, string>;
+  /** Are phone notices switched on? */
+  phone: boolean;
+}
+
+export async function getKora(): Promise<Kora> {
+  // the open ones by themselves, so that old open ones are never pushed out
+  // by newer closed ones; the others for a link to a problem that is over
+  const [open, recent, health] = await Promise.all([
+    getJson<{ incidents: Incident[]; phone: boolean }>('/kora/incidents?open=1&limit=500'),
     getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
     getJson<Health>('/kora/health'),
   ]);
   const names: Record<string, string> = {};
   for (const d of health.devices) if (d.name) names[d.device] = d.name;
-  return { incidents: list.incidents, names };
+  const seen = new Set(open.incidents.map((i) => i.id));
+  const incidents = [...open.incidents, ...recent.incidents.filter((i) => !seen.has(i.id))];
+  return { incidents, names, phone: open.phone };
 }
 
-/** `hours`: null is until it clears, 0 is tell me again. */
+/** `hours`: null is as long as it lasts (30 days at most), 0 is tell me again. */
 export function snooze(incident: string, hours: number | null): Promise<unknown> {
   return postJson('/kora/snooze', hours === null ? { incident } : { incident, hours });
 }

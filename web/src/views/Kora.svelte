@@ -6,10 +6,10 @@
   // only ever text.
   import { onMount } from 'svelte';
   import { ageWords } from '../lib/loops';
-  import { getKora, snooze, type Incident } from '../lib/kora';
+  import { getKora, snooze, type Incident, type Kora } from '../lib/kora';
   import { hrefFor, linkClick, route } from '../lib/router.svelte';
 
-  let data = $state<{ incidents: Incident[]; names: Record<string, string> } | null>(null);
+  let data = $state<Kora | null>(null);
   let failed = $state(false);
   let refused = $state(false);
   let now = $state(Date.now());
@@ -57,6 +57,9 @@
   );
   const where = (i: Incident) => i.devices.map((d) => data?.names[d] ?? d).join(', ');
   const since = (i: Incident) => `${ageWords(now - i.opened_ms)} ago`;
+  const stopped = (i: Incident) => (i.snoozed_until ?? 0) > now;
+  const when = (ms: number) =>
+    new Date(ms).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 </script>
 
 <div class="page">
@@ -88,8 +91,10 @@
           <dd class="raw">{one.title}</dd>
         </dl>
         {#if refused}<p role="alert">That did not work. Try again.</p>{/if}
-        {#if one.snoozed_until}
-          <p data-testid="snoozed">Phone notices about this are off.</p>
+        {#if !data.phone}
+          <p class="hint" data-testid="phone-off">Phone notices are off.</p>
+        {:else if stopped(one)}
+          <p data-testid="snoozed">Phone notices about this are off until {when(one.snoozed_until ?? 0)}.</p>
           <button class="btn" type="button" onclick={() => void quiet(one.id, 0)}>Tell me again</button>
         {:else if one.open}
           <div class="row">
@@ -97,7 +102,13 @@
             <button class="btn" type="button" onclick={() => void quiet(one.id, 24)}>Snooze 1 day</button>
             <button class="btn" type="button" onclick={() => void quiet(one.id, 168)}>Snooze 1 week</button>
           </div>
-          <p class="hint">"Got it" stops phone notices until the problem clears. Nothing on the device changes.</p>
+          <p class="hint">
+            "Got it" stops phone notices while the problem lasts, 30 days at most. If it gets worse you are told again.
+            Nothing on the device changes.
+          </p>
+          {#if one.shared_notice}
+            <p class="hint">This is part of one notice for several devices. Stopping it stops that notice.</p>
+          {/if}
         {/if}
       </section>
     {/if}
@@ -109,7 +120,7 @@
         <li>
           <a class="card" href={`/kora?id=${i.id}`}>
             <strong>{i.what ?? i.title}</strong>
-            <span class="hint">{where(i)}, {since(i)}{i.snoozed_until ? ', snoozed' : ''}</span>
+            <span class="hint">{where(i)}, {since(i)}{stopped(i) ? ', snoozed' : ''}</span>
           </a>
         </li>
       {/each}

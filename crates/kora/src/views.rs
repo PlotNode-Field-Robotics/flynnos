@@ -424,11 +424,16 @@ impl Kora {
                         row["todo"] = json!(todo);
                     }
                     row["snoozed_until"] = json!(self.phone_snoozed(&r.fingerprint, now_ms));
+                    let several = r.cross.as_deref().and_then(|x| eng.incident(x));
+                    row["shared_notice"] = json!(
+                        several.is_some_and(|x| x.urgency == kora_core::wire::Urgency::Urgent)
+                    );
                 }
                 row
             })
             .collect();
         json!({"ns": if ns == LAB { LAB } else { REAL }, "open_only": open_only,
+            "phone": self.phone_on(),
                "total": total, "incidents": rows, "provenance": PROVENANCE})
     }
 
