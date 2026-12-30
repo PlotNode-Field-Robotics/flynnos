@@ -45,6 +45,8 @@ mod approvals;
 #[cfg(test)]
 mod approvals_tests;
 mod assets;
+#[cfg(test)]
+mod assets_tests;
 mod auth;
 mod auth_routes;
 #[cfg(test)]

@@ -4,7 +4,8 @@
 //! model. Read only; it writes nothing.
 //!
 //! * Every asset that is not voided, the unconfirmed and ignored ones too,
-//!   each marked with its state so the page can say so.
+//!   each marked with its state so the page can say so. Over the cap the
+//!   newest are sent, and `total` says how many there are.
 //! * Fields are read through [`plain_str`]: serial, plate, VIN and the ids in
 //!   other systems are never read here.
 //! * `picture` is the first attached image the item page would show in the
@@ -14,15 +15,15 @@
 
 use crate::portal_find::{clip, plain_str};
 use crate::portal_item::attachments_of;
-use flynnos_assets::computed::{location, readings_by_asset, utc};
-use flynnos_assets::kinds::{ASSET, LIFECYCLES, PLACE, PLACE_TYPES, TYPES};
+use flynnos_assets::computed::{group_readings, location, readings, utc};
+use flynnos_assets::kinds::{ASSET, LIFECYCLES, LOCATION_METER, PLACE, PLACE_TYPES, TYPES};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
 use flynnos_items::schema::Schema;
 use flynnos_items::store::ItemReader;
 use flynnos_portal_api::AssetsSource;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// The most assets and places sent, and the longest text of each.
 const MAX_ASSETS: usize = 2000;
@@ -52,7 +53,10 @@ where
 {
     fn view(&self) -> Value {
         let schema = self.reader.schema().clone();
-        self.reader.read(|v, _| build(v, &*schema))
+        let (body, moves) = self
+            .reader
+            .read(|v, _| (build(v, &*schema, MAX_ASSETS), moves(v)));
+        with_places(body, &moves)
     }
 }
 
@@ -67,7 +71,35 @@ fn picture(v: &View, n: u64) -> Option<Value> {
     })
 }
 
-fn build(v: &View, schema: &dyn Schema) -> Value {
+/// Copies of the location readings: all that is needed after the lock.
+fn moves(v: &View) -> Vec<ItemState> {
+    readings(v)
+        .filter(|r| r.fields.get("meter").and_then(Value::as_str) == Some(LOCATION_METER))
+        .cloned()
+        .collect()
+}
+
+/// Put each asset where its location readings say (sorted here, outside the
+/// store's lock). Only a place that is listed or named is given.
+fn with_places((mut body, names): (Value, BTreeSet<String>), moves: &[ItemState]) -> Value {
+    // only the order of a bare date depends on the zone, which this list
+    // does not show
+    let off = utc();
+    let by_asset = group_readings(moves.iter(), &off);
+    for a in body["assets"].as_array_mut().into_iter().flatten() {
+        let place = a["id"]
+            .as_str()
+            .and_then(|id| by_asset.get(id))
+            .and_then(|r| location(r, &off))
+            .and_then(|l| l.get("place").and_then(Value::as_str).map(str::to_owned))
+            .filter(|p| names.contains(p));
+        a["place"] = json!(place);
+    }
+    body
+}
+
+/// The body without the assets' places, and the places there are.
+fn build(v: &View, schema: &dyn Schema, max_assets: usize) -> (Value, BTreeSet<String>) {
     let live = |kind: &'static str| {
         v.items
             .values()
@@ -90,23 +122,12 @@ fn build(v: &View, schema: &dyn Schema) -> Value {
             })
         })
         .collect();
-    let names: BTreeMap<String, Option<String>> = live(PLACE)
-        .map(|p| (display(p.id), text(p, "name")))
-        .collect();
-    // one pass over the readings for every asset's place; only the order of
-    // a bare date depends on the zone, which this list does not show
-    let off = utc();
-    let readings = readings_by_asset(v, &off);
+    let names: BTreeSet<String> = live(PLACE).map(|p| display(p.id)).collect();
     let total = live(ASSET).count();
+    // over the cap the oldest are left out: ids only grow, so skip from the start
     let assets: Vec<Value> = live(ASSET)
-        .take(MAX_ASSETS)
+        .skip(total.saturating_sub(max_assets))
         .map(|a| {
-            let id = display(a.id);
-            let place = readings
-                .get(&id)
-                .and_then(|r| location(r, &off))
-                .and_then(|l| l.get("place").and_then(Value::as_str).map(str::to_owned))
-                .filter(|p| names.contains_key(p));
             let tags: Vec<&str> = a
                 .fields
                 .get("tags")
@@ -116,28 +137,28 @@ fn build(v: &View, schema: &dyn Schema) -> Value {
                 .filter_map(Value::as_str)
                 .collect();
             json!({
-                "id": id,
+                "id": display(a.id),
                 "name": text(a, "name"),
                 "type": text(a, "type"),
-                "lifecycle": text(a, "lifecycle"),
-                "confirm": text(a, "confirm"),
+                "lifecycle": text(a, "lifecycle").unwrap_or_else(|| "in_service".to_owned()),
+                "confirm": text(a, "confirm").unwrap_or_else(|| "unconfirmed".to_owned()),
                 "make": text(a, "make"),
                 "model": text(a, "model"),
                 "tags": tags,
-                "place": place,
                 "picture": picture(v, a.id),
                 "updated": a.updated.t,
             })
         })
         .collect();
-    json!({
+    let body = json!({
         "total": total,
         "assets": assets,
         "places": places,
         "types": TYPES,
         "lifecycles": LIFECYCLES,
         "place_types": PLACE_TYPES,
-    })
+    });
+    (body, names)
 }
 
 #[cfg(test)]
@@ -180,5 +201,46 @@ mod tests {
         assert_eq!(out["places"][0]["name"], "Synthetic shed");
         assert!(out["types"].as_array().unwrap().contains(&json!("tool")));
         assert!(!out.to_string().contains("SYNTH-SERIAL-1"), "{out}");
+    }
+
+    #[test]
+    fn a_plate_and_a_vin_are_never_sent_and_over_the_cap_the_newest_are() {
+        let t = Tron::boot(
+            MemStore::new(),
+            flynnos_mcp::default_plugins(&flynnos_platform::HomeZone::default()).unwrap(),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(10_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let ops = json!([
+            {"op": "create", "kind": "asset",
+             "fields": {"name": "Synthetic truck", "type": "vehicle", "plate": "SYNTH-PLATE-1",
+                        "external_ids": {"vin": "SYNTH-VIN-1"}}},
+            {"op": "create", "kind": "asset", "fields": {"name": "Synthetic van"}},
+            {"op": "create", "kind": "asset", "fields": {"name": "Synthetic cart"}}
+        ]);
+        let plan = t
+            .plan(&agent, &ops, None)
+            .unwrap_or_else(|r| panic!("{r:?}"));
+        t.apply(&agent, plan.n, "key-assets-0002")
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let all = StoreAssets::new(t.reader()).view().to_string();
+        assert!(all.contains("Synthetic truck"), "{all}");
+        assert!(
+            !all.contains("SYNTH-PLATE-1") && !all.contains("SYNTH-VIN-1"),
+            "{all}"
+        );
+        let schema = t.reader().schema().clone();
+        let (body, _) = t.reader().read(|v, _| build(v, &*schema, 2));
+        assert_eq!(body["total"], 3);
+        let ids: Vec<&Value> = body["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| &a["id"])
+            .collect();
+        assert_eq!(ids, ["AS-2", "AS-3"], "the oldest is the one left out");
     }
 }
