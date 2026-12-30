@@ -20,6 +20,26 @@ const NOTHING_PHRASES: &[&[&str]] = &[
     &["no", "action", "is", "needed"],
 ];
 
+/// A clause that is only this says nothing is waiting, so a "Later:" after
+/// it is a label on a list, not a promise.
+const NOTHING_CLAUSES: &[&[&str]] = &[
+    &["nothing"],
+    &["nothing", "now"],
+    &["nothing", "right", "now"],
+    &["nothing", "for", "now"],
+];
+
+/// The writer's own future: a clause with one is a promise whatever else it
+/// says.
+const OWN_FUTURE: &[&[&str]] = &[
+    &["i", "ll"],
+    &["i", "will"],
+    &["we", "ll"],
+    &["we", "will"],
+    &["will", "do"],
+    &["going", "to"],
+];
+
 /// The lines of `body` that put work off with no FT-/OL- id on the line,
 /// trimmed, in order.
 pub fn later_lines(body: &str) -> Vec<String> {
@@ -34,10 +54,17 @@ pub fn later_lines(body: &str) -> Vec<String> {
         });
         // each clause is judged alone, so "nothing is needed" in one never
         // hides a promise in the next (FT-336)
-        let puts_off = clauses(line).iter().any(|c| {
-            let words = words_of(c);
-            says_later(&words) && !asks_nothing(&words)
-        });
+        let mut said_nothing = false;
+        let mut puts_off = false;
+        for words in clauses(line) {
+            let nothing = says(&words, NOTHING_PHRASES)
+                || NOTHING_CLAUSES
+                    .iter()
+                    .any(|c| words.iter().map(String::as_str).eq(c.iter().copied()));
+            said_nothing |= nothing;
+            let label = said_nothing && words.first().is_some_and(|w| w == "later");
+            puts_off |= says_later(&words) && (says(&words, OWN_FUTURE) || !(nothing || label));
+        }
         if puts_off && !has_id {
             out.push(line.trim().to_owned());
         }
@@ -52,29 +79,34 @@ fn words_of(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The clauses of a line: split at `. ; : ! ? , ( )`, long dashes and a
-/// hyphen standing between spaces.
-fn clauses(line: &str) -> Vec<String> {
-    line.replace(" - ", ";")
+/// The words of each clause of a line: split at `. ; : ! ? , ( )`, long
+/// dashes, a hyphen standing between spaces, "and" and "but". The colon of a
+/// "Later:" label does not split it from what it labels.
+fn clauses(line: &str) -> Vec<Vec<String>> {
+    line.to_ascii_lowercase()
+        .replace("later:", "later ")
+        .replace(" - ", ";")
         .replace(" -- ", ";")
         .split([
             '.', ';', ':', '!', '?', ',', '(', ')', '\u{2013}', '\u{2014}',
         ])
-        .map(str::to_owned)
+        .flat_map(|c| {
+            words_of(c)
+                .split(|w| w == "and" || w == "but")
+                .map(<[String]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .filter(|w| !w.is_empty())
         .collect()
 }
 
 fn says_later(words: &[String]) -> bool {
-    words.iter().any(|w| LATER_WORDS.contains(&w.as_str()))
-        || words.windows(2).any(|p| {
-            LATER_PHRASES
-                .iter()
-                .any(|ph| p[0] == ph[0] && p[1] == ph[1])
-        })
+    words.iter().any(|w| LATER_WORDS.contains(&w.as_str())) || says(words, LATER_PHRASES)
 }
 
-fn asks_nothing(words: &[String]) -> bool {
-    NOTHING_PHRASES.iter().any(|ph| {
+/// Do the words hold one of the phrases, in order and side by side?
+fn says(words: &[String], phrases: &[&[&str]]) -> bool {
+    phrases.iter().any(|ph| {
         words
             .windows(ph.len())
             .any(|w| w.iter().map(String::as_str).eq(ph.iter().copied()))
@@ -171,11 +203,23 @@ mod tests {
     fn a_clause_saying_nothing_is_needed_puts_nothing_off() {
         assert!(later_lines("Nothing is needed until later.").is_empty());
         assert!(later_lines("No action needed until next time").is_empty());
+        assert!(later_lines("Next: nothing is needed from you.").is_empty());
+        assert!(later_lines("Later: nothing is needed.").is_empty());
+        // the lines that raised FT-336
+        assert!(
+            later_lines("Nothing right now. Later: photos for the articles, one at a time.")
+                .is_empty()
+        );
+        assert!(later_lines("Nothing. Later: a short scene, yes or no.").is_empty());
     }
 
     #[test]
     fn a_promise_beside_nothing_needed_still_warns() {
         for line in [
+            "Nothing needed from you and I will do it tomorrow",
+            "Nothing is needed but we'll fix it next time",
+            "Nothing needed so I will look later",
+            "Nothing. Later: I'll fix the bell.",
             "Nothing is needed now. I'll fix the bell tomorrow.",
             "Nothing needed from you; will do the migration tomorrow.",
             "No action needed, I will do the rest next session.",
