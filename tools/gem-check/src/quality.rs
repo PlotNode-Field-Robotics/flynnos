@@ -240,7 +240,7 @@ impl<'a> Names<'a> {
         Names {
             paths: items
                 .iter()
-                .chain(&layout::hosts())
+                .chain(&layout::listed())
                 .map(Item::path)
                 .collect(),
             ops: of("plan-op").map(|i| i.id.as_str()).collect(),
@@ -669,7 +669,7 @@ pub fn packet(file: &str, text: &str, tree: &Tree, items: &[Item]) -> String {
          Fix the page when an answer is missing or wrong, a sentence is not true, or there is filler.\n\n\
          ===== WHAT THE CODE SAYS =====\n"
     .to_string();
-    for it in items.iter().chain(&layout::hosts()) {
+    for it in items.iter().chain(&layout::listed()) {
         if tree.found.get(&it.path()).is_some_and(|f| f.file == file) {
             s += &format!("\n[{}]\n{}\n", it.key(), it.spec);
         }

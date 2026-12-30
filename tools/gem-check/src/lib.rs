@@ -139,7 +139,7 @@ pub fn check_pr(root: &Path, items: &[Item], base: &Base) -> Report {
             Err(e)
                 if items
                     .iter()
-                    .chain(&layout::hosts())
+                    .chain(&layout::listed())
                     .any(|it| it.path() == *path) =>
             {
                 r.problems.push(Problem {
@@ -264,9 +264,9 @@ fn blanks(tree: &Tree) -> usize {
         .count()
 }
 
-/// The pages that only hold sections and are written already.
+/// The pages named in `layout.rs` that are written already.
 fn written_hosts(tree: &Tree) -> Vec<Item> {
-    layout::hosts()
+    layout::listed()
         .into_iter()
         .filter(|h| tree.found.contains_key(&h.path()))
         .collect()
