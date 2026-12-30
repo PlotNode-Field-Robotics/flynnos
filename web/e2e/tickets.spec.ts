@@ -348,7 +348,7 @@ test('the layout stays on the Tickets screen, is kept in the address and remembe
 test('Table: sortable columns with a kind icon, the sort in the address', async ({ page }) => {
   await openLayouts(page, '/views?kind=task&layout=table');
   const table = page.getByRole('table', { name: 'Tickets, table' });
-  await expect(table.getByRole('columnheader')).toHaveText(['ID', 'Kind', 'Title', 'Status', 'Priority', 'Area', 'Epic', 'Due', 'Updated▼']);
+  await expect(table.getByRole('columnheader')).toHaveText(['ID', 'Kind', 'Title', 'Made by', 'Status', 'Priority', 'Area', 'Epic', 'Due', 'Updated▼']);
   // newest change first to start with; the done ticket is left out (Status is Open)
   await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31', 'FT-10']);
   await expect(table.getByRole('columnheader', { name: /Updated/ })).toHaveAttribute('aria-sort', 'descending');
@@ -1287,4 +1287,10 @@ test('a row says who made the ticket (FT-2010)', async ({ page }) => {
   await expect(page.locator('[data-ticket="FT-71"]')).toContainText('by Flynn');
   await expect(page.locator('[data-ticket="FT-72"]')).toContainText('by desk-a');
   await expect(page.locator('[data-ticket="FT-71"] [data-by="flynn"]')).toBeInViewport();
+});
+
+test('the table says who made each ticket (FT-2010)', async ({ page }) => {
+  const rows = [row(71, 'task', 'Synthetic ask', { status: 'todo', created_by: 'flynn' })];
+  await openShell(page, '/views?kind=task&layout=table', { items: rows, head: 80 });
+  await expect(page.getByRole('table', { name: 'Tickets, table' }).locator('td.c-by')).toHaveText('Flynn');
 });

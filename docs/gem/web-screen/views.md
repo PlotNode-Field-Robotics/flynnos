@@ -13,7 +13,7 @@ Tickets is where you see all your tickets at once. Kind here lists ticket kinds 
 
 ## What you can do
 
-- **See who made it.** Each row of the list says who made the ticket, you or the agent's name.
+- **See who made it.** Each row of the list, and the Made by column of the table, says who made the ticket, you or the agent's name.
 - **Find tickets.** Type in Search (press `/` to jump there). Every word must match the id, title, status or tags. The number beside the title is how many tickets are shown.
 - **Pick a lane.** The pills under the title are quick filters with counts: All, Needs you, Blocked or waiting, In progress, Ready and Backlog. Press one to keep only those tickets, and press it again to clear it. Needs you stays grey until the server says which tickets need you.
 - **Filter.** Status (open tickets by default), Priority, Kind and Area narrow the list. More holds the layouts and any smart filters. Blocked on me lists everything waiting on you, the same tickets Needs you and Notifications count, whether or not another ticket blocks them. Hide FlynnOS leaves out the tickets about FlynnOS itself, except those that need you, and this device remembers the choice. Picking a FlynnOS Area, or following its count on Categories, shows those tickets even with Hide FlynnOS on. On a phone these fold into one Filters button that opens a sheet, with Clear and a button that shows the count.
