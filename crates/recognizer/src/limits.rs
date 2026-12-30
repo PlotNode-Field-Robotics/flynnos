@@ -38,6 +38,8 @@ pub struct ServiceLimits {
     pub memory_current: Option<u64>,
     pub memory_high: Option<Limit>,
     pub memory_max: Option<Limit>,
+    /// File cache the kernel can take back (`memory.stat` `inactive_file`).
+    pub memory_inactive_file: Option<u64>,
 }
 
 /// The cgroup v2 path of this process from `/proc/self/cgroup`, only when it
@@ -64,6 +66,10 @@ pub(crate) fn read(root: &Path, read: impl Fn(&Path) -> Option<String>) -> Optio
         memory_current: number("memory.current"),
         memory_high: limit("memory.high"),
         memory_max: limit("memory.max"),
+        memory_inactive_file: read(&dir.join("memory.stat")).and_then(|t| {
+            let n = t.lines().find_map(|l| l.strip_prefix("inactive_file "))?;
+            n.trim().parse().ok()
+        }),
     };
     (l != ServiceLimits::default()).then_some(l)
 }
@@ -92,6 +98,7 @@ impl ServiceLimits {
             },
             "memory": {
                 "current_bytes": self.memory_current,
+                "inactive_file_bytes": self.memory_inactive_file,
                 "high_bytes": limit(self.memory_high),
                 "max_bytes": limit(self.memory_max),
                 "pct": pct(self.memory_current, ceiling),
@@ -101,7 +108,8 @@ impl ServiceLimits {
 }
 
 /// Plain-words lines for an `@system` snapshot whose tasks or memory are at or
-/// above 80% of the limit. Empty when they are not, or were not read.
+/// above 80% of the limit. Empty when they are not, or were not read. Memory
+/// is counted without the reclaimable file cache, when that was read.
 pub fn warnings(snapshot: &Value) -> Vec<String> {
     let num = |p: &str| snapshot.pointer(p).and_then(Value::as_u64);
     let close = |used: u64, of: u64| of > 0 && u128::from(used) * 100 >= u128::from(of) * WARN_PCT;
@@ -118,13 +126,16 @@ pub fn warnings(snapshot: &Value) -> Vec<String> {
     if let (Some(used), Some(of)) = (
         num("/service_limits/memory/current_bytes"),
         num("/service_limits/memory/max_bytes").or(num("/service_limits/memory/high_bytes")),
-    ) && close(used, of)
-    {
-        out.push(format!(
-            "FlynnOS is using {} of {} MB of memory: close to its limit",
-            used >> 20,
-            of >> 20
-        ));
+    ) {
+        let cache = num("/service_limits/memory/inactive_file_bytes").unwrap_or(0);
+        let used = used.saturating_sub(cache);
+        if close(used, of) {
+            out.push(format!(
+                "FlynnOS is using {} of {} MiB of memory: close to its limit",
+                used >> 20,
+                of >> 20
+            ));
+        }
     }
     out
 }
@@ -183,9 +194,27 @@ mod tests {
             warnings(&snap(l)),
             [
                 "FlynnOS is using 52 of 64 tasks: close to its limit",
-                "FlynnOS is using 707 of 768 MB of memory: close to its limit",
+                "FlynnOS is using 707 of 768 MiB of memory: close to its limit",
             ]
         );
+    }
+
+    #[test]
+    fn file_cache_does_not_light_the_warning() {
+        let files = [
+            ("memory.current", "760000000\n"),
+            ("memory.max", "805306368\n"),
+            (
+                "memory.stat",
+                "anon 100000000\ninactive_file 600000000\nactive_file 5\n",
+            ),
+        ];
+        let l = take(tree("cache", &format!("0::/{UNIT}\n"), &files)).unwrap();
+        assert_eq!(l.json()["memory"]["inactive_file_bytes"], 600_000_000u64);
+        assert!(warnings(&snap(l)).is_empty());
+        // unread memory.stat: the whole count is what there is to go by
+        let l = take(tree("nostat", &format!("0::/{UNIT}\n"), &files[..2])).unwrap();
+        assert_eq!(warnings(&snap(l)).len(), 1);
     }
 
     #[test]

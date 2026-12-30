@@ -797,8 +797,12 @@ where
     S::Error: std::fmt::Debug,
 {
     /// Plain words for the service's tasks or memory near their limits, from
-    /// the last published system reading (never collected by `brief`).
+    /// the last published system reading (never collected by `brief`). Only
+    /// inside flynnosd: another server's own cgroup is not FlynnOS's.
     fn limit_lines(&self) -> Vec<String> {
+        if !self.system_shared {
+            return Vec::new();
+        }
         recognizer::limits::warnings(&self.system.snapshot())
     }
 
@@ -3895,6 +3899,19 @@ mod tests {
                 "recent": [{"id": "SU-2", "title": "Synthetic two"}]}))
         );
         assert_eq!(o.get("needs_flynn_total"), Some(&json!(0)));
+    }
+
+    /// FT-2016: at the deepest trim the limit sentence stays, the codes go.
+    #[test]
+    fn a_floor_budget_keeps_the_limit_sentence() {
+        let line = "FlynnOS is using 52 of 64 tasks: close to its limit";
+        let mut o = Ordered::new();
+        o.push(
+            "health",
+            json!({"safe": "partial", "why": ["card_unsigned", line]}),
+        );
+        final_trims(&mut o, &mut Vec::new());
+        assert_eq!(o.get("health").unwrap()["why"], json!([line]));
     }
 
     /// FT-1486 (MCPBR-12): the sent-marks of a dropped session go with it.

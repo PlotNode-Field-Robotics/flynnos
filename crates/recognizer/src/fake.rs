@@ -110,6 +110,7 @@ impl FakeSource {
                 memory_current: Some(GIB / 4),
                 memory_high: Some(Limit::NoLimit),
                 memory_max: Some(Limit::At(GIB * 3 / 4)),
+                memory_inactive_file: Some(GIB / 16),
             }),
             uptime_at_start_s: 12 * 86_400 + 4 * 3_600,
             idx: 0,
