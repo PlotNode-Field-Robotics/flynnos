@@ -20,7 +20,7 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
   - a plugin op that touches only append-only records, such as [record_meter](../plan-op/record_meter.md);
   - `tag` and `untag` by `id`, with no version;
   - `link` of `from` to `to` by id, with no version (never a `$handle`), see [link](../plan-op/link.md);
-  - one `update` of one item with `id`, `expected_version`, an object `set` and at most a `reason` and a `note`;
+  - one `update` of one item with `id`, `expected_version`, an object `set` and at most a `reason` and a `note` (all inside the op in `ops`, not beside `ops`);
   - one `close` (optionally `resolution`, `status`) or `reopen` (optionally `status`) of one item with `id` and `expected_version`, and at most a `reason` and a `note`. An `undo` is always planned;
   - `comment` ops, alone or beside the ops above, in the same batch, see [comment](../plan-op/comment.md);
   - `mark_seen`, alone, see [mark_seen](../plan-op/mark_seen.md);
