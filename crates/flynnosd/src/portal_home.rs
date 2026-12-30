@@ -47,6 +47,8 @@ const OWNER: &str = "flynn";
 const MAX_GROUPS: usize = 12;
 const SAMPLE: usize = 3;
 const MAX_ROWS: usize = 20;
+/// The most rows a Focus group lists; its total counts them all.
+const FOCUS_ROWS: usize = 5;
 const MAX_TITLE: usize = 120;
 /// Statuses that make a changed item "stuck".
 const STUCK: [&str; 3] = ["waiting", "blocked", "waiting_parts"];
@@ -448,6 +450,44 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &BTreeMap<u64, u32>, 
     }
 }
 
+/// The Home screen's Focus groups (FT-2022): the owner's own open tickets,
+/// those being worked on, and those blocked or waiting. The lane is the
+/// tickets plugin's own computed field, the one behind the brief and the bell,
+/// so they cannot disagree. What needs him is `needs_flynn`, not repeated
+/// here. Newest change first.
+fn focus(v: &View, schema: &dyn Schema, now: i64) -> Value {
+    let (mut asks, mut doing, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
+    let mut open: Vec<(&u64, &ItemState)> = v
+        .items
+        .iter()
+        .filter(|(_, it)| !it.voided && it.closed.is_none() && is_ticket(&it.kind))
+        .collect();
+    open.sort_by_key(|(n, it)| std::cmp::Reverse((it.updated.t, **n)));
+    for (n, it) in open {
+        let computed = schema.computed(v, it, now);
+        let lane = computed.get("lane").and_then(Value::as_str);
+        if lane == Some("done") {
+            continue;
+        }
+        let row = json!({"id": display(*n)});
+        if it.created.agent == OWNER {
+            asks.push(row.clone());
+        }
+        match lane {
+            Some("in_progress") => doing.push(row),
+            Some("blocked_waiting") => waiting.push(row),
+            _ => {}
+        }
+    }
+    let group = |rows: Vec<Value>| {
+        let (mut rows, _) = clean_needs(v, schema, &rows);
+        let total = rows.len();
+        rows.truncate(FOCUS_ROWS);
+        json!({"total": total, "rows": rows})
+    };
+    json!({"asks": group(asks), "doing": group(doing), "waiting": group(waiting)})
+}
+
 /// What needs the owner (from the tickets plugin's own computation, through
 /// the schema's public `brief`) and the open loops.
 fn needs_and_loops(
@@ -606,6 +646,7 @@ where
             o.insert("since_ms".into(), json!(since_ms));
             o.insert("needs_flynn".into(), needs);
             o.insert("open_loops".into(), loops);
+            o.insert("focus".into(), focus(v, &*schema, now));
             out
         })
     }
@@ -1480,5 +1521,57 @@ mod tests {
         );
         let rows = home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"].clone();
         assert!(rows[0].get("cleared").is_none());
+    }
+
+    #[test]
+    fn focus_groups_follow_the_lanes_and_his_own_tickets() {
+        let mut b = Plugins::new();
+        b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
+            .unwrap();
+        let t = Arc::new(
+            Tron::boot(
+                MemStore::new(),
+                b.build(),
+                TronConfig::default(),
+                Arc::new(ManualClock::new(1_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap(),
+        );
+        let run = |who: &Principal, key: &str, ops: Value| {
+            let p = t
+                .plan(who, &ops, None)
+                .unwrap_or_else(|r| panic!("{:?}", r.problems));
+            t.apply(who, p.n, key).unwrap();
+        };
+        let flynn = Principal::web_human(OWNER, "portal:s-test-1");
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        run(
+            &flynn,
+            "key-focus-0001",
+            json!([{"op":"create","kind":"task","fields":{"subject":"his ask","status":"todo"}}]),
+        );
+        run(
+            &agent,
+            "key-focus-0002",
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"being done","status":"doing"}},
+                {"op":"create","kind":"task","fields":{"subject":"on a part","status":"waiting","waiting_on":"part"}},
+                {"op":"create","kind":"task","fields":{"subject":"on him","status":"waiting","waiting_on":"owner"}},
+            ]),
+        );
+        let d = home(&t).digest(&DigestQuery::default());
+        let ids = |g: &str| {
+            d["focus"][g]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("asks"), ["FT-1"]);
+        assert_eq!(ids("doing"), ["FT-2"]);
+        assert_eq!(ids("waiting"), ["FT-3"]);
+        assert_eq!(d["needs_flynn"]["total"], 1);
     }
 }

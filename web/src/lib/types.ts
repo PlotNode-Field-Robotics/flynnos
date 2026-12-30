@@ -249,6 +249,12 @@ export interface NeedsRow {
   cleared?: boolean;
 }
 
+/** One group of the Focus section: how many, and the newest few. */
+export interface FocusGroup {
+  total: number;
+  rows: NeedsRow[];
+}
+
 export interface LoopRow {
   id: string;
   text: string;
@@ -273,6 +279,8 @@ export interface DigestResponse {
   rolled: { readings: number; checkpoints: number };
   hidden_groups: number;
   needs_flynn: { total: number; rows: NeedsRow[] };
+  /** The Focus groups; an older server sends none. */
+  focus?: { asks: FocusGroup; doing: FocusGroup; waiting: FocusGroup };
   open_loops: { total: number; rows: LoopRow[] };
 }
 
