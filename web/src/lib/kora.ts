@@ -18,6 +18,9 @@ export interface Incident {
   shared_notice?: boolean;
   /** When Home Assistant last took a phone notice about it. */
   alerted_ms: number | null;
+  last_ms?: number;
+  /** The kinds of problem Kora matched it to. */
+  playbooks?: string[];
 }
 
 interface Health {
@@ -49,4 +52,46 @@ export async function getKora(): Promise<Kora> {
 /** `hours`: null is as long as it lasts (30 days at most), 0 is tell me again. */
 export function snooze(incident: string, hours: number | null): Promise<unknown> {
   return postJson('/kora/snooze', hours === null ? { incident } : { incident, hours });
+}
+
+/** One device as `/kora/health` says it. */
+export interface Device {
+  device: string;
+  name: string | null;
+  state: string;
+  tentacle_version: string | null;
+  heartbeat_age_s: number | null;
+  collectors_failing?: string[];
+  /** Only where the device has a list of what should be running. */
+  expected?: { expected: number; running: number; missing: number; unknown: number };
+}
+
+export interface Unexplained {
+  device: string;
+  lines: number;
+  new_or_rising: number;
+}
+
+/** `recentFull`: the newest-problems answer was full, so older days may be incomplete. */
+export async function getDevices(): Promise<{
+  devices: Device[];
+  incidents: Incident[];
+  unexplained: Unexplained[];
+  recentFull: boolean;
+  oldestRecent: number;
+}> {
+  const [health, open, recent, unexplained] = await Promise.all([
+    getJson<{ devices: Device[] }>('/kora/health'),
+    getJson<{ incidents: Incident[] }>('/kora/incidents?open=1&limit=500'),
+    getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
+    getJson<{ devices: Unexplained[] }>('/kora/unexplained'),
+  ]);
+  const seen = new Set(open.incidents.map((i) => i.id));
+  return {
+    devices: health.devices,
+    incidents: [...open.incidents, ...recent.incidents.filter((i) => !seen.has(i.id))],
+    unexplained: unexplained.devices,
+    recentFull: recent.incidents.length >= 500,
+    oldestRecent: Math.min(...recent.incidents.map((i) => i.last_ms ?? i.opened_ms)),
+  };
 }

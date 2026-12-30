@@ -92,3 +92,44 @@ test('signed out, a phone link asks for sign-in and shows nothing', async ({ pag
   await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
   await expect(page.getByTestId('incident')).toHaveCount(0);
 });
+
+test('all devices on one page, and what was wrong on a day', async ({ page }) => {
+  await openShell(page, '/more');
+  const opened = new Date('2030-01-02T12:00:00').getTime();
+  const incident = {
+    id: 'sinc-2',
+    devices: ['DV-1'],
+    title: 'DV-1: 2 updates waiting',
+    open: false,
+    opened_ms: opened,
+    closed_ms: opened + 3_600_000,
+    last_ms: opened,
+    playbooks: ['mac_updates_waiting'],
+    alerted_ms: null,
+  };
+  await page.route('**/api/v1/kora/**', (r) => {
+    const url = new URL(r.request().url());
+    if (url.pathname.endsWith('/health'))
+      return r.fulfill({
+        json: {
+          devices: [
+            { device: 'DV-1', name: 'Synthetic box', state: 'ok', tentacle_version: '9.9.9', heartbeat_age_s: 60 },
+          ],
+        },
+      });
+    if (url.pathname.endsWith('/unexplained'))
+      return r.fulfill({ json: { devices: [{ device: 'DV-1', lines: 7, new_or_rising: 1 }] } });
+    return r.fulfill({ json: { incidents: url.searchParams.get('open') ? [] : [incident], phone: false } });
+  });
+  await page.goto('/kora?view=devices');
+  const box = page.getByTestId('device');
+  await expect(box).toContainText('9.9.9');
+  await expect(box).toContainText('no list for this device');
+  await expect(box).toContainText('7 lines, 1 kinds new or rising');
+  // a closed problem is not waiting any more
+  await expect(box).toContainText('none reported');
+  await page.locator('input[type=date]').fill('2030-01-02');
+  await expect(page.getByTestId('day')).toContainText('DV-1: 2 updates waiting');
+  await page.locator('input[type=date]').fill('2030-01-04');
+  await expect(page.getByTestId('day')).toContainText('no problem for that day');
+});

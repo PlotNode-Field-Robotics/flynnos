@@ -6,6 +6,7 @@
   // only ever text.
   import { onMount } from 'svelte';
   import { ageWords } from '../lib/loops';
+  import KoraDevices from '../lib/KoraDevices.svelte';
   import { getKora, snooze, type Incident, type Kora } from '../lib/kora';
   import { hrefFor, linkClick, route } from '../lib/router.svelte';
 
@@ -50,6 +51,7 @@
   }
 
   const picked = $derived(new URLSearchParams(route.search).get('id'));
+  const devices = $derived(!picked && new URLSearchParams(route.search).get('view') === 'devices');
   const one = $derived(data?.incidents.find((i) => i.id === picked));
   // the ones Kora has advice for first
   const open = $derived(
@@ -64,6 +66,13 @@
 
 <div class="page">
   <h1>Kora</h1>
+  <p class="views">
+    {#if devices}<a href="/kora">Problems</a>{:else}<a href="/kora?view=devices">All devices</a>{/if}
+  </p>
+
+  {#if devices}
+    <KoraDevices />
+  {:else}
 
   {#if failed}
     <div class="stale" role="alert" data-testid="stale">
@@ -126,6 +135,7 @@
       {/each}
     </ul>
   {/if}
+  {/if}
 </div>
 
 <style>
@@ -134,6 +144,11 @@
     flex-direction: column;
     gap: var(--sp-3);
     max-width: 90ch;
+  }
+
+  .views a {
+    display: inline-block;
+    min-height: 44px;
   }
 
   ul {
