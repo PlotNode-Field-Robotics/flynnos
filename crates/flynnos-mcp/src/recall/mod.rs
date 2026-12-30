@@ -10,6 +10,7 @@
 //! cache is shared by every client of a service.
 
 pub mod index;
+pub mod matching;
 pub mod text;
 pub mod words;
 
@@ -231,10 +232,12 @@ fn ask(
     for i in 0..words.len().saturating_sub(1) {
         let (a, w) = words[i];
         let (b, n) = words[i + 1];
-        if a + w.len() + 1 != b || query.as_bytes().get(a + w.len()) != Some(&b'-') {
+        // `FT-12` anywhere, `ft-12` too; `ft 12` only as the whole question
+        let dashed = a + w.len() + 1 == b && query.as_bytes().get(a + w.len()) == Some(&b'-');
+        if !(dashed || words.len() == 2) || taken.contains(&i) {
             continue;
         }
-        let Some(id) = index::parse_ref(&format!("{w}-{n}")) else {
+        let Some(id) = index::parse_ref(&format!("{}-{n}", w.to_ascii_uppercase())) else {
             continue;
         };
         let Some(kind) = view_has(id) else { continue };
@@ -396,6 +399,8 @@ fn rel_share(r: &str, include_related: bool) -> f64 {
 struct Ranked {
     hits: Vec<Scored>,
     status_updates_matched: usize,
+    /// the indexed words each typed term stood for
+    wanted: Vec<Vec<matching::Match>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,6 +427,8 @@ fn rank(
             ix.idf_of_count(n)
         })
         .collect();
+    let wanted = ix.wanted(&asked.terms);
+    let mut titles: BTreeMap<u64, (f64, Vec<usize>)> = BTreeMap::new();
     let mut best: BTreeMap<u64, Scored> = BTreeMap::new();
     let mut status: BTreeSet<u64> = BTreeSet::new();
     for (i, p) in ix.passages.iter().enumerate() {
@@ -434,7 +441,18 @@ fn rank(
                 continue;
             }
         }
-        let (bm, matched) = ix.bm25(p, &asked.terms);
+        let (mut bm, mut matched) = ix.bm25(p, &wanted);
+        let (in_title, title_words) = titles.entry(p.item).or_insert_with(|| {
+            let title = ix.items.get(&p.item).map_or("", |i| i.title.as_str());
+            ix.title_score(title, &wanted)
+        });
+        bm += *in_title;
+        for &i in title_words.iter() {
+            if !matched.contains(&i) {
+                matched.push(i);
+            }
+        }
+        matched.sort_unstable();
         let mut ent = 0.0;
         let mut rel = Vec::new();
         for (t, idf) in asked.targets.iter().zip(&target_idf) {
@@ -499,7 +517,16 @@ fn rank(
         strong.extend(weak);
         hits = strong;
     }
+    // an item asked for by its id is the first answer
+    let named: BTreeSet<u64> = asked
+        .resolved
+        .iter()
+        .filter(|r| r.method == "id")
+        .filter_map(|r| r.id.as_deref().and_then(index::parse_ref))
+        .collect();
+    hits.sort_by_key(|h| !named.contains(&ix.passages[h.p].item));
     Ranked {
+        wanted,
         hits,
         status_updates_matched: status.len(),
     }
@@ -542,11 +569,11 @@ fn reason(ix: &Index, s: &Scored, asked: &Asked) -> String {
 }
 
 /// Where the excerpt starts: the first matched word, else the first name.
-fn first_match(ix: &Index, passage: &str, asked: &Asked) -> usize {
+fn first_match(ix: &Index, passage: &str, wanted: &[Vec<matching::Match>]) -> usize {
     let mut at = usize::MAX;
     for (off, w) in text::raw_words(passage) {
         if let Some(t) = text::term(w)
-            && asked.terms.contains(&t)
+            && ix.is_wanted(wanted, &t)
         {
             at = off;
             break;
@@ -692,7 +719,10 @@ where
                 h.insert("anchor".into(), json!(p.anchor));
                 h.insert(
                     "excerpt".into(),
-                    json!(text::excerpt(passage, first_match(ix, passage, &asked))),
+                    json!(text::excerpt(
+                        passage,
+                        first_match(ix, passage, &ranked.wanted)
+                    )),
                 );
                 h.insert("recorded".into(), json!(zone.date(p.recorded_ms)));
                 h.insert("state".into(), json!(p.state));

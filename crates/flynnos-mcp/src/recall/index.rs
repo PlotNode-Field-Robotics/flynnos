@@ -26,6 +26,7 @@
 //! (a link to it, then a mention of it), times a weight for the kind of record
 //! (Codex first, status updates last).
 
+use super::matching::{self, Match};
 use super::text::{self, Section};
 use super::words::{Counts, Lexicon};
 use flynnos_items::ids::{display, make_id};
@@ -894,24 +895,66 @@ impl Index {
         (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
     }
 
-    /// BM25 of passage `p` for `terms`, and which terms matched.
-    pub fn bm25(&self, p: &Passage, terms: &[String]) -> (f64, Vec<usize>) {
+    /// The indexed words each typed term stands for.
+    pub fn wanted(&self, terms: &[String]) -> Vec<Vec<Match>> {
+        terms
+            .iter()
+            .map(|t| matching::matches(&self.words, t))
+            .collect()
+    }
+
+    /// Is `term` one of the words `wanted` stands for?
+    pub fn is_wanted(&self, wanted: &[Vec<Match>], term: &str) -> bool {
+        self.words
+            .get(term)
+            .is_some_and(|id| wanted.iter().flatten().any(|m| m.word == id))
+    }
+
+    /// What `title` adds to every passage of its item: a typed word in the
+    /// title counts far more than one in the text.
+    pub fn title_score(&self, title: &str, wanted: &[Vec<Match>]) -> (f64, Vec<usize>) {
+        const TITLE: f64 = 2.5;
+        let held: Vec<u32> = text::terms(title)
+            .into_iter()
+            .filter_map(|t| self.words.get(&t))
+            .collect();
+        let mut score = 0.0;
+        let mut matched = Vec::new();
+        for (i, list) in wanted.iter().enumerate() {
+            let best = list
+                .iter()
+                .filter(|m| held.contains(&m.word))
+                .map(|m| TITLE * m.worth * self.idf(self.words.passages_with(m.word)))
+                .max_by(f64::total_cmp);
+            if let Some(b) = best {
+                score += b;
+                matched.push(i);
+            }
+        }
+        (score, matched)
+    }
+
+    /// BM25 of passage `p` for the `wanted` words, and which terms matched.
+    pub fn bm25(&self, p: &Passage, wanted: &[Vec<Match>]) -> (f64, Vec<usize>) {
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
         let mut score = 0.0;
         let mut matched = Vec::new();
-        for (i, t) in terms.iter().enumerate() {
-            let Some(word) = self.words.get(t) else {
-                continue;
-            };
-            let Some(tf) = p.terms.times(word) else {
-                continue;
-            };
-            let tf = f64::from(tf);
-            let df = self.words.passages_with(word);
-            let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len);
-            score += self.idf(df) * tf * (K1 + 1.0) / (tf + norm);
-            matched.push(i);
+        let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len);
+        for (i, list) in wanted.iter().enumerate() {
+            // the best word this passage holds for the typed one
+            let best = list
+                .iter()
+                .filter_map(|m| {
+                    let tf = f64::from(p.terms.times(m.word)?);
+                    let df = self.words.passages_with(m.word);
+                    Some(m.worth * self.idf(df) * tf * (K1 + 1.0) / (tf + norm))
+                })
+                .max_by(f64::total_cmp);
+            if let Some(b) = best {
+                score += b;
+                matched.push(i);
+            }
         }
         (score, matched)
     }

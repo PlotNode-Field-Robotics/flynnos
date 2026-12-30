@@ -85,6 +85,11 @@ impl Lexicon {
             .collect()
     }
 
+    /// Every word ever indexed, with its number.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.ids.iter().map(|(w, &id)| (&**w, id))
+    }
+
     /// The number of `word`, if any passage ever held it.
     pub fn get(&self, word: &str) -> Option<u32> {
         self.ids.get(word).copied()
