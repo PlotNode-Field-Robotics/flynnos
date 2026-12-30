@@ -141,7 +141,10 @@ fn search_index() -> Value {
     json!({"copies": copies, "passages": passages, "text_bytes": bytes})
 }
 
-impl<S: disc::Store> Core<S> {
+impl<S: disc::Store> Core<S>
+where
+    S::Error: std::fmt::Debug,
+{
     pub(super) fn memory_breakdown(&self) -> Value {
         let mut last = self.memory_sample.lock().unwrap_or_else(|e| e.into_inner());
         let (at, held) = match &*last {
