@@ -177,7 +177,6 @@
     <span class="hint">At most {MAX_FILE_MB} MB each.</span>
   </div>
 
-  <p class="hint">Photos keep their location data (where they were taken), as your phone wrote it.</p>
 
   {#each pending as p (p.key)}
     <div class="row" role="status">
