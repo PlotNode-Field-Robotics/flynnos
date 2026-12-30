@@ -972,8 +972,10 @@ mod tests {
             ),
             ("NT-1", "note", json!({"body": "a note to keep"})),
         ];
-        let mut view = View::default();
-        view.last_seq = 5;
+        let mut view = View {
+            last_seq: 5,
+            ..View::default()
+        };
         for (name, kind, fields) in made {
             let id = parse_ref(name).unwrap_or_else(|| panic!("{name}"));
             view.items.insert(id, item(id, kind, fields));
