@@ -1286,4 +1286,5 @@ test('a row says who made the ticket (FT-2010)', async ({ page }) => {
   await openShell(page, '/views?kind=task', { items: rows, head: 80 });
   await expect(page.locator('[data-ticket="FT-71"]')).toContainText('by Flynn');
   await expect(page.locator('[data-ticket="FT-72"]')).toContainText('by desk-a');
+  await expect(page.locator('[data-ticket="FT-71"] [data-by="flynn"]')).toBeInViewport();
 });

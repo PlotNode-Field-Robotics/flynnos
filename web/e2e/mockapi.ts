@@ -2308,6 +2308,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
                 // left out when none, as the server does
                 blocked_by: blockedBy(i).length > 0 ? blockedBy(i) : undefined,
                 other_blockers: i.other_blockers,
+                created_by: i.created_by,
               },
         );
         const next = all.length > size ? String(part[part.length - 1]!.n) : null;
