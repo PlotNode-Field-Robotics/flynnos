@@ -57,6 +57,8 @@ export function linkParts(src: string): LinkPart[] {
   for (const m of src.matchAll(FIND)) {
     let part: LinkPart;
     if (m[1] !== undefined) {
+      // the address part of a link form the Markdown reader did not take (`[a [b]](…)`) stays text
+      if (src.slice(m.index - 2, m.index) === '](') continue;
       // some hidden characters count as spaces and end the match: look just past it too
       const after = String.fromCodePoint(src.codePointAt(m.index + m[1].length) ?? 32);
       const text = trimUrl(m[1]);
