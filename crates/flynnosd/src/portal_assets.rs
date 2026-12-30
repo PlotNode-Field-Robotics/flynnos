@@ -144,7 +144,7 @@ fn build(v: &View, schema: &dyn Schema) -> Value {
 mod tests {
     use super::*;
     use disc_store_file::MemStore;
-    use flynnos_items::{CounterRng, ManualClock};
+    use flynnos_items::store::{CounterRng, ManualClock};
     use flynnos_tron::{Principal, Tron, TronConfig};
     use std::sync::Arc;
 
