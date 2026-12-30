@@ -1460,6 +1460,40 @@ mod tests {
     }
 
     #[test]
+    fn an_asset_added_in_the_portal_is_confirmed_and_an_agents_is_not() {
+        let t = t("own-add");
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        t.cmds
+            .core
+            .tron
+            .apply_inline(
+                &agent,
+                &json!([{"op": "capture", "subject": "agent first"}]),
+                "key-oa-0001",
+            )
+            .unwrap();
+        let planned = t.run(
+            "plan",
+            json!([{"op": "create", "kind": "asset", "fields": {"name": "Synthetic drill"}}]),
+            "key-oa-0002",
+        );
+        assert_eq!(planned.status, StatusCode::OK, "{}", planned.body);
+        let pid = planned.body["plan_id"].as_str().unwrap().to_owned();
+        let body =
+            json!({"v": 1, "mode": "apply", "plan_id": pid, "idempotency_key": "key-oa-0002"});
+        let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+        let r = t.cmds.run_as("flynn", "portal:s-test-1", env);
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let confirm = t.cmds.core.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .find(|i| i.kind == "asset")
+                .and_then(|i| i.fields.get("confirm").cloned())
+        });
+        assert_eq!(confirm, Some(json!("confirmed")));
+    }
+
+    #[test]
     fn a_portal_write_is_recorded_as_a_person_on_the_web_not_an_mcp_agent() {
         let t = t("prov");
         // a first write by an agent, so the ledger has a record the person's
