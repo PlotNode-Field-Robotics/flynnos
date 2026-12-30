@@ -234,3 +234,43 @@ test('a change notice during a walk owes one more pass', async ({ page }) => {
   release();
   await expect.poll(() => state.calls.filter((c) => c === 'GET /index').length).toBeGreaterThanOrEqual(2);
 });
+
+test('words in a body are found by the server, grouped, marked and opened', async ({ page }) => {
+  await openShell(page, '/');
+  const asked: string[] = [];
+  await page.route('**/api/v1/search?*', (r) => {
+    asked.push(new URL(r.request().url()).search);
+    return r.fulfill({
+      json: {
+        jump: null,
+        groups: [
+          {
+            type: 'tickets',
+            count: 1,
+            hits: [
+              { id: 'FT-2', kind: 'task', title: 'Synthetic porch', status: 'open', open: true, where: 'comment', snippet: 'the synthetic gasket leaks', marks: [[14, 20]] },
+            ],
+          },
+        ],
+      },
+    });
+  });
+  const { dlg, box } = await openFind(page);
+  await box.fill('gasket leaks');
+  const hit = dlg.locator('[data-find-hit]');
+  await expect(hit).toContainText('comment: the synthetic gasket leaks');
+  await expect(hit.locator('mark')).toHaveText('gasket');
+  await expect(dlg.locator('[data-find-group="tickets"]')).toContainText('Tickets 1');
+  expect(asked.at(-1)).toBe('?q=gasket%20leaks');
+  await hit.click();
+  await expect(page).toHaveURL(/\/i\/FT-2$/);
+});
+
+test('with no connection the box says only titles are searched', async ({ page }) => {
+  await openShell(page, '/');
+  await page.route('**/api/v1/search?*', (r) => r.abort('internetdisconnected'));
+  const { dlg, box } = await openFind(page);
+  await box.fill('generator');
+  await expect(dlg.locator('[data-find-card]')).toHaveCount(1);
+  await expect(dlg.getByText('only ids, titles and tags')).toBeVisible();
+});

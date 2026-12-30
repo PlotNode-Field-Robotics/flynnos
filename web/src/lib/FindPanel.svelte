@@ -1,15 +1,17 @@
 <script lang="ts">
-  // Find: one box that answers from the index kept on this device, with answer
-  // cards, and offers to capture what was typed. Used inside the palette (with
+  // Find: one box that answers at once from the index kept on this device
+  // (ids, titles, tags), then from the server's search of bodies and comments,
+  // and offers to capture what was typed. Used inside the palette (with
   // commands) and as the Search screen (without). Nothing here invents a row:
-  // every card is a row of the local index, and its footer says how fresh the
-  // copy is.
+  // every row is from the local index or the server's answer, and the footer
+  // says how fresh the copy is.
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
   import { ApiFailure, confirmed, postJson } from './api';
   import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
   import { day, parseQuery, searchItems } from './find';
   import { itemHref, openItem } from './router.svelte';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
+  import { groupLabel, MAX_SEARCH, pieces, searchServer, type SearchAnswer } from './searchApi';
 
   let {
     commands = false,
@@ -47,6 +49,55 @@
   });
   const card = $derived<IndexItem | null>(hits[0] ?? null);
   const others = $derived(hits.slice(1));
+
+  // ---- the server's search ----
+  let found = $state<{ q: string; answer: SearchAnswer } | null>(null);
+  let searchState = $state<'idle' | 'searching' | 'offline' | 'failed'>('idle');
+
+  const ask = $derived(parsed.scope === 'commands' || parsed.text.length < 2 || parsed.text.length > MAX_SEARCH ? '' : parsed.text);
+  const types = $derived(parsed.scope === 'tickets' ? 'tickets' : parsed.scope === 'notes' ? 'codex' : '');
+
+  $effect(() => {
+    const q = ask;
+    const only = types;
+    if (!q) {
+      found = null;
+      searchState = 'idle';
+      return;
+    }
+    const ctl = new AbortController();
+    // a pause in typing, not a request per key
+    const wait = setTimeout(async () => {
+      searchState = 'searching';
+      try {
+        const answer = await searchServer(q, only ? [only] : [], ctl.signal);
+        if (ctl.signal.aborted) return;
+        found = { q, answer };
+        searchState = 'idle';
+      } catch (e) {
+        if (ctl.signal.aborted) return;
+        found = null;
+        // 404 and 501: this server has no search yet; 401: signing out
+        if (e instanceof ApiFailure) searchState = [401, 404, 501].includes(e.status) ? 'idle' : 'failed';
+        else searchState = 'offline';
+      }
+    }, 200);
+    return () => {
+      clearTimeout(wait);
+      ctl.abort();
+    };
+  });
+
+  // what the copy on this device already shows is not listed twice
+  const groups = $derived.by(() => {
+    if (!found || found.q !== ask) return [];
+    const shown = new Set(hits.map((h) => h.id));
+    return found.answer.groups
+      .map((g) => ({ ...g, hits: g.hits.filter((h) => !shown.has(h.id)) }))
+      .filter((g) => g.hits.length > 0);
+  });
+  // an id typed for an item the copy does not hold
+  const jump = $derived(found && found.q === ask && !card ? found.answer.jump : null);
 
   const cmds = $derived.by((): ActionSpec[] => {
     if (!commands || (parsed.scope !== 'all' && parsed.scope !== 'commands')) return [];
@@ -207,6 +258,21 @@
       </section>
     {/if}
 
+    {#if jump}
+      <ul class="rows" aria-label="The item with this id">
+        <li>
+          <a href={itemHref(jump.id)} data-find-row data-find-open data-find-jump={jump.id} onclick={(e) => {
+            onrun?.();
+            openItem(e, jump.id);
+          }}>
+            <span class="id mono">{jump.id}</span>
+            <span class="t">{jump.title || jump.id}</span>
+            {#if jump.status}<span class="chip">{jump.status}</span>{/if}
+          </a>
+        </li>
+      </ul>
+    {/if}
+
     {#if others.length || cmds.length}
       <ul class="rows">
         {#each others as h (h.id)}
@@ -230,10 +296,43 @@
           </li>
         {/each}
       </ul>
-    {:else if !card && parsed.text && !canCapture}
+    {:else if !card && !groups.length && !jump && parsed.text && !canCapture}
       <p class="none">Nothing matches.</p>
     {:else if !card && !parsed.text && parsed.scope !== 'all'}
       <p class="none">Type after the prefix.</p>
+    {/if}
+
+    {#each groups as g (g.type)}
+      <section aria-label={`${groupLabel(g.type)} with these words`} data-find-group={g.type}>
+        <h3>{groupLabel(g.type)} <span class="count">{g.count}</span></h3>
+        <ul class="rows">
+          {#each g.hits as h (h.id)}
+            <li>
+              <a class="hit" href={itemHref(h.id)} data-find-row data-find-hit={h.id} onclick={(e) => {
+                onrun?.();
+                openItem(e, h.id);
+              }}>
+                <span class="line">
+                  <span class="id mono">{h.id}</span>
+                  <span class="t">{h.title || h.id}</span>
+                  {#if h.status}<span class="chip">{h.status}</span>{/if}
+                </span>
+                {#if h.snippet}
+                  <span class="snippet">{#if h.where}<span class="where">{h.where}: </span>{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
+                {/if}
+              </a>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/each}
+
+    {#if ask && searchState === 'offline'}
+      <p class="none">Offline: only ids, titles and tags on this device are searched.</p>
+    {:else if ask && searchState === 'failed'}
+      <p class="none">The search of bodies and comments did not answer.</p>
+    {:else if ask && searchState === 'searching'}
+      <p class="none">Searching bodies and comments</p>
     {/if}
 
     {#if canCapture}
@@ -421,6 +520,47 @@
   .rows button:hover,
   .rows button:focus-visible {
     background: var(--ink-3);
+  }
+
+  h3 {
+    margin: 0 0 var(--sp-2);
+    font-size: var(--fs-s, 0.85em);
+    color: var(--text-dim);
+  }
+
+  .count {
+    font-weight: normal;
+  }
+
+  .rows a.hit {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .hit .line {
+    flex-wrap: nowrap;
+    gap: var(--sp-3);
+  }
+
+  .hit .t {
+    min-width: 0;
+  }
+
+  .snippet {
+    color: var(--text-dim);
+    font-size: var(--fs-s, 0.85em);
+    overflow-wrap: anywhere;
+  }
+
+  .where {
+    font-style: italic;
+  }
+
+  mark {
+    background: transparent;
+    color: var(--live);
+    font-weight: 600;
   }
 
   .rows button:has(kbd) {
