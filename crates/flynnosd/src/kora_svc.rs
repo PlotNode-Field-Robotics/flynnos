@@ -50,6 +50,7 @@ fn now_ms() -> i64 {
 struct Phone<S: disc::Store> {
     tron: Arc<Tron<S>>,
     key: std::path::PathBuf,
+    shutdown: Shutdown,
 }
 
 impl<S: disc::Store> kora::phone::PhoneSink for Phone<S>
@@ -58,6 +59,10 @@ where
 {
     fn send(&self, service: &str, data: &Value) -> Result<(), String> {
         flynnos_mcp::kora_phone::send(&self.tron, &self.key, service, data)
+    }
+
+    fn stopping(&self) -> bool {
+        self.shutdown.is_requested()
     }
 }
 
@@ -332,6 +337,7 @@ where
         let phone = Phone {
             tron: Arc::clone(&tron),
             key: phone_key,
+            shutdown: shutdown.clone(),
         };
         let sink = Tickets::new(tron);
         let tickets = cfg.tickets;

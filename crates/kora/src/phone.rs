@@ -41,8 +41,13 @@ pub const SETTLE_MS: i64 = 10 * 60 * 1000;
 pub const PER_HOUR: usize = 6;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
-/// A failed send is tried again after this.
+/// A send that was not confirmed is tried again after this, then after twice
+/// as long each time, up to an hour.
 const RETRY_MS: i64 = 5 * 60 * 1000;
+/// Most sends in one tick: they run in Kora's tick thread.
+const SENDS_PER_TICK: usize = 2;
+/// Past this, the rest wait for the next tick.
+const TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 /// Quiet from this local hour...
 const QUIET_FROM_H: i64 = 22;
 /// ...until this one.
@@ -50,8 +55,6 @@ const QUIET_TO_H: i64 = 7;
 /// The digest goes between these local seconds of the day (08:30 to 12:00).
 const DIGEST_FROM_S: i64 = 8 * 3600 + 1800;
 const DIGEST_TO_S: i64 = 12 * 3600;
-/// How far back the digest looks: these findings are said once a day.
-const DIGEST_LOOK_BACK_MS: i64 = 26 * HOUR_MS;
 /// The state file in Kora's folder.
 const FILE: &str = "phone.json";
 
@@ -78,6 +81,11 @@ pub trait PhoneSink {
     /// Call `service` (such as `notify.mobile_app_x`) with `data`. `Ok` only
     /// when Home Assistant took it.
     fn send(&self, service: &str, data: &Value) -> Result<(), String>;
+
+    /// The service is shutting down: start no more sends.
+    fn stopping(&self) -> bool {
+        false
+    }
 }
 
 /// The kinds of problem that may reach the phone.
@@ -185,15 +193,25 @@ pub(crate) struct State {
     more_ms: i64,
     digest_day: String,
     retry_after_ms: i64,
-    failing: bool,
+    /// Sends in a row that were not confirmed.
+    failures: u32,
 }
 
 impl State {
-    pub(crate) fn load(dir: &std::path::Path) -> State {
-        files::read_capped(&dir.join(FILE), 1 << 20)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// The saved state, and why it could not be read if it is there but
+    /// unreadable (then it starts empty, and open problems are told again).
+    pub(crate) fn load(dir: &std::path::Path) -> (State, Option<String>) {
+        let path = dir.join(FILE);
+        if !path.exists() {
+            return (State::default(), None);
+        }
+        let read = files::read_capped(&path, 1 << 20)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+        match read {
+            Ok(s) => (s, None),
+            Err(e) => (State::default(), Some(e)),
+        }
     }
 }
 
@@ -211,9 +229,20 @@ struct Now<'a> {
     day_s: i64,
     day: &'a str,
     cooldown_ms: i64,
+    /// Fingerprints of every open incident, told or not.
+    alive: BTreeSet<String>,
 }
 
-fn notice(tag: &str, title: &str, message: &str, level: &str, url: Option<&str>) -> Value {
+/// One notification. `snooze` only for an incident's problem notice, whose
+/// URL already has `?id=`.
+fn notice(
+    tag: &str,
+    title: &str,
+    message: &str,
+    level: &str,
+    url: Option<&str>,
+    snooze: bool,
+) -> Value {
     let mut data = json!({
         "tag": tag,
         "group": "kora",
@@ -221,10 +250,12 @@ fn notice(tag: &str, title: &str, message: &str, level: &str, url: Option<&str>)
     });
     if let Some(u) = url {
         data["url"] = json!(u);
-        data["actions"] = json!([
-            {"action": "URI", "title": "Open", "uri": u},
-            {"action": "URI", "title": "Snooze", "uri": format!("{u}&do=snooze")},
-        ]);
+        if snooze {
+            data["actions"] = json!([
+                {"action": "URI", "title": "Open", "uri": u},
+                {"action": "URI", "title": "Snooze", "uri": format!("{u}&do=snooze")},
+            ]);
+        }
     }
     json!({"title": title, "message": message, "data": data})
 }
@@ -255,31 +286,19 @@ fn plan(
     st.hour.retain(|t| now.ms.saturating_sub(*t) < HOUR_MS);
     st.cleared
         .retain(|_, t| now.ms.saturating_sub(*t) < now.cooldown_ms);
+    // a problem is over only when no open incident has it: one that joined a
+    // notice for several devices is no longer told by itself, but goes on
+    let alive = |k: &str| open.contains(k) || now.alive.contains(k);
     // a snooze ends by its time, or with its problem
-    st.snoozed
-        .retain(|k, until| now.ms < *until && open.contains(k.as_str()));
+    st.snoozed.retain(|k, until| now.ms < *until && alive(k));
     // a hardware fault's notice is remembered for a day after it went
-    st.sent.retain(|k, s| {
-        open.contains(k.as_str()) || s.class.can_clear() || now.ms.saturating_sub(s.at_ms) < DAY_MS
-    });
+    st.sent
+        .retain(|k, s| alive(k) || s.class.can_clear() || now.ms.saturating_sub(s.at_ms) < DAY_MS);
     if now.ms < st.retry_after_ms {
         return Vec::new();
     }
     let night = now.day_s >= QUIET_FROM_H * 3600 || now.day_s < QUIET_TO_H * 3600;
     let mut out = Vec::new();
-
-    for (key, s) in &st.sent {
-        if !open.contains(key.as_str()) && s.class.can_clear() {
-            let n = notice(
-                &tag_of(key),
-                &format!("Cleared: {}", s.class.title(&s.who)),
-                "Kora no longer sees this problem.",
-                "passive",
-                url_of(portal, &s.incident).as_deref(),
-            );
-            out.push((n, Done::Cleared(key.clone())));
-        }
-    }
 
     let mut room = PER_HOUR.saturating_sub(st.hour.len());
     let mut held = 0usize;
@@ -332,6 +351,7 @@ fn plan(
                 "active"
             },
             url_of(portal, &f.incident).as_deref(),
+            true,
         );
         let s = Sent {
             incident: f.incident.clone(),
@@ -341,6 +361,20 @@ fn plan(
         };
         out.push((n, Done::Sent(f.key.clone(), s)));
     }
+    for (key, s) in &st.sent {
+        if room > 0 && !alive(key) && s.class.can_clear() {
+            room -= 1;
+            let n = notice(
+                &tag_of(key),
+                &format!("Cleared: {}", s.class.title(&s.who)),
+                "Kora no longer sees this problem.",
+                "passive",
+                url_of(portal, &s.incident).as_deref(),
+                false,
+            );
+            out.push((n, Done::Cleared(key.clone())));
+        }
+    }
     if held > 0 && !night && now.ms.saturating_sub(st.more_ms) >= HOUR_MS {
         let n = notice(
             "kora-more",
@@ -348,6 +382,7 @@ fn plan(
             &format!("{held} more are waiting. Open FlynnOS to see them."),
             "active",
             portal.map(|p| format!("{p}/kora")).as_deref(),
+            false,
         );
         out.push((n, Done::More));
     }
@@ -355,6 +390,7 @@ fn plan(
     if (DIGEST_FROM_S..DIGEST_TO_S).contains(&now.day_s)
         && st.digest_day != now.day
         && !digest.is_empty()
+        && room > 0
     {
         let n = notice(
             "kora-digest",
@@ -362,16 +398,19 @@ fn plan(
             &digest.join("\n"),
             "passive",
             portal.map(|p| format!("{p}/kora")).as_deref(),
+            false,
         );
         out.push((n, Done::Digest(now.day.to_string())));
     }
     out
 }
 
+/// Home Assistant took a notice: remember it. Each one counts in the hour.
 fn went(st: &mut State, done: Done, now_ms: i64) {
+    st.failures = 0;
+    st.hour.push(now_ms);
     match done {
         Done::Sent(key, s) => {
-            st.hour.push(now_ms);
             st.sent.insert(key, s);
         }
         Done::Cleared(key) => {
@@ -383,9 +422,19 @@ fn went(st: &mut State, done: Done, now_ms: i64) {
     }
 }
 
+/// A send that was not confirmed: it may or may not have arrived, so it counts
+/// in the hour, and the next try waits longer each time.
+fn not_confirmed(st: &mut State, now_ms: i64) {
+    st.failures = st.failures.saturating_add(1);
+    st.hour.push(now_ms);
+    let wait = RETRY_MS.saturating_mul(1 << (st.failures - 1).min(4));
+    st.retry_after_ms = now_ms.saturating_add(wait.min(HOUR_MS));
+}
+
 impl Kora {
-    /// The problems the phone may be told about, and the digest's lines.
-    fn phone_facts(&self, now_ms: i64) -> (Vec<Fact>, Vec<String>) {
+    /// The problems the phone may be told about, the digest's lines, and the
+    /// fingerprints of every open incident.
+    fn phone_facts(&self) -> (Vec<Fact>, Vec<String>, BTreeSet<String>) {
         let name = |d: &str| {
             let n = self
                 .directory
@@ -412,7 +461,7 @@ impl Kora {
         let mut facts: BTreeMap<String, Fact> = BTreeMap::new();
         let mut digest: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for r in &all {
-            if now_ms.saturating_sub(r.last_ms) < DIGEST_LOOK_BACK_MS {
+            if r.is_open() {
                 for (p, words) in DIGEST {
                     if r.playbooks.iter().any(|x| x == p) {
                         digest
@@ -464,7 +513,12 @@ impl Kora {
                 format!("{}: {words}", who.join(", "))
             })
             .collect();
-        (facts.into_values().collect(), lines)
+        let alive = all
+            .iter()
+            .filter(|r| r.is_open())
+            .map(|r| r.fingerprint.clone())
+            .collect();
+        (facts.into_values().collect(), lines, alive)
     }
 
     /// The devices somebody is working on, or just was.
@@ -492,7 +546,7 @@ impl Kora {
         let Some(service) = self.cfg.phone_service.as_deref().filter(|_| self.cfg.phone) else {
             return;
         };
-        let (facts, digest) = self.phone_facts(now_ms);
+        let (facts, digest, alive) = self.phone_facts();
         let busy = self.worked_on(now_ms);
         let offset = self.home_offset.get().map_or(0, |f| f(now_ms));
         let day = (self.day)(now_ms);
@@ -501,6 +555,7 @@ impl Kora {
             day_s: (now_ms.div_euclid(1000) + i64::from(offset)).rem_euclid(86_400),
             day: &day,
             cooldown_ms: i64::from(self.cfg.alert_cooldown_min).saturating_mul(60_000),
+            alive,
         };
         let due = plan(
             &mut lock_state(&self.phone),
@@ -510,34 +565,40 @@ impl Kora {
             &now,
             self.cfg.portal_url.as_deref(),
         );
-        for (data, done) in due {
+        let started = std::time::Instant::now();
+        for (data, done) in due.into_iter().take(SENDS_PER_TICK) {
+            if sink.stopping() || started.elapsed() >= TICK_BUDGET {
+                break;
+            }
             let title = data["title"].as_str().unwrap_or("").to_string();
             match sink.send(service, &data) {
                 Ok(()) => {
-                    let mut st = lock_state(&self.phone);
-                    st.failing = false;
-                    if let Done::Sent(_, s) = &done {
-                        let id = s.incident.clone();
-                        drop(st);
-                        if let Some(r) = lock(&self.inner).real.incident_mut(&id) {
-                            r.alerted_ms = Some(now_ms);
-                        }
-                        st = lock_state(&self.phone);
+                    if let Done::Sent(_, s) = &done
+                        && let Some(r) = lock(&self.inner).real.incident_mut(&s.incident)
+                    {
+                        r.alerted_ms = Some(now_ms);
                     }
-                    went(&mut st, done, now_ms);
+                    went(&mut lock_state(&self.phone), done, now_ms);
+                    // at once: a restart must not send it again
+                    self.phone_save();
                     self.log(
                         Level::Info,
                         &format!("kora: phone notice handed to Home Assistant: {title}"),
                     );
                 }
                 Err(e) => {
-                    let mut st = lock_state(&self.phone);
-                    st.retry_after_ms = now_ms + RETRY_MS;
-                    if !st.failing {
-                        st.failing = true;
+                    let first = {
+                        let mut st = lock_state(&self.phone);
+                        not_confirmed(&mut st, now_ms);
+                        st.failures == 1
+                    };
+                    if first {
                         self.log(
                             Level::Warn,
-                            &format!("kora: phone notice NOT sent (tried again later): {e}"),
+                            &format!(
+                                "kora: phone notice not confirmed by Home Assistant \
+                                 (tried again later): {e}"
+                            ),
                         );
                     }
                     break;
@@ -569,8 +630,9 @@ impl Kora {
     }
 
     fn phone_save(&self) {
-        let bytes = serde_json::to_vec(&*lock_state(&self.phone));
-        if let Ok(bytes) = bytes
+        // held over the write: two writers must not cross
+        let st = lock_state(&self.phone);
+        if let Ok(bytes) = serde_json::to_vec(&*st)
             && let Err(e) = files::write_atomic(&self.dir.join(FILE), &bytes)
         {
             self.log(Level::Warn, &format!("kora: phone state not saved: {e}"));
@@ -605,6 +667,7 @@ mod tests {
             day_s,
             day: "2030-01-01",
             cooldown_ms: 2 * HOUR_MS,
+            alive: BTreeSet::new(),
         };
         plan(st, facts, &BTreeSet::new(), &[], &now, Some("https://p"))
     }
@@ -684,6 +747,7 @@ mod tests {
             day_s: NOON,
             day: "2030-01-01",
             cooldown_ms: 0,
+            alive: BTreeSet::new(),
         };
         assert!(plan(&mut st, &f, &busy, &[], &at(T0), None).is_empty());
         assert!(plan(&mut st, &f, &busy, &[], &at(T0 + HOLD_MS), None).is_empty());
@@ -712,6 +776,7 @@ mod tests {
             day_s,
             day: "2030-01-01",
             cooldown_ms: 0,
+            alive: BTreeSet::new(),
         };
         let lines = ["box: updates waiting".to_string()];
         let none = BTreeSet::new();
@@ -730,5 +795,59 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_problem_that_only_joined_another_notice_is_not_cleared() {
+        let mut st = State::default();
+        let f = [fact("a", Class::Service)];
+        look(&mut st, &f, T0, NOON);
+        let out = look(&mut st, &f, T0 + HOLD_MS, NOON);
+        send_all(&mut st, out, T0 + HOLD_MS);
+        // no longer told by itself, but its incident is still open
+        let now = Now {
+            ms: T0 + 2 * HOUR_MS,
+            day_s: NOON,
+            day: "2030-01-01",
+            cooldown_ms: 0,
+            alive: ["a".to_string()].into(),
+        };
+        assert!(plan(&mut st, &[], &BTreeSet::new(), &[], &now, None).is_empty());
+        assert!(st.sent.contains_key("a"));
+    }
+
+    #[test]
+    fn only_a_problem_notice_can_snooze_and_every_url_is_whole() {
+        let mut st = State::default();
+        let f: Vec<Fact> = (0..7).map(|i| fact(&i.to_string(), Class::Disk)).collect();
+        let out = look(&mut st, &f, T0, NOON);
+        assert_eq!(
+            out[0].0["data"]["actions"][1]["uri"],
+            "https://p/kora?id=inc-0&do=snooze"
+        );
+        let more = &out.last().unwrap().0["data"];
+        assert_eq!(more["url"], "https://p/kora");
+        assert!(more.get("actions").is_none());
+        let f = [fact("s", Class::Silent)];
+        let mut st = State::default();
+        look(&mut st, &f, T0, NOON);
+        let out = look(&mut st, &f, T0 + HOLD_MS, NOON);
+        send_all(&mut st, out, T0 + HOLD_MS);
+        let out = look(&mut st, &[], T0 + HOUR_MS, NOON);
+        assert_eq!(out[0].0["data"]["url"], "https://p/kora?id=inc-s");
+        assert!(out[0].0["data"].get("actions").is_none());
+    }
+
+    #[test]
+    fn unconfirmed_sends_wait_longer_each_time_and_count_in_the_hour() {
+        let mut st = State::default();
+        let waits: Vec<i64> = (0..6)
+            .map(|_| {
+                not_confirmed(&mut st, T0);
+                (st.retry_after_ms - T0) / 60_000
+            })
+            .collect();
+        assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
+        assert_eq!(st.hour.len(), 6);
     }
 }
