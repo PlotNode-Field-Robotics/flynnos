@@ -20,12 +20,14 @@
 //! - `switch_live {id}` with a `reason`: a confirmed `on_switch` record goes
 //!   live; the owner already said yes, so no owner is needed;
 //! - `count_prevented {id}`: a rule stopped a mistake; bumps `prevented`;
-//! - `accept_handoff {id}`: the session taking a handoff;
+//! - `accept_handoff {id, understood?}` and `return_work {id, result,
+//!   lines}`: a work order is taken and comes back (`handoff.rs`);
 //! - `close_loop {id, note?}`: an open loop is done;
 //! - `tick {id, line, done?}` (FT-868): the tick box on one line of a
 //!   note's body is ticked (or, with `done: false`, unticked); only that
 //!   box's mark changes, so it is allowed on Flynn's own note (RC-050).
 
+use crate::handoff::{accept_handoff, return_work};
 use crate::kinds::{HANDOFF, INSTRUCTION, NOTE, OPEN_LOOP, PROCEDURE, RULE};
 use crate::procedure::{self, ManifestFile};
 use crate::rules::content_hash;
@@ -35,11 +37,11 @@ use flynnos_items::schema::Problem;
 use flynnos_tron::{OpCtx, OpSpec, Role};
 use serde_json::{Map, Value, json};
 
-fn bad(path: String, msg: impl Into<String>) -> Problem {
+pub(crate) fn bad(path: String, msg: impl Into<String>) -> Problem {
     Problem::new(path, "invalid_argument", msg)
 }
 
-fn only_keys(o: &Map<String, Value>, allowed: &[&str], path: &str) -> Vec<Problem> {
+pub(crate) fn only_keys(o: &Map<String, Value>, allowed: &[&str], path: &str) -> Vec<Problem> {
     o.keys()
         .filter(|k| !allowed.contains(&k.as_str()))
         .map(|k| {
@@ -51,7 +53,7 @@ fn only_keys(o: &Map<String, Value>, allowed: &[&str], path: &str) -> Vec<Proble
 
 /// The live item the op names, of one of `kinds`. A `$handle` of an item the
 /// same batch creates is refused: the op reads the record as it stands.
-fn target<'v>(
+pub(crate) fn target<'v>(
     ctx: &OpCtx<'v>,
     o: &Map<String, Value>,
     kinds: &[&str],
@@ -87,7 +89,7 @@ fn target<'v>(
         })
 }
 
-fn update(o: &Map<String, Value>, it: &ItemState, set: Value) -> Value {
+pub(crate) fn update(o: &Map<String, Value>, it: &ItemState, set: Value) -> Value {
     let v = o
         .get("expected_version")
         .cloned()
@@ -95,7 +97,7 @@ fn update(o: &Map<String, Value>, it: &ItemState, set: Value) -> Value {
     json!({"op": "update", "id": display(it.id), "expected_version": v, "set": set})
 }
 
-fn text<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
     it.fields.get(f).and_then(Value::as_str)
 }
 
@@ -118,7 +120,7 @@ fn owner_only(ctx: &OpCtx<'_>, name: &str) -> Result<(), Vec<Problem>> {
     ])
 }
 
-fn note_arg(
+pub(crate) fn note_arg(
     o: &Map<String, Value>,
     key: &str,
     max: usize,
@@ -609,38 +611,6 @@ fn count_prevented(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     Ok(update(&o, it, json!({"prevented": n + 1})))
 }
 
-fn accept_handoff(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
-    let path = ctx.path;
-    let o = op.as_object().cloned().unwrap_or_default();
-    let errs = only_keys(&o, &["op", "id", "expected_version"], path);
-    if !errs.is_empty() {
-        return Err(errs);
-    }
-    let it = target(ctx, &o, &[HANDOFF])?;
-    let state = text(it, "state").unwrap_or("open");
-    if state != "open" {
-        return Err(vec![Problem::new(
-            format!("{path}/id"),
-            "illegal_state",
-            format!(
-                "{} is {state}; only an open handoff is accepted",
-                display(it.id)
-            ),
-        )]);
-    }
-    let who = if ctx.who.session().is_empty() {
-        ctx.who.agent()
-    } else {
-        ctx.who.session()
-    };
-    let who: String = who.chars().take(48).collect();
-    Ok(update(
-        &o,
-        it,
-        json!({"state": "accepted", "accepted_by": who}),
-    ))
-}
-
 fn close_loop(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let path = ctx.path;
     let o = op.as_object().cloned().unwrap_or_default();
@@ -760,6 +730,12 @@ pub fn specs() -> Vec<OpSpec> {
             kinds: &[HANDOFF],
             roles: &[Role::Owner, Role::Agent],
             handler: accept_handoff,
+        },
+        OpSpec {
+            op: "return_work",
+            kinds: &[HANDOFF],
+            roles: &[Role::Owner, Role::Agent],
+            handler: return_work,
         },
         OpSpec {
             op: "tick",
