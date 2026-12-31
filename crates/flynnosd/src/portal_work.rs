@@ -672,14 +672,137 @@ mod tests {
             &tron,
             &agent,
             json!([
-                {"op":"create","kind":"open_loop","fields":{"text":"WAKE: the synthetic part arrives -> fit it"}},
-                {"op":"create","kind":"open_loop","fields":{"text":"check the synthetic charger"}}
+                {"op":"create","kind":"open_loop","fields":{"text":"WAKE: the synthetic part arrives -> fit it","owes":"agent:claude"}},
+                {"op":"create","kind":"open_loop","fields":{"text":"check the synthetic charger"}},
+                {"op":"create","kind":"open_loop","fields":{"text":"WAKE: pick the synthetic colour","owes":"owner"}}
             ]),
             "key-loop-0001",
         );
         let loops = home(&tron)["open_loops"].clone();
-        assert_eq!(loops["total"], 1);
-        assert_eq!(loops["rows"][0]["text"], "check the synthetic charger");
+        let mut texts: Vec<&str> = loops["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["text"].as_str().unwrap())
+            .collect();
+        texts.sort_unstable();
+        assert_eq!(
+            texts,
+            ["check the synthetic charger", "pick the synthetic colour"]
+        );
+        assert_eq!(loops["total"], 2);
+    }
+
+    /// "Not now" ends by the day arriving, which changes no item: the row a
+    /// device keeps says he is needed and carries `start` for the device to
+    /// judge.
+    #[test]
+    fn regression_2010_a_put_off_typed_or_unasked_wait_comes_back_by_time_alone() {
+        use flynnos_portal_api::{IndexQuery, ItemIndex};
+        let tron = real();
+        let agent = Principal::mcp("claude", "s1");
+        let c = run(
+            &tron,
+            &agent,
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"synthetic held","status":"todo","start":"2999-01-01"}},
+                {"op":"create","kind":"question","fields":{"subject":"synthetic never asked?"}},
+                {"op":"create","kind":"task","fields":{"subject":"synthetic typed","status":"todo","start":"2999-01-01"}}
+            ]),
+            "key-day-0001",
+        );
+        let id = |i: usize| display(c.created[i].0);
+        run(
+            &tron,
+            &agent,
+            json!([{"op":"link","from":id(1),"to":id(0),"type":"blocks"}]),
+            "key-day-0002",
+        );
+        let core = Arc::new(Core::new(
+            Arc::clone(&tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        ));
+        let who = Ident::local(Some(Actor {
+            agent: "desk-z".into(),
+            session: "desk-z-s1".into(),
+        }));
+        let call = |tool: &str, args: Value| {
+            let r = core.call(tool, args.as_object().cloned(), &who);
+            assert!(!r.is_error.unwrap_or(false), "{tool}: {r:?}");
+            r.structured_content.clone().unwrap_or(Value::Null)
+        };
+        let held = call(
+            "claim",
+            json!({"ids":[id(2)],"idempotency_key":"key-day-0003"}),
+        );
+        call(
+            "release",
+            json!({"claim": held["data"]["claim"], "token": held["data"]["token"],
+                "disposition": "waiting",
+                "wake": {"on":"flynn","ref":"a synthetic pick","then":"pick one"},
+                "idempotency_key": "key-day-0004"}),
+        );
+        // put off: not on today's list
+        assert_eq!(bell(&tron), Vec::<String>::new());
+        let page = crate::portal_find::StoreIndex::new(tron.reader()).page(&IndexQuery {
+            since: None,
+            after: None,
+            limit: 20,
+        });
+        for ticket in [id(0), id(2)] {
+            let row = page.rows.iter().find(|r| r.id == ticket).unwrap();
+            assert!(row.needs_you, "{ticket}");
+            assert_eq!(row.start.as_deref(), Some("2999-01-01"));
+        }
+    }
+
+    /// A link changes no version, comment or release, and still rings again.
+    #[test]
+    fn regression_2010_a_new_unasked_question_brings_back_a_cleared_notice() {
+        let tron = real();
+        let agent = Principal::mcp("claude", "s1");
+        let c = run(
+            &tron,
+            &agent,
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"synthetic held","status":"todo"}},
+                {"op":"create","kind":"question","fields":{"subject":"synthetic first?"}},
+                {"op":"create","kind":"question","fields":{"subject":"synthetic second?"}}
+            ]),
+            "key-ring-0001",
+        );
+        let id = |i: usize| display(c.created[i].0);
+        let link = |q: usize, key: &str| {
+            run(
+                &tron,
+                &agent,
+                json!([{"op":"link","from":id(q),"to":id(0),"type":"blocks"}]),
+                key,
+            );
+        };
+        link(1, "key-ring-0002");
+        let flynn = Principal::web_human("flynn", "portal:s-test-1");
+        let row = home(&tron)["needs_flynn"]["rows"][0].clone();
+        // what the page shows: version, comment number and wait number
+        let mut op = json!({"op":"mark_seen","items":{},"comments":{},"claims":{}});
+        op["items"][id(0)] = row["v"].clone();
+        op["comments"][id(0)] = json!(0);
+        op["claims"][id(0)] = json!(row["wait_no"].as_u64().unwrap_or(0));
+        tron.mark_seen_inline(&flynn, &json!([op]), "key-ring-0003")
+            .unwrap();
+        assert_eq!(bell(&tron), Vec::<String>::new());
+        link(2, "key-ring-0004");
+        assert_eq!(bell(&tron), vec![id(0)]);
+        // and it can be cleared again
+        let clear = json!([{"op":"mark_seen","all":true}]);
+        tron.mark_seen_inline(&flynn, &clear, "key-ring-0005")
+            .unwrap();
+        assert_eq!(bell(&tron), Vec::<String>::new());
     }
 
     fn home(tron: &Arc<Tron<MemStore>>) -> Value {

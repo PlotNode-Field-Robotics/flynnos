@@ -73,6 +73,8 @@
   // a card with no buttons says why
   const noMarks = (i: Incident) => {
     const own = alertsOf(i.id);
+    // the server sends no more than 500, so an older one may still be kept
+    if (own.length === 0 && (data?.alerts.length ?? 0) >= 500) return 'Nothing to mark here: this page shows only the newest 500 alerts.';
     if (own.length === 0) return 'Nothing to mark: Kora keeps no alert for this one.';
     return 'Mark it under "For you to check", above.';
   };

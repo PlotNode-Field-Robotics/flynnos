@@ -43,8 +43,11 @@ fn plain(src: &str) -> String {
     // a table's rule line says nothing
     let rule = |l: &str| l.len() >= 3 && l.contains("--") && l.chars().all(|c| "|:- ".contains(c));
     let cells_of = |l: &str| -> Vec<String> {
-        let inner = l.trim_matches('|').split('|');
-        inner.map(|c| c.trim().to_string()).collect()
+        // one pipe a side, so an empty first cell stays; `\|` is in a cell
+        let l = l.strip_prefix('|').unwrap_or(l);
+        let l = l.strip_suffix('|').unwrap_or(l).replace("\\|", "\u{1}");
+        let inner = l.split('|');
+        inner.map(|c| c.trim().replace('\u{1}', "|")).collect()
     };
     let mut out = Vec::new();
     // the column names of the table being read, said again with each cell
@@ -480,6 +483,16 @@ mod tests {
         assert_eq!(
             snippet(md, "title", &none).0,
             "Caveats: Tab: Now, Path: /now; std::fs stays"
+        );
+    }
+
+    #[test]
+    fn regression_2010_an_empty_or_piped_cell_keeps_its_column() {
+        let none = |_: &str| false;
+        let md = "| Part | Size | Use |\n|---|---|---|\n|| 5 | a \\| b |";
+        assert_eq!(
+            snippet(md, "title", &none).0,
+            "Part: , Size: 5, Use: a | b;"
         );
     }
 

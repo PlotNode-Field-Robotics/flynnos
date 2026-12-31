@@ -260,8 +260,8 @@ fn seen_row(view: &View, user: &str, id: u64, seen: Option<u32>) -> Option<SeenR
 }
 
 /// What the caller was shown of an item, when it says: a mark covers no more
-/// than that. `comments`: the newest comment number; `claims`: the newest
-/// claim released to Flynn.
+/// than that. `comments`: the newest comment number; `claims`: the item's
+/// [`wait_no`](flynnos_items::model::View::wait_no).
 #[derive(Default)]
 pub(crate) struct Shown {
     pub(crate) comments: BTreeMap<u64, u64>,
@@ -330,7 +330,7 @@ where
                 if no > 0 {
                     talk.insert(*id, no);
                 }
-                let newest = v.released_for_flynn(*id).unwrap_or(0);
+                let newest = v.wait_no(*id);
                 let no = shown.claims.get(id).map_or(newest, |n| (*n).min(newest));
                 if no > 0 {
                     asks.insert(*id, no);

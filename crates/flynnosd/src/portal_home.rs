@@ -439,7 +439,8 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, marks: &Marks, row: &mut Va
     } else if !in_lane(v, schema, it, now) {
         row["acts"] = json!("later");
     }
-    if let Some(no) = v.released_for_flynn(n) {
+    let no = v.wait_no(n);
+    if no > 0 {
         row["wait_no"] = json!(no);
         if let Some(then) = standing_ask(v, n) {
             row["ask"] = json!(clip_words(
@@ -548,11 +549,14 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, marks: &Marks, now: i64) -> (V
         .filter_map(|(n, it)| {
             let spec = schema.kind(&it.kind);
             let text = spec.and_then(|s| plain_str(s, it, "text")).unwrap_or("");
-            // a wake note is for the agent who picks the work up: the brief
-            // and the loops page keep it, Home leaves it out
-            if text.trim_start().starts_with("WAKE:") {
-                return None;
-            }
+            // an agent's wake note is for whoever picks the work up: the brief
+            // and the loops page keep it, Home leaves it out. One owed by
+            // anyone else stays, without the marker
+            let text = match text.trim_start().strip_prefix("WAKE:") {
+                Some(_) if owed_by_agent(spec, it) => return None,
+                Some(rest) => rest.trim_start(),
+                None => text,
+            };
             Some((
                 it.created.t,
                 *n,
@@ -567,6 +571,11 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, marks: &Marks, now: i64) -> (V
         json!({"total": loops_total,
                "rows": loops.into_iter().take(MAX_ROWS).map(|(_, _, j)| j).collect::<Vec<_>>()}),
     )
+}
+
+fn owed_by_agent(spec: Option<&flynnos_items::schema::KindSpec>, it: &ItemState) -> bool {
+    spec.and_then(|s| plain_str(s, it, "owes"))
+        .is_some_and(|o| o.starts_with("agent:"))
 }
 
 /// Home's data over the store, RECOGNIZER and the Up board.

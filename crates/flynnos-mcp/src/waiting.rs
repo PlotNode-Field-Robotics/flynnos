@@ -48,14 +48,14 @@ impl Marks {
     }
 
     /// Did he clear `it` as it is now: this version, this comment, and this
-    /// release to him? A release changes neither of the first two.
+    /// [`View::wait_no`]? A release or a link changes neither of the first two.
     pub fn cleared(&self, v: &View, it: &ItemState) -> bool {
         let talk = v
             .comments
             .get(&it.id)
             .and_then(|c| c.last())
             .map_or(0, |c| c.no);
-        let asked = v.released_for_flynn(it.id).unwrap_or(0);
+        let asked = v.wait_no(it.id);
         self.versions.get(&it.id).is_some_and(|m| *m >= it.version)
             && self.comments.get(&it.id).copied().unwrap_or(0) >= talk
             && self.waits.get(&it.id).copied().unwrap_or(0) >= asked
@@ -90,13 +90,31 @@ fn waits(v: &View, schema: &dyn Schema, it: &ItemState, now: i64) -> bool {
 
 /// Everything that waits on him, as item numbers in id order.
 pub fn on_flynn(v: &View, schema: &dyn Schema, now: i64) -> Vec<u64> {
+    listed(v, schema, now, false)
+}
+
+/// [`on_flynn`] with every "Not now" set aside: for rows kept on a device,
+/// which judges the day itself. A day arriving changes no item, so nothing
+/// would send the row again.
+pub fn on_flynn_any_day(v: &View, schema: &dyn Schema, now: i64) -> Vec<u64> {
+    listed(v, schema, now, true)
+}
+
+fn listed(v: &View, schema: &dyn Schema, now: i64, any_day: bool) -> Vec<u64> {
     v.items
         .values()
         .filter(|it| !it.voided && it.closed.is_none())
         .filter(|it| {
             !HIDDEN_KINDS.contains(&it.kind.as_str()) && schema.hidden_unless(it).is_none()
         })
-        .filter(|it| waits(v, schema, it, now))
+        .filter(|it| match it.fields.contains_key("start") && any_day {
+            true => {
+                let mut as_if = (*it).clone();
+                as_if.fields.remove("start");
+                waits(v, schema, &as_if, now)
+            }
+            false => waits(v, schema, it, now),
+        })
         .map(|it| it.id)
         .collect()
 }

@@ -22,7 +22,7 @@ use flynnos_items::plan::Refused;
 use flynnos_items::schema::{KindSpec, is_sensitive};
 use flynnos_items::store::ItemReader;
 use flynnos_mcp::recall::mask_hidden_ids as mask;
-use flynnos_mcp::waiting::on_flynn;
+use flynnos_mcp::waiting::on_flynn_any_day;
 use flynnos_portal_api::{CommandReply, IndexPage, IndexQuery, IndexRow, ItemIndex, StatusCode};
 use flynnos_tickets::computed::lane_of;
 use flynnos_tickets::kinds::is_ticket;
@@ -390,8 +390,8 @@ pub(crate) fn blockers_of(v: &View, spec: &KindSpec, n: u64, it: &ItemState) -> 
     (named, other)
 }
 
-/// Say a ticket needs him when the one list does ([`on_flynn`]): a typed
-/// wait or an unasked question changes no lane.
+/// Say a ticket needs him when the one list does: a typed wait or an unasked
+/// question changes no lane.
 pub(crate) fn mark_waiting(row: &mut IndexRow, on: &BTreeSet<u64>, n: u64, it: &ItemState) {
     row.needs_you |= !row.gone && is_ticket(&it.kind) && on.contains(&n);
 }
@@ -467,7 +467,8 @@ where
             let from = q.after.map_or(Bound::Unbounded, Bound::Excluded);
             let labels = Labels::of(v, &*schema);
             let (touched, relabeled) = since.map(|s| touched_since(v, s)).unwrap_or_default();
-            let on: BTreeSet<u64> = on_flynn(v, &*schema, now).into_iter().collect();
+            // put off or not: the web reads the row's `start` against today
+            let on: BTreeSet<u64> = on_flynn_any_day(v, &*schema, now).into_iter().collect();
             let mut rows = Vec::new();
             let mut more = false;
             for (n, it) in v.items.range((from, Bound::Unbounded)) {

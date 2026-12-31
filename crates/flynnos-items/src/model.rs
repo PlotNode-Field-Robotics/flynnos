@@ -900,6 +900,29 @@ impl View {
         (on.as_str() == Some("flynn")).then_some(no)
     }
 
+    /// What a cleared notice of `item` has seen of its wait: the newest open
+    /// question nobody asked that was put in front of it (its link's number,
+    /// in the high half) and the claim released to Flynn. Either being newer
+    /// makes it larger. A JSON number holds it exactly.
+    pub fn wait_no(&self, item: u64) -> u64 {
+        let claim = self.released_for_flynn(item).unwrap_or(0);
+        let unasked = |from: &flynnos_links::Ref| {
+            id_of_ref(from)
+                .filter(|q| self.is_open(*q))
+                .and_then(|q| self.items.get(&q))
+                .filter(|q| q.kind == "question")
+                .is_some_and(|q| q.fields.get("status").and_then(Value::as_str) != Some("asked"))
+        };
+        let link = self
+            .backlinks(item)
+            .into_iter()
+            .filter(|l| l.ty == "blocks" && unasked(&l.from))
+            .map(|l| l.no)
+            .max()
+            .unwrap_or(0);
+        (link << 32) | claim
+    }
+
     pub fn open_blockers(&self, id: u64) -> Vec<u64> {
         self.inbound
             .get(&id)

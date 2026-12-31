@@ -218,6 +218,28 @@ test('each mark row is inside its problem, says which alert, and one for you is 
   await expect(marks.nth(1).getByRole('button', { name: 'Right' })).toBeVisible();
 });
 
+test('regression_2010_a_fix_is_not_called_a_report', async ({ page }) => {
+  const at = new Date('2030-01-02T03:04:00').getTime();
+  const row = (id: string, issue: string, actions: string[]) => ({ id, device: 'DV-1', issue, time_ms: at, incident: 'sinc-1', actions });
+  const rows = [row('wh-1', 'Kora would have opened a ticket: unit down', ['open_ticket']), row('wh-2', 'unit down', ['restart_unit'])];
+  await openShell(page, '/more');
+  await mockKora(page, []);
+  await page.route('**/api/v1/kora/would-haves**', (r) => r.fulfill({ json: { would_haves: rows } }));
+  await page.route('**/api/v1/kora/for-you', (r) => r.fulfill({ json: { would_haves: [], chosen: 0 } }));
+  await page.goto('/kora');
+  await expect(page.getByTestId('problem-alert').nth(1)).toContainText('Would act: unit down (');
+});
+
+test('regression_2010_past_500_alerts_the_card_does_not_say_none_is_kept', async ({ page }) => {
+  const rows = Array.from({ length: 500 }, (_, i) => ({ id: `wh-${i}`, device: 'DV-1', issue: 'other', time_ms: 1, incident: 'sinc-other' }));
+  await openShell(page, '/more');
+  await mockKora(page, []);
+  await page.route('**/api/v1/kora/would-haves**', (r) => r.fulfill({ json: { would_haves: rows } }));
+  await page.route('**/api/v1/kora/for-you', (r) => r.fulfill({ json: { would_haves: [], chosen: 0 } }));
+  await page.goto('/kora');
+  await expect(page.getByTestId('no-marks')).toHaveText('Nothing to mark here: this page shows only the newest 500 alerts.');
+});
+
 test('a problem whose alerts are no longer kept shows no mark buttons', async ({ page }) => {
   await openShell(page, '/more');
   await mockKora(page, []);

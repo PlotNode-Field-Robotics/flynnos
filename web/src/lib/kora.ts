@@ -34,6 +34,8 @@ export interface WouldHave {
   issue: string;
   time_ms: number;
   incident?: string | null;
+  /** What she would have done: `record:…` only reports. */
+  actions?: string[];
   /** Which return of the problem this row is in; absent is the first. */
   occurrence?: number;
   score?: { verdict: string; who: 'flynn' | 'agent' } | null;
@@ -112,7 +114,8 @@ export function alertLabels(
       .replace(/^Kora: /, '')
       .replace(/^DV-\d+: /, '');
     const named = names ? `${names[row.device] ?? row.device}: ${words}` : words;
-    const what = both ? `${ticket.test(row.issue) ? 'Would open a ticket' : 'Would report'}: ${named}` : named;
+    const other = (row.actions ?? []).every((a) => a.startsWith('record:')) ? 'Would report' : 'Would act';
+    const what = both ? `${ticket.test(row.issue) ? 'Would open a ticket' : other}: ${named}` : named;
     return { key, row, label: `${what} (${when(row.time_ms)})` };
   });
   const count = (label: string) => list.filter((x) => x.label === label).length;
