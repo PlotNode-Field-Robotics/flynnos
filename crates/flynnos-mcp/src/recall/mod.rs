@@ -450,11 +450,17 @@ fn rank(
             }
         }
         let (mut bm, mut matched) = ix.bm25(p, &wanted);
-        let (in_title, title_words) = titles.entry(p.item).or_insert_with(|| {
-            let title = ix.items.get(&p.item).map_or("", |i| i.title.as_str());
-            ix.title_score(title, &wanted)
-        });
-        bm += *in_title;
+        let title = || ix.items.get(&p.item).map_or("", |i| i.title.as_str());
+        // a section's heading is its title too: a typed word there counts as
+        // one in the item's title, once
+        let (in_title, title_words) = match p.heading.as_deref() {
+            Some(h) => ix.title_score(&format!("{}\n{h}", title()), &wanted),
+            None => titles
+                .entry(p.item)
+                .or_insert_with(|| ix.title_score(title(), &wanted))
+                .clone(),
+        };
+        bm += in_title;
         for &i in title_words.iter() {
             if !matched.contains(&i) {
                 matched.push(i);
@@ -834,7 +840,7 @@ where
     }
 
     /// Whether a write came from an outside source (RL-52).
-    fn from_outside(&self, v: &View, m: &flynnos_items::model::Meta) -> bool {
+    fn is_outside(&self, v: &View, m: &flynnos_items::model::Meta) -> bool {
         let role = v
             .journal
             .get(&m.rc)
@@ -845,7 +851,7 @@ where
 
     /// Copy what a whole build of the index reads out of `v`.
     fn recall_source(&self, v: &View) -> Source {
-        Source::gather(v, &|m: &flynnos_items::model::Meta| self.from_outside(v, m))
+        Source::gather(v, &|m: &flynnos_items::model::Meta| self.is_outside(v, m))
     }
 
     /// Bring the cached index to the ledger head and run `f` on both while
@@ -860,7 +866,7 @@ where
             let ix = match cache.take() {
                 Some(mut ix) => {
                     if ix.seq != v.last_seq {
-                        let outside = |m: &flynnos_items::model::Meta| self.from_outside(v, m);
+                        let outside = |m: &flynnos_items::model::Meta| self.is_outside(v, m);
                         ix.apply(Source::gather_since(v, &outside, &ix));
                     }
                     ix
@@ -895,7 +901,7 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = self.store.read(|v, _| {
-            let outside = |m: &flynnos_items::model::Meta| self.from_outside(v, m);
+            let outside = |m: &flynnos_items::model::Meta| self.is_outside(v, m);
             match cache.as_ref() {
                 Some(ix) if ix.seq == v.last_seq => None,
                 Some(ix) => Some(Source::gather_since(v, &outside, ix)),

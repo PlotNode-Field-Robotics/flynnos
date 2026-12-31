@@ -1200,6 +1200,17 @@ impl Index {
         (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
     }
 
+    /// How rare the match `m` is, one of the matches `list` of a typed word:
+    /// never rarer than that word itself, so a rare longer word (`writer`
+    /// for `write`) cannot count for more than the word typed.
+    fn match_idf(&self, list: &[Match], m: &Match) -> f64 {
+        let typed = list
+            .first()
+            .filter(|f| f.worth >= 1.0)
+            .map_or(0, |f| self.words.passages_with(f.word));
+        self.idf(self.words.passages_with(m.word).max(typed))
+    }
+
     /// The indexed words each typed term stands for.
     pub fn wanted(&self, terms: &[String]) -> Vec<Vec<Match>> {
         terms
@@ -1229,7 +1240,7 @@ impl Index {
             let best = list
                 .iter()
                 .filter(|m| held.contains(&m.word))
-                .map(|m| TITLE * m.worth * self.idf(self.words.passages_with(m.word)))
+                .map(|m| TITLE * m.worth * self.match_idf(list, m))
                 .max_by(f64::total_cmp);
             if let Some(b) = best {
                 score += b;
@@ -1252,8 +1263,7 @@ impl Index {
                 .iter()
                 .filter_map(|m| {
                     let tf = f64::from(p.terms.times(m.word)?);
-                    let df = self.words.passages_with(m.word);
-                    Some(m.worth * self.idf(df) * tf * (K1 + 1.0) / (tf + norm))
+                    Some(m.worth * self.match_idf(list, m) * tf * (K1 + 1.0) / (tf + norm))
                 })
                 .max_by(f64::total_cmp);
             if let Some(b) = best {
