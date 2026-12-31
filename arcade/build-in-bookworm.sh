@@ -26,7 +26,9 @@ cd "$src"
 phase "toolchain ready"
 export CARGO_TARGET_DIR=/tmp/target
 mkdir -p "$out/release/deps"
-cargo test --workspace --locked --release --no-run --message-format=json > /tmp/build.json
+# json-render-diagnostics: the JSON on stdout lists the executables, and compiler
+# errors still come out readable on stderr, so the job log shows why it failed.
+cargo test --workspace --locked --release --no-run --message-format=json-render-diagnostics > /tmp/build.json
 phase "test executables built"
 jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name) \(.executable)"' /tmp/build.json | sort -u > /tmp/tests.txt
 [ -s /tmp/tests.txt ]
