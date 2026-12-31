@@ -61,6 +61,7 @@ pub mod secrets;
 pub mod setup;
 pub mod sextant;
 pub mod sshpolicy;
+pub mod standing_svc;
 pub mod store;
 pub mod tlog;
 pub mod up;
