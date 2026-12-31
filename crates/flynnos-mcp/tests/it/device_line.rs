@@ -29,6 +29,8 @@ struct State {
     forgot: bool,
     /// The connection fails under a start: the job is there all the same.
     cut: bool,
+    /// A start ends with this status and these words, and no answer.
+    fails: Option<(i32, &'static str)>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -80,6 +82,13 @@ impl Carry for Slow {
                 status: 255,
                 stdout: Vec::new(),
                 stderr: "Read from remote host: Connection timed out".into(),
+            });
+        }
+        if let (Some((status, words)), true) = (s.fails, verb.starts_with("start ")) {
+            return Ok(Raw {
+                status,
+                stdout: Vec::new(),
+                stderr: words.into(),
             });
         }
         let says = if verb.starts_with("start ") {
@@ -532,4 +541,98 @@ fn ft2016_a_stopping_service_waits_for_a_command_the_line_just_picked() {
     assert!(!runtime.block_on(hub::drain(&r.core, Duration::ZERO)));
     drop(place);
     assert!(runtime.block_on(hub::drain(&r.core, Duration::ZERO)));
+}
+
+fn run(command: &str) -> Value {
+    json!({"do": "run", "device": "bench", "command": command, "why": "synthetic check"})
+}
+
+#[test]
+fn ft2016_a_cut_start_the_device_has_no_trace_of_ends_as_unknown() {
+    for what in ["check", "stop"] {
+        let r = rig(2);
+        r.fake.state.lock().unwrap().cut = true;
+        r.fake.state.lock().unwrap().forgot = true;
+        assert!(r.call("device", run("uptime")).1);
+        assert_eq!(r.state_of(1), "running");
+        let v = r.ok("device", json!({"do": what, "job": "J-1"}));
+        assert_eq!(v["state"], "unknown", "{what}: {v}");
+        assert_eq!(r.state_of(1), "unknown", "{what}");
+        let said = v["hint"].as_str().unwrap();
+        assert_eq!(said.contains("nothing was stopped"), what == "stop", "{v}");
+    }
+}
+
+#[test]
+fn ft2016_only_a_send_that_never_connected_is_not_started() {
+    let r = rig(2);
+    r.fake.state.lock().unwrap().forgot = true;
+    let reboot = "sudo reboot";
+    for (command, status, words, state) in [
+        (
+            reboot,
+            255,
+            "ssh: connect to host bench port 22: Connection refused",
+            "not_started",
+        ),
+        (
+            reboot,
+            255,
+            "claude@bench: Permission denied (publickey).",
+            "not_started",
+        ),
+        (
+            reboot,
+            255,
+            "kex_exchange_identification: Connection closed by remote host",
+            "not_started",
+        ),
+        (
+            reboot,
+            255,
+            "Connection timed out during banner exchange",
+            "not_started",
+        ),
+        // ssh does not say how far it got: it may have run
+        ("uptime", 255, "Connection to bench timed out", "running"),
+        (reboot, 1, "sh: Permission denied", "running"),
+    ] {
+        r.fake.state.lock().unwrap().fails = Some((status, words));
+        let (v, err) = r.call("device", run(command));
+        // never a restart that worked
+        assert!(err, "{words}: {v}");
+        let job = v["error"]["job"].as_str().unwrap().to_owned();
+        assert_eq!(r.state_of(job[2..].parse().unwrap()), state, "{words}");
+        if state == "not_started" {
+            let v = r.ok("device", json!({"do": "check", "job": job}));
+            assert_eq!(v["state"], "not_started", "{words}: {v}");
+        }
+    }
+    assert_eq!(r.fake.state.lock().unwrap().others, 0);
+}
+
+#[test]
+fn ft2016_unknown_never_replaces_a_verdict_or_a_job_seen_running() {
+    let r = rig(2);
+    r.fake.release(1);
+    assert_eq!(r.send("uptime")["state"], "done");
+    let reach = r.core.reach.as_deref().unwrap();
+    let who = flynnos_tron::principal::Principal::mcp_accept("desk-a", "s-1");
+    // what a check that read the record before the send ended would write
+    r.core
+        .tron
+        .device_outcome_unknown(&who, reach, 1, "synthetic")
+        .unwrap();
+    assert_eq!(r.state_of(1), "done");
+    // a cut start, then seen running: the record says so
+    r.fake.state.lock().unwrap().cut = true;
+    let (v, _) = r.call("device", run("uptime"));
+    let job = v["error"]["job"].as_str().unwrap().to_owned();
+    let no = job[2..].parse().unwrap();
+    r.ok("device", json!({"do": "check", "job": job, "wait_s": 0}));
+    r.core
+        .tron
+        .device_outcome_unknown(&who, reach, no, "synthetic")
+        .unwrap();
+    assert_eq!(r.state_of(no), "running");
 }

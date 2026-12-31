@@ -10,13 +10,14 @@ use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Verdict;
 use flynnos_devices::reach::{
     Failed, JobReport, JobState, LIMIT_DEFAULT_MIN, LIMIT_MAX_MIN, MAX_COMMAND, Machine,
-    OUTPUT_DEFAULT, OUTPUT_MAX, Reach, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
+    OUTPUT_DEFAULT, OUTPUT_MAX, Reach, START_FAILED, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
 };
 use flynnos_items::model::{ItemState, View};
 use flynnos_tron::Tron;
 use flynnos_tron::device_accept::same_name;
 use flynnos_tron::interim::reach::{
-    Command, JOB_KEPT_MS, JobOf, NOT_STARTED, RESTARTING, UNKNOWN, job_id, jobs_by, parse_job,
+    Command, JOB_KEPT_MS, JobOf, NEVER_SENT, NOT_STARTED, RESTARTING, STILL_RUNNING, UNKNOWN,
+    job_id, jobs_by, parse_job,
 };
 use flynnos_tron::principal::Principal;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -49,13 +50,13 @@ const DEVICE_GONE: &str = "the device left the list while it waited in line: not
 const NO_TRACE: &str = "the device has no trace of it: it may have run; look before you run it again (FlynnOS restarted before or while sending it)";
 
 /// Is it proven that job `job` never reached its device? Only for what the
-/// line wrote itself, under its lock. A device that knows nothing of a job
+/// line wrote itself, under its lock, and a send that never connected. A device that knows nothing of a job
 /// proves nothing (it may be asked before the command arrives), and any other
 /// `not_started` may come from a connection that failed with it already there.
 fn never_sent(job: &JobOf) -> bool {
-    job.summary
-        .as_deref()
-        .is_some_and(|s| [STOPPED_IN_LINE, LEFT_IN_LINE, DEVICE_GONE].contains(&s))
+    job.summary.as_deref().is_some_and(|s| {
+        s.starts_with(NEVER_SENT) || [STOPPED_IN_LINE, LEFT_IN_LINE, DEVICE_GONE].contains(&s)
+    })
 }
 
 /// A recorded command, everything that sending it needs.
@@ -159,7 +160,9 @@ where
     let r = tron.device_send_run(&q.who, reach, &q.m, no, command, wait_s, q.limit_s, q.bytes);
     match (&notes, &r) {
         // never sent: nothing was worked on
-        (Some(dir), Err(f)) if !went_down(f) => kora::jobs::remove(dir, &job_id(no)),
+        (Some(dir), Err(f)) if f.trouble != Trouble::Broke => {
+            kora::jobs::remove(dir, &job_id(no));
+        }
         (Some(dir), Ok(j)) if j.state != JobState::Running => {
             kora::jobs::ended(dir, &job_id(no), now_ms());
         }
@@ -167,7 +170,9 @@ where
     }
     // FT-782: a restart closes the connection; that is what was asked. Not
     // recorded: say what happened, as any other dropped call
-    let restarting = r.as_ref().is_err_and(|f| went_down(f) && restarts(command))
+    let restarting = r
+        .as_ref()
+        .is_err_and(|f| went_down(f) && !f.message.starts_with(START_FAILED) && restarts(command))
         && tron.device_restarting(&q.who, reach, no).is_ok();
     Sent { r, restarting }
 }
@@ -1035,7 +1040,7 @@ where
                 read_ok(
                     json!({"device": m.id, "job": job_id(no), "state": "lost", "exit": null,
                     "ok": false, "command": job.command.chars().take(500).collect::<String>(),
-                    "hint": "past its time limit, and the device does not answer now: it ended (the device stopped it at the limit, or restarted). Nothing more to check; it may have run; look before you run it again"}),
+                    "hint": "past its time limit, and the device does not answer now, so it is over. How it went is not known: look before you run it again"}),
                 )
             }
             // FT-2016: asked and not there. That says nothing by itself: the
@@ -1047,13 +1052,18 @@ where
                 let Some(now) = self.tron.device_job(no) else {
                     return self.trouble(&m, Some(no), &f);
                 };
-                let silent = now.state == "running" && now.summary.is_none();
+                // no verdict, and never seen running on the device
+                let unheard =
+                    now.state == "running" && now.summary.as_deref() != Some(STILL_RUNNING);
+                let stopped = if what == "stop" {
+                    "nothing was stopped: "
+                } else {
+                    ""
+                };
                 if sending {
-                    read_ok(recorded_json(
-                        no,
-                        &now,
-                        "it is being sent right now; ask again in a moment",
-                    ))
+                    let note =
+                        format!("{stopped}it is being sent right now; ask again in a moment");
+                    read_ok(recorded_json(no, &now, &note))
                 } else if never_sent(&now) {
                     read_ok(recorded_json(no, &now, "it never started on the device"))
                 } else if now.state != job.state || now.summary != job.summary {
@@ -1064,12 +1074,13 @@ where
                     ))
                 } else if now.state == UNKNOWN {
                     read_ok(recorded_json(no, &now, &f.message))
-                } else if (silent || now.state == NOT_STARTED)
-                    && self.tron.reader().now_ms() - now.started_ms < JOB_KEPT_MS
+                } else if unheard
+                    || (now.state == NOT_STARTED
+                        && self.tron.reader().now_ms() - now.started_ms < JOB_KEPT_MS)
                 {
                     // recorded and never heard of again: a restart, most often
                     self.end_job_note(no);
-                    self.outcome_unknown(&p, reach, no)
+                    self.outcome_unknown(&p, reach, no, stopped)
                 } else {
                     self.trouble(&m, Some(no), &f)
                 }
@@ -1083,10 +1094,24 @@ where
     }
 
     /// Record that nothing says whether job `no` ran, and say so.
-    fn outcome_unknown(&self, p: &Principal, reach: &Reach, no: u64) -> CallToolResult {
+    fn outcome_unknown(
+        &self,
+        p: &Principal,
+        reach: &Reach,
+        no: u64,
+        stopped: &str,
+    ) -> CallToolResult {
         let recorded = self.tron.device_outcome_unknown(p, reach, no, NO_TRACE);
         match (recorded, self.tron.device_job(no)) {
-            (Ok(_), Some(job)) => read_ok(recorded_json(no, &job, "the device has no trace of it")),
+            (Ok(_), Some(job)) => {
+                // the record stays as it is when an outcome came in meanwhile
+                let what = if job.state == UNKNOWN {
+                    "the device has no trace of it"
+                } else {
+                    "its record changed while the device was asked"
+                };
+                read_ok(recorded_json(no, &job, &format!("{stopped}{what}")))
+            }
             _ => error(
                 "unavailable",
                 format!("{} {NO_TRACE}. That could not be recorded", job_id(no)),
@@ -1415,12 +1440,10 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The connection ended after the command was sent: it broke, or ssh
-/// timed out mid-call. Not "off" from the check before anything was sent
-/// (that one says nothing answered).
+/// The connection ended after the command may have been sent. A failure
+/// that is proven to have sent nothing is never `Broke`.
 fn went_down(f: &Failed) -> bool {
     f.trouble == Trouble::Broke
-        || (f.trouble == Trouble::Off && !f.message.contains("nothing answered"))
 }
 
 /// Does this command end by restarting or shutting down the machine it runs

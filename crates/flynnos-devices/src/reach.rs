@@ -294,6 +294,27 @@ fn failed<T>(trouble: Trouble, message: impl Into<String>) -> Result<T, Failed> 
     })
 }
 
+/// What a failed start says when the script ran on the device and gave no
+/// answer: it may have started the command, and it is no restart.
+pub const START_FAILED: &str = "the start failed on the device";
+
+/// Is it proven that `ssh` never got as far as running a command? A wrong
+/// yes could run a command twice, so only what `ssh` says while connecting
+/// or logging in counts.
+fn never_connected(trouble: Trouble, stderr: &str) -> bool {
+    match trouble {
+        Trouble::Off => {
+            stderr.contains("ssh: connect to host") || stderr.contains("ssh: Could not resolve")
+        }
+        Trouble::LoginRefused => {
+            stderr.contains("Permission denied (")
+                || stderr.contains("Too many authentication failures")
+        }
+        Trouble::NotTheSame | Trouble::NotNow => true,
+        _ => false,
+    }
+}
+
 /// What `ssh` gave back. The output stays bytes: the script counts bytes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Raw {
@@ -960,12 +981,17 @@ impl Reach {
                 Trouble::Broke,
                 format!("{} gave an answer FlynnOS does not know", m.name),
             ),
-            // ssh ends with 255 for its own failures; any other code is the
-            // device's, so the script ran there and a start may have happened
             None => {
                 let mut f = self.said(m, &out);
-                if verb[0] == "start" && out.status != 255 {
-                    f.trouble = Trouble::Broke;
+                if verb[0] == "start" {
+                    // ssh ends with 255 for its own failures; any other code
+                    // is the device's, so the script ran there
+                    if out.status != 255 {
+                        f.trouble = Trouble::Broke;
+                        f.message = format!("{START_FAILED}: {}", f.message);
+                    } else if !never_connected(f.trouble, &out.stderr) {
+                        f.trouble = Trouble::Broke;
+                    }
                 }
                 Err(f)
             }
@@ -1164,15 +1190,29 @@ fn explain(m: &Machine, out: &Raw) -> Failed {
             ),
         )
     } else if has(&[
+        "kex_exchange_identification",
+        "ssh_exchange_identification",
+        "during banner exchange",
+    ]) {
+        // ended before the key exchange: no command went over it
+        (
+            Trouble::NotNow,
+            format!(
+                "the connection to {} ended before it began, so nothing was sent; try again",
+                m.name
+            ),
+        )
+    } else if has(&[
+        "ssh_dispatch_run_fatal",
         "Read from remote host",
         "closed by remote host",
         "client_loop:",
         "packet_write_wait",
     ]) {
-        // the session was up and then dropped: whatever was sent may run
+        // the session may have been up: whatever was sent may run
         (
             Trouble::Broke,
-            format!("the connection to {} broke after it was made", m.name),
+            format!("the connection to {} was closed or broke", m.name),
         )
     } else if has(&["Permission denied", "Too many authentication failures"]) {
         (
@@ -1699,6 +1739,56 @@ boot() {"#;
                 stderr: self.0.into(),
             })
         }
+    }
+
+    struct Exits(i32, &'static str);
+
+    impl Carry for Exits {
+        fn answers(&self, _: &str, _: u16) -> bool {
+            true
+        }
+        fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+            Ok(Raw {
+                status: self.0,
+                stdout: Vec::new(),
+                stderr: self.1.into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_start_that_ran_on_the_device_is_never_said_to_have_sent_nothing() {
+        let denied = "claude@x: Permission denied (publickey).";
+        for (status, want, failed) in [
+            (255, Trouble::LoginRefused, false),
+            (1, Trouble::Broke, true),
+        ] {
+            let r = Reach::with_carry(Path::new("/nowhere"), Arc::new(Exits(status, denied)));
+            let e = r
+                .start(&machine(), 0, "J-1", "true", 0, 60, 10)
+                .unwrap_err();
+            assert_eq!(e.trouble, want, "{status}: {}", e.message);
+            assert_eq!(e.message.starts_with(START_FAILED), failed, "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn a_job_folder_with_no_process_yet_is_gone_not_lost() {
+        let r = here("nopid");
+        let job = r.dir.join(".hydrap0id/jobs/J-9");
+        std::fs::create_dir_all(&job).unwrap();
+        for e in [
+            r.check(&machine(), 0, "J-9", 0, 10).unwrap_err(),
+            r.stop(&machine(), 0, "J-9", 10).unwrap_err(),
+        ] {
+            assert_eq!(e.trouble, Trouble::NoSuchJob, "{}", e.message);
+        }
+        // one that ended is still reported
+        for (name, text) in [("exit", "0"), ("out", ""), ("err", "")] {
+            std::fs::write(job.join(name), text).unwrap();
+        }
+        let done = r.check(&machine(), 0, "J-9", 0, 10).unwrap();
+        assert_eq!(done.state, JobState::Done);
     }
 
     #[test]
