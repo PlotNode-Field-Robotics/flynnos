@@ -183,25 +183,27 @@ where
         (s.agent == a.agent).then_some(s.model).flatten()
     }
 
-    /// RL-77: a write from a session with no model on record says so. Never a
-    /// refusal.
+    /// RL-77: the first successful write of a session with no model on record
+    /// says so, and again only after a brief or a restart. Never a refusal.
     pub(crate) fn warn_no_model(&self, r: &mut CallToolResult, session: &str) {
-        let unnamed = self
-            .sextant
-            .as_ref()
-            .and_then(|sx| sx.session(session))
-            .is_some_and(|s| s.model.is_none());
-        if !unnamed || r.is_error == Some(true) {
+        if r.is_error == Some(true) {
             return;
         }
         let Some(Value::Object(m)) = r.structured_content.as_mut() else {
             return;
         };
+        let Some(sx) = self.sextant.as_ref() else {
+            return;
+        };
+        if !sx.tell_no_model(session) {
+            return;
+        }
         let fix = format!(
-            "no model on record for this session, and RL-77 asks for agent and model on every write: call brief {{\"mode\":\"session\",\"session\":\"{session}\",\"model\":\"<your model id>\"}}"
+            "pass model on brief: brief {{\"mode\":\"session\",\"session\":\"{session}\",\"model\":\"<your model id>\"}}"
         );
-        r.content
-            .push(rmcp::model::ContentBlock::text(format!("Warning: {fix}")));
+        r.content.push(rmcp::model::ContentBlock::text(format!(
+            "Warning: RL-77, no model on record: {fix}"
+        )));
         m.insert(
             "model_warning".into(),
             json!({"code": "no_model", "rule": "RL-77", "fix": fix}),
