@@ -3,6 +3,7 @@
 //! status updates, tickets closed and opened, and what was merged and went
 //! live. Read-only, one pass over the ledger's view.
 
+use super::index::private_kind;
 use super::parts::{PARTS, part_of};
 use super::{CHARS_PER_TOKEN, aerr};
 use crate::core::Core;
@@ -348,7 +349,8 @@ where
             item_entries(it, range, &when, &mut out);
         }
         for c in v.comments.values().flatten() {
-            if v.items.get(&c.item).is_none_or(|it| it.voided) {
+            let item = v.items.get(&c.item);
+            if item.is_none_or(|it| it.voided || private_kind(&it.kind)) {
                 continue;
             }
             self.comment_entries(v, c, range, &when, &mut out);

@@ -7,7 +7,7 @@ use disc_store_file::MemStore;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core};
 use flynnos_platform::HomeZone;
-use flynnos_tron::{Tron, TronConfig};
+use flynnos_tron::{Done, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -467,4 +467,42 @@ fn a_timeline_gives_one_part_of_each_update() {
         json!({"query": "part:blockd", "intent": "timeline"}),
     );
     assert!(err);
+}
+
+/// FT-2023: the day view hides what the rest of recall hides: a comment on a
+/// person (RL-53) or on a mark gives no entry, whatever its shape.
+#[test]
+fn regression_2023_a_timeline_shows_no_comment_of_a_person_or_mark() {
+    let r = rig();
+    let day = HomeZone::default().date(1_796_472_000_000);
+    let quote = format!("Flynn {day} 09:00: \"synthetic words\"");
+    let pe = r.create("person", json!({"full_name": "Synthetic Person"}));
+    r.write(json!({"op": "comment", "id": pe, "body": quote}));
+    let flynn = Principal::web_human("flynn", "portal:s-test-1");
+    for (ops, key) in [
+        (
+            json!([{"op": "create", "kind": "mark", "fields": {
+                "target": "gem:item-kind/bug", "style": "yellow", "quote": "synthetic"}}]),
+            "k-recall-mark-1",
+        ),
+        (
+            json!([{"op": "comment", "id": "MK-1", "body": quote}]),
+            "k-recall-mark-2",
+        ),
+    ] {
+        let done = r.core.tron.apply_inline(&flynn, &ops, key);
+        assert!(matches!(done, Ok(Done::Applied(_))), "{ops}");
+    }
+    let merged = r.core.call(
+        "apply",
+        json!({"ops": [{"op": "comment", "id": pe, "body": "merged in a synthetic change"}],
+            "idempotency_key": "k-recall-merged"})
+        .as_object()
+        .cloned(),
+        &common::agent("periscope"),
+    );
+    assert!(!merged.is_error.unwrap_or(false), "{merged:?}");
+    let out = r.recall(json!({"query": "day", "intent": "timeline", "until": day}));
+    assert_eq!(out["counts"], json!({}), "{out}");
+    assert_eq!(out["entries"], json!([]), "{out}");
 }
