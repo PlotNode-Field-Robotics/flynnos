@@ -227,8 +227,17 @@ pub fn readings_by_asset<'v>(
     view: &'v View,
     off: &OffsetFn,
 ) -> BTreeMap<String, AssetReadings<'v>> {
+    group_readings(readings(view), off)
+}
+
+/// [`readings_by_asset`] over readings already picked out (copied out of the
+/// view, say, so the sort runs outside the store's lock).
+pub fn group_readings<'v>(
+    picked: impl Iterator<Item = &'v ItemState>,
+    off: &OffsetFn,
+) -> BTreeMap<String, AssetReadings<'v>> {
     let mut m: BTreeMap<String, Vec<&ItemState>> = BTreeMap::new();
-    for r in readings(view) {
+    for r in picked {
         if let Some(a) = text(r, "asset") {
             m.entry(a.to_owned()).or_default().push(r);
         }

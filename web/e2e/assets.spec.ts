@@ -55,3 +55,86 @@ test('fifty assets list, search, filter and open', async ({ page }) => {
   await rows.getByRole('link').click();
   await expect(page).toHaveURL(/\/i\/AS-17$/);
 });
+
+test('a list that cannot be read says so, and offers to try again', async ({ page }) => {
+  await openShell(page);
+  let down = true;
+  await page.route('**/api/v1/assets', (route) => (down ? route.fulfill({ status: 500, json: { error: 'internal' } }) : route.fulfill({ json: answer })));
+  await page.goto('/assets');
+  const main = page.getByRole('main');
+  await expect(main.getByTestId('stale')).toContainText('Cannot load your assets');
+  down = false;
+  await main.getByRole('button', { name: 'Try again' }).click();
+  await expect(main.getByTestId('asset-list')).toBeVisible();
+  await expect(main.getByTestId('stale')).toHaveCount(0);
+});
+
+test('no assets yet, and a capped list, are said', async ({ page }) => {
+  await openShell(page);
+  let body: object = { ...answer, total: 0, assets: [] };
+  await page.route('**/api/v1/assets', (route) => route.fulfill({ json: body }));
+  await page.goto('/assets');
+  await expect(page.getByTestId('no-assets')).toHaveText('There are no assets yet.');
+  body = { ...answer, total: 60, places_total: 7 };
+  await page.reload();
+  await expect(page.getByTestId('cut')).toContainText('Showing the newest 50 of 60');
+  await expect(page.getByTestId('places-cut')).toContainText('Only 2 of 7 places');
+});
+
+test('offline marks the open list out of date, and coming back reads it again', async ({ page, context }) => {
+  await openShell(page);
+  let reads = 0;
+  await page.route('**/api/v1/assets', (route) => {
+    reads += 1;
+    return route.fulfill({ json: answer });
+  });
+  await page.goto('/assets');
+  const main = page.getByRole('main');
+  await expect(main.getByTestId('asset-list')).toBeVisible();
+  await expect(main.getByTestId('stale')).toHaveCount(0);
+  await context.setOffline(true);
+  await expect(main.getByTestId('stale')).toContainText('out of date');
+  const before = reads;
+  await context.setOffline(false);
+  await expect(main.getByTestId('stale')).toHaveCount(0);
+  await expect.poll(() => reads).toBeGreaterThan(before);
+});
+
+test('three assets in a row without leaving the form; only the fields that fit are asked', async ({ page }) => {
+  const state = await openShell(page);
+  await page.route('**/api/v1/assets', (route) => route.fulfill({ json: { ...answer, total: 0, assets: [], types: ['tool', 'vehicle'] } }));
+  const sent: Record<string, unknown>[][] = [];
+  let n = 0;
+  await page.route('**/api/v1/command', async (route) => {
+    const env = route.request().postDataJSON() as { mode: string; ops?: Record<string, unknown>[] };
+    if (env.mode === 'plan') {
+      sent.push(env.ops ?? []);
+      return route.fulfill({ json: { ok: true, plan_id: `pl-${sent.length}`, preview: [], warnings: [] } });
+    }
+    n += 1;
+    return route.fulfill({ json: { ok: true, receipt: `rc-${n}`, created: [`AS-${n}`] } });
+  });
+  expect(state.commands).toEqual([]);
+  await page.goto('/assets');
+  await page.getByRole('button', { name: 'Add asset' }).click();
+  const form = page.getByRole('form', { name: 'Add an asset' });
+
+  await expect(form.getByLabel('Licence plate')).toHaveCount(0);
+  await form.getByLabel('Type', { exact: true }).selectOption('vehicle');
+  await expect(form.getByLabel('Licence plate')).toBeVisible();
+  await form.getByLabel('Type', { exact: true }).selectOption('tool');
+  await expect(form.getByLabel('Licence plate')).toHaveCount(0);
+
+  for (const i of [1, 2, 3]) {
+    await form.getByLabel('Name', { exact: true }).fill(`Synthetic drill ${i}`);
+    await form.getByLabel('Price').fill('100');
+    await form.getByRole('button', { name: 'Save and add another' }).click();
+    await expect(form.getByTestId('asset-saved')).toContainText(`AS-${i}`);
+    await expect(form.getByLabel('Name', { exact: true })).toHaveValue('');
+    await expect(form.getByLabel('Type', { exact: true })).toHaveValue('tool');
+  }
+  expect(sent).toHaveLength(3);
+  expect(sent[0]).toEqual([
+    { op: 'create', kind: 'asset', as: '$asset', fields: { name: 'Synthetic drill 1', type: 'tool', price: { amount: '100.00', currency: 'USD' } } },
+  ]);
+});

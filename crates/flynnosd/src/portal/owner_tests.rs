@@ -1377,3 +1377,67 @@ fn a_part_added_after_the_passkey_was_checked_is_refused_by_the_apply_itself() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(pinned(&t, &id), Value::Null);
 }
+
+/// FT-2012: in a list of confirms, an asset that changed since it was shown is
+/// left out and named; the rest are confirmed by the one check.
+#[test]
+fn a_changed_asset_is_dropped_from_a_list_and_named() {
+    let mut t = rig();
+    let a = guessed(&t, "cl-a");
+    let b = guessed(&t, "cl-b");
+    let shown = |id: &str, v: &str| json!({"op":"confirm","id":id,"expected_version":v});
+    let ops = json!([shown(&a, &version(&t, &a)), shown(&b, "v:1")]);
+    let passkey = t.cred();
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &passkey, t.env(ops))
+        .unwrap_or_else(|r| panic!("{:?}", r.body));
+    assert_eq!(planned.reply.body["dropped"], json!([b]));
+    let proof = t.step_up(&planned.action);
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let r = t.apply(&proof, &plan_id, "k-list-1");
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(confirm_of(&t, &a), json!("confirmed"));
+    assert_eq!(confirm_of(&t, &b), json!("unconfirmed"));
+}
+
+/// Nothing left to confirm is a conflict, before any passkey prompt.
+#[test]
+fn a_list_of_only_changed_assets_is_refused_before_the_check() {
+    let t = rig();
+    let a = guessed(&t, "cl-a");
+    let b = guessed(&t, "cl-b");
+    let ops = json!([
+        {"op":"confirm","id":a,"expected_version":"v:1"},
+        {"op":"confirm","id":b,"expected_version":"v:1"}
+    ]);
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.body["dropped"], json!([a, b]));
+}
+
+/// FT-2012: the Portal types a VIN alone; the ids an import kept stay, and
+/// none of them comes back in the answer.
+#[test]
+fn a_vin_typed_on_the_portal_keeps_the_other_ids() {
+    let t = rig();
+    let ops = json!([{"op":"create","kind":"asset","fields":{"name":"Synthetic truck",
+        "type":"vehicle","external_ids":{"ha_device":"SYNTH-HA-1"}}}]);
+    as_agent(&t, ops, "k-truck-1");
+    let body = json!({"v": 1, "mode": "apply", "idempotency_key": "k-vin-0001", "ops": [
+        {"op":"update","id":"AS-1","expected_version": version(&t, "AS-1"),
+         "set":{"external_ids":{"vin":"SYNTH-VIN-1"}}}]});
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    let r = t.cmds.run_as("flynn", t.me.session_id(), env);
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(!r.body.to_string().contains("SYNTH-HA-1"), "{:?}", r.body);
+    let ids = t.cmds.core.tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "asset").unwrap();
+        it.fields["external_ids"].clone()
+    });
+    assert_eq!(ids, json!({"ha_device":"SYNTH-HA-1","vin":"SYNTH-VIN-1"}));
+}

@@ -83,6 +83,27 @@ export async function asOwner<R = unknown>(op: Record<string, unknown>, reason: 
   );
 }
 
+/**
+ * One passkey check for a list of asset confirms (FT-2012), each naming the
+ * version shown. The server leaves out those that changed since and names
+ * them: `left` is told before the passkey is asked for.
+ */
+export async function confirmAssets(assets: { id: string; version: string }[], reason: string, left: (ids: string[]) => void): Promise<void> {
+  needPasskeys();
+  const ops = assets.map((a) => ({ op: 'confirm', id: a.id, expected_version: a.version }));
+  const env: CommandEnvelope = { v: 1, mode: 'plan', ops, idempotency_key: newKey(), reason };
+  const p = await postJson<{ plan_id: string; dropped?: string[]; step_up: RequestOptionsReply }>('/owner/begin', env);
+  left(p.dropped ?? []);
+  const out = await getAssertion(p.step_up);
+  await confirmed(
+    postJson<unknown>('/owner/finish', {
+      plan_id: p.plan_id,
+      idempotency_key: newKey(),
+      assertion: { challenge_id: p.step_up.challenge_id, ...out },
+    }),
+  );
+}
+
 export function securityPage(signal?: AbortSignal): Promise<SecurityPage> {
   return getJson<SecurityPage>(`${A}/security`, signal);
 }

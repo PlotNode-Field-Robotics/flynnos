@@ -165,3 +165,148 @@ fn an_agents_serial_waits_for_the_owner_and_again_after_a_change() {
     run(&t, &me, confirm(&v3), "k-ok-2");
     assert!(!waits(&t).0);
 }
+
+/// `n` synthetic assets an agent added with a serial, each waiting; the
+/// confirm op of each at the version shown.
+fn waiting_assets(t: &Tron<MemStore>, n: usize) -> Vec<Value> {
+    let agent = Principal::mcp("claude", "s1");
+    (1..=n)
+        .map(|i| {
+            let ops = json!([{"op":"create","kind":"asset","fields":{
+                "name": format!("Synthetic tool {i}"), "serial": format!("SYNTH-{i}")}}]);
+            run(t, &agent, ops, &format!("k-many-{i}"));
+            json!({"op":"confirm","id":format!("AS-{i}"),"expected_version":shown(t, &format!("AS-{i}"))})
+        })
+        .collect()
+}
+
+fn shown(t: &Tron<MemStore>, id: &str) -> String {
+    let n = flynnos_items::plan::parse_id(&**t.reader().schema(), id).unwrap();
+    t.reader().read(|v, _| format!("v:{}", v.items[&n].version))
+}
+
+/// How many assets still wait.
+fn still_waiting(t: &Tron<MemStore>) -> usize {
+    t.reader().read(|v, _| {
+        v.items
+            .values()
+            .filter(|i| i.kind == "asset" && flynnos_assets::computed::waits_for_owner(v, i))
+            .count()
+    })
+}
+
+fn owner() -> Principal {
+    Principal::web_owner("flynn", "portal:s-1", CRED)
+}
+
+/// FT-2012, Flynn's yes 2026-12-30: one check confirms a list of up to 25.
+#[test]
+fn one_step_up_confirms_up_to_25_assets_and_names_each_in_the_digest() {
+    let t = boot();
+    let ops = waiting_assets(&t, 25);
+    let me = owner();
+    let list = Value::Array(ops.clone());
+    // another id or version in any one op is another action, and approving
+    // that one applies nothing
+    for (i, (key, other)) in [("id", "AS-99"), ("expected_version", "v:99")]
+        .into_iter()
+        .enumerate()
+    {
+        let p = t.plan(&me, &list, None).unwrap_or_else(|r| panic!("{r:?}"));
+        let mut changed = list.clone();
+        changed[24][key] = json!(other);
+        let changed =
+            flynnos_tron::step_up::action_digest("portal:s-1", p.n, &changed, &p.planned.digest);
+        assert_ne!(t.step_up_action(&me, p.n).unwrap(), changed);
+        let done = t.apply_step_up(&me, p.n, &format!("k-tampered-{i}"), &changed);
+        assert!(!matches!(done, Ok(Done::Applied(_))), "{done:?}");
+    }
+    let p = t.plan(&me, &list, None).unwrap_or_else(|r| panic!("{r:?}"));
+    let action = t.step_up_action(&me, p.n).unwrap();
+    assert_eq!(
+        action,
+        flynnos_tron::step_up::action_digest("portal:s-1", p.n, &list, &p.planned.digest)
+    );
+    assert_eq!(still_waiting(&t), 25);
+    let rc = match t.apply_step_up(&me, p.n, "k-all", &action).unwrap() {
+        Done::Applied(a) => a.committed.no,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(still_waiting(&t), 0);
+    assert_eq!(
+        t.reader()
+            .read(|v, _| v.journal[&rc].blob["passkey"].clone()),
+        json!(CRED)
+    );
+}
+
+#[test]
+fn a_list_with_anything_but_versioned_confirms_of_assets_is_refused_whole() {
+    let t = boot();
+    let ops = waiting_assets(&t, 26);
+    let good = ops[0].clone();
+    let agent = Principal::mcp("claude", "s1");
+    run(
+        &t,
+        &agent,
+        json!([{"op":"create","kind":"task","fields":{"title":"Synthetic task"}}]),
+        "k-task-1",
+    );
+    let task = json!({"op":"confirm","id":"FT-1","expected_version":shown(&t, "FT-1")});
+    let mut unversioned = ops[1].clone();
+    unversioned
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_version");
+    let update =
+        json!({"op":"update","id":"AS-2","expected_version":shown(&t, "AS-2"),"set":{"name":"x"}});
+    let bad = [
+        // a non-confirm op in the list
+        json!([good, update]),
+        json!([good, {"op":"add_category","code":"synth","label":"Synth"}]),
+        // a confirm of something that is not an asset, mixed with one that is
+        json!([good, task]),
+        // no version
+        json!([good, unversioned]),
+        // the same asset twice, however it is spelled
+        json!([good, good]),
+        json!([good, {"op":"confirm","id":"as-1","expected_version":good["expected_version"]}]),
+        // a 26th
+        Value::Array(ops.clone()),
+    ];
+    for list in bad {
+        let r = t.plan(&owner(), &list, None).unwrap_err();
+        assert!(
+            r.problems.iter().any(|p| p.code == "not_permitted"),
+            "{list}: {r:?}"
+        );
+        assert!(
+            t.apply_inline(&owner(), &list, "k-bad-list").is_err(),
+            "{list}"
+        );
+    }
+    assert_eq!(still_waiting(&t), 26, "nothing was written");
+}
+
+#[test]
+fn one_asset_changed_after_the_check_refuses_the_whole_list() {
+    let t = boot();
+    let ops = waiting_assets(&t, 3);
+    let me = owner();
+    let list = Value::Array(ops);
+    let p = t.plan(&me, &list, None).unwrap_or_else(|r| panic!("{r:?}"));
+    let action = t.step_up_action(&me, p.n).unwrap();
+    run(
+        &t,
+        &Principal::mcp("claude", "s1"),
+        json!([{"op":"update","id":"AS-2","expected_version":shown(&t, "AS-2"),"set":{"serial":"SYNTH-NEW"}}]),
+        "k-change-1",
+    );
+    let done = t.apply_step_up(&me, p.n, "k-late", &action);
+    assert!(!matches!(done, Ok(Done::Applied(_))), "{done:?}");
+    assert_eq!(still_waiting(&t), 3, "not one of them was confirmed");
+    // and it can no longer be planned as it was shown
+    let r = t.plan(&me, &list, None).unwrap_err();
+    assert_eq!(r.problems[0].code, "conflict", "{r:?}");
+    assert_eq!(r.problems[0].path, "/ops/1/expected_version");
+}

@@ -1,6 +1,6 @@
 // Editing an asset on its page (FT-2012). The form holds every plain field as
 // text; a save is one update op with only what changed, pinned to the version
-// the page read. The page is never sent a serial or a plate, so those two boxes
+// the page read. The page is never sent a serial, plate or VIN, so those boxes
 // start empty and an empty one changes nothing: typing replaces what is kept.
 
 import { allows, amountOf } from './assets';
@@ -12,7 +12,7 @@ const PLAIN = ['name', 'type', 'lifecycle', 'make', 'model', 'purchase_date', 'w
 /** The fields that are kept hidden: written, never read back. */
 export const HIDDEN = ['serial', 'plate'] as const;
 
-export type AssetForm = Record<(typeof PLAIN)[number] | (typeof HIDDEN)[number] | 'price' | 'currency' | 'tags', string>;
+export type AssetForm = Record<(typeof PLAIN)[number] | (typeof HIDDEN)[number] | 'vin' | 'price' | 'currency' | 'tags', string>;
 
 const valueOf = (item: ItemResponse, name: string): unknown => item.fields.find((f) => f.name === name)?.value;
 const textOf = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -27,6 +27,7 @@ export function formOf(item: ItemResponse): AssetForm {
     tags: Array.isArray(tags) ? tags.join(', ') : '',
     serial: '',
     plate: '',
+    vin: '',
   } as AssetForm;
   for (const f of PLAIN) form[f] = textOf(valueOf(item, f));
   return form;
@@ -41,6 +42,7 @@ const LABELS: Record<keyof AssetForm, string> = {
   model: 'Model',
   serial: 'Serial number',
   plate: 'Licence plate',
+  vin: 'VIN',
   tire_size: 'Tire size',
   fuel: 'Fuel',
   battery_profile: 'Battery profile',
@@ -78,6 +80,8 @@ export function dropped(before: AssetForm, after: AssetForm): string[] {
 /**
  * The update that takes the item from `before` to `after`, pinned to `v`;
  * null when nothing changed. An emptied field is unset (never the name).
+ * `unset` names are sent in alphabetical order, so the same edit is always the
+ * same op, whatever order the form's fields are walked in.
  */
 export function assetUpdate(id: string, v: string, before: AssetForm, after: AssetForm): Record<string, unknown> | null {
   const set: Record<string, unknown> = {};
@@ -94,6 +98,9 @@ export function assetUpdate(id: string, v: string, before: AssetForm, after: Ass
     if (now) set[f] = now;
     else if (f !== 'name') unset.push(f);
   }
+  // the VIN is one of the ids kept for other systems; the server keeps the rest
+  const vin = after.vin.trim();
+  if (vin && vin !== before.vin && allows('vin', after.type)) set.external_ids = { vin };
   const currency = after.currency.trim().toUpperCase();
   if (after.price.trim() === '') {
     if (before.price) unset.push('price');
@@ -107,6 +114,7 @@ export function assetUpdate(id: string, v: string, before: AssetForm, after: Ass
     if (tags.length > 0) set.tags = tags;
     else unset.push('tags');
   }
+  unset.sort();
   if (Object.keys(set).length === 0 && unset.length === 0) return null;
   return { op: 'update', id, expected_version: v, ...(Object.keys(set).length > 0 ? { set } : {}), ...(unset.length > 0 ? { unset } : {}) };
 }

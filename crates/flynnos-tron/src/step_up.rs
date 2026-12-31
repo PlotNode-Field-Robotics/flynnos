@@ -6,7 +6,8 @@
 //! each in exactly this shape, and refuses any batch with anything else
 //! (`not_permitted`, nothing planned). One step-up approves exactly one action:
 //! a list of two or more ops is refused, so one touch never approves a batch,
-//! except the two records of one device accept (see [`accept_shape`]):
+//! except the two records of one device accept (see [`accept_shape`]) and a
+//! list of asset confirms (below):
 //!
 //! | op | shape | what it is |
 //! |---|---|---|
@@ -18,6 +19,15 @@
 //! | `answer` | `{"op":"answer","id":"FT-n","expected_version":"v:n","answer":"<his words>"}` (+ `reason`) | answer a question (FT-1262, FT-1940): the question is open or asked, the answer is one of its choices or his own words (not blank), and the version is the one the page showed |
 //! | `pin` / `unpin` | `{"op":"update","id":"CDX-n","expected_version":"v:n","set":{"pinned":true}}` (+ `reason`) | pin or unpin a Codex article (CLU CDX-002, FT-1557): the article is live, `set` holds `pinned` and nothing else, and the version is the one the page showed. Any other `update` is refused |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
+//!
+//! **Many assets on one check** (FT-2012, Flynn's yes 2026-12-30). A list of
+//! two to [`CONFIRM_BATCH_MAX`] ops is taken only when every op is a
+//! `confirm` of a live asset that names the version shown
+//! (`expected_version`), and no asset is named twice. Anything else in the
+//! list, or one op more, refuses the whole list before any passkey prompt.
+//! The action digest names every id and version. An asset that changed
+//! between the check and the apply refuses the whole list: nothing is
+//! written.
 //!
 //! The category ops take a top-level code only: a code with a dot
 //! (`home.solar`) is refused here, because a person needs no step-up for a
@@ -63,6 +73,10 @@ const PIN_KIND: &str = "article";
 
 /// The kind a step-up `confirm` may target.
 pub const CONFIRM_KIND: &str = "asset";
+
+/// The most assets one passkey check confirms (FT-2012, Flynn's yes
+/// 2026-12-30). The only list of ops a step-up runs, besides a device accept.
+pub const CONFIRM_BATCH_MAX: usize = 25;
 
 /// The status a question has before it is asked (a step-up may answer it
 /// then, or once it is asked, the question kind's `asked` status).
@@ -301,7 +315,16 @@ pub(crate) fn check(
             }),
         };
     }
-    // a pin or an answer is for the version that was shown, exactly: the
+    let mut problems = Vec::new();
+    if list.is_empty() {
+        problems.push(not_permitted("/ops".into(), "a step-up needs an op"));
+    }
+    if list.len() > 1
+        && let Some(why) = refuse_list(schema, list)
+    {
+        return Err(Refused::one(not_permitted("/ops".into(), why)));
+    }
+    // a pin, an answer or a confirm is for the version that was shown, exactly: the
     // planner would plan a stale one again when the fields do not overlap
     // (FT-1557, FT-1940)
     if let Some(p) = stale_pin(schema, view, ops) {
@@ -310,19 +333,6 @@ pub(crate) fn check(
             lead: Some("conflict"),
             ..Default::default()
         });
-    }
-    let mut problems = Vec::new();
-    if list.is_empty() {
-        problems.push(not_permitted("/ops".into(), "a step-up needs an op"));
-    }
-    if list.len() > 1 {
-        return Err(Refused::one(not_permitted(
-            "/ops".into(),
-            format!(
-                "a passkey step-up approves exactly one op; this list has {}",
-                list.len()
-            ),
-        )));
     }
     for (i, op) in list.iter().enumerate() {
         let path = format!("/ops/{i}");
@@ -349,12 +359,17 @@ pub(crate) fn check(
     }
 }
 
-/// The conflict of a pin, unpin, answer or confirm whose item is no longer at the
-/// version that was shown.
+/// The conflict of a pin, unpin, answer or confirm whose item is no longer at
+/// the version that was shown. In a list of confirms one such asset is the
+/// conflict of the whole list.
 pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option<Problem> {
-    let [op] = ops.as_array()?.as_slice() else {
-        return None;
-    };
+    ops.as_array()?
+        .iter()
+        .enumerate()
+        .find_map(|(i, op)| stale_op(schema, view, i, op))
+}
+
+fn stale_op(schema: &dyn Schema, view: &View, i: usize, op: &Value) -> Option<Problem> {
     let ("pin" | "unpin" | "answer" | "confirm", target) = op_target(op)? else {
         return None;
     };
@@ -367,11 +382,41 @@ pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option
     let now = flynnos_items::engine::version_token(it.version);
     (now != *shown).then(|| {
         Problem::new(
-            "/ops/0/expected_version",
+            format!("/ops/{i}/expected_version"),
             "conflict",
             format!("{id} changed since it was shown (now {now}); nothing was written"),
         )
     })
+}
+
+/// Why a list of two or more ops may not run on one check, if it may not.
+/// The targets themselves are judged op by op after this.
+fn refuse_list(schema: &dyn Schema, list: &[Value]) -> Option<String> {
+    let confirms = list
+        .iter()
+        .all(|op| matches!(op_target(op), Some(("confirm", t)) if t.len() == 2));
+    if !confirms {
+        return Some(format!(
+            "a passkey step-up approves exactly one op, or a list of asset confirms that each name their version; this list of {} is neither",
+            list.len()
+        ));
+    }
+    if list.len() > CONFIRM_BATCH_MAX {
+        return Some(format!(
+            "one passkey check confirms at most {CONFIRM_BATCH_MAX} assets; this list has {}",
+            list.len()
+        ));
+    }
+    // by number, so two spellings of one id are still one asset
+    let mut seen = std::collections::BTreeSet::new();
+    for op in list {
+        let (_, target) = op_target(op)?;
+        let id = flynnos_items::plan::parse_id(schema, target.first()?).ok();
+        if id.is_some_and(|id| !seen.insert(id)) {
+            return Some("a list of confirms names each asset once".into());
+        }
+    }
+    None
 }
 
 /// Why a step-up may not run this device accept, if it may not: the new
