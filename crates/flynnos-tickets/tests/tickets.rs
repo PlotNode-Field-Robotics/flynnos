@@ -3046,3 +3046,48 @@ fn ft1940_a_person_on_the_portal_drops_an_asked_question_with_a_reason() {
     assert_eq!(t.status(&id), "dropped");
     assert!(t.item(&id).closed.is_some());
 }
+
+/// FT-2022: a wait set by hand is not lost under an ask: it is listed again
+/// once the question is answered.
+#[test]
+fn a_hand_set_wait_returns_after_the_answer() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"move it","status":"waiting","waiting_on":"owner"}),
+    );
+    let c = t.run(&a, json!([{"op":"ask","on":[task],"subject":"Which way?"}]));
+    let q = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    t.run(
+        &o,
+        json!([{"op":"answer","id":q,"expected_version":t.v(&q),"answer":"left"}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+}
+
+/// FT-2022: put off means until the day, and on the day it waits again.
+#[test]
+fn a_put_off_ticket_waits_again_on_the_day_itself() {
+    let t = boot();
+    let a = agent();
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"plug it in","status":"waiting","waiting_on":"owner","start":"2027-03-10"}),
+    );
+    let n = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &task).unwrap();
+    let start = days_from_civil(2027, 3, 10);
+    let on = |day: i64| {
+        t.tron
+            .reader()
+            .read(|v, _| computed::lane_on(v, &v.items[&n], day, day * DAY_MS))
+    };
+    assert_eq!(on(start - 1), Some("blocked_waiting"));
+    assert_eq!(on(start), Some("needs_flynn"));
+    assert_eq!(on(start + 1), Some("needs_flynn"));
+}

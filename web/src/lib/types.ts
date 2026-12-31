@@ -245,6 +245,16 @@ export interface NeedsRow {
   /** A question that waits for his answer, with its choices. */
   asked?: boolean;
   choices?: string[];
+  /** The newest comment's number; a later one shows a cleared notice again. */
+  comment_no?: number;
+  /** He cleared its notice at this version: still waiting, just not listed. */
+  cleared?: boolean;
+}
+
+/** One group of the Focus section: how many, and the newest few. */
+export interface FocusGroup {
+  total: number;
+  rows: NeedsRow[];
 }
 
 export interface LoopRow {
@@ -271,6 +281,8 @@ export interface DigestResponse {
   rolled: { readings: number; checkpoints: number };
   hidden_groups: number;
   needs_flynn: { total: number; rows: NeedsRow[] };
+  /** The Focus groups; an older server sends none. */
+  focus?: { asks: FocusGroup; doing: FocusGroup; waiting: FocusGroup };
   open_loops: { total: number; rows: LoopRow[] };
 }
 

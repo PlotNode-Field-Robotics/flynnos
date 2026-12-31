@@ -1,13 +1,17 @@
 // The days of the waiting list (FT-2022). Pure code.
 
+import { homeDay } from './zone';
+
 /** The longest "Not now": after it the item is asked again (the bell stays truthful). */
 export const MAX_PUT_OFF_DAYS = 30;
 
-/** The local day `days` from now, as a date field holds it. */
+/**
+ * The day `days` from today, as a date field holds it. Today is the day in the
+ * home zone, which is what the server compares a `start` with.
+ */
 export function dayIn(days: number, now: Date = new Date()): string {
-  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
-  const two = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const [y = 0, m = 1, d = 1] = homeDay(now.getTime()).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
 }
 
 /** How long it has waited, in whole days or hours. */

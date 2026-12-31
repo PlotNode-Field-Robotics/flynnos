@@ -66,7 +66,7 @@ test('Not now is still gone when the list is read from the server again', async 
   let reads = 0;
   await page.route(/\/home\/digest(\?|$)/, (route) => {
     reads += 1;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = new Date().toLocaleDateString('en-CA'); // the day here, as the page counts it
     const off = ops(state).filter((o) => o.op === 'update' && o.set?.start > today).map((o) => o.id);
     const rows = [TASK, LAMP2].filter((r) => !off.includes(r.id));
     return route.fulfill({ json: { ...state.home.digest, needs_flynn: { total: rows.length, rows } } });
@@ -164,3 +164,30 @@ test('a failed write keeps the row and says why', async ({ page }) => {
   await expect(row(page, 'FT-950')).toBeVisible();
   await expect(list(page).getByRole('button', { name: 'Undo FT-950' })).toHaveCount(0);
 });
+
+for (const [status, error] of [
+  [429, 'rate_limited'],
+  [503, 'busy'],
+] as const) {
+  test(`an Undo the server is too busy for (${status}) is offered again, and then works`, async ({ page }) => {
+    const state = newState({ signedIn: true });
+    waiting(state, [TASK]);
+    await openList(page, state);
+    await group(page, 'FT-950').getByRole('button', { name: 'Done' }).click();
+    await expect(list(page)).toContainText('FT-950 handed back.');
+    state.planRefuse = { status, error };
+    const undo = list(page).getByRole('button', { name: 'Undo FT-950' });
+    await undo.click();
+    await expect(list(page).getByRole('alert')).toContainText('was not undone');
+    await expect(undo).toBeVisible();
+    expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
+    // Done is still in force: the first Undo never got through
+    const lands = () => (state.items.find((i) => i.id === 'FT-950') as unknown as Obj).status;
+    expect(lands()).toBe('todo');
+    state.planRefuse = null;
+    await undo.click();
+    await expect(undo).toHaveCount(0);
+    await expect.poll(lands).not.toBe('todo');
+    expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
+  });
+}
