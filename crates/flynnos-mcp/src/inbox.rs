@@ -3,7 +3,6 @@
 //! the text goes on stdin to a fixed program and is not kept here.
 
 use crate::core::Core;
-use crate::reach::text as field;
 use crate::result::{error, read_ok};
 use flynnos_devices::inbox::{self, Said};
 use flynnos_devices::reach::{Failed, Machine, Trouble, quoted};
@@ -25,7 +24,7 @@ fn look(dev: &str) -> Value {
 /// A put as `device check` and `stop` see it: only the record, since the
 /// device keeps no job of it. One with no outcome is unknown.
 pub(crate) fn put_json(no: u64, j: &JobOf) -> Value {
-    let unknown = j.state == UNKNOWN || j.state == "running";
+    let unknown = j.state == UNKNOWN;
     let mut o = json!({"device": j.device, "job": job_id(no),
         "state": if unknown { UNKNOWN } else { j.state.as_str() },
         "ok": if unknown { Value::Null } else { json!(j.ok) },
@@ -52,66 +51,6 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// Why `m` may take no file from here.
-    fn no_inbox(&self, m: &Machine) -> Option<CallToolResult> {
-        let home = self.arcade_home();
-        let loopback = |a: &String| {
-            a.eq_ignore_ascii_case("localhost")
-                || a.parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        };
-        let arcade = home
-            .is_some_and(|h| h.id == m.id || h.host_keys.iter().any(|k| m.host_keys.contains(k)))
-            || m.addresses.iter().any(loopback);
-        // Home Assistant's key names its device, whatever the record says
-        let holds_ha_key = self.ha_key.as_deref().is_some_and(
-            |k| !matches!(flynnos_ha::key_owner(k), Ok(o) if o.as_ref() != Some(&m.id)),
-        );
-        let why = if arcade {
-            Some("it is ARCADE itself")
-        } else if holds_ha_key {
-            Some("it may be the device Home Assistant's key is for")
-        } else {
-            self.store.read(|v, _| {
-                let it = v.items.values().find(|it| {
-                    it.kind == flynnos_records::kinds::DEVICE
-                        && flynnos_items::ids::display(it.id) == m.id
-                });
-                let Some(it) = it else {
-                    return Some("its record is gone");
-                };
-                // not the host keys: random letters can spell anything
-                let record = [
-                    "name",
-                    "job",
-                    "system",
-                    "notes",
-                    "plugin",
-                    "config_id",
-                    "tags",
-                    "addresses",
-                ]
-                .iter()
-                .filter_map(|f| it.fields.get(*f))
-                .map(Value::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-                inbox::device_problem(field(it, "system"), &record)
-            })
-        };
-        why.map(|why| {
-            error(
-                "not_permitted",
-                format!(
-                    "{} ({}) takes no text file: {why}. Nothing was sent",
-                    m.name, m.id
-                ),
-                json!({"device": m.id}),
-                &[],
-            )
-        })
-    }
-
     /// `device_copy` with `text`. The caller has passed the device door and
     /// may write.
     pub(crate) fn inbox_put(&self, args: &Value, actor: &Actor) -> CallToolResult {
@@ -146,6 +85,14 @@ where
         if let Some(p) = inbox::text_problem(text.as_bytes()) {
             return bad(format!("the file is refused: {p}. Nothing was sent"));
         }
+        if self.inbox.is_empty() {
+            return error(
+                "not_supported",
+                "putting text files on devices is off: the server's config lists no machine for it ([devices] inbox). Only the owner can add one, on ARCADE. Nothing was sent",
+                json!({}),
+                &[],
+            );
+        }
         let reach = self.reach.as_ref().expect("checked by the door");
         let hide = reach.masker();
         if hide.hits(text) || hide.hits(name) {
@@ -158,9 +105,31 @@ where
             Ok(m) => m,
             Err(r) => return r,
         };
-        if let Some(r) = self.not_a_shell(&m).or_else(|| self.no_inbox(&m)) {
+        if let Some(r) = self.not_a_shell(&m) {
             return r;
         }
+        let refuse = |why: &str| {
+            error(
+                "not_permitted",
+                format!(
+                    "{} ({}) takes no text file: {why}. Nothing was sent",
+                    m.name, m.id
+                ),
+                json!({"device": m.id}),
+                &[],
+            )
+        };
+        if self
+            .arcade_home()
+            .is_some_and(|h| h.id == m.id || h.host_keys.iter().any(|k| m.host_keys.contains(k)))
+        {
+            return refuse("it is ARCADE itself");
+        }
+        let Some(listed) = inbox::only_listed(&m, &self.inbox) else {
+            return refuse(
+                "its SSH host key is not on the server's [devices] inbox list, which only the owner changes, on ARCADE",
+            );
+        };
         let who = self.principal(actor);
         let hash = sha256_hex(text.as_bytes());
         let size = text.len();
@@ -184,7 +153,7 @@ where
                 .is_ok()
         };
         let out = reach.feed(
-            &m,
+            &listed,
             self.tron.reader().now_ms(),
             inbox::command(name, stem, ending, size, &hash),
             text.as_bytes(),
@@ -226,6 +195,9 @@ where
                     json!({"device": m.id, "job": job_id(no), "untrusted_device_data": true}),
                     &[],
                 )
+            }
+            Said::Wrote { path, .. } if !inbox::path_ok(path, name, stem, ending) => {
+                unknown("the device named a path that is not in the inbox")
             }
             Said::Wrote { sha256, path } if sha256 != hash => {
                 let said = hide.text(&format!("the file at {path} is not what was sent"));

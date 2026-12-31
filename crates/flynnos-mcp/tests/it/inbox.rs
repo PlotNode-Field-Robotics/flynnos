@@ -1,5 +1,5 @@
-//! `device_copy` with `text` (FT-2027): what is refused before anything is
-//! sent, the record around a put, and a dropped connection. The program on the
+//! `device_copy` with `text` (FT-2027): only machines on the server's list
+//! get a file, what is refused before anything is sent, the record around a put, and a dropped connection. The program on the
 //! device is tested in flynnos-devices. Synthetic data only.
 
 use crate::common;
@@ -12,9 +12,19 @@ use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Tron, TronConfig};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Synthetic host keys: the key type and 32 equal bytes.
+const BENCH: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+const OTHER: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC";
+
+fn print_of(key: &str) -> String {
+    flynnos_devices::fingerprint::of(key).expect("a key line")
+}
 
 /// A ledger that can stop taking records.
 struct Ledger {
@@ -48,6 +58,8 @@ enum Answer {
     #[default]
     Wrote,
     WrongHash,
+    /// Names a file that is not in the inbox.
+    Elsewhere,
     Refuses,
     /// Ends with no word.
     Silent,
@@ -62,6 +74,8 @@ struct Fake {
     answer: Mutex<Answer>,
     /// (command, stdin)
     got: Mutex<Vec<(String, Vec<u8>)>>,
+    /// The known_hosts file of each call, as it was then.
+    pins: Mutex<Vec<String>>,
 }
 
 impl Carry for Fake {
@@ -70,6 +84,18 @@ impl Carry for Fake {
     }
     fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
         let command = args.last().unwrap().clone();
+        assert!(
+            args.iter().any(|a| a == "StrictHostKeyChecking=yes"),
+            "{args:?}"
+        );
+        let file = args
+            .iter()
+            .find_map(|a| a.strip_prefix("UserKnownHostsFile="))
+            .unwrap();
+        self.pins
+            .lock()
+            .unwrap()
+            .push(std::fs::read_to_string(file).unwrap());
         self.got
             .lock()
             .unwrap()
@@ -88,6 +114,7 @@ impl Carry for Fake {
                 format!("flynnos-inbox ok {} {path}\n", "0".repeat(64)),
                 "",
             ),
+            Answer::Elsewhere => out(0, format!("flynnos-inbox ok {hash} /etc/notes.md\n"), ""),
             Answer::Refuses => out(6, "flynnos-inbox no FlynnOS-inbox is a link\n".into(), ""),
             Answer::Silent => out(0, String::new(), ""),
             Answer::Ssh(e) => out(255, String::new(), e),
@@ -102,7 +129,19 @@ struct Rig {
     full: Arc<AtomicBool>,
 }
 
+/// A server that lists the bench's key only.
 fn rig() -> Rig {
+    rig_listing(vec![print_of(BENCH)])
+}
+
+fn rig_listing(inbox: Vec<String>) -> Rig {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "inbox-it-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(dir.join("known")).unwrap();
     let zone = HomeZone::default();
     let full = Arc::new(AtomicBool::new(false));
     let tron = Tron::boot(
@@ -117,7 +156,7 @@ fn rig() -> Rig {
     )
     .unwrap();
     let fake = Arc::new(Fake::default());
-    let reach = Reach::with_carry(std::path::Path::new("/nowhere"), fake.clone());
+    let reach = Reach::with_carry(&dir, fake.clone());
     let core = Core::new(
         Arc::new(tron),
         Config {
@@ -127,7 +166,8 @@ fn rig() -> Rig {
             time_zone: zone,
         },
     )
-    .with_reach(Some(Arc::new(reach)));
+    .with_reach(Some(Arc::new(reach)))
+    .with_inbox(inbox);
     Rig { core, fake, full }
 }
 
@@ -144,23 +184,22 @@ impl Rig {
         assert!(!err, "{name}: {v}");
         v
     }
-    /// A device on the list and ready; its id.
-    fn device(&self, name: &str, system: &str, job: &str, address: &str) -> String {
+    /// A device on the list and ready, showing `key`.
+    fn device(&self, name: &str, system: &str, address: &str, keys: &[&str]) {
         let p = self.ok(
             "plan",
             json!({"ops": [{"op": "create", "kind": "device", "fields": {"name": name,
-                "job": job, "system": system, "addresses": [address]}}]}),
+                "job": "synthetic", "system": system, "addresses": [address],
+                "host_keys": keys}}]}),
         );
         self.ok(
             "apply",
             json!({"plan_id": p["plan_id"], "idempotency_key": format!("k-create-{name}")}),
         );
-        self.ok("device", json!({"do": "accept", "device": name}))["device"]
-            .as_str()
-            .map_or_else(|| name.to_owned(), str::to_owned)
+        self.ok("device", json!({"do": "accept", "device": name}));
     }
     fn bench(&self) {
-        self.device("bench", "Synthetic Linux", "test bench", "bench.example");
+        self.device("bench", "Synthetic Linux", "bench.example", &[BENCH]);
     }
     fn put(&self, args: Value) -> (Value, bool) {
         self.call(&common::agent("desk-a"), "device_copy", args)
@@ -329,40 +368,86 @@ fn bad_names_texts_and_arguments_are_refused_before_anything() {
 }
 
 #[test]
-fn only_a_mac_a_pi_or_linux_may_take_a_file() {
-    for (system, job, address, words) in [
-        (
-            "Home Assistant OS 13",
-            "home",
-            "ha.example",
-            "Home Assistant",
-        ),
-        (
-            "Arch Linux ARM",
-            "PiKVM for the desk",
-            "kvm.example",
-            "PiKVM",
-        ),
-        (
-            "Debian GNU/Linux 12",
-            "drives the solar charger",
-            "s.example",
-            "solar",
-        ),
-        (
-            "Debian GNU/Linux 12",
-            "battery monitor",
-            "b.example",
-            "solar or battery",
-        ),
-        ("", "mystery box", "m.example", "does not say"),
-        ("Windows 11", "desk", "w.example", "does not say"),
-        ("Debian GNU/Linux 12", "the server", "127.0.0.1", "ARCADE"),
-    ] {
-        let r = rig();
-        r.device("odd", system, job, address);
-        r.refused(put("odd"), "not_permitted", words);
-    }
+fn only_a_listed_host_key_gets_a_file_and_only_that_key_is_trusted() {
+    let r = rig();
+    r.device("other", "Synthetic Linux", "o.example", &[OTHER]);
+    r.refused(put("other"), "not_permitted", "inbox list");
+
+    // a record with a listed and an unlisted key: the call trusts the listed one
+    let r = rig();
+    r.device("bench", "Synthetic Linux", "bench.example", &[OTHER, BENCH]);
+    let (v, err) = r.put(put("bench"));
+    assert!(!err, "{v}");
+    let pins = r.fake.pins.lock().unwrap().clone();
+    assert_eq!(pins, [format!("DV-1-inbox {BENCH}\n")]);
+    assert!(r.fake.got.lock().unwrap()[0].0.starts_with("sh -c "));
+
+    // a record with no host key at all is never contacted
+    let r = rig();
+    r.device("bare", "Synthetic Linux", "bare.example", &[]);
+    r.refused(put("bare"), "not_permitted", "inbox list");
+}
+
+#[test]
+fn home_assistant_relabelled_or_listed_twice_is_still_refused() {
+    let r = rig();
+    // the box says it is a Pi: its record decides nothing
+    r.device("pi", "Debian GNU/Linux 12", "ha.example", &[OTHER]);
+    r.refused(put("pi"), "not_permitted", "inbox list");
+    // a second record for the same box, under another address
+    r.device("pi two", "Raspbian", "192.0.2.6", &[OTHER]);
+    r.refused(put("pi two"), "not_permitted", "inbox list");
+}
+
+#[test]
+fn an_empty_list_turns_it_off_and_arcade_is_refused_even_when_listed() {
+    let r = rig_listing(Vec::new());
+    r.bench();
+    r.refused(put("bench"), "not_supported", "[devices] inbox");
+
+    let r = rig();
+    r.device("arcade", "Synthetic Linux", "localhost", &[BENCH]);
+    r.refused(put("arcade"), "not_permitted", "ARCADE");
+}
+
+#[test]
+fn a_path_outside_the_inbox_is_unknown_and_gets_no_undo() {
+    let r = rig();
+    r.bench();
+    *r.fake.answer.lock().unwrap() = Answer::Elsewhere;
+    let (v, err) = r.put(put("bench"));
+    assert!(err && v["error"]["state"] == "unknown", "{v}");
+    assert!(!v.to_string().contains("rm "), "{v}");
+}
+
+#[test]
+fn a_put_with_no_outcome_is_among_the_callers_recent_jobs() {
+    let r = rig();
+    r.bench();
+    let who = common::agent("desk-a");
+    let actor = who.actor.clone().unwrap();
+    let p = flynnos_tron::principal::Principal::mcp_accept(actor.agent, actor.session);
+    let reach = Reach::with_carry(std::path::Path::new("/nowhere"), r.fake.clone());
+    let m = flynnos_devices::reach::Machine {
+        id: "DV-1".into(),
+        name: "bench".into(),
+        addresses: vec![],
+        port: 22,
+        login: "claude".into(),
+        host_keys: vec![],
+    };
+    r.core
+        .tron
+        .device_record_put(&p, &reach, &m, "notes.md", 1, &"0".repeat(64), "synthetic")
+        .unwrap();
+    assert_eq!(r.core.tron.device_job(1).unwrap().state, "unknown");
+    let b = r.ok("brief", json!({}));
+    let jobs = &b["devices"]["your_jobs"];
+    assert_eq!(
+        (&jobs[0]["job"], &jobs[0]["state"]),
+        (&json!("J-1"), &json!("unknown")),
+        "{b}"
+    );
 }
 
 #[test]

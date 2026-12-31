@@ -193,6 +193,9 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             // else started; an error is the text `run` would print.
             let ctx = context(cli)?;
             println!("ok: {}", ctx.config_file.display());
+            for why in &ctx.config.inbox.ignored {
+                println!("warning: devices.inbox {why}; it is ignored");
+            }
             Ok(0)
         }
         Command::Verify => crate::verify::run(&context(cli)?),

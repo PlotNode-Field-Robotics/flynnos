@@ -361,7 +361,8 @@ fn serve_mcp_socket(
                 .as_ref()
                 .map(|_| rt.dirs.data.join("kora").join(kora::windows::DIR_NAME)),
         )
-        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data))
+        .with_inbox(rt.config.inbox.keys.clone()),
     );
 
     logging::info(
@@ -522,7 +523,8 @@ fn serve_remote(
                 .as_ref()
                 .map(|_| rt.dirs.data.join("kora").join(kora::windows::DIR_NAME)),
         )
-        .with_ha_key(crate::devices::ha_key(&rt.dirs.data)),
+        .with_ha_key(crate::devices::ha_key(&rt.dirs.data))
+        .with_inbox(rt.config.inbox.keys.clone()),
     );
 
     let state = Arc::new(remote::Remote::new(
@@ -814,6 +816,9 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
             "settings that no longer do anything are ignored: remove them",
             &[("keys", &ctx.config.retired_keys.join(", "))],
         );
+    }
+    for why in &ctx.config.inbox.ignored {
+        logging::warn("devices.inbox entry ignored", &[("why", why)]);
     }
     let devices = crate::devices::build_with(&ctx.config, data, &health)?;
     let local_root = crate::owner::LocalRoot::new();

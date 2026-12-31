@@ -1,9 +1,9 @@
 //! Text put on a device (FT-2027): `device_copy` with `text` writes one small
 //! plain text file into [`FOLDER`] in the home folder of the device's login,
-//! and nowhere else. Here: what may be sent, to which kind of device, and the
-//! fixed program that writes it. The text travels on stdin; no shell reads it.
+//! and nowhere else. Here: what may be sent, to which machines, and the fixed
+//! program that writes it. The text travels on stdin; no shell reads it.
 
-use crate::reach::quoted;
+use crate::reach::{Machine, quoted};
 
 /// The one folder, in the home folder of the device's login.
 pub const FOLDER: &str = "FlynnOS-inbox";
@@ -63,34 +63,71 @@ pub fn text_problem(b: &[u8]) -> Option<&'static str> {
     (bzip || tar || archive.iter().any(|h| b.starts_with(h))).then_some("it starts like an archive")
 }
 
-/// May a device with this record take a file? `system` says what it runs,
-/// `record` is every word of its record (name, job, system, notes, tags).
-/// Anything in doubt is refused.
-pub fn device_problem(system: &str, record: &str) -> Option<&'static str> {
-    let flat = |s: &str| s.to_lowercase().replace(['-', '_'], " ");
-    let (system, record) = (flat(system), flat(record));
-    let says = |words: &[&str]| words.iter().any(|w| record.contains(w));
-    if says(&["home assistant", "homeassistant", "hassos", "haos"]) {
-        return Some("its record says Home Assistant");
+/// `[devices] inbox` of the server's config: the SSH host keys of the machines
+/// that may receive a file, by fingerprint. The one thing that decides; a
+/// device's record does not. Empty: nothing is put anywhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Allowed {
+    /// `SHA256:...`, as `ssh-keygen -l` prints it.
+    pub keys: Vec<String>,
+    /// What is wrong with each entry that was left out, for `check-config`.
+    pub ignored: Vec<String>,
+}
+
+/// An entry is a fingerprint, alone or followed by `# a note`. A malformed or
+/// repeated one is left out and said.
+pub fn allowed(entries: &[String]) -> Allowed {
+    let mut a = Allowed::default();
+    for (i, e) in entries.iter().enumerate() {
+        let n = i + 1;
+        let (key, rest) = e
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((e.trim(), ""));
+        let shaped = key.strip_prefix("SHA256:").is_some_and(|h| {
+            h.len() == 43
+                && h.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/'))
+        });
+        if !shaped || !(rest.is_empty() || rest.trim_start().starts_with('#')) {
+            a.ignored.push(format!(
+                "entry {n} is not a SHA256: fingerprint with an optional # note"
+            ));
+        } else if a.keys.iter().any(|k| k == key) {
+            a.ignored
+                .push(format!("entry {n} repeats an earlier fingerprint"));
+        } else {
+            a.keys.push(key.to_owned());
+        }
     }
-    if says(&["pikvm", "kvmd"]) {
-        return Some("its record says it is a PiKVM");
-    }
-    if says(&["solar", "batter", "inverter", "eg4", "charge controller"]) {
-        return Some("its record names solar or battery equipment");
-    }
-    let known = [
-        "macos",
-        "mac os",
-        "raspberry",
-        "raspbian",
-        "linux",
-        "debian",
-        "ubuntu",
-        "fedora",
-    ];
-    (!known.iter().any(|w| system.contains(w)))
-        .then_some("its record's system does not say it is a Mac, a Raspberry Pi or Linux")
+    a
+}
+
+/// `m` with only the host keys that are on the list: a connection made with
+/// it is verified against those and no other. `None`: it has none.
+pub fn only_listed(m: &Machine, allowed: &[String]) -> Option<Machine> {
+    let mut only = m.clone();
+    only.host_keys
+        .retain(|k| crate::fingerprint::of(k).is_some_and(|f| allowed.contains(&f)));
+    (!only.host_keys.is_empty()).then_some(only)
+}
+
+/// Is `path` the device named a file of this put, straight in the inbox?
+pub fn path_ok(path: &str, name: &str, stem: &str, ending: &str) -> bool {
+    let Some((folder, file)) = path.rsplit_once('/') else {
+        return false;
+    };
+    path.starts_with('/')
+        && !path.chars().any(char::is_control)
+        && !folder.split('/').any(|p| p == ".." || p == ".")
+        && folder.rsplit('/').next() == Some(FOLDER)
+        && (file == name
+            || file
+                .strip_prefix(stem)
+                .and_then(|r| r.strip_prefix('-'))
+                .and_then(|r| r.strip_suffix(ending))
+                .and_then(|r| r.strip_suffix('.'))
+                .is_some_and(|d| d.chars().all(|c| c.is_ascii_digit() || c == '-')))
 }
 
 /// The fixed program. `$1` name, `$2` stem, `$3` ending, `$4` size, `$5`
@@ -99,9 +136,6 @@ pub fn device_problem(system: &str, record: &str) -> Option<&'static str> {
 pub const SCRIPT: &str = r#"H() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c 1-64; }
 no() { cat >/dev/null 2>&1; echo "flynnos-inbox no $*"; exit 6; }
 umask 077
-case $(uname -s) in Linux|Darwin) ;; *) no "the device is not Linux or macOS" ;; esac
-[ ! -e /etc/kvmd ] || no "the device is a PiKVM"
-if [ -e /config/.storage ] || [ -d /usr/share/hassio ] || grep -qs '^ID=hassos' /etc/os-release; then no "the device runs Home Assistant"; fi
 [ -n "$HOME" ] && cd "$HOME" 2>/dev/null || no "the login has no home folder"
 D=FlynnOS-inbox
 [ ! -L "$D" ] || no "$D is a link"
@@ -260,36 +294,40 @@ mod tests {
     }
 
     #[test]
-    fn only_a_mac_a_pi_or_linux_with_nothing_of_power_or_screens() {
-        for s in [
-            "macOS 15.1",
-            "Debian GNU/Linux 12 (bookworm)",
-            "Raspbian GNU/Linux 11",
-            "Ubuntu 24.04 LTS",
-            "Synthetic Linux",
+    fn the_list_takes_fingerprints_once_and_says_what_it_left_out() {
+        let a = format!("SHA256:{}", "a".repeat(43));
+        let b = format!("SHA256:{}+/", "B".repeat(41));
+        let got = allowed(&[
+            a.clone(),
+            format!("{b}  # the shop pi"),
+            format!("{a} # again"),
+            "SHA256:short".into(),
+            format!("{a}x"),
+            format!("{b} trailing"),
+            String::new(),
+        ]);
+        assert_eq!(got.keys, [a, b]);
+        assert_eq!(got.ignored.len(), 5, "{:?}", got.ignored);
+        assert_eq!(allowed(&[]), Allowed::default());
+    }
+
+    #[test]
+    fn only_a_file_of_this_put_in_the_inbox_is_a_path() {
+        let ok = |p: &str| path_ok(p, "a.md", "a", "md");
+        assert!(ok("/home/claude/FlynnOS-inbox/a.md"));
+        assert!(ok("/home/claude/FlynnOS-inbox/a-2026-12-31-101500-2.md"));
+        for bad in [
+            "",
+            "a.md",
+            "FlynnOS-inbox/a.md",
+            "/etc/passwd",
+            "/home/claude/a.md",
+            "/home/claude/FlynnOS-inbox/b.md",
+            "/home/claude/FlynnOS-inbox/a-x.md",
+            "/home/claude/FlynnOS-inbox/sub/a.md",
+            "/home/claude/../FlynnOS-inbox/a.md",
         ] {
-            assert_eq!(device_problem(s, s), None, "{s}");
-        }
-        for s in ["", "FreeBSD 14", "Windows 11", "something"] {
-            assert!(device_problem(s, "bench").is_some(), "{s}");
-        }
-        for word in [
-            "Home Assistant OS",
-            "home-assistant",
-            "HAOS",
-            "PiKVM",
-            "kvmd",
-            "Solar Pi",
-            "battery monitor",
-            "Batteries",
-            "inverter",
-            "EG4",
-            "charge-controller",
-        ] {
-            assert!(
-                device_problem("Debian Linux", &format!("bench {word}")).is_some(),
-                "{word}"
-            );
+            assert!(!ok(bad), "{bad:?}");
         }
     }
 

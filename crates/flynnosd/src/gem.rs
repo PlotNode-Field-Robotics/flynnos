@@ -394,6 +394,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "60..3600 seconds, default 300: the time between two trims",
     ),
     (
+        "devices.inbox",
+        "list of SSH host key fingerprints (SHA256:..., each optionally followed by # a note), default empty: the machines device_copy may put a text file on; empty turns it off; a malformed or repeated entry is ignored and check-config says so",
+    ),
+    (
         "device[].id",
         "string, required: the device's id (lower-case words)",
     ),

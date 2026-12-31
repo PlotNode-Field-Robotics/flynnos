@@ -184,6 +184,9 @@ pub struct Core<S: disc::Store> {
     /// The file with Home Assistant's key, for the `home_assistant` tool
     /// (FT-67). `None` where no service holds it.
     pub ha_key: Option<Arc<std::path::Path>>,
+    /// `[devices] inbox`: the host key fingerprints that may receive a text
+    /// file (FT-2027). Empty: the feature is off.
+    pub(crate) inbox: Arc<[String]>,
     /// The ports the `tv` tool tries Home Assistant on; `None`: its own two.
     /// Tests set one, for a made-up Home Assistant.
     pub ha_ports: Option<Arc<[u16]>>,
@@ -373,6 +376,7 @@ where
             send_later: None,
             planned_dir: None,
             ha_key: None,
+            inbox: Arc::from(Vec::new()),
             ha_ports: None,
             #[cfg(debug_assertions)]
             test_pin_wait: None,
@@ -416,6 +420,7 @@ where
             send_later: self.send_later.clone(),
             planned_dir: self.planned_dir.clone(),
             ha_key: self.ha_key.clone(),
+            inbox: self.inbox.clone(),
             ha_ports: self.ha_ports.clone(),
             #[cfg(debug_assertions)]
             test_pin_wait: self.test_pin_wait,
@@ -590,6 +595,13 @@ where
     /// folder (FT-1367).
     pub fn with_planned_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.planned_dir = dir.map(Into::into);
+        self
+    }
+
+    /// The machines `device_copy` may put a text file on, by host key
+    /// fingerprint (the server config's `[devices] inbox`).
+    pub fn with_inbox(mut self, keys: Vec<String>) -> Self {
+        self.inbox = keys.into();
         self
     }
 

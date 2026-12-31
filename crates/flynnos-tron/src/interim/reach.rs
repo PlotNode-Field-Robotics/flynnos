@@ -619,7 +619,15 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
     };
     let state = last
         .and_then(|o| o.rec.code.clone())
-        .unwrap_or_else(|| JobState::Running.as_str().to_owned());
+        // a put with no outcome is not running anywhere: nobody can say
+        .unwrap_or_else(|| {
+            let none = if put {
+                UNKNOWN
+            } else {
+                JobState::Running.as_str()
+            };
+            none.to_owned()
+        });
     let ok = last.and_then(|o| o.rec.ok);
     let summary = last.and_then(|o| match whole(o) {
         Ok(r) => r?.summary,
@@ -692,7 +700,9 @@ fn jobs_from(
                 let running = d.rec.code.as_deref() == Some(JobState::Running.as_str());
                 last.entry(i).or_insert(running);
             }
-            ("intent", _) if d.rec.action == RUN && d.meta.agent == agent => {
+            ("intent", _)
+                if (d.rec.action == RUN || d.rec.action == PUT) && d.meta.agent == agent =>
+            {
                 // a job whose last record says running counts while the
                 // device keeps it (14 days); one with no outcome at all (an
                 // orphan) only within `since_ms`, like an ended one

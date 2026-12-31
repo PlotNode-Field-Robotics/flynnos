@@ -77,6 +77,9 @@
 //! [memory]                          # handing freed memory back (Linux with glibc)
 //! trim = true                       # false: never trim
 //! trim_every_s = 300                # 60..3600
+//!
+//! [devices]                         # which machines `device_copy` may put a text file on
+//! inbox = []                        # SSH host key fingerprints; empty = off
 //! ```
 
 use crate::logging::{Format, Level};
@@ -498,6 +501,12 @@ verify_on_start = true     # replay the whole hash chain at start
 # trim = true
 # trim_every_s = 300                # 60..3600
 
+# The machines that may receive a text file (`device_copy` with `text`), by
+# the SHA256 fingerprint of their SSH host key; empty or missing means off.
+# `# a note` may follow inside the quotes. A change needs a restart.
+# [devices]
+# inbox = [\"SHA256:0000000000000000000000000000000000000000000 # example pi\"]
+
 # Home Assistant's device, area and floor registries, read once in a while:
 # each device with no asset yet is suggested as an unconfirmed asset (Flynn
 # confirms by swipe), and floors and areas are imported as places once. Read
@@ -581,6 +590,8 @@ pub struct Config {
     pub custody: Custody,
     /// `[memory]`: the periodic trim.
     pub memory: Memory,
+    /// `[devices] inbox`: who may receive a text file (FT-2027).
+    pub inbox: flynnos_devices::inbox::Allowed,
 }
 
 /// `[memory]`: the periodic `malloc_trim` (FT-1913). Every field has a default.
@@ -664,6 +675,7 @@ impl Default for Config {
             records: Records::default(),
             custody: Custody::default(),
             memory: Memory::default(),
+            inbox: Default::default(),
         }
     }
 }
@@ -935,6 +947,12 @@ fn ranged(
         }
         Some(_) => Err(invalid(full, &format!("a whole number from {lo} to {hi}"))),
     }
+}
+
+fn inbox(mut t: toml::Table) -> Result<flynnos_devices::inbox::Allowed, ConfigError> {
+    let list = strings(&mut t, "inbox", "devices.inbox")?.unwrap_or_default();
+    no_leftovers(&t, "devices.")?;
+    Ok(flynnos_devices::inbox::allowed(&list))
 }
 
 fn memory(mut t: toml::Table) -> Result<Memory, ConfigError> {
@@ -1418,6 +1436,7 @@ impl Config {
         c.records = records(section(&mut root, "records")?)?;
         c.custody = custody(section(&mut root, "custody")?)?;
         c.memory = memory(section(&mut root, "memory")?)?;
+        c.inbox = inbox(section(&mut root, "devices")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
@@ -2006,6 +2025,20 @@ mod tests {
     fn the_template_is_the_defaults() {
         let c = Config::parse(TEMPLATE).unwrap();
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn the_inbox_list_is_off_by_default_and_a_bad_entry_is_left_out() {
+        assert!(Config::parse("").unwrap().inbox.keys.is_empty());
+        let key = format!("SHA256:{}", "a".repeat(43));
+        let c = Config::parse(&format!(
+            "[devices]\ninbox = [\"{key} # synthetic\", \"nonsense\", \"{key}\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(c.inbox.keys, [key]);
+        assert_eq!(c.inbox.ignored.len(), 2);
+        assert!(Config::parse("[devices]\ninbox = \"x\"\n").is_err());
+        assert!(Config::parse("[devices]\nnope = 1\n").is_err());
     }
 
     #[test]

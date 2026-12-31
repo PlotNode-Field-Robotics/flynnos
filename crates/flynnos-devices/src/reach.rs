@@ -654,16 +654,16 @@ impl Reach {
 
     /// Write down the identity the setup line gave, when there is one. Only
     /// when it changed: a wiped device has a new identity.
-    fn pin(&self, m: &Machine) -> Result<(), String> {
+    fn pin(&self, m: &Machine, alias: &str) -> Result<(), String> {
         if m.host_keys.is_empty() {
             return Ok(());
         }
         let pins: String = m
             .host_keys
             .iter()
-            .map(|k| format!("{} {k}\n", m.id))
+            .map(|k| format!("{alias} {k}\n"))
             .collect();
-        let file = self.known_hosts(&m.id);
+        let file = self.known_hosts(alias);
         if std::fs::read_to_string(&file).ok().as_deref() == Some(&pins) {
             return Ok(());
         }
@@ -683,7 +683,7 @@ impl Reach {
                 ),
             );
         };
-        if let Err(e) = self.pin(m) {
+        if let Err(e) = self.pin(m, &m.id) {
             return failed(Trouble::NotNow, e);
         }
         if !valid_login(&m.login) {
@@ -705,7 +705,7 @@ impl Reach {
                 format!("the identity of {} could not be kept: {e}", m.name),
             );
         }
-        let mut a = self.args(m, &address, String::new());
+        let mut a = self.args(m, &m.id, &address, String::new());
         a.pop();
         let words: Vec<String> = a.iter().map(|w| quoted(w)).collect();
         Ok(format!("ssh {}", words.join(" ")))
@@ -777,7 +777,7 @@ impl Reach {
         fell_back
     }
 
-    fn args(&self, m: &Machine, address: &str, command: String) -> Vec<String> {
+    fn args(&self, m: &Machine, alias: &str, address: &str, command: String) -> Vec<String> {
         let mut a: Vec<String> = ["-F", "/dev/null", "-T"].map(String::from).into();
         for o in [
             "BatchMode=yes".to_owned(),
@@ -795,8 +795,8 @@ impl Reach {
             ),
             "UpdateHostKeys=no".into(),
             // the identity belongs to the device, whatever address it has now
-            format!("HostKeyAlias={}", m.id),
-            format!("UserKnownHostsFile={}", self.known_hosts(&m.id).display()),
+            format!("HostKeyAlias={alias}"),
+            format!("UserKnownHostsFile={}", self.known_hosts(alias).display()),
             "GlobalKnownHostsFile=/dev/null".into(),
             "ConnectTimeout=5".into(),
             "ServerAliveInterval=5".into(),
@@ -825,6 +825,7 @@ impl Reach {
     fn send(
         &self,
         m: &Machine,
+        alias: &str,
         now_ms: i64,
         command: String,
         stdin: &[u8],
@@ -861,11 +862,11 @@ impl Reach {
                 ),
             );
         };
-        if let Err(e) = self.pin(m) {
+        if let Err(e) = self.pin(m, alias) {
             return failed(Trouble::NotNow, e);
         }
         self.carry
-            .ssh(&self.args(m, &address, command), stdin, timeout)
+            .ssh(&self.args(m, alias, &address, command), stdin, timeout)
             .map_err(|e| Failed {
                 trouble: Trouble::Broke,
                 message: format!("the connection to {} broke: {e}", m.name),
@@ -895,6 +896,7 @@ impl Reach {
     ) -> Result<Vec<u8>, Failed> {
         let out = self.send(
             m,
+            &m.id,
             now_ms,
             format!(
                 "sudo -n python3 -I -c 'import sys; exec(sys.stdin.buffer.read(int(sys.argv[1])))' {}",
@@ -912,9 +914,11 @@ impl Reach {
     }
 
     /// Run `command` on the device as its login, with `input` on its stdin
-    /// (FT-2027). It is no job. `Ok` is what the command itself came to;
-    /// `ssh`'s own failures are `Err`, and [`Trouble::Broke`] means the
-    /// command may have run.
+    /// (FT-2027). It is no job. The device must show one of `m.host_keys`:
+    /// they are written down apart from what other calls remember of it, and
+    /// a machine with none is not contacted. `Ok` is what the command itself
+    /// came to; `ssh`'s own failures are `Err`, and [`Trouble::Broke`] means
+    /// the command may have run.
     pub fn feed(
         &self,
         m: &Machine,
@@ -923,7 +927,14 @@ impl Reach {
         input: &[u8],
         timeout: Duration,
     ) -> Result<Raw, Failed> {
-        let out = self.send(m, now_ms, command, input, timeout, true)?;
+        if m.host_keys.is_empty() {
+            return failed(
+                Trouble::NotNow,
+                format!("{} has no identity to check it by", m.name),
+            );
+        }
+        let alias = format!("{}-inbox", m.id);
+        let out = self.send(m, &alias, now_ms, command, input, timeout, true)?;
         // 255 is ssh's own, and -1 an ssh that was killed
         if out.status == 255 || out.status < 0 {
             return Err(self.said(m, &out));
@@ -944,6 +955,7 @@ impl Reach {
     ) -> Result<JobReport, Failed> {
         let out = self.send(
             m,
+            &m.id,
             now_ms,
             format!("sh -c 'T={stamp}\n{SCRIPT}' hydrap0id {}", verb.join(" ")),
             stdin,
@@ -1837,6 +1849,7 @@ boot() {"#;
         let r = Reach::with_carry(Path::new("/s"), Arc::new(Says("")));
         let a = r.args(
             &machine(),
+            "DV-3",
             "bench.example",
             verb("check", "J-1", 0, 0, 10).join(" "),
         );
