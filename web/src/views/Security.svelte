@@ -263,7 +263,7 @@
         {#each page.sessions as s (s.id)}
           <li>
             <div class="what">
-              <span class="name">{s.current ? 'This device' : 'Another device'} · {s.passkey_label || 'passkey'}</span>
+              <span class="name">{s.current ? 'This device' : 'Another device'} · signed in with {s.passkey_label ? `the passkey “${s.passkey_label}”` : 'a passkey'}</span>
               <!-- the id is what `sudo flynnosd owner approval-device <id>` binds -->
               <span class="hint">Since {at(s.created)} · last seen {at(s.last_seen)} · {s.source} · id {s.id}</span>
             </div>

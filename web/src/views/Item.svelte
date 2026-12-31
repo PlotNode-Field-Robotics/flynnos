@@ -86,6 +86,7 @@
     editableNames,
     editorFor,
     failText,
+    isOwner,
     isConflict,
     saveOp,
     titleField,
@@ -555,6 +556,8 @@
       } else {
         const blocked = e.name === 'kind' && kindBlocked(err);
         note = blocked ? { where: e.name, state: 'failed', text: blocked } : failedNote(e.name, err, `${id}@${e.v}`);
+        // a refused status closes its pick list, so the ticket shows what it still is
+        if (e.name === 'status' && !needReason && err instanceof ApiFailure && !(err instanceof Unconfirmed) && err.status === 422) editing = null;
         // show what the server has; the editor stays pinned, so Save asks for the same write
         if (err instanceof Unconfirmed) await reload(id);
       }
@@ -1087,7 +1090,7 @@
     </span>
   {:else if f.name === 'category' && item?.category_label}
     <span data-field={f.name} data-prov={f.prov ?? undefined}>{#if item.area_label}<span class="area" data-testid="category-area">{`${item.area_label} › `}</span>{/if}{@render plain(f, item.category_label)}</span>
-  {:else if f.name === 'waiting_on' && f.value === 'owner'}
+  {:else if f.name === 'waiting_on' && isOwner(f.value)}
     <span data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, 'you')}</span>
   {:else}
     <span class:due={f.name === 'due'} data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, fieldText(f))}</span>
@@ -1300,7 +1303,8 @@
               {item.closed ? 'Reopen' : 'Close ticket'}
             </button>
           {/if}
-          <span class="ver mono">{item.v}</span>
+          <!-- the version is for saves and tests, not for reading -->
+          <span hidden data-testid="item-version" data-version={item.v}></span>
           <span class="more">
             <button
               class="btn small"
@@ -1790,10 +1794,6 @@
     color: var(--down);
   }
 
-  .ver {
-    font-size: var(--fs-xs);
-    color: var(--text-faint);
-  }
 
   /* buttons are sized to their words with a little padding (FT-662); a
      finger (a coarse pointer or a phone-sized window) gets 44 px, below */

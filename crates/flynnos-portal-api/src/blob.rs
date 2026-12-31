@@ -19,7 +19,7 @@
 //!   from the attachment, cut to one safe name (see [`content_disposition`]).
 //! * The body is streamed from the file in small chunks, never read whole,
 //!   and a file over [`MAX_BLOB_BYTES`] is refused (413). At most
-//!   [`MAX_BLOB_STREAMS`] downloads run at once; the next gets 503 `busy`.
+//!   [`MAX_BLOB_STREAMS`] downloads run at once; the next waits a moment, then gets 503 `busy`.
 //!   A client that takes no chunk for [`DOWNLOAD_STALL`] is cut off, so it
 //!   does not keep a slot.
 //!
@@ -57,6 +57,8 @@ use tokio_stream::wrappers::ReceiverStream;
 pub const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// At most this many downloads stream at once, in all.
 pub const MAX_BLOB_STREAMS: usize = 8;
+/// How long a request waits for a slot before it is told the server is busy.
+const SLOT_WAIT: Duration = Duration::from_secs(2);
 /// A download whose client takes nothing for this long is cut off.
 pub const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
 /// How much is read from the file at a time.
@@ -307,7 +309,9 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
         );
     };
     // a slot for the whole download, taken before anything is opened
-    let Ok(permit) = s.blob_slots.clone().try_acquire_owned() else {
+    // A page asks for more pictures at once than there are slots: wait a moment for one.
+    let wait = tokio::time::timeout(SLOT_WAIT, s.blob_slots.clone().acquire_owned());
+    let Ok(Ok(permit)) = wait.await else {
         let mut r = reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "busy", "message": "too many downloads at once; try again"}),
