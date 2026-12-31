@@ -249,7 +249,11 @@ fn the_journal_line_holds_shape_only() {
 #[test]
 fn rules_match_the_change_and_nothing_else() {
     let t = Rig::new();
-    let close = t.rule("RULE-S-91", &["op:close+kind:task"], "Check the latch.");
+    let close = t.rule(
+        "RULE-S-91",
+        &["op:close+kind:task"],
+        "Check the latch.\nMore.",
+    );
     t.rule("RULE-S-92", &["op:close+kind:bug"], "Only for bugs.");
     t.rule("RULE-S-93", &[], "Nothing says where this one applies.");
     let field = t.rule("RULE-S-94", &["field:status"], "Say what the status means.");
@@ -291,7 +295,7 @@ fn cites_names_only_the_ids_that_do_not_stand_up() {
         json!({"op":"void","id":gone,"expected_version":t.version(&gone)}),
     );
     let sid = t.session("claude");
-    // made after the brief, so this session was never shown it
+    // made after the brief, which would else count as having shown it
     let other = t.task("paint the toy shelf");
     let body = format!("see {target}, {gone}, {other} and FT-999; `FT-998` is code");
     let ops = json!([{"op":"comment","id":target,"body":body}]);

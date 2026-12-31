@@ -74,25 +74,34 @@ pub struct AdviceCx<'a> {
     pub who: &'a Ident,
     /// The caller's session, when the call has one.
     pub session: Option<&'a Session>,
-    /// What the session has been shown; empty without one.
-    pub shown: &'a BTreeMap<u64, Shown>,
     /// The ops planned.
     pub ops: &'a Value,
-    /// The same, one by one.
-    pub planned: &'a [Op],
     /// The items the plan reads and writes.
     pub targets: &'a [u64],
     /// Empty without a session.
     pub scope: &'a Scope,
 }
 
-fn planned<S: disc::Store>(core: &Core<S>, ops: &Value, targets: &[u64]) -> Vec<Op>
+/// What the session has been shown; empty without one.
+fn shown<S: disc::Store>(core: &Core<S>, session: Option<&Session>) -> BTreeMap<u64, Shown>
+where
+    S::Error: std::fmt::Debug,
+{
+    core.sextant
+        .as_ref()
+        .zip(session)
+        .map(|(sx, s)| sx.shown(&s.id))
+        .unwrap_or_default()
+}
+
+/// The ops of the plan, one by one.
+fn planned<S: disc::Store>(core: &Core<S>, cx: &AdviceCx<'_>) -> Vec<Op>
 where
     S::Error: std::fmt::Debug,
 {
     let schema = core.store.schema();
     let mut raw = Vec::new();
-    for o in ops.as_array().into_iter().flatten() {
+    for o in cx.ops.as_array().into_iter().flatten() {
         if o["op"] != "for_each" {
             raw.push(o.clone());
             continue;
@@ -111,7 +120,7 @@ where
         .map(|o| {
             let items = match o["id"].as_str() {
                 Some(id) => parse_id(&**schema, id).ok().into_iter().collect(),
-                None if o.get("where").is_some() => targets.to_vec(),
+                None if o.get("where").is_some() => cx.targets.to_vec(),
                 None => Vec::new(),
             };
             Op {
@@ -194,11 +203,7 @@ where
 {
     let sx = core.sextant.as_ref();
     let session = sx.zip(session).and_then(|(sx, id)| sx.session(id));
-    let shown = sx
-        .zip(session.as_ref())
-        .map(|(sx, s)| sx.shown(&s.id))
-        .unwrap_or_default();
-    let planned = planned(core, ops, targets);
+    let shown = shown(core, session.as_ref());
     let (block, now) = core.store.read(|v, now| {
         let scope = session
             .as_ref()
@@ -208,9 +213,7 @@ where
             now,
             who,
             session: session.as_ref(),
-            shown: &shown,
             ops,
-            planned: &planned,
             targets,
             scope: &scope,
         };
