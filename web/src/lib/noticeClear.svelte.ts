@@ -17,7 +17,7 @@ const KEY = 'flynnos.cleared';
 
 interface Kept {
   /** Rows the server cannot keep: key -> what the row said. */
-  local: Record<string, string>;
+  here: Record<string, string>;
   /** Items cleared and not yet written: id -> version. */
   pending: Record<string, string>;
   /** The newest comment seen on each of those: id -> number. */
@@ -27,9 +27,9 @@ interface Kept {
 function load(): Kept {
   try {
     const o = JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Kept>;
-    return { local: o.local ?? {}, pending: o.pending ?? {}, talk: o.talk ?? {} };
+    return { here: o.here ?? {}, pending: o.pending ?? {}, talk: o.talk ?? {} };
   } catch {
-    return { local: {}, pending: {}, talk: {} };
+    return { here: {}, pending: {}, talk: {} };
   }
 }
 
@@ -41,7 +41,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 function save() {
   try {
-    localStorage.setItem(KEY, JSON.stringify({ local: cleared.local, pending: cleared.pending, talk: cleared.talk }));
+    localStorage.setItem(KEY, JSON.stringify({ here: cleared.here, pending: cleared.pending, talk: cleared.talk }));
   } catch {
     // no storage: the clear lasts as long as the page
   }
@@ -57,7 +57,7 @@ function mark(n: Notice): string {
 export function isCleared(n: Notice): boolean {
   const i = n.item;
   if (i?.v) return i.cleared === true || (cleared.pending[i.id] === i.v && cleared.talk[i.id] === i.comment_no);
-  return cleared.local[n.key] === mark(n);
+  return cleared.here[n.key] === mark(n);
 }
 
 export function clear(rows: Notice[]) {
@@ -66,7 +66,7 @@ export function clear(rows: Notice[]) {
     if (n.item?.v) {
       cleared.pending[n.item.id] = n.item.v;
       if (n.item.comment_no) cleared.talk[n.item.id] = n.item.comment_no;
-    } else cleared.local[n.key] = mark(n);
+    } else cleared.here[n.key] = mark(n);
     batch.push(n.key);
   }
   cleared.undo = batch.length;
@@ -78,7 +78,7 @@ export function clear(rows: Notice[]) {
 export function undoClear() {
   clearTimeout(timer);
   for (const key of batch) {
-    delete cleared.local[key];
+    delete cleared.here[key];
     delete cleared.pending[key.slice('item:'.length)];
     delete cleared.talk[key.slice('item:'.length)];
   }
@@ -115,9 +115,9 @@ export async function commit() {
 /** Forget what is gone, so the same trouble next time is listed again. Approval ids are never reused. */
 export function prune(rows: Notice[]) {
   let gone = false;
-  for (const key of Object.keys(cleared.local)) {
+  for (const key of Object.keys(cleared.here)) {
     if (key.startsWith('approval:') || rows.some((n) => n.key === key)) continue;
-    delete cleared.local[key];
+    delete cleared.here[key];
     gone = true;
   }
   if (gone) save();
