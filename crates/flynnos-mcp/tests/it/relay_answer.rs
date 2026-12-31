@@ -299,9 +299,7 @@ fn the_longest_question_is_kept_whole_and_cut_only_where_shown() {
     let mut op = relay(&id);
     // the longest question alone fits a comment; with eight long choices and a
     // reason beside it, it does not, so the question is the part that is cut
-    let choices: Vec<String> = (1..=8)
-        .map(|n| format!("{n}{}", "c".repeat(199)))
-        .collect();
+    let choices: Vec<String> = (1..=8).map(|n| format!("{n}{}", "c".repeat(199))).collect();
     let why = "y".repeat(200);
     op["qs"] = json!([{"n":1,"q":q,"choices":choices,"rec":choices[0],"why":why}]);
     op["answers"] = json!([{"n":1,"choice":choices[0]}]);

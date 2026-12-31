@@ -232,6 +232,19 @@ export interface NeedsRow {
   id: string;
   kind: string;
   title: string | null;
+  /** The version to write against; an older server sends none, and the row then has no buttons. */
+  v?: string;
+  /** One line: what he has to do (the `waiting_on` note without its "owner"). */
+  ask?: string;
+  /** Since when it has waited. */
+  since_ms?: number;
+  /** A waiting ticket: the status to hand it back in. */
+  back?: string;
+  /** The day it was put off to, when one is stored. */
+  start?: string;
+  /** A question that waits for his answer, with its choices. */
+  asked?: boolean;
+  choices?: string[];
 }
 
 export interface LoopRow {

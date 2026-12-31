@@ -20,7 +20,7 @@ use flynnos_ha_export::update::Installer;
 use flynnos_items::model::View;
 use flynnos_platform::Shutdown;
 use flynnos_tickets::computed::{
-    DAY_MS, DayFn, Weights, When, computed, day_number, group_of, lane_of, parse_when,
+    DAY_MS, DayFn, Weights, When, computed, day_number, group_of, lane_on, parse_when,
 };
 use flynnos_tickets::kinds::{Group, is_ticket};
 use recognizer::source::{RunError, Runner};
@@ -34,7 +34,7 @@ use std::time::Duration;
 /// - open: tickets not closed and not in a finished group;
 /// - waiting on Flynn: open tickets in the `needs_flynn` lane (the same lane
 ///   `brief` lists: `waiting_on = owner` except on a parked idea, or a
-///   question that was asked);
+///   question that was asked, and not put off with a future `start`);
 /// - active: open tickets in the active group (doing, exploring, discussing);
 /// - unanswered questions: open questions with no `answer` (TK-015's meaning);
 /// - overdue: open tickets the tickets plugin itself computes as `overdue`
@@ -60,7 +60,7 @@ pub fn sea_counts(view: &View, now: i64, day: &DayFn) -> SeaCounts {
             continue;
         }
         c.open += 1;
-        if lane_of(view, it) == Some("needs_flynn") {
+        if lane_on(view, it, today, now) == Some("needs_flynn") {
             c.waiting_on_flynn += 1;
         }
         if group == Some(Group::Active) {
