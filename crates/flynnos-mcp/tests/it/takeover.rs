@@ -133,7 +133,7 @@ impl T {
 
     /// A ticket and an open work order on it.
     fn ordered(&self, pm: &str) -> (String, String) {
-        let ticket = self.create(pm, "task", json!({"title":"sort the toy parts"}));
+        let ticket = self.create(pm, "task", json!({"subject":"sort the toy parts"}));
         let order = self.create(
             pm,
             "handoff",
