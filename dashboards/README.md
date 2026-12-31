@@ -32,12 +32,18 @@ this repository. `values.example.json` shows its shape with made-up values.
 
 ## Deploy (Claude does this, over the websocket API; not run by CI)
 
-Never save `flynnos.json` as it is. Fill it first, on ARCADE, and save the
-result:
+Never save `flynnos.json` as it is. First read the live dashboard
+(`{"type":"lovelace/config","url_path":"flynnos-home"}`) into a file, then fill
+on ARCADE and save the result:
 
 ```sh
-python3 dashboards/fill.py /etc/flynnos/dashboard-values.json > /tmp/flynnos-filled.json
+python3 dashboards/fill.py /etc/flynnos/dashboard-values.json --live /tmp/flynnos-live.json > /tmp/flynnos-filled.json
 ```
+
+A save replaces the whole dashboard, so `fill.py` writes nothing while a live
+view would be changed or removed: bring the live edit into `flynnos.json`, or
+name the view this deploy means to replace (`--change alerts`). For a first
+deploy, with no dashboard yet, use `--new` instead of `--live`.
 
 1. Install and start the **FlynnOS Dashboards** app (copies the cards, fonts,
    theme). Reload themes so `flynnos-plotnode` appears.
