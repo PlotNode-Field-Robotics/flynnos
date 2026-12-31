@@ -19,6 +19,7 @@
 mod devices;
 pub mod forget;
 pub mod reach;
+mod reverses;
 pub mod sent;
 pub use devices::{DeviceApplyErr, DeviceApplyOk, DeviceOutcome, DevicePlanOut, StepResult};
 
@@ -1106,6 +1107,7 @@ where
         ops: &Value,
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
+        self.reverses(ops)?;
         let mut left = None;
         let Expanded {
             ops: expanded,
@@ -1431,6 +1433,9 @@ where
             );
         }
         said::record(&mut blob, who, &rec.comments, &rec.relayed);
+        if let Some(r) = reverses::named(&rec.ops) {
+            blob[reverses::KEY] = json!(r);
+        }
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let reasons = &rec.reasons;
@@ -1673,6 +1678,11 @@ where
         hash_of: Option<&Value>,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
         let presented = presented.filter(|_| Self::is_inline_update(ops));
+        // on the receipt and in the request hash, only when sent
+        let who = &match self.reverses(ops).map_err(ApplyErr::Refused)? {
+            Some(r) => who.clone().with_asked(reverses::KEY, json!(r)),
+            None => who.clone(),
+        };
         let refuse = |path: String, code: &'static str, msg: String, fix: &str| {
             ApplyErr::Refused(Refused::one(Problem::new(path, code, msg).fix(fix)))
         };
@@ -2212,7 +2222,7 @@ where
         let schema = &**self.plugins.schema();
         if let Some(k) = o.as_object().and_then(|m| {
             m.keys()
-                .find(|k| !["op", "id", "body"].contains(&k.as_str()))
+                .find(|k| !["op", "id", "body", reverses::KEY].contains(&k.as_str()))
         }) {
             return Err(Problem::new(
                 format!("{path}/{k}"),
