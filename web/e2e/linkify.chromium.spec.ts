@@ -45,6 +45,10 @@ test('an address links only when the site it shows is where it goes', () => {
     expect(links(t), t).toEqual([t]);
 });
 
+test('the address of a link form that was not read as a link stays text (FT-2010)', () => {
+  expect(links('[g [h]](https://example.test/nested) and (https://example.test/plain)')).toEqual(['https://example.test/plain']);
+});
+
 test('a large hostile text is cut up quickly', () => {
   const many = `https://example.test/${')'.repeat(1900)} `.repeat(100);
   const one = `https://example.test/${')'.repeat(200_000)}`;
