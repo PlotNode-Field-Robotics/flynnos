@@ -104,28 +104,26 @@ where
         .map(|s| s.agent.as_str())
         .or_else(|| cx.who.actor.as_ref().map(|a| a.agent.as_str()));
     let focus = cx.session.and_then(|s| s.focus.as_deref());
-    let ops: Vec<Facts> = cx.planned.iter().map(|o| facts(cx.v, o)).collect();
+    let ops: Vec<Facts> = super::planned(core, cx)
+        .iter()
+        .map(|o| facts(cx.v, o))
+        .collect();
     let schema = core.store.schema();
-    // served rules only (live, confirmed, in scope), safety first
+    // served rules only (live, confirmed, in scope), safety first. The line is
+    // read from the record: a served row has lost its line breaks
     let rows: Vec<Value> = core
         .rules_for(cx.v, agent, focus)
         .iter()
-        .filter(|r| {
-            let applies = parse_id(&**schema, r.id())
-                .ok()
-                .and_then(|i| cx.v.items.get(&i))
-                .and_then(|it| it.fields.get("applies_to"));
-            applies
-                .into_iter()
-                .flat_map(|a| words(a))
-                .any(|e| ops.iter().any(|f| matches(&e, f)))
+        .filter_map(|r| {
+            let it = cx.v.items.get(&parse_id(&**schema, r.id()).ok()?)?;
+            let applies =
+                words(it.fields.get("applies_to")?).any(|e| ops.iter().any(|f| matches(&e, f)));
+            let text = it.fields.get("text")?.as_str()?;
+            let first = text.lines().next().unwrap_or_default();
+            let line: String = first.chars().take(LINE).collect();
+            applies.then(|| json!({"id": r.id(), "line": line}))
         })
         .take(SHOWN)
-        .map(|r| {
-            let first = r.text().lines().next().unwrap_or_default();
-            let line: String = first.chars().take(LINE).collect();
-            json!({"id": r.id(), "line": line})
-        })
         .collect();
     (!rows.is_empty()).then_some(Value::Array(rows))
 }

@@ -6,7 +6,9 @@
 use super::AdviceCx;
 use crate::core::Core;
 use flynnos_items::plan::parse_id;
+use flynnos_sextant::Shown;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// The most cited ids listed.
 const SHOWN: usize = 5;
@@ -25,7 +27,7 @@ fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-fn state_of(cx: &AdviceCx<'_>, id: u64) -> Option<&'static str> {
+fn state_of(cx: &AdviceCx<'_>, shown: &BTreeMap<u64, Shown>, id: u64) -> Option<&'static str> {
     let Some(it) = cx.v.items.get(&id) else {
         return Some("unknown");
     };
@@ -38,7 +40,7 @@ fn state_of(cx: &AdviceCx<'_>, id: u64) -> Option<&'static str> {
         _ => {}
     }
     let sid = cx.session?.id.as_str();
-    match cx.shown.get(&id) {
+    match shown.get(&id) {
         Some(s) if s.v < it.version && it.updated.session != sid => Some("changed"),
         None if it.created.session != sid => Some("unseen"),
         _ => None,
@@ -49,8 +51,10 @@ pub(crate) fn part<S: disc::Store>(core: &Core<S>, cx: &AdviceCx<'_>) -> Option<
 where
     S::Error: std::fmt::Debug,
 {
+    let planned = super::planned(core, cx);
+    let shown = super::shown(core, cx.session);
     let mut all = Vec::new();
-    cx.planned.iter().for_each(|o| texts(&o.raw, &mut all));
+    planned.iter().for_each(|o| texts(&o.raw, &mut all));
     let schema = core.store.schema();
     let rows: Vec<Value> = flynnos_records::mentions::links(all)
         .into_iter()
@@ -60,7 +64,7 @@ where
             if cx.targets.contains(&n) {
                 return None;
             }
-            Some(json!({"id": id, "state": state_of(cx, n)?}))
+            Some(json!({"id": id, "state": state_of(cx, &shown, n)?}))
         })
         .take(SHOWN)
         .collect();
