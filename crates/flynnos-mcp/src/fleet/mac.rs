@@ -943,7 +943,6 @@ pub(super) fn mac_flow(cx: &mut Ctx, d: &Dev) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -1148,8 +1147,7 @@ case "$n" in
   uname) case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac ;;
   pmset)
     if [ "${STUB_BATTERY:-0}" = 1 ]; then echo "Now drawing from 'Battery Power'"; else echo "Now drawing from 'AC Power'"; fi ;;
-  caffeinate) echo $$ > "$STUB_ROOT/caf.pid"
-              exec /bin/sleep 30 ;;
+  caffeinate) exec /bin/sleep 30 ;;
   sleep) exit 0 ;;
   sudo) [ "${STUB_NOSUDO:-0}" != 1 ] || exit 1
         shift
@@ -1194,6 +1192,30 @@ esac
 exit 0
 "#;
 
+    /// Notes the "stay awake" process id for the test, from the script itself:
+    /// its `kill -0` on the new hold runs before it goes on. The stand-in
+    /// process cannot do it: it may not have started when the script ends, or
+    /// may be killed before it writes.
+    const NOTE_HOLD: &str =
+        r#"kill() { [ "$1" != -0 ] || echo "$2" > "$STUB_ROOT/caf.pid"; builtin kill "$@"; }"#;
+
+    /// A program the tests run, written by another process: a test forking on
+    /// another thread can then never hold it open for writing, which would
+    /// make running it fail with "text file busy".
+    fn write_program(path: &std::path::Path, body: &str) {
+        use std::io::Write;
+        let mut sh = Command::new("sh")
+            .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = sh.stdin.take().unwrap();
+        input.write_all(body.as_bytes()).unwrap();
+        drop(input);
+        assert!(sh.wait().unwrap().success());
+    }
+
     struct World {
         root: PathBuf,
         env: Env,
@@ -1207,8 +1229,7 @@ exit 0
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
         let stub = bin.join("stub");
-        std::fs::write(&stub, STUB).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&stub, STUB);
         for n in [
             "uname",
             "pmset",
@@ -1228,12 +1249,11 @@ exit 0
         std::fs::write(root.join("etc/tentacle.toml"), "x").unwrap();
         for (f, v) in [("tentacle", "0.3.2"), ("tentacle.prev", "0.3.2")] {
             let p = root.join("lx").join(f);
-            std::fs::write(&p, format!("#!/bin/bash\necho 'tentacle {v}'\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_program(&p, &format!("#!/bin/bash\necho 'tentacle {v}'\n"));
         }
         World {
             env: Env {
-                path_line: format!("PATH=\"{}:/usr/bin:/bin\"", bin.display()),
+                path_line: format!("PATH=\"{}:/usr/bin:/bin\"\n{NOTE_HOLD}", bin.display()),
                 etc: root.join("etc").display().to_string(),
                 libexec: root.join("lx").display().to_string(),
                 stage: root.join("stage").display().to_string(),
@@ -1271,9 +1291,10 @@ exit 0
     fn hold_alive(w: &World) -> bool {
         // let the kill land
         for _ in 0..20 {
-            let pid = std::fs::read_to_string(w.root.join("caf.pid")).unwrap_or_default();
+            let pid = std::fs::read_to_string(w.root.join("caf.pid")).expect("a hold was taken");
+            let pid: u32 = pid.trim().parse().expect("the hold's process id");
             let alive = Command::new("kill")
-                .args(["-0", pid.trim()])
+                .args(["-0", &pid.to_string()])
                 .output()
                 .is_ok_and(|o| o.status.success());
             if !alive {
@@ -1341,11 +1362,10 @@ exit 0
             assert!(!hold_alive(&w), "{var}");
         }
         // and so does "already on this version"
-        std::fs::write(
-            w.root.join("lx/tentacle"),
+        write_program(
+            &w.root.join("lx/tentacle"),
             "#!/bin/bash\necho 'tentacle 0.3.29'\n",
-        )
-        .unwrap();
+        );
         let (rc, _) = run_sh(&w, &s, &[]);
         assert_eq!(rc, 0);
         assert!(!hold_alive(&w), "already current");
