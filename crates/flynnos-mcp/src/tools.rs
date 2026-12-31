@@ -278,7 +278,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "home_assistant",
             title: "Home Assistant",
-            description: "Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (name: arguments). do tool: run one. do ws: trace/list, call_service (args domain, service turn_on, target). do rest: \"GET /api/states\"; save: \"POST /api/config/automation/config/<id>\". do patch (that path, script, scene): change values: {\"edits\":[{\"at\":\"/actions/0/delay\",\"value\":5}]}; dry_run false saves. do card: add/replace/remove a card (name: url_path): {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Saves overwrite: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
+            description: "Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (name: args). do tool: run one. do ws: trace/list, call_service (domain, service turn_on, target). do rest: \"GET /api/states\"; save: \"POST /api/config/automation/config/<id>\". do patch (that path, script, scene): change values: {\"edits\":[{\"at\":\"/actions/0/delay\",\"value\":5}]}; dry_run false saves. do card: add/replace/remove a card (name: url_path). Example: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Saves overwrite: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
             schema: obj(json!({
                 "do":{"enum":["tools","tool","ws","rest","card","patch"]},
                 "name":{"type":"string","maxLength":2000},
