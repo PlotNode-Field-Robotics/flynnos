@@ -41,7 +41,7 @@ fn relay(about: &str) -> Value {
     json!({"op":"relay_answer","about":about,
         "qs":[
             {"n":1,"q":"Keep the old shed light?","rec":"yes","why":"it still works"},
-            {"n":2,"q":"Paint the gate?","rec":"yes"},
+            {"n":2,"q":"Paint the gate?","rec":"yes","gate":"config_change"},
             {"n":3,"q":"Which colour?","choices":["green","blue"],"rec":"none"}],
         "answers":[{"n":1,"choice":"yes"},{"n":2,"choice":"other"},{"n":3,"choice":"blue"}],
         "words":"keep it, leave the gate, blue",
@@ -145,6 +145,8 @@ fn relay_answer_writes_one_comment_and_computes_followed() {
     let blob = receipts(&core).pop().unwrap();
     assert_eq!(blob["ask"][0]["qs"][0]["choices"], json!(["yes", "no"]));
     assert_eq!(blob["said"][0]["label"], "relayed");
+    assert_eq!(blob["ask"][0]["qs"][1]["gate"], "config_change");
+    assert!(blob["ask"][0]["qs"][0].get("gate").is_none(), "{blob}");
     let s = said(&a);
     assert_eq!(s["count"], 1, "{s}");
     let qs = &s["said"][0]["qs"];
@@ -243,6 +245,10 @@ fn relay_answer_refuses_what_does_not_hold_together() {
             assert!(sc.to_string().contains(message), "{at}: {sc}");
         }
     }
+    let mut unknown_gate = relay(&id);
+    unknown_gate["qs"][0]["gate"] = json!("repaint");
+    let (sc, err) = a.call("plan", json!({"ops":[unknown_gate]}));
+    assert!(err && sc.to_string().contains("gate is one of"), "{sc}");
     let mut no_question = relay(&id);
     no_question.as_object_mut().unwrap().remove("qs");
     let (sc, err) = a.call(
