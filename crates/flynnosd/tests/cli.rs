@@ -864,3 +864,54 @@ fn run_deletes_what_is_left_of_a_forgotten_file() {
     d.kill().unwrap();
     d.wait().unwrap();
 }
+
+/// FT-1913: the arena cap is asked for in `main`, and says so when the
+/// environment has already chosen. An unrelated glibc tunable chooses nothing.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn regression_ft_1913_main_caps_the_arenas_unless_the_environment_chose() {
+    let b = Box_::new("arenas");
+    let said = |name: &str, value: &str| {
+        let o = b
+            .cmd(&["version"])
+            .env_remove("MALLOC_ARENA_MAX")
+            .env_remove("GLIBC_TUNABLES")
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        text(&o).contains("arenas not capped")
+    };
+    assert!(said("MALLOC_ARENA_MAX", "4"));
+    assert!(said("GLIBC_TUNABLES", "glibc.malloc.arena_max=4"));
+    assert!(!said("GLIBC_TUNABLES", "glibc.malloc.tcache_count=7"));
+}
+
+/// The names of a process's threads.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn thread_names(pid: u32) -> Vec<String> {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .filter_map(|t| fs::read_to_string(t.path().join("comm")).ok())
+        .map(|n| n.trim_end().to_string())
+        .collect()
+}
+
+/// FT-1913: `flynnosd run` starts the trim thread.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn regression_ft_1913_a_running_service_has_the_trim_thread() {
+    let b = Box_::new("memtrim");
+    b.write_config(free_port());
+    let mut d = b.cmd(&["run"]).stderr(Stdio::null()).spawn().unwrap();
+    let pid = d.id();
+    wait_for(
+        || thread_names(pid).iter().any(|n| n == "mem-trim"),
+        "the mem-trim thread",
+    );
+    let _ = d.kill();
+    let _ = d.wait();
+}
