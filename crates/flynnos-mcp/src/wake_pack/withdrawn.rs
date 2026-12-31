@@ -222,8 +222,7 @@ where
         dropped(cx, &inside, lo, &mut rows);
     }
     read_log(core, cx, &mut rows);
-    // lane 8D: replace `None` with `crate::impact::reached(core, cx)`
-    let reached: Option<Value> = None;
+    let reached = crate::impact::reached(core, cx);
     let (shown, more) = cut(rows);
     let mut out = Map::new();
     if !shown.is_empty() {

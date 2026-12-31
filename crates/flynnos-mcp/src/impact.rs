@@ -9,15 +9,16 @@
 //! The list is never complete, and says so. The read log knows items, not
 //! comments (a reader of one comment looks like a reader of its item), and
 //! does not log a re-read at an unchanged version, so readers are missed.
-// needs lane 2D: until `withdrawn.rs` calls `reached`, only tests do
-#![allow(dead_code)]
 
 use crate::core::{Core, first_unseen};
 // needs lane 8B: the mention index
 use crate::mentions::Mentions;
+use crate::result::write_refused;
 use crate::wake_pack::PackCx;
 use flynnos_items::ids::display;
 use flynnos_items::model::{View, id_of_ref};
+use flynnos_tron::Principal;
+use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -276,6 +277,48 @@ fn reach(
         }
     }
     (!out.is_empty()).then(|| json!({"note": NOTE, "list": out}))
+}
+
+/// The principal of a `comment` call, with the comment or receipt it takes
+/// back (`reverses`), on the receipt and in the request hash. A call without
+/// it is exactly what it was.
+pub(crate) fn dress<S: disc::Store>(
+    core: &Core<S>,
+    args: &Value,
+    who: Principal,
+) -> Result<Principal, Box<CallToolResult>> {
+    let Some(v) = args.get("reverses") else {
+        return Ok(who);
+    };
+    let refused = |code: &'static str, msg: String| {
+        Box::new(write_refused(
+            "comment",
+            code,
+            msg,
+            json!({}),
+            json!({"argument": "/reverses"}),
+        ))
+    };
+    let target = v.as_str().and_then(|s| {
+        let (kind, n) = s.split_once('-')?;
+        let digits = !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit());
+        let n = n.parse::<u64>().ok().filter(|_| digits)?;
+        matches!(kind, "cm" | "rc").then_some((s, kind, n))
+    });
+    let Some((s, kind, n)) = target else {
+        return Err(refused(
+            "invalid_argument",
+            "reverses names a comment (cm-7) or a receipt (rc-7)".into(),
+        ));
+    };
+    let there = core.store.read(|v, _| match kind {
+        "cm" => v.comments.values().flatten().any(|c| c.no == n),
+        _ => v.journal.contains_key(&n),
+    });
+    if !there {
+        return Err(refused("not_found", format!("no {s} to reverse")));
+    }
+    Ok(who.with_asked("reverses", json!(s)))
 }
 
 /// The impact list for the reader of a wake pack: what to check, cut to the
