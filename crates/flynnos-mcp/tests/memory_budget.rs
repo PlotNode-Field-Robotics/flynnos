@@ -20,16 +20,15 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
-// BUDGETS, at full size, in bytes. FILL FROM THE FIRST MEASURED RUN: the value
-// printed by the full run plus 10%. `u64::MAX` means not set yet. A change that
-// keeps less lowers its figure.
+// BUDGETS, at full size, in bytes: the first full run (macOS arm64,
+// 2026-12-30, a0aedafa) plus 10%. A change that keeps less lowers its figure.
 // ---------------------------------------------------------------------------
-const LEDGER_RECORDS_BYTES: u64 = u64::MAX;
-const JOURNAL_ENTRIES_BYTES: u64 = u64::MAX;
-const DEVICE_ACTIONS_BYTES: u64 = u64::MAX;
-const ITEMS_BYTES: u64 = u64::MAX;
-const COMMENTS_BYTES: u64 = u64::MAX;
-const ARTICLES_BYTES: u64 = u64::MAX;
+const LEDGER_RECORDS_BYTES: u64 = 53_550_715;
+const JOURNAL_ENTRIES_BYTES: u64 = 6_347_380;
+const DEVICE_ACTIONS_BYTES: u64 = 22_379_566;
+const ITEMS_BYTES: u64 = 4_089_063;
+const COMMENTS_BYTES: u64 = 2_244_000;
+const ARTICLES_BYTES: u64 = 389_873;
 
 // Today's counts (2026-12).
 const TASKS: usize = 2_000;
