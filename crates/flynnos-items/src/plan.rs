@@ -33,14 +33,8 @@ pub const MAX_TEXT_LINKS: usize = 40;
 /// The `meta` of a link made from an item's text. No `link` op can write
 /// it (only an attachment takes meta), so an edit of the text removes only
 /// links this made, never one somebody made by hand.
-pub const TEXT_LINK_KEY: &str = "made_from";
-pub const TEXT_LINK_VALUE: &str = "text";
-
-fn is_text_link_meta(m: &Value) -> bool {
-    m.as_object().is_some_and(|m| {
-        m.len() == 1 && m.get(TEXT_LINK_KEY).and_then(Value::as_str) == Some(TEXT_LINK_VALUE)
-    })
-}
+pub const TEXT_LINK_KEY: &str = flynnos_links::index::TEXT_LINK_KEY;
+pub const TEXT_LINK_VALUE: &str = flynnos_links::index::TEXT_LINK_VALUE;
 
 /// What an item's fields name ([`Schema::derived_links`]), of the items that
 /// exist and are not voided: the first [`MAX_TEXT_LINKS`], and how many are
@@ -63,9 +57,16 @@ fn named_text_links(
 }
 
 /// The text links live items name and do not have yet, as `(from, type,
-/// to)` in id order: what a backfill makes (FT-2023). Reads only.
+/// to)` in id order: what a backfill makes (FT-2023). A text link somebody
+/// removed is not missing: it stays removed. Reads only.
 pub fn missing_text_links(schema: &dyn Schema, view: &View) -> Vec<(u64, &'static str, u64)> {
     let mut out = Vec::new();
+    let removed: BTreeSet<(u64, &str, u64)> = view
+        .links
+        .records()
+        .filter(|l| !l.live() && l.from_text())
+        .filter_map(|l| Some((id_of_ref(&l.from)?, l.ty.as_str(), id_of_ref(&l.to)?)))
+        .collect();
     for it in view.items.values().filter(|it| !it.voided) {
         let Some(ks) = schema.kind(&it.kind) else {
             continue;
@@ -80,6 +81,7 @@ pub fn missing_text_links(schema: &dyn Schema, view: &View) -> Vec<(u64, &'stati
                 .into_iter()
                 .filter(|(ty, to)| {
                     *to != it.id
+                        && !removed.contains(&(it.id, *ty, *to))
                         && !have
                             .iter()
                             .any(|l| l.ty == *ty && id_of_ref(&l.to) == Some(*to))
@@ -89,6 +91,21 @@ pub fn missing_text_links(schema: &dyn Schema, view: &View) -> Vec<(u64, &'stati
     }
     out
 }
+
+/// The live items whose text names more than [`MAX_TEXT_LINKS`] items, as
+/// `(item, how many it names)` in id order: what a backfill leaves out.
+pub fn capped_text_links(schema: &dyn Schema, view: &View) -> Vec<(u64, usize)> {
+    view.items
+        .values()
+        .filter(|it| !it.voided)
+        .filter_map(|it| {
+            let ks = schema.kind(&it.kind)?;
+            let named = named_text_links(schema, view, ks, &it.fields).1;
+            (named > MAX_TEXT_LINKS).then_some((it.id, named))
+        })
+        .collect()
+}
+
 /// Stand-in number for an item the batch creates, in link checks (real
 /// numbers never get this far).
 const NEW_BASE: u64 = 1_000_000_000_000;
@@ -1206,7 +1223,7 @@ impl<'a> Parser<'a> {
             }
         }
         if let Some(m) = o.get("meta") {
-            let ok = is_text_link_meta(m)
+            let ok = flynnos_links::index::is_text_link_meta(m)
                 || m.as_object().is_some_and(|m| {
                     m.keys().all(|k| k == "filename" || k == "caption")
                         && m.get("filename")
@@ -5691,7 +5708,9 @@ impl<'a> Sim<'a> {
         let (Tgt::Item(f), Tgt::Item(t)) = (from, to) else {
             return false;
         };
-        let Some(it) = self.view.items.get(&f) else {
+        // the fields as the plan has them so far: an undo reverts the text in
+        // an op before the link's own
+        let Some(it) = self.cur.get(&f).or_else(|| self.view.items.get(&f)) else {
             return false;
         };
         let Some(ks) = self.schema.kind(&it.kind) else {
@@ -5737,32 +5756,49 @@ impl<'a> Sim<'a> {
 
     /// Keep a changed item's text links in step with what it names now:
     /// add the new ones, and remove those this made that are no longer
-    /// named. Does nothing when what is named has not changed.
+    /// named. Does nothing when what is named has not changed. A text link
+    /// somebody removed does not come back while the text keeps naming its
+    /// item; taking the id out and writing it again does bring it back.
     fn sync_text_links(&mut self, path: &str, id: u64, ks: &KindSpec, before: &FieldMap) {
         let Some(fields) = self.cur.get(&id).map(|c| c.fields.clone()) else {
             return;
         };
-        if self.schema.derived_links(ks, before) == self.schema.derived_links(ks, &fields) {
+        let written = self.schema.derived_links(ks, &fields);
+        if self.schema.derived_links(ks, before) == written {
             return;
         }
         let want = self.text_links(ks, &fields, path);
+        let had = named_text_links(self.schema, self.view, ks, before).0;
+        let removed: BTreeSet<(String, u64)> = ref_of_id(id)
+            .map(|r| {
+                self.view
+                    .links
+                    .records()
+                    .filter(|l| l.from == r && l.from_text())
+                    .filter(|l| !l.live() || self.unlinked.contains(&l.no))
+                    .filter_map(|l| Some((l.ty.clone(), id_of_ref(&l.to)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // a voided item the text still names keeps its link, for when it is
+        // back
+        let voided: Vec<(&str, u64)> = written
+            .iter()
+            .filter_map(|(ty, to)| Some((*ty, parse_id(self.schema, to).ok()?)))
+            .filter(|(_, n)| self.view.items.get(n).is_some_and(|x| x.voided))
+            .collect();
         let stale: Vec<(u64, String, u64)> = ref_of_id(id)
             .map(|r| {
                 self.view
                     .links
                     .out_of(&r)
                     .into_iter()
-                    .filter(|l| {
-                        l.live()
-                            && !self.unlinked.contains(&l.no)
-                            && l.meta
-                                .as_ref()
-                                .and_then(|m| m.get(TEXT_LINK_KEY))
-                                .and_then(Value::as_str)
-                                == Some(TEXT_LINK_VALUE)
-                    })
+                    .filter(|l| l.live() && !self.unlinked.contains(&l.no) && l.from_text())
                     .filter_map(|l| Some((l.no, l.ty.clone(), id_of_ref(&l.to)?)))
-                    .filter(|(_, ty, to)| !want.iter().any(|(y, n)| *y == ty.as_str() && n == to))
+                    .filter(|(_, ty, to)| {
+                        let same = |(y, n): &(&str, u64)| *y == ty.as_str() && n == to;
+                        !want.iter().any(same) && !voided.iter().any(same)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -5787,7 +5823,8 @@ impl<'a> Sim<'a> {
         }
         for (ty, to) in want {
             let (f, t) = (Tgt::Item(id), Tgt::Item(to));
-            if to != id && !self.link_exists(f, ty, t, None) {
+            let taken_off = had.contains(&(ty, to)) && removed.contains(&(ty.to_owned(), to));
+            if to != id && !taken_off && !self.link_exists(f, ty, t, None) {
                 self.add_text_link(path, f, ty, t);
             }
         }
@@ -6114,19 +6151,22 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().voided = true;
         self.effects.push(Effect::Void { id });
         // links stay stored and are listed as dangling until unlinked
-        let live: Vec<(u64, String)> = self
+        let live: Vec<(u64, bool, String)> = self
             .view
             .links_out(id)
             .into_iter()
             .chain(self.view.backlinks(id))
             .filter(|r| !self.unlinked.contains(&r.no))
-            .map(|r| (r.no, format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to)))
+            .map(|r| {
+                let row = format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to);
+                (r.no, r.from_text(), row)
+            })
             .collect();
         let at = self.preview.len();
         self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children}));
         let mut unlinked = Vec::new();
         let mut dangling = Vec::new();
-        for (no, row) in live {
+        for (no, from_text, row) in live {
             // an attachment link goes too: left behind it would dangle in
             // every brief; the file stays stored (FT-1057)
             if unlink {
@@ -6134,7 +6174,8 @@ impl<'a> Sim<'a> {
                 // shown as its own preview row (FT-559)
                 self.unlink_lk(i, path, no);
                 unlinked.push(row);
-            } else {
+            } else if !from_text {
+                // a text link is derived: hidden with the item, back with it
                 dangling.push(row);
             }
         }
@@ -6556,7 +6597,10 @@ impl<'a> Sim<'a> {
         };
         // the text-link mark is not an attachment's meta: it is taken only
         // for a link the source's own text names
-        let marked = extra.meta.as_ref().is_some_and(is_text_link_meta);
+        let marked = extra
+            .meta
+            .as_ref()
+            .is_some_and(flynnos_links::index::is_text_link_meta);
         if marked && (ext.is_some() || !self.text_names(f, ty, t)) {
             self.err(
                 format!("{path}/meta"),
