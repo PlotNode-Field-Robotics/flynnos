@@ -207,6 +207,20 @@ fn written_ms(it: &ItemState, line: &Value) -> i64 {
         .map_or(it.created.t, |h| h.meta.t)
 }
 
+/// When the line was last taken from done back to open (ms), by anyone.
+fn unticked_ms(it: &ItemState, line: &Value) -> i64 {
+    let (mut was, mut at) = (false, 0);
+    for (h, x) in standing::line_history(it, line) {
+        let Some(x) = x else { continue };
+        let done = x.get("done").and_then(Value::as_bool) == Some(true);
+        if was && !done {
+            at = h.meta.t;
+        }
+        was = done;
+    }
+    at
+}
+
 /// The open tickets with a line whose check still has to be run.
 fn candidates(v: &View, now: i64) -> Vec<Candidate> {
     let mut out = Vec::new();
@@ -238,7 +252,8 @@ fn candidates(v: &View, now: i64) -> Vec<Candidate> {
                 {
                     return None;
                 }
-                let mut since = reopened;
+                // an untick wins until something newer happens
+                let mut since = reopened.max(unticked_ms(it, l));
                 // a CI result says something only about runs after the line
                 // was written, and is judged on its date
                 if let Check::CiGreen(_) = check {

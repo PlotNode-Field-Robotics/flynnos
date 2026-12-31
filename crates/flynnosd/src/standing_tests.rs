@@ -187,3 +187,32 @@ fn ci_green_needs_enough_runs_after_the_line_was_written() {
     assert_eq!(task.pass(), 1);
     assert_eq!(t.lines(&id)[0]["how"], json!("ran"));
 }
+
+#[test]
+fn regression_1913_an_untick_wins_until_something_new_happens() {
+    let t = boot("untick");
+    let id = t.create(json!([line("merged")]));
+    let mut task = t.task();
+    t.saw(json!([track(&id, 12, None)]), json!([]), Value::Null);
+    assert_eq!(task.pass(), 1);
+
+    let flynn = Principal::web_human("flynn", "portal:s-1");
+    let version = t.tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| display(i.id) == id).unwrap();
+        it.version
+    });
+    let ops = json!([{"op":"update","id":id,"expected_version":format!("v:{version}"),
+        "set":{"acceptance":[line("merged")]}}]);
+    let p = t.tron.plan(&flynn, &ops, None).unwrap();
+    assert!(matches!(
+        t.tron.apply(&flynn, p.n, "k-flynn-000001"),
+        Ok(Done::Applied(_))
+    ));
+    assert_eq!(task.pass(), 0, "the same merge does not tick it again");
+
+    let mut newer = track(&id, 13, None);
+    newer["merged"] = json!(noon() + 10);
+    t.saw(json!([track(&id, 12, None), newer]), json!([]), Value::Null);
+    assert_eq!(task.pass(), 1);
+    assert_eq!(t.lines(&id)[0]["ref"], json!("example/app#13"));
+}
