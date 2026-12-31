@@ -124,14 +124,14 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
     let judged = judged_today(v, zone, &today);
     let mut found = Vec::new();
     for c in kept.iter().rev() {
-        let shown = v
+        let visible = v
             .items
             .get(&c.item)
             .is_some_and(|i| !i.voided && !HIDDEN_KINDS.contains(&i.kind.as_str()));
         let Some(at) = first.get(&c.meta.rc).map(|f| c.no - f) else {
             continue;
         };
-        let Some(said) = entry(v, c.meta.rc, "said", at).filter(|_| shown) else {
+        let Some(said) = entry(v, c.meta.rc, "said", at).filter(|_| visible) else {
             continue;
         };
         let id = format!("cm-{}", c.no);
