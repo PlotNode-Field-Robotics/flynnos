@@ -498,7 +498,7 @@ fn security_kept_by_non_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 pub const TK_019: Rule = Rule {
     id: "TK-019",
     rev: 1,
-    says: "An agent says how it knows only as said; ran and seen are written by FlynnOS and confirmed is Flynn's",
+    says: "An agent says how it knows only as said; ran and seen are written by FlynnOS and confirmed is Flynn's (refusal approved by Flynn 2026-12-30)",
     fix: "send how said (or leave how out) and put what shows it in ref",
     gem: "rules/TK-019",
     code: RuleCode::NotPermitted,
