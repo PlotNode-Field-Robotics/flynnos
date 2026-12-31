@@ -82,6 +82,7 @@ async fn signed_in_the_views_are_served_with_checked_parameters() {
         "scorecard",
         "grants",
         "unexplained",
+        "for-you",
     ] {
         let r = send(&app, get(&format!("/api/v1/kora/{v}"), Some(&cookie))).await;
         assert_eq!(r.status, StatusCode::OK, "{v}");
@@ -173,6 +174,27 @@ async fn a_score_is_taken_by_post_only_and_the_writer_is_the_session() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // an agent's token is not the owner: no mark and no undo through here
+    let marked = fake.scores.lock().unwrap().len();
+    for body in [
+        json!({"target": "wh-1", "verdict": "agreed"}),
+        json!({"target": "wh-1", "undo": true}),
+    ] {
+        let mut req = post("/api/v1/kora/score", &body, None);
+        req.headers_mut()
+            .insert("authorization", "Bearer agent-token".parse().unwrap());
+        let r = send(&app, req).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    assert_eq!(fake.scores.lock().unwrap().len(), marked);
+    // undo alone, or a verdict alone
+    for bad in [
+        json!({"target": "wh-1", "undo": true, "verdict": "agreed"}),
+        json!({"target": "wh-1"}),
+    ] {
+        let r = send(&app, post("/api/v1/kora/score", &bad, Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
     let r = send(&app, get("/api/v1/kora/score", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }

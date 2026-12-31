@@ -133,3 +133,47 @@ test('all devices on one page, and what was wrong on a day', async ({ page }) =>
   await page.locator('input[type=date]').fill('2030-01-04');
   await expect(page.getByTestId('day')).toContainText('no problem for that day');
 });
+
+test('an alert is marked with one tap or the keyboard, and undone', async ({ page }) => {
+  const posts: unknown[] = [];
+  const row = {
+    id: 'wh-1',
+    device: 'DV-1',
+    issue: 'Disk nearly full',
+    time_ms: Date.now() - 3_600_000,
+    incident: 'sinc-1',
+    score: { verdict: 'wrong', who: 'agent' },
+  };
+  await openShell(page, '/more');
+  await mockKora(page, []);
+  await page.route('**/api/v1/kora/would-haves**', (r) => r.fulfill({ json: { would_haves: [row] } }));
+  await page.route('**/api/v1/kora/for-you', (r) => r.fulfill({ json: { would_haves: [row], chosen: 2 } }));
+  await page.route('**/api/v1/kora/score', (r) => {
+    const body = r.request().postDataJSON() as { verdict?: string; undo?: boolean };
+    posts.push(body);
+    row.score = body.undo ? { verdict: 'wrong', who: 'agent' } : { verdict: body.verdict ?? '', who: 'flynn' };
+    return r.fulfill({ json: {} });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/kora');
+  const mine = page.getByTestId('for-you');
+  await expect(mine).toContainText('You have marked 0 of 1.');
+  await expect(mine).toContainText('1 of the chosen ones are no longer kept.');
+  // an agent's mark presses nothing and offers no undo
+  await expect(mine.getByRole('button', { name: 'Wrong' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(mine.getByRole('button', { name: 'Undo' })).toHaveCount(0);
+  await expect(page.getByTestId('problems').getByRole('button', { name: 'Right' })).toBeVisible();
+  await mine.getByRole('button', { name: 'Right' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(mine.getByRole('button', { name: 'Right' })).toHaveAttribute('aria-pressed', 'true');
+  await mine.getByRole('button', { name: 'Not worth telling me' }).click();
+  await expect(mine.getByRole('button', { name: 'Not worth telling me' })).toHaveAttribute('aria-pressed', 'true');
+  await mine.getByRole('button', { name: 'Undo' }).click();
+  await expect(mine.getByRole('button', { name: 'Undo' })).toHaveCount(0);
+  expect(posts).toEqual([
+    { target: 'wh-1', verdict: 'agreed', occurrence: 0 },
+    { target: 'wh-1', verdict: 'noise', occurrence: 0 },
+    { target: 'wh-1', undo: true, occurrence: 0 },
+  ]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});

@@ -462,6 +462,7 @@ impl flynnos_portal_api::KoraSource for PortalKora {
                 limit: Some(num(p, "limit", 100, kora::views::MAX_ROWS)),
                 ..kora::views::WouldHaveQuery::default()
             }),
+            "for-you" => self.0.for_you_view(),
             "scorecard" => self.0.scorecard(ns, num(p, "days", 14, 90)),
             "grants" => self.0.grants_view(now),
             "unexplained" => self.0.unexplained_view(now),
@@ -483,6 +484,17 @@ impl flynnos_portal_api::KoraSource for PortalKora {
         let m = self
             .0
             .mark_shown(ns, target, v, note, by, occurrence, now_ms())?;
+        serde_json::to_value(m).map_err(|e| e.to_string())
+    }
+
+    fn unscore(
+        &self,
+        ns: &str,
+        target: &str,
+        by: &str,
+        occurrence: Option<i64>,
+    ) -> Result<Value, String> {
+        let m = self.0.unmark(ns, target, by, occurrence, now_ms())?;
         serde_json::to_value(m).map_err(|e| e.to_string())
     }
 

@@ -423,6 +423,30 @@ pub fn cross_title(class: &str, n: usize) -> (String, Option<String>) {
     }
 }
 
+/// One line of `marks.jsonl` into the marks in memory. An undo removes the
+/// owner's newest mark of that occurrence, so that what stood before it
+/// (an agent's mark, an earlier one of his, or nothing) counts again.
+fn keep(marks: &mut BTreeMap<String, Mark>, history: &mut BTreeMap<String, Vec<Mark>>, m: Mark) {
+    let all = history.entry(m.target.clone()).or_default();
+    if !m.undo {
+        all.push(m.clone());
+        if marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
+            marks.insert(m.target.clone(), m);
+        }
+        return;
+    }
+    let his = |o: &Mark| o.who == crate::model::Who::Flynn && o.of_return_ms == m.of_return_ms;
+    if let Some(at) = all.iter().rposition(his) {
+        all.remove(at);
+    }
+    marks.remove(&m.target);
+    for o in all.iter() {
+        if marks.get(&m.target).is_none_or(|old| o.replaces(old)) {
+            marks.insert(m.target.clone(), o.clone());
+        }
+    }
+}
+
 impl Engine {
     /// Open the namespace: load what is on disk.
     pub fn open(cfg: EngineCfg, store: Store, planner: Planner) -> Engine {
@@ -509,10 +533,7 @@ impl Engine {
         let mut marks: BTreeMap<String, Mark> = BTreeMap::new();
         let mut history: BTreeMap<String, Vec<Mark>> = BTreeMap::new();
         for m in store.load_marks() {
-            history.entry(m.target.clone()).or_default().push(m.clone());
-            if marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
-                marks.insert(m.target.clone(), m);
-            }
+            keep(&mut marks, &mut history, m);
         }
         let seed = problems.is_none();
         let mut engine = Engine {
@@ -722,13 +743,7 @@ impl Engine {
     }
 
     fn keep_mark(&mut self, m: Mark) {
-        self.history
-            .entry(m.target.clone())
-            .or_default()
-            .push(m.clone());
-        if self.marks.get(&m.target).is_none_or(|old| m.replaces(old)) {
-            self.marks.insert(m.target.clone(), m);
-        }
+        keep(&mut self.marks, &mut self.history, m);
     }
 
     /// Store a mark (the newest per target wins).

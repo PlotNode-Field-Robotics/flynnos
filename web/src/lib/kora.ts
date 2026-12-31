@@ -23,6 +23,20 @@ export interface Incident {
   playbooks?: string[];
 }
 
+export type Verdict = 'agreed' | 'wrong' | 'noise';
+
+/** One alert: what Kora would have done, as `/kora/would-haves` says it. */
+export interface WouldHave {
+  id: string;
+  device: string;
+  issue: string;
+  time_ms: number;
+  incident?: string | null;
+  /** Which return of the problem this row is in; absent is the first. */
+  occurrence?: number;
+  score?: { verdict: string; who: 'flynn' | 'agent' } | null;
+}
+
 interface Health {
   devices: { device: string; name: string | null }[];
 }
@@ -32,21 +46,44 @@ export interface Kora {
   names: Record<string, string>;
   /** Are phone notices switched on? */
   phone: boolean;
+  alerts: WouldHave[];
+  /** The alerts chosen for the person to check, and how many are no longer kept. */
+  forYou: WouldHave[];
+  forYouGone: number;
 }
 
 export async function getKora(): Promise<Kora> {
   // the open ones by themselves, so that old open ones are never pushed out
   // by newer closed ones; the others for a link to a problem that is over
-  const [open, recent, health] = await Promise.all([
+  const [open, recent, health, alerts, chosen] = await Promise.all([
     getJson<{ incidents: Incident[]; phone: boolean }>('/kora/incidents?open=1&limit=500'),
     getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
     getJson<Health>('/kora/health'),
+    getJson<{ would_haves?: WouldHave[] }>('/kora/would-haves?limit=500'),
+    getJson<{ would_haves?: WouldHave[]; chosen?: number }>('/kora/for-you'),
   ]);
+  const forYou = chosen.would_haves ?? [];
   const names: Record<string, string> = {};
   for (const d of health.devices) if (d.name) names[d.device] = d.name;
   const seen = new Set(open.incidents.map((i) => i.id));
   const incidents = [...open.incidents, ...recent.incidents.filter((i) => !seen.has(i.id))];
-  return { incidents, names, phone: open.phone };
+  return {
+    incidents,
+    names,
+    phone: open.phone,
+    alerts: alerts.would_haves ?? [],
+    forYou,
+    forYouGone: Math.max(0, (chosen.chosen ?? 0) - forYou.length),
+  };
+}
+
+export function markRow(row: WouldHave, verdict: Verdict): Promise<unknown> {
+  return postJson('/kora/score', { target: row.id, verdict, occurrence: row.occurrence ?? 0 });
+}
+
+/** Take back the person's newest mark of this row. */
+export function unmarkRow(row: WouldHave): Promise<unknown> {
+  return postJson('/kora/score', { target: row.id, undo: true, occurrence: row.occurrence ?? 0 });
 }
 
 /** `hours`: null is as long as it lasts (30 days at most), 0 is tell me again. */
