@@ -632,6 +632,7 @@ const RECORD_FIELDS: &[&str] = &[
     "code",
     "strength",
     "scope",
+    "applies_to",
     "decisions",
     "goes_live",
     "text",

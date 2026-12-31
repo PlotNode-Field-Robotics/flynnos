@@ -359,6 +359,93 @@ fn the_same_holds_for_instructions() {
     ));
 }
 
+fn served(t: &Tron<Shared>, r: &str) -> bool {
+    let n = id(t, r);
+    t.reader()
+        .read(|v, _| flynnos_records::source::row_of(v, &v.items[&n]).is_some())
+}
+
+/// A rule confirmed before there was an `applies_to` keeps its hash, to the
+/// byte, so the owner's earlier yes stands.
+#[test]
+fn a_rule_with_no_applies_to_hashes_as_before() {
+    let t = boot();
+    let r = live(&t, "RULE-D-07", "must");
+    assert_eq!(field(&t, &r, "confirmed_hash"), json!("c-4c1e6c4b"));
+    assert!(served(&t, &r));
+}
+
+#[test]
+fn where_a_live_rule_applies_is_the_owners() {
+    let t = boot();
+    // proposed: an agent sets and narrows it freely
+    let p = propose(&t, "RULE-D-08", "must");
+    for a in [json!(["op:close", "kind:bug"]), json!(["op:close"])] {
+        ok(run(
+            &t,
+            &agent(),
+            json!([upd(&t, &p, json!({"applies_to":a}))]),
+        ));
+    }
+    // live: setting it is refused
+    let r = live(&t, "RULE-D-09", "must");
+    let narrow = json!({"applies_to":["tag:power"]});
+    refused(
+        run(&t, &agent(), json!([upd(&t, &r, narrow.clone())])),
+        &["RC-002"],
+    );
+    // the owner's change goes the way a new text does: proposed, then confirm
+    refused(
+        run(&t, &owner(&t), json!([upd(&t, &r, narrow.clone())])),
+        &["RC-004"],
+    );
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([upd(
+            &t,
+            &r,
+            json!({"applies_to":["op:close","op:create"],"state":"proposed"})
+        )]),
+    ));
+    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
+    assert!(served(&t, &r));
+    // and now an agent can neither narrow it nor take it off
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([upd(&t, &r, json!({"applies_to":["op:close"]}))]),
+        ),
+        &["RC-002"],
+    );
+    let v = ver(&t, &r);
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"update","id":r,"expected_version":v,"unset":["applies_to"]}]),
+        ),
+        &["RC-002"],
+    );
+    // with state back to proposed the edit is pending: no longer served
+    ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"update","id":r,"expected_version":ver(&t,&r),"reason":"narrower",
+            "set":{"applies_to":["op:close"],"state":"proposed"}}]),
+    ));
+    assert!(!served(&t, &r));
+    // a safety rule is the owner's alone, either way
+    let s = live(&t, "RULE-S-09", "safety");
+    for set in [
+        narrow,
+        json!({"applies_to":["tag:power"],"state":"proposed"}),
+    ] {
+        refused(run(&t, &agent(), json!([upd(&t, &s, set)])), &["RC-00"]);
+    }
+}
+
 #[test]
 fn an_edit_of_a_live_rule_by_an_agent_goes_back_to_proposed() {
     let t = boot();
