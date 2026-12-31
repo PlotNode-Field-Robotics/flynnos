@@ -683,6 +683,18 @@ pub const KEYS: &[(&str, &str)] = &[
         "integer 2 to 64, default 2; devices with the same problem at once that make one cross-device incident",
     ),
     (
+        "kora.phone",
+        "true or false, default false; send Kora's short list of problems to the phone as Home Assistant companion app notices (needs phone_service)",
+    ),
+    (
+        "kora.phone_service",
+        "a notify.mobile_app_... service, required with phone; the Home Assistant companion app service of the phone that gets Kora's notices",
+    ),
+    (
+        "kora.portal_url",
+        "https address, optional; the Portal's address, so a phone notice opens the incident's page",
+    ),
+    (
         "kora.alerts",
         "true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event",
     ),

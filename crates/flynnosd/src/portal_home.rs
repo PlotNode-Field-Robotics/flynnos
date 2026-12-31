@@ -526,6 +526,8 @@ pub fn arcade_json(snap: &Value, now_ms: i64) -> Value {
     if pick(snap, "/power/ok") == json!(false) {
         why.push("power is low or throttled");
     }
+    let mut why: Vec<String> = why.into_iter().map(String::from).collect();
+    why.extend(recognizer::limits::warnings(snap));
     let state = match age_s {
         None => "unknown",
         Some(a) if a > STALE_S => "stale",
@@ -1183,6 +1185,14 @@ mod tests {
         let a = arcade_json(&bad, 10_000);
         assert_eq!(a["state"], "needs");
         assert_eq!(a["why"].as_array().unwrap().len(), 2);
+        let mut near = snap.clone();
+        near["service_limits"] = json!({"tasks": {"current": 52, "max": 64}});
+        let a = arcade_json(&near, 10_000);
+        assert_eq!(a["state"], "needs");
+        assert_eq!(
+            a["why"],
+            json!(["FlynnOS is using 52 of 64 tasks: close to its limit"])
+        );
     }
 
     fn target(id: &str, name: &str, state: State) -> TargetStatus {

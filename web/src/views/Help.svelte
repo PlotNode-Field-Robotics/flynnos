@@ -92,6 +92,14 @@
     shut = [];
   }
 
+  /** Enter in either find box opens the best answer (the first under "Found"). */
+  function enter(e: KeyboardEvent) {
+    const first = best[0];
+    if (e.key !== 'Enter' || e.isComposing || !filtering || !first) return;
+    e.preventDefault();
+    navigateHref(hrefOf(first));
+  }
+
   /** A section's card: opens it in the list and brings it into view. */
   async function openSection(key: string) {
     if (!unfolded.includes(key)) {
@@ -508,6 +516,7 @@
             maxlength={MAX_FIND}
             value={text}
             oninput={(e) => find(e.currentTarget.value, false)}
+            onkeydown={enter}
           />
         </div>
         <div class="count">
@@ -664,6 +673,7 @@
                   maxlength={MAX_FIND}
                   value={text}
                   oninput={(e) => find(e.currentTarget.value, true)}
+                  onkeydown={enter}
                 />
               </div>
               {#if filtering && big}
