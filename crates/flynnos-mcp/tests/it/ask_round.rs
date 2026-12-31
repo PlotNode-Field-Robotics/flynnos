@@ -117,7 +117,7 @@ fn the_text_to_show_is_the_text_stored_and_each_answer_is_a_comment() {
     assert_eq!(s["said"][0]["qs"][0]["followed"], json!(false), "{s}");
     assert_eq!(s["said"][1]["qs"][0]["followed"], json!(true), "{s}");
     // a small round writes no decision record
-    let blob = core
+    let records = core
         .store
         .read(|v, _| v.items.values().filter(|i| i.kind == "decision").count());
     assert_eq!(records, 0);
