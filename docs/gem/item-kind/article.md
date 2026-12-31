@@ -2,7 +2,7 @@
 id: article
 kind: item-kind
 summary: One thing the knowledge store knows, such as a manual, a how-to or the owner's own words, with its files and claims
-spec_hash: 17efee425de83810
+spec_hash: 80fd0936ae7b3898
 ---
 
 # article
@@ -23,6 +23,7 @@ An article (`CDX-n`) is one thing the knowledge store (the Codex) knows: a manua
 | `need` | What you will need, such as a cable or a laptop: up to 30 texts of at most 200 characters |
 | `applies` | What the whole article applies to: `{model, hw_rev, firmware}`, each up to 80, 40 and 40 characters |
 | `claims` | What is claimed, up to 100. See below. |
+| `cover` | The attached picture shown as the cover in the Codex landing, by file name, up to 200 characters. Without it, or when no picture of that name is attached, the first picture attached. |
 | `pinned` | `true` makes the brief carry the article, so every agent reads it first. Only the owner sets it. |
 | `favorite` | Starred by the owner |
 | `reviewed` | The version Flynn last read (I've read it). Only he sets it, with `review_article`, and only to the version the article is at (rule `CDX-015`). |
@@ -39,7 +40,7 @@ Only Flynn marks a claim `flynn-saw` (rule `CDX-014`): an agent that relays what
 
 Worked out on every read: `files` (versions of each file, up to 100 files and 20 older versions each), `links`, `touches`, `claim_ids` (only while some claim has no stored id), and the review state:
 
-- `review`: `checked` when every change after the version Flynn last read was his own (or he wrote every version), else `unchecked`. Find what waits for him with `find {"queries":[{"kinds":["article"],"filter":{"review":"unchecked"}}]}`.
+- `review`: `checked` when every change after the version Flynn last read was his own or only chose the `cover` (or he wrote every version), else `unchecked`. Find what waits for him with `find {"queries":[{"kinds":["article"],"filter":{"review":"unchecked"}}]}`.
 - `review_detail`: `{state, v, note, read, by, read_at, since, agents}`. `read` is the version he read, `since` the first version someone else wrote after it, `agents` who wrote those. `note` says it in one line, like `unchecked since v:4 (desk-a); flynn last read v:2`.
 
 A new file version is a link, not a version of the article, and does not change the review state.
@@ -57,7 +58,7 @@ A `words` article keeps what the owner said, word for word. Its text is stored a
 - A tag that is not on the starter list or on another article is new, and a new tag needs a `reason` unless the owner adds it (rule `CDX-001`).
 - Only the owner pins or unpins an article (rule `CDX-002`), with the Pin button on the article's page in the Portal and a passkey check. The brief and `get @codex` list each pinned article with who last changed its text (for a `words` article, its parts count), and clip the body to 1500 characters. When someone other than the owner changed the text after the pin, the row and the Portal say so (`changed_since_pin`), until the owner unpins and pins it again.
 - A file attached again under the same name becomes a new version. A file of 1 MiB or more keeps only its last five versions, and `prune_files` removes the older ones. Smaller files keep every version.
-- Rolling an article back restores its fields, not its files. A file detached or pruned since stays gone.
+- Rolling an article back restores its fields, not its files, its `cover` or the owner's marks. A file detached or pruned since stays gone.
 - Text extracted from a file is searchable only while the file is attached.
 - A file that no article holds shows as waiting in the landing and the brief, and is freed later. A file always comes with an article.
 - Search takes at most 300 characters and 12 words.
