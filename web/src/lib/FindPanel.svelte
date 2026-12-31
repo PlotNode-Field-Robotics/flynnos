@@ -318,7 +318,7 @@
                   {#if h.status}<span class="chip">{h.status}</span>{/if}
                 </span>
                 {#if h.snippet}
-                  <span class="snippet">{#if h.where}<span class="where">{h.where}: </span>{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
+                  <span class="snippet">{#if h.where}<span class="where">{h.where}:</span>{' '}{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
                 {/if}
               </a>
             </li>
