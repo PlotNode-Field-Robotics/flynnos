@@ -34,6 +34,7 @@ pub mod gem_search;
 mod ha;
 pub mod hub;
 mod impact;
+mod inbox;
 mod job_note;
 pub mod journal;
 pub mod keyid;

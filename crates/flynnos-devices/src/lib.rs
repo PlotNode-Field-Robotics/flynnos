@@ -27,6 +27,7 @@ pub mod fingerprint;
 pub mod health;
 pub mod holds;
 pub mod hub;
+pub mod inbox;
 pub mod line;
 pub mod mask;
 pub mod plugin;

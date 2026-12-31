@@ -169,9 +169,15 @@ where
             Err(r) => return r,
         };
         let bad = |m: &str| error("invalid_argument", m, json!({}), &[]);
+        // FT-2027: text from the caller, not a file that is on ARCADE
+        if !args["text"].is_null() {
+            return self.inbox_put(args, &actor);
+        }
         let get = |k: &str| args[k].as_str().filter(|s| !s.trim().is_empty());
         let (Some(name), Some(path), Some(why)) = (get("device"), get("path"), get("why")) else {
-            return bad("a copy needs device, path (on the device) and why");
+            return bad(
+                "a copy needs device, path (on the device) and why; or to: device with filename and text",
+            );
         };
         let here = get("arcade_path").unwrap_or("");
         let to_arcade = args["to"] == "arcade";
