@@ -407,8 +407,8 @@ pub fn job_in_view(v: &View, no: u64) -> Option<JobOf> {
 fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
     // with no ledger, what the view still holds
     let whole = |d: &DeviceActionState| match ledger {
-        Some(l) => d.full_rec(l).map_err(|e| e.to_string()),
-        None => Ok(d.rec.clone()),
+        Some(l) => d.full_rec(l).map(Some).map_err(|e| e.to_string()),
+        None => Ok(d.held_rec()),
     };
     let d = v.device_actions.get(&no)?;
     if d.rec.action != RUN || d.rec.phase != "intent" {
@@ -422,7 +422,8 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
         .map(|(_, o)| o);
     // a record that cannot be read back says so where its text would be
     let (command, why) = match whole(d) {
-        Ok(r) => {
+        Ok(None) => Default::default(),
+        Ok(Some(r)) => {
             let command = r.args.as_ref().and_then(|a| a["command"].as_str());
             (command.unwrap_or("").to_owned(), r.why)
         }
@@ -433,7 +434,7 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
         .unwrap_or_else(|| JobState::Running.as_str().to_owned());
     let ok = last.and_then(|o| o.rec.ok);
     let summary = last.and_then(|o| match whole(o) {
-        Ok(r) => r.summary,
+        Ok(r) => r?.summary,
         Err(e) => Some(e),
     });
     let exit = match (state.as_str(), ok) {
