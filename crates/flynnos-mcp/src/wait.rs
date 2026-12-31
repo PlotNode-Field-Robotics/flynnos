@@ -297,7 +297,7 @@ fn pr_seen(p: &Periscope, reff: &str) -> Option<PrSeen> {
 }
 
 /// An id as written, `FT-12` or `cp-3`, without asking which kinds exist.
-fn item_id(s: &str) -> Option<u64> {
+pub(crate) fn item_id(s: &str) -> Option<u64> {
     let (prefix, n) = s.trim().rsplit_once('-')?;
     make_id(&prefix.to_ascii_uppercase(), n.parse().ok()?)
 }
