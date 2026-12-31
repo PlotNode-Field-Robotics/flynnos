@@ -577,6 +577,28 @@ fn a_ticket_put_off_does_not_wait_on_the_owner_yet() {
         json!([{"op":"update","id":task,"expected_version":t.v(&task),"unset":["start"]}]),
     );
     assert_eq!(lane(&task), json!("needs_flynn"));
+    // the bell's own write, on a ticket and on an asked question: the row and
+    // the count both leave the brief, which the Portal digest reads
+    let o = t.owner();
+    let q = t.create(&a, "question", json!({"subject":"which colour?"}));
+    t.run(
+        &o,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"status":"asked","waiting_on":"owner"}}]),
+    );
+    let total = || {
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))["needs_flynn_total"]
+            .clone()
+    };
+    assert_eq!(total(), json!(3));
+    for id in [&task, &q] {
+        t.run(
+            &o,
+            json!([{"op":"update","id":id,"expected_version":t.v(id),"set":{"start":"2999-01-01"}}]),
+        );
+    }
+    assert_eq!(total(), json!(1));
 }
 
 #[test]
