@@ -107,7 +107,7 @@ fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
         Ok(j) => {
             let code = j.state.as_str().to_owned();
             match (j.state, j.exit) {
-                (JobState::Running, _) => (None, code, "still running".into()),
+                (JobState::Running, _) => (None, code, STILL_RUNNING.into()),
                 (JobState::Done, Some(0)) => (Some(true), code, "finished".into()),
                 (JobState::Done, e) => (
                     Some(false),
@@ -223,13 +223,25 @@ where
             limit_s,
             bytes,
         );
-        // the command ran: a lost outcome record must not hide its answer
-        let _ = self.note_outcome(who, reach, no, RUN, &r);
+        // the command ran: a lost outcome record must not hide its answer.
+        // A start fails as anything but a broken connection only when it is
+        // proven that nothing was sent ([`Reach::start`])
+        let _ = match &r {
+            Err(f) if f.trouble != Trouble::Broke => {
+                let message = format!("{NEVER_SENT}{}", f.message);
+                let said = Err(Failed {
+                    message,
+                    ..f.clone()
+                });
+                self.note_outcome(who, reach, no, RUN, &said)
+            }
+            _ => self.note_outcome(who, reach, no, RUN, &r),
+        };
         r
     }
 
     /// Job `no` was recorded and never reached its device: the line was
-    /// left, the service stopped, or the device has no trace of it.
+    /// left, or the service stopped, before it was sent.
     /// `stopped`: somebody asked for that with `stop`.
     pub fn device_never_started(
         &self,
@@ -245,6 +257,49 @@ where
             message: why.to_owned(),
         });
         self.note_outcome(who, reach, no, action, &r)
+    }
+
+    /// Job `no` was handed over, or may have been, and nothing says what came
+    /// of it (FT-2016): the record says it may have run.
+    pub fn device_outcome_unknown(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        no: u64,
+        why: &str,
+    ) -> Result<u64, String> {
+        let _one = self.outcome_lock();
+        if self.keeps_its_record(no, UNKNOWN) {
+            return Ok(no);
+        }
+        let mut rec = self.intent_to_answer(no)?;
+        rec.phase = "outcome".into();
+        rec.action = RUN.into();
+        rec.args = None;
+        rec.intent = Some(no);
+        rec.ok = None;
+        rec.code = Some(UNKNOWN.into());
+        rec.summary = Some(reach.masker().text(why).chars().take(200).collect());
+        self.note_device(who, rec)
+    }
+
+    fn outcome_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.outcomes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Would writing `code` for job `no` take knowledge away? A verdict is
+    /// never replaced by "running" or "unknown", nor a job seen running by
+    /// "unknown". Ask with [`Tron::outcome_lock`] held.
+    fn keeps_its_record(&self, no: u64, code: &str) -> bool {
+        if code != UNKNOWN && code != JobState::Running.as_str() {
+            return false;
+        }
+        self.device_job(no).is_some_and(|j| {
+            let open = j.state == JobState::Running.as_str()
+                || j.state == UNKNOWN
+                || j.state == NOT_STARTED;
+            !open || (code == UNKNOWN && j.summary.as_deref() == Some(STILL_RUNNING))
+        })
     }
 
     /// What the device knows job `no` by: its number, and when it was
@@ -265,8 +320,12 @@ where
         action: &str,
         r: &Result<JobReport, Failed>,
     ) -> Result<u64, String> {
-        let mut rec = self.intent_to_answer(no)?;
         let (ok, code, summary) = outcome_of(r);
+        let _one = self.outcome_lock();
+        if self.keeps_its_record(no, &code) {
+            return Ok(no);
+        }
+        let mut rec = self.intent_to_answer(no)?;
         rec.phase = "outcome".into();
         rec.action = action.into();
         // the intent holds the arguments; the hash ties the two together
@@ -375,6 +434,7 @@ where
         reach: &Reach,
         no: u64,
     ) -> Result<u64, String> {
+        let _one = self.outcome_lock();
         let mut rec = self.intent_to_answer(no)?;
         rec.phase = "outcome".into();
         rec.action = RUN.into();
@@ -402,10 +462,17 @@ where
         bytes: usize,
     ) -> Result<JobReport, Failed> {
         let r = reach.check(m, self.reader.now_ms(), &self.job_key(no), wait_s, bytes);
-        let was = self.device_job(no).map(|j| j.state).unwrap_or_default();
+        let (was, said) = self
+            .device_job(no)
+            .map(|j| (j.state, j.summary))
+            .unwrap_or_default();
         let ended = was == "running" && r.as_ref().is_ok_and(|j| j.state != JobState::Running);
-        // recorded as not started, and the device has it: the record was wrong
-        if ended || (was == NOT_STARTED && r.is_ok()) {
+        // seen running for the first time after a dropped or unheard start
+        let seen = was == "running"
+            && said.as_deref() != Some(STILL_RUNNING)
+            && r.as_ref().is_ok_and(|j| j.state == JobState::Running);
+        // recorded as not started or unknown, and the device has it
+        if ended || seen || ((was == NOT_STARTED || was == UNKNOWN) && r.is_ok()) {
             let _ = self.note_outcome(who, reach, no, RUN, &r);
         }
         r
@@ -430,6 +497,16 @@ where
 
 /// The outcome code of a command that was recorded and never ran.
 pub const NOT_STARTED: &str = "not_started";
+
+/// The summary of a job that was seen running.
+pub const STILL_RUNNING: &str = "still running";
+
+/// What the summary of a command starts with when it is proven that it was
+/// never sent (FT-2016). An older `not_started` without it proves nothing.
+pub const NEVER_SENT: &str = "never sent: ";
+
+/// The outcome code of a command that may or may not have run.
+pub const UNKNOWN: &str = "unknown";
 
 /// The outcome code of a command that restarted or shut down its device.
 pub const RESTARTING: &str = "restarting";

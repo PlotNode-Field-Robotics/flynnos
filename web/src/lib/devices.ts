@@ -13,7 +13,7 @@ export interface DeviceJob {
   by: string;
   at_ms: number;
   why: string;
-  /** running, done, timeout, stopped, lost, not_started */
+  /** running, done, timeout, stopped, lost, not_started, unknown */
   state: string;
   ok: boolean | null;
   /** The one line the record gave: "finished", "ended with code 2", ... */

@@ -121,6 +121,9 @@ pub struct Tron<S: disc::Store> {
     interim: Mutex<interim::Interim>,
     /// The settings namespace (seen markers), folded from the ledger.
     settings: Mutex<settings::Settings>,
+    /// Held from reading a job's record to writing its next outcome, so no
+    /// verdict is replaced by none (FT-2016).
+    outcomes: Mutex<()>,
     /// Plan ids are drawn from it.
     rng: Arc<dyn Rng>,
 }
@@ -164,6 +167,7 @@ where
             cfg,
             interim: Mutex::new(interim),
             settings: Mutex::new(settings),
+            outcomes: Mutex::new(()),
             rng,
         })
     }
