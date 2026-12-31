@@ -249,7 +249,11 @@ where
         self.reader
             .read_chain(|v, s| v.device_actions.get(&no).map(|d| d.full_rec(s)))
             .ok_or("no such job")?
-            .map_err(|e| e.to_string())
+            .map_err(|e| {
+                // most callers drop this error: leave a trace of it
+                eprintln!("no outcome written for job {}: {e}", job_id(no));
+                e.to_string()
+            })
     }
 
     /// What the ledger knows about job `no`; `None` if it is none.

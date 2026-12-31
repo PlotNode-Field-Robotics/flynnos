@@ -55,11 +55,18 @@ where
     pub fn sent_outcome(&self, who: &Principal, no: u64, ok: Option<bool>, summary: &str) {
         // an intent that cannot be read back gets no outcome: one written
         // from blanks would be in the ledger for good
-        let Some(Ok(mut rec)) = self
+        let Some(full) = self
             .reader
             .read_chain(|v, s| v.device_actions.get(&no).map(|d| d.full_rec(s)))
         else {
             return;
+        };
+        let mut rec = match full {
+            Ok(rec) => rec,
+            Err(e) => {
+                eprintln!("no outcome written for job J-{no}: {e}");
+                return;
+            }
         };
         rec.phase = "outcome".into();
         rec.args = None;
