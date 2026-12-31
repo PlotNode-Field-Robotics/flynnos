@@ -1662,7 +1662,7 @@ fn old_and_new(t: &mut Rig) -> (String, String) {
     let p = tron.plan(&agent, &ops, None).unwrap();
     tron.apply(&agent, p.n, "k-rule-new").unwrap();
     let new = tron.reader().read(|v, _| {
-        let last = v.items.values().filter(|i| i.kind == "rule").next_back();
+        let last = v.items.values().rfind(|i| i.kind == "rule");
         flynnos_items::ids::display(last.unwrap().id)
     });
     made_live(t, std::slice::from_ref(&new), "k-own-new-1");
@@ -1691,6 +1691,67 @@ fn a_fresh_passkey_retires_a_live_rule_and_the_confirm_did_not() {
     assert!(page_of(&t, &new).get("replaces_live").is_none());
 }
 
+/// A synthetic decision the agent writes; its id.
+fn decision(t: &Rig, status: &str, key: &str) -> String {
+    let mut fields = json!({"title":format!("Synthetic approval {key}"),"status":status});
+    if status == "decided" {
+        fields["decided_at"] = json!("2026-12-01");
+        fields["source"] = json!("synthetic chat");
+    }
+    as_agent(
+        t,
+        json!([{"op":"create","kind":"decision","fields":fields}]),
+        key,
+    );
+    t.cmds.core.tron.reader().read(|v, _| {
+        let last = v.items.values().rfind(|i| i.kind == "decision");
+        flynnos_items::ids::display(last.unwrap().id)
+    })
+}
+
+/// Flynn, signed in on the Portal, sets a decision to decided himself.
+fn flynn_decides(t: &Rig, id: &str) {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    let version = t.cmds.core.tron.reader().read(|v, _| v.items[&n].version);
+    let body = json!({"v": 1, "mode": "apply", "idempotency_key": format!("k-decides-{n}"),
+        "ops": [{"op":"update","id":id,"expected_version":format!("v:{version}"),
+            "set":{"status":"decided","decided_at":"2026-12-02","source":"synthetic"}}]});
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    let session = format!("portal:{}", t.me.session_id());
+    let done = t.cmds.run_as("flynn", &session, env);
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+}
+
+/// FT-483: only a decision Flynn decided himself replaces a rule. One an agent
+/// wrote, proposed, rejected or even `decided`, is not offered, and the server
+/// refuses it.
+#[test]
+fn only_a_decision_flynn_decided_retires_a_rule() {
+    let mut t = rig();
+    let (old, _) = old_and_new(&mut t);
+    let planted = [
+        decision(&t, "proposed", "k-dec-proposed"),
+        decision(&t, "rejected", "k-dec-rejected"),
+        decision(&t, "withdrawn", "k-dec-withdrawn"),
+        decision(&t, "decided", "k-dec-by-agent"),
+    ];
+    let his = decision(&t, "proposed", "k-dec-his");
+    flynn_decides(&t, &his);
+    let offered = page_of(&t, &old)["retire"]["decisions"].clone();
+    assert_eq!(offered.as_array().unwrap().len(), 1, "{offered}");
+    assert_eq!(offered[0]["id"], json!(his));
+    for id in &planted {
+        let ops = json!([retire_of(&t, &old, id)]);
+        let r = t.cmds.owner_plan(&t.stamp(), &t.cred(), t.env(ops));
+        assert!(r.is_err(), "{id}");
+    }
+    assert_eq!(rule_state(&t, &old).0, "live");
+    let ops = json!([retire_of(&t, &old, &his)]);
+    let done = passkey_runs(&mut t, ops, "k-own-by-decision");
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(rule_state(&t, &old).0, "retired");
+}
+
 /// FT-483: no agent, signed-in session or relayed yes retires a rule.
 #[test]
 fn no_door_but_the_passkey_retires_a_rule() {
@@ -1716,7 +1777,7 @@ fn no_door_but_the_passkey_retires_a_rule() {
         assert_ne!(session.status, StatusCode::OK, "{ops}: {}", session.body);
     }
     // one check retires one rule, never a list
-    let two = json!([retire_of(&t, &old, "F-069"), retire_of(&t, &new, &old)]);
+    let two = json!([retire_of(&t, &old, &new), retire_of(&t, &new, &old)]);
     assert!(
         t.cmds
             .owner_plan(&t.stamp(), &t.cred(), t.env(two))
@@ -1775,21 +1836,11 @@ fn a_replayed_old_or_borrowed_passkey_answer_retires_nothing() {
         let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
         (plan_id, planned.action)
     };
-    // an answer for one `by` does not apply another
-    let (by_decision, _) = plan(&t, &new, "F-069");
-    assert!(
-        t.cmds
-            .owner_plan(
-                &t.stamp(),
-                &t.cred(),
-                t.env(json!([retire_of(&t, &old, "F-069")]))
-            )
-            .is_err(),
-        "F-069 is not a record here"
-    );
+    // an answer for one retire does not apply another
+    let (other, _) = plan(&t, &new, &old);
     let (by_rule, action) = plan(&t, &old, &new);
     let proof = t.step_up(&action);
-    let r = t.apply(&proof, &by_decision, "k-own-borrow-1");
+    let r = t.apply(&proof, &other, "k-own-borrow-1");
     assert_ne!(r.status, StatusCode::OK, "{}", r.body);
     // an old answer
     let old_proof = t.step_up_at(&action, NOW - 3_600_000);

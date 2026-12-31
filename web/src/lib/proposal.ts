@@ -56,10 +56,13 @@ export function rejectProposal(p: Proposal): Promise<unknown> {
 export interface Retiring {
   v: string;
   safety: boolean;
+  scope: string;
   /** The live rule that says it replaces this one. */
   by: string | null;
-  rules: { id: string; text: string }[];
-  decisions: { id: string; title: string }[];
+  /** `by`: who wrote it. */
+  rules: { id: string; text: string; strength: string; scope: string; by: string; confirmed: boolean }[];
+  /** Only the decisions he decided himself. */
+  decisions: { id: string; title: string; by: string }[];
 }
 
 export interface ReplacesLive {

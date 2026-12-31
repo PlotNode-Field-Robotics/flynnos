@@ -17,6 +17,16 @@
   const rule = $derived(retiring.rules.find((r) => r.id === by));
   const decision = $derived(retiring.decisions.find((d) => d.id === by));
   const known = $derived(!!rule || !!decision);
+  /** How a safety rule gets weaker or narrower with this choice. */
+  const weaker = $derived.by(() => {
+    if (!retiring.safety) return [];
+    if (decision) return [`${by} is a decision, not a rule. Agents are held to rules.`];
+    if (!rule) return [];
+    const out = [];
+    if (rule.strength !== 'safety') out.push(`${by} is weaker: it is a "${rule.strength}" rule, not a safety rule.`);
+    if (rule.scope !== 'all' && rule.scope !== retiring.scope) out.push(`${by} is narrower: it covers "${rule.scope}", and ${id} covers "${retiring.scope}".`);
+    return out;
+  });
   let busy = $state(false);
   let said = $state('');
 
@@ -61,7 +71,15 @@
         {#each retiring.decisions as d (d.id)}<option value={d.id}>{d.id} {d.title.slice(0, 60)}</option>{/each}
       </optgroup>
     </select>
+    {#if retiring.decisions.length === 0}<p>No decision that you decided yourself is on record, so only a live rule can replace it.</p>{/if}
     {#if known}<p class="chosen" data-testid="retire-by-text">{by}: {rule?.text ?? decision?.title}</p>{/if}
+    {#if rule}
+      <p data-testid="retire-by-label">Live rule, {rule.strength}, scope "{rule.scope}". Written by {rule.by}{rule.confirmed ? ', confirmed by you' : ''}.</p>
+      {#if by === retiring.by}<p>Chosen for you because {by}'s own text says it replaces {id}.</p>{/if}
+    {:else if decision}
+      <p data-testid="retire-by-label">Decided by you. Written by {decision.by}.</p>
+    {/if}
+    {#each weaker as w (w)}<p class="bad" role="alert">{w}</p>{/each}
     {#if changed}
       <p role="status">This rule changed while the page was open. The new text is shown.</p>
       <button type="button" class="btn" onclick={() => ((read = retiring.v), (warned = false))}>I have read the new text</button>

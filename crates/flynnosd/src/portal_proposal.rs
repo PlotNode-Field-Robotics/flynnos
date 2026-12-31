@@ -202,9 +202,25 @@ fn live_rules(v: &View) -> impl Iterator<Item = &ItemState> {
         .filter(|o| !o.voided && o.kind == RULE && text(o, "state") == Some("live"))
 }
 
+/// Who wrote the record: the agent or person of its first write.
+fn written_by(it: &ItemState) -> String {
+    let first = it.history.first().map(|h| &h.meta).unwrap_or(&it.created);
+    seen(&first.agent).0
+}
+
+/// A rule offered as a replacement, with how hard it binds, where, and who
+/// wrote it.
+fn offered_rule(o: &ItemState) -> Value {
+    let field = |f: &str| seen(text(o, f).unwrap_or("")).0;
+    json!({"id": display(o.id), "text": field("text"), "strength": field("strength"),
+        "scope": field("scope"), "by": written_by(o),
+        "confirmed": matches!(text(o, "label"), Some("owner" | "owner_confirmed"))})
+}
+
 /// What retiring live rule `it` needs (FT-483): the version his passkey check
-/// will name, whether it is a safety rule, what can replace it, and the newest
-/// live rule that says it replaces this one.
+/// will name, how hard it binds, what can replace it (live rules, and the
+/// decisions he decided himself), and the newest live rule that says it
+/// replaces this one.
 fn retiring(v: &View, it: &ItemState) -> Value {
     let id = display(it.id);
     let others = || live_rules(v).filter(|o| o.id != it.id);
@@ -213,21 +229,23 @@ fn retiring(v: &View, it: &ItemState) -> Value {
         .map(|o| o.id)
         .max()
         .map(display);
-    let rules: Vec<Value> = others()
-        .map(|o| json!({"id": display(o.id), "text": seen(text(o, "text").unwrap_or("")).0}))
-        .collect();
+    let rules: Vec<Value> = others().map(offered_rule).collect();
     let mut decisions: Vec<&ItemState> = v
         .items
         .values()
-        .filter(|o| !o.voided && matches!(o.kind.as_str(), "decision" | "legacy_decision"))
+        .filter(|o| flynnos_tron::step_up::flynn_decided(v, o))
         .collect();
     decisions.sort_unstable_by_key(|o| std::cmp::Reverse(o.id));
     let decisions: Vec<Value> = decisions
         .into_iter()
         .take(MAX_DECISIONS)
-        .map(|o| json!({"id": display(o.id), "title": seen(text(o, "title").unwrap_or("")).0}))
+        .map(|o| {
+            json!({"id": display(o.id), "title": seen(text(o, "title").unwrap_or("")).0,
+                "by": written_by(o)})
+        })
         .collect();
     json!({"v": format!("v:{}", it.version), "safety": text(it, "strength") == Some("safety"),
+        "scope": seen(text(it, "scope").unwrap_or("")).0,
         "by": said_by, "rules": rules, "decisions": decisions})
 }
 

@@ -508,8 +508,7 @@ fn is_rule_ref(s: &str) -> bool {
     })
 }
 
-/// A rule retired by a rule names another one that is live, so no retire
-/// leaves agents with neither.
+/// A rule retired by a rule names another one that is live at the time.
 fn replaced_by_live_rule(ctx: &OpCtx<'_>, it: &ItemState, by: &str) -> Result<(), Vec<Problem>> {
     let live = flynnos_items::plan::parse_id(ctx.schema, by)
         .ok()

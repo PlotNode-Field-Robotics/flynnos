@@ -20,7 +20,7 @@
 //! | `pin` / `unpin` | `{"op":"update","id":"CDX-n","expected_version":"v:n","set":{"pinned":true}}` (+ `reason`) | pin or unpin a Codex article (CLU CDX-002, FT-1557): the article is live, `set` holds `pinned` and nothing else, and the version is the one the page showed. Any other `update` is refused |
 //! | `confirm` | `{"op":"confirm","id":"RL-n","expected_version":"v:n"}` (+ `digest` for a `PRC-n`, `reason`) | confirm a proposed rule or procedure at the version shown (FT-483) |
 //! | `void` | `{"op":"void","id":"RL-n","expected_version":"v:n"}` (+ `reason`) | reject a proposed rule or procedure that was never confirmed (FT-483) |
-//! | `retire` | `{"op":"retire","id":"RL-n","expected_version":"v:n","by":"RL-m"}` (+ `reason`) | retire a live rule at the version shown; `by` is another live rule or a decision that exists (FT-483). The action digest also holds both versions |
+//! | `retire` | `{"op":"retire","id":"RL-n","expected_version":"v:n","by":"RL-m"}` (+ `reason`) | retire a live rule at the version shown; `by` is another live rule or a decision Flynn decided himself (FT-483). The action digest also holds both versions |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
 //! **Many records on one check** (FT-2012, Flynn's yes 2026-12-30; FT-483).
@@ -669,9 +669,21 @@ fn refuse_proposal(
     })
 }
 
+/// Is decision `it` one Flynn decided himself? It is `decided`, and the write
+/// that last set that status was his (the owner, or him signed in on the
+/// Portal). An agent can write a decision, its title and `decided` too, so the
+/// status alone says nothing (FT-483). A decided decision is frozen to agents
+/// (RC-016). A legacy decision has no status, so it never counts here.
+pub fn flynn_decided(view: &View, it: &flynnos_items::model::ItemState) -> bool {
+    !it.voided
+        && it.kind == "decision"
+        && it.fields.get("status").and_then(Value::as_str) == Some("decided")
+        && clu::set_by_owner(view, it.id, "status")
+}
+
 /// Why a step-up may not retire this (`targets`: id, version and what
 /// replaces it): the id must be a live rule, and `by` another live rule or a
-/// decision that exists.
+/// decision Flynn decided ([`flynn_decided`]).
 fn refuse_retire(
     schema: &dyn Schema,
     view: &View,
@@ -699,14 +711,12 @@ fn refuse_retire(
             format!("a passkey step-up retires only a live rule; {id} is not one"),
         ));
     };
-    let replaces = item(by).is_some_and(|it| {
-        it.id != rule.id
-            && (live_rule(it) || matches!(it.kind.as_str(), "decision" | "legacy_decision"))
-    });
+    let replaces =
+        item(by).is_some_and(|it| it.id != rule.id && (live_rule(it) || flynn_decided(view, it)));
     (!replaces).then(|| {
         not_permitted(
             format!("{path}/by"),
-            format!("{by} is neither another live rule nor a decision"),
+            format!("{by} is neither another live rule nor a decision Flynn decided"),
         )
     })
 }

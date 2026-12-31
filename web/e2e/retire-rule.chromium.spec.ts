@@ -8,9 +8,10 @@ test.use({ baseURL: 'http://localhost:4173' });
 const retire = (over: object = {}) => ({
   v: 'v:1',
   safety: false,
+  scope: 'all',
   by: 'RL-902',
-  rules: [{ id: 'RL-902', text: 'Synthetic newer rule. Replaces RL-901.' }],
-  decisions: [{ id: 'F-900', title: 'Synthetic decision' }],
+  rules: [{ id: 'RL-902', text: 'Synthetic newer rule. Replaces RL-901.', strength: 'must', scope: 'code', by: 'desk-a', confirmed: true }],
+  decisions: [{ id: 'F-900', title: 'Synthetic decision', by: 'desk-a' }],
   ...over,
 });
 
@@ -38,6 +39,7 @@ test('a live rule is retired on one check, the replacement pre-filled', async ({
   await expect(card).toContainText('Agents stop following it. The text stays on record.');
   await expect(card.getByLabel('What replaces it')).toHaveValue('RL-902');
   await expect(card.getByTestId('retire-by-text')).toContainText('Synthetic newer rule.');
+  await expect(card.getByTestId('retire-by-label')).toContainText('Live rule, must, scope "code". Written by desk-a, confirmed by you.');
   expect(await page.evaluate(overflow)).toBeLessThanOrEqual(0);
   await card.getByRole('button', { name: 'Retire with Face ID / Touch ID' }).click();
   await expect(card).toHaveCount(0);
@@ -58,6 +60,8 @@ test('a safety rule asks once more, and a new choice asks again', async ({ page 
   expect(state.calls).not.toContain('POST /owner/begin');
   await card.getByLabel('What replaces it').selectOption('RL-902');
   await expect(card).not.toContainText('This is a safety rule.');
+  await expect(card).toContainText('RL-902 is weaker: it is a "must" rule, not a safety rule.');
+  await expect(card).toContainText('RL-902 is narrower');
   await next.click();
   await card.getByRole('button', { name: 'Retire the safety rule with Face ID / Touch ID' }).click();
   await expect(card).toHaveCount(0);

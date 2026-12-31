@@ -29,7 +29,7 @@ An `update` of the record. A retired procedure version can still be loaded by it
 
 ## In the Portal, with your passkey
 
-A live rule's page has **Retire this rule**. You choose what replaces it (another live rule or a decision), and for a safety rule you read one more warning. Face ID / Touch ID then signs exactly this rule, the version shown and that replacement. One check retires one rule. There it must be a `live` rule, `by` must exist, and `expected_version` is required. If either record changes between the check and the write, nothing is written.
+A live rule's page has **Retire this rule**. You choose what replaces it (another live rule, or a decision you set to `decided` yourself), and for a safety rule you read one more warning. Face ID / Touch ID then signs exactly this rule, the version shown and that replacement. One check retires one rule. There it must be a `live` rule, `by` must be a live rule or a decision you decided yourself (not one an agent wrote as decided, and not a legacy decision), and `expected_version` is required. If either record changes between the check and the write, nothing is written.
 
 ## Example
 
