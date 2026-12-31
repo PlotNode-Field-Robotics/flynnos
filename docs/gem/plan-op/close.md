@@ -72,3 +72,12 @@ An item made in the same plan, no version:
 - [reopen](../plan-op/reopen.md): open it again
 - [update](../plan-op/update.md): version rules
 - [bug](../item-kind/bug.md): its closing statuses
+
+## What stands
+
+A reopen turns `confirmed` back to `said`; only Flynn's own close sets it
+again. TK-019 also refuses an agent that creates a `confirmed` word, or that
+changes `how`, `ref`, `check`, `done` or `due`, or removes, what FlynnOS or
+Flynn wrote since the last reopen. A one-character typo fix in the text of a
+`ran` or `seen` line is allowed and kept in history; a `confirmed` line takes
+no text change.
