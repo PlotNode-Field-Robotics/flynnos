@@ -823,6 +823,7 @@ mod poll_tests {
 
     fn lost(trouble: &str) -> ToolErr {
         ToolErr {
+            code: String::new(),
             trouble: trouble.into(),
             message: "synthetic".into(),
         }
