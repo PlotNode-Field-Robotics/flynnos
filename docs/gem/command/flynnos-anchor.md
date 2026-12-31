@@ -9,7 +9,7 @@ spec_hash: dea6e4ee3cd58748
 
 `flynnos-anchor` is a small program that Claude Code runs for you. It makes every Claude session, and every helper session it starts, begin by calling the FlynnOS `brief` tool, so Claude works from what FlynnOS knows and not from memory. You almost never type it yourself. Claude Code calls `hook` on session events, and, if you set it up, `statusline` for the line at the bottom of the screen.
 
-It never touches the network, never writes a file and never reads a key or token. The only file it reads is the session's transcript, and only for the status line.
+Unless you turn on `FLYNNOS_ANCHOR_BRIEF_CMD` (below), it never touches the network. It never writes a file and never reads a key or token. The only file it reads is the session's transcript, and only for the status line.
 
 ## Setting it up
 
@@ -32,6 +32,8 @@ Claude Code runs this on a hook event. It reads the event as JSON on standard in
 | a session starts after a compaction | The same, saying the context was just compacted so `brief` must be called again. |
 | a helper session starts | The same rule, in one line. |
 | a turn ends | Nothing, unless the environment has `FLYNNOS_ANCHOR_STOP_REMIND=1`. Then one message asks for a checkpoint if a milestone was reached. It never blocks the stop, and it stays quiet when a stop hook is already running. |
+
+**Calling `brief` itself (off by default).** With `FLYNNOS_ANCHOR_BRIEF_CMD` set to the command that starts the FlynnOS MCP server on stdio, a session start calls `brief` and adds the answer instead of the reminder, passing Claude Code's session id as `client_session`, and `lost_context` after a compaction. The command runs without a shell and does its own sign-in; neither it nor its errors are printed. A failure, a refusal or 8 seconds with no answer gives the reminder. Helper sessions always get only the reminder.
 
 Anything else, and any input it cannot read, prints nothing. The command always exits 0, so a hook can never get in the way of the work.
 

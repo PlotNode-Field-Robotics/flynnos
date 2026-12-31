@@ -248,3 +248,65 @@ fn no_plugin_root_never_runs_a_binary_from_the_working_directory() {
     assert!(!text.contains("PLANTED"), "{text}");
     assert!(text.contains("not installed"), "{text}");
 }
+
+/// A synthetic MCP server: it keeps what it is sent and answers `brief`.
+fn fake_server(name: &str, answer: &str) -> (String, std::path::PathBuf) {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (script, log) = (dir.join("server.sh"), dir.join("sent.jsonl"));
+    let _ = std::fs::remove_file(&log);
+    std::fs::write(
+        &script,
+        format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$1"
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{}}}}' ;;
+    *'"method":"tools/call"'*) printf '%s\n' '{answer}' ;;
+  esac
+done
+"#
+        ),
+    )
+    .unwrap();
+    let command = format!("/bin/sh {} {}", script.display(), log.display());
+    (command, log)
+}
+
+#[test]
+fn with_the_setting_on_a_compaction_adds_the_brief() {
+    let (command, log) = fake_server(
+        "anchor-brief",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"synthetic pack"}]}}"#,
+    );
+    for (session, known) in [(r#","session_id":"h-synthetic-1""#, true), ("", false)] {
+        let _ = std::fs::remove_file(&log);
+        let event = format!(r#"{{"hook_event_name":"SessionStart","source":"compact"{session}}}"#);
+        let (code, out) = run(&["hook"], &event, &[("FLYNNOS_ANCHOR_BRIEF_CMD", &command)]);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        let text = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(text.ends_with("synthetic pack"), "{text}");
+        assert!(!text.contains("server.sh"), "the command is never printed");
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(sent.contains("h-synthetic-1"), known, "{sent}");
+        assert_eq!(sent.contains("lost_context"), known, "{sent}");
+    }
+}
+
+#[test]
+fn a_refused_or_missing_server_leaves_the_reminder_and_exits_zero() {
+    let (refusing, _) = fake_server(
+        "anchor-refused",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"no"}]}}"#,
+    );
+    let event = r#"{"hook_event_name":"SessionStart","source":"compact","session_id":"h-1"}"#;
+    let plain = run(&["hook"], event, &[]).1;
+    for command in [refusing.as_str(), "/nonexistent/flynnos", "  "] {
+        let (code, out) = run(&["hook"], event, &[("FLYNNOS_ANCHOR_BRIEF_CMD", command)]);
+        assert_eq!(code, 0, "{command}");
+        assert_eq!(out, plain, "{command}");
+    }
+}

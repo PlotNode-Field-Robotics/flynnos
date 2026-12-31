@@ -3,9 +3,10 @@
 //! Claude Code runs `flynnos-anchor hook` on each hook event and sends the
 //! event as JSON on stdin; whatever JSON we print on stdout is what Claude
 //! Code reads back. Everything here is a pure function of that input, so it is
-//! easy to test with synthetic events. Nothing touches the network, writes a
-//! file or reads a key: the only file ever read is the session transcript's
-//! tail, by the status line, and only to look for one tool name.
+//! easy to test with synthetic events. Nothing writes a file or reads a key:
+//! the only file ever read is the session transcript's tail, by the status
+//! line, and only to look for one tool name. Nothing touches the network
+//! unless the owner turns on [`wake`], which is off by default.
 //!
 //! The rules the hooks follow:
 //! - `SessionStart` (startup, resume, clear, compact) and `SubagentStart` add a
@@ -19,6 +20,8 @@
 //!   never get in the way of the work.
 
 use serde_json::{Value, json};
+
+pub mod wake;
 
 /// Every `flynnos-anchor` command: (name, synopsis, help). `gem-check` reads
 /// this list, so a command added here owes a GEM page.
@@ -54,7 +57,8 @@ pub const SUBAGENT_LINE: &str = "FlynnOS rule: call the FlynnOS `brief` tool bef
 /// The optional Stop message.
 pub const STOP_LINE: &str = "FlynnOS: if you reached a milestone (done, decided, next, blocked), write a checkpoint to FlynnOS before you stop.";
 
-fn context(event: &str, text: &str) -> Value {
+/// The hook JSON that adds `text` to the context at `event`.
+pub fn context(event: &str, text: &str) -> Value {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
 }
 
