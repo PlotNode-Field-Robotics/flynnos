@@ -7,6 +7,10 @@
 //! each status-update item. Each keeps its parent id, kind, anchor and the
 //! time its text was recorded.
 //!
+//! A passage keeps no copy of its text: the ledger view already holds it, so
+//! [`text_of`] reads it again for the few passages an answer shows. Words are
+//! numbers into one shared list ([`super::words`]).
+//!
 //! **Entities** are the names a question can use: devices (and the asset a
 //! device is), assets, Codex titles and tags, and aliases (a device's config
 //! id, an asset's handle). An all-capitals name such as `TABLE` matches only
@@ -18,6 +22,7 @@
 //! (Codex first, status updates last).
 
 use super::text::{self, Section};
+use super::words::{Counts, Lexicon};
 use flynnos_items::ids::{display, make_id};
 use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
 use serde_json::Value;
@@ -100,13 +105,15 @@ pub struct Passage {
     /// Where in the item: a heading slug, `c<no>` for a comment, ...
     pub anchor: String,
     pub heading: Option<String>,
-    pub text: String,
+    /// Which of the item's own passages this is (a comment: its number),
+    /// so [`text_of`] can find the text again.
+    pub part: u64,
     pub recorded_ms: i64,
     /// current, closed or historical
     pub state: &'static str,
     /// written by an outside source (a connector, a device), RL-52
     pub outside: bool,
-    terms: HashMap<String, u32>,
+    terms: Counts,
     len: u32,
     /// entities named in it (by name or alias, case rules applied)
     mentions: BTreeSet<usize>,
@@ -195,7 +202,7 @@ pub struct Index {
     pub passages: Vec<Passage>,
     pub items: BTreeMap<u64, ItemInfo>,
     pub entities: Vec<Entity>,
-    df: HashMap<String, u32>,
+    words: Lexicon,
     avg_len: f64,
     /// first lower-case word of a name -> (entity, name)
     by_word: HashMap<String, Vec<(usize, usize)>>,
@@ -224,6 +231,7 @@ struct SourcePassage {
     raw: Raw,
     state: &'static str,
     outside: bool,
+    part: u64,
     /// the title, on the item's first own passage
     head: String,
 }
@@ -454,6 +462,41 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
     out
 }
 
+/// The text of one passage, read again from `view`: what an excerpt is cut
+/// from. A passage with no text of its own (a ticket with no body) shows its
+/// title.
+///
+/// None when the view no longer says what was indexed at ledger position
+/// `seq`: the item was voided, or, for its own passages, written since. The
+/// caller then indexes again, so an excerpt never comes from a newer text
+/// than the score and the anchor. Comments are only ever added, so a write to
+/// their item does not change them.
+pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
+    let it = view.items.get(&p.item).filter(|it| !it.voided)?;
+    if p.class == Class::Comment {
+        let body = &view
+            .comments
+            .get(&p.item)?
+            .iter()
+            .find(|c| c.no == p.part)?
+            .body;
+        let shown = if body.trim().is_empty() { "" } else { body };
+        return Some(shown.to_owned());
+    }
+    if it.history.last().is_some_and(|h| h.seq > seq) {
+        return None;
+    }
+    let n = usize::try_from(p.part).ok()?;
+    let text = item_raws(it, p.class).into_iter().nth(n)?.text;
+    Some(if !text.trim().is_empty() {
+        text
+    } else if p.part == 0 {
+        title_of(it)
+    } else {
+        String::new()
+    })
+}
+
 /// The title an item shows under (a note with no title: its first line).
 fn title_of(it: &ItemState) -> String {
     if it.kind == flynnos_records::kinds::NOTE {
@@ -532,6 +575,7 @@ impl Source {
                         raw,
                         state,
                         outside: item_outside,
+                        part: n as u64,
                         head,
                     });
                 }
@@ -552,6 +596,7 @@ impl Source {
                     },
                     state,
                     outside: outside(&c.meta),
+                    part: c.no,
                     head: String::new(),
                 });
             }
@@ -587,7 +632,7 @@ impl Index {
             passages: Vec::new(),
             items: BTreeMap::new(),
             entities,
-            df: HashMap::new(),
+            words: Lexicon::default(),
             avg_len: 1.0,
             by_word,
             live: source.live,
@@ -610,6 +655,7 @@ impl Index {
             raw: r,
             state,
             outside,
+            part,
             head,
         } = passage;
         let head = head.as_str();
@@ -621,34 +667,19 @@ impl Index {
             indexed.push('\n');
         }
         indexed.push_str(&r.text);
-        let mut terms: HashMap<String, u32> = HashMap::new();
-        let mut len = 0u32;
-        for t in text::terms(&indexed) {
-            *terms.entry(t).or_default() += 1;
-            len += 1;
-        }
-        for t in terms.keys() {
-            *self.df.entry(t.clone()).or_default() += 1;
-        }
+        let (terms, len) = self.words.add(text::terms(&indexed));
         let mentions: BTreeSet<usize> = self.names_in(&indexed).into_iter().map(|m| m.0).collect();
         let mut ids = ids_in(&indexed);
         ids.remove(&item);
         info.mentions.extend(mentions.iter().copied());
         info.ids.extend(ids.iter().copied());
-        // a passage with no text of its own (a ticket with no body) shows
-        // its title
-        let shown = if r.text.trim().is_empty() {
-            head.to_owned()
-        } else {
-            r.text
-        };
         self.passages.push(Passage {
             item,
             kind,
             class,
             anchor: r.anchor,
             heading: r.heading,
-            text: shown,
+            part,
             recorded_ms: r.recorded_ms,
             state,
             outside,
@@ -717,9 +748,14 @@ impl Index {
         let mut score = 0.0;
         let mut matched = Vec::new();
         for (i, t) in terms.iter().enumerate() {
-            let Some(&tf) = p.terms.get(t) else { continue };
+            let Some(word) = self.words.get(t) else {
+                continue;
+            };
+            let Some(tf) = p.terms.times(word) else {
+                continue;
+            };
             let tf = f64::from(tf);
-            let df = self.df.get(t).copied().unwrap_or(1);
+            let df = self.words.passages_with(word);
             let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len);
             score += self.idf(df) * tf * (K1 + 1.0) / (tf + norm);
             matched.push(i);
@@ -882,6 +918,137 @@ fn entities(view: &View) -> Vec<Entity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// An item written at ledger position 1.
+    fn item(id: u64, kind: &str, fields: Value) -> ItemState {
+        let meta = Meta {
+            rc: 1,
+            t: 10,
+            agent: "desk".into(),
+            session: "s".into(),
+            wv: 0,
+        };
+        ItemState {
+            id,
+            kind: kind.into(),
+            fields: fields.as_object().cloned().unwrap_or_default(),
+            parent: None,
+            links: Vec::new(),
+            closed: None,
+            voided: false,
+            version: 1,
+            created: meta.clone(),
+            updated: meta,
+            history: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_passage_text_read_again_is_the_text_that_was_indexed() {
+        let long = format!(
+            "## Long\n\n{}\n\n{}",
+            "alpha ".repeat(300),
+            "omega ".repeat(300)
+        );
+        let made = [
+            ("FT-1", "task", json!({"subject": "empty body"})),
+            ("FT-2", "task", json!({"subject": "long one", "body": long})),
+            (
+                "FT-3",
+                "task",
+                json!({"subject": "accents", "body": "Caf\u{e9} na\u{ef}ve \u{65e5}\u{672c}"}),
+            ),
+            (
+                "F-1",
+                "decision",
+                json!({"question": "which pump", "outcome": "the small one",
+                    "body": "## Why\nIt is quiet.", "reading": "as heard"}),
+            ),
+            (
+                "SU-1",
+                "status_update",
+                json!({"title": "week", "body": "- first bullet\n- second bullet"}),
+            ),
+            ("NT-1", "note", json!({"body": "a note to keep"})),
+        ];
+        let mut view = View {
+            last_seq: 5,
+            ..View::default()
+        };
+        for (name, kind, fields) in made {
+            let id = parse_ref(name).unwrap_or_else(|| panic!("{name}"));
+            view.items.insert(id, item(id, kind, fields));
+        }
+        let first = parse_ref("FT-1").unwrap_or_default();
+        view.comments.insert(
+            first,
+            vec![flynnos_items::model::Comment {
+                no: 7,
+                seq: 4,
+                item: first,
+                body: "a comment".into(),
+                meta: view.items[&first].created.clone(),
+            }],
+        );
+        let ix = Index::from_source(Source::gather(&view, &|_| false));
+        let shown: Vec<String> = ix
+            .passages
+            .iter()
+            .map(|p| text_of(&view, ix.seq, p).unwrap_or_else(|| panic!("{}", p.anchor)))
+            .collect();
+        for want in [
+            "empty body",
+            "a comment",
+            "which pump\nthe small one",
+            "It is quiet.",
+            "as heard",
+            "- first bullet",
+            "- second bullet",
+            "a note to keep",
+            "Caf\u{e9} na\u{ef}ve \u{65e5}\u{672c}",
+        ] {
+            assert!(
+                shown.iter().any(|t| t == want),
+                "{want:?} not in {shown:#?}"
+            );
+        }
+        // the long section is two parts, each with its own half
+        let parts: Vec<&String> = ix
+            .passages
+            .iter()
+            .zip(&shown)
+            .filter(|(p, _)| p.anchor.starts_with("long"))
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(parts.len(), 2, "{shown:#?}");
+        assert!(parts[0].starts_with("alpha") && parts[1].starts_with("omega"));
+
+        // written or voided since: no text rather than another one
+        let p = ix
+            .passages
+            .iter()
+            .find(|p| p.item == first && p.class == Class::Ticket)
+            .unwrap_or_else(|| panic!("FT-1"));
+        let c = ix
+            .passages
+            .iter()
+            .find(|p| p.class == Class::Comment)
+            .unwrap_or_else(|| panic!("comment"));
+        let mut later = item(first, "task", json!({"subject": "new"}));
+        later.history.push(flynnos_items::model::HistEntry {
+            version: 2,
+            seq: 6,
+            meta: later.created.clone(),
+            ev: Event::Voided {},
+        });
+        view.items.insert(first, later.clone());
+        assert_eq!(text_of(&view, ix.seq, p), None);
+        assert_eq!(text_of(&view, ix.seq, c).as_deref(), Some("a comment"));
+        later.voided = true;
+        view.items.insert(first, later);
+        assert_eq!(text_of(&view, ix.seq, c), None);
+    }
 
     #[test]
     fn ids_are_found_on_word_bounds() {
