@@ -17,7 +17,8 @@ use super::PackCx;
 use super::since::{age, safety_rule, who_of};
 use crate::core::{Core, first_unseen, vtok};
 use flynnos_items::ids;
-use flynnos_items::model::{Event, ItemState, id_of_ref};
+use flynnos_items::model::{Event, HistEntry, ItemState, id_of_ref};
+use flynnos_links::Ref;
 use flynnos_sextant::retract::{self, classify};
 use flynnos_sextant::{RClass, Retraction};
 use serde_json::{Map, Value, json};
@@ -60,37 +61,52 @@ impl Rows {
 }
 
 /// A row about one item, as it stands now.
-fn about(cx: &PackCx<'_>, it: &ItemState, how: &str, t: i64, seq: u64) -> Row {
+fn about(cx: &PackCx<'_>, it: &ItemState, how: &str, h: &HistEntry) -> Row {
     let mut fields = Map::new();
     fields.insert("id".into(), json!(ids::display(it.id)));
     fields.insert("v".into(), json!(vtok(it.version)));
     fields.insert("how".into(), json!(how));
-    fields.insert("age_s".into(), json!(age(cx.now, t)));
+    fields.insert("age_s".into(), json!(age(cx.now, h.meta.t)));
     Row {
         key: it.id,
         safety: classify(it) == RClass::Safety,
-        seq,
+        seq: h.seq,
         fields,
     }
 }
 
-/// Items in scope that another item now supersedes or corrects. The links are
-/// the link records, which is where a `link` op puts them.
+/// Items in scope that another item now supersedes or corrects.
 fn linked(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
     for id in inside {
         let Some(target) = cx.v.items.get(id) else {
             continue;
         };
         for (ty, how) in LINKS {
-            for l in cx.v.backlinks(*id) {
-                if l.ty != ty || l.seq < lo || l.session == cx.session.id {
+            for (got, from) in cx.v.inbound.get(id).into_iter().flatten() {
+                if got != ty {
                     continue;
                 }
-                let Some(from) = id_of_ref(&l.from) else {
+                let added = cx.v.items.get(from).and_then(|f| {
+                    f.history.iter().rev().find(|h| match &h.ev {
+                        // parsed, not compared as text: a record says `F-1`
+                        // where the id shows as `F-001`
+                        Event::LinkAdded { link } => {
+                            link.ty == ty
+                                && Ref::parse(&link.to).ok().and_then(|r| id_of_ref(&r))
+                                    == Some(*id)
+                        }
+                        Event::Created { links, .. } => {
+                            links.iter().any(|l| l.ty == ty && l.to == *id)
+                        }
+                        _ => false,
+                    })
+                });
+                let Some(h) = added.filter(|h| h.seq >= lo && h.meta.session != cx.session.id)
+                else {
                     continue;
                 };
-                let mut row = about(cx, target, how, l.at, l.seq);
-                row.fields.insert("by".into(), json!(ids::display(from)));
+                let mut row = about(cx, target, how, h);
+                row.fields.insert("by".into(), json!(ids::display(*from)));
                 rows.add(row);
             }
         }
@@ -127,7 +143,7 @@ fn dropped(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
             .take_while(|h| h.seq >= lo)
             .find_map(|h| Some((h, end_word(&it.kind, &h.ev)?)));
         if let Some((h, how)) = ended.filter(|(h, _)| h.meta.session != cx.session.id) {
-            let mut row = about(cx, it, how, h.meta.t, h.seq);
+            let mut row = about(cx, it, how, h);
             row.fields.insert("by".into(), json!(who_of(&h.meta)));
             rows.add(row);
         }
@@ -212,7 +228,7 @@ where
         dropped(cx, &inside, lo, &mut rows);
     }
     read_log(core, cx, &mut rows);
-    let reached = crate::impact::reached(core, cx);
+    let reached: Option<Value> = crate::impact::reached(core, cx);
     let (shown, more) = cut(rows);
     let mut out = Map::new();
     if !shown.is_empty() {
