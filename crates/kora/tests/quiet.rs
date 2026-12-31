@@ -1386,6 +1386,41 @@ fn a_stale_update_count_keeps_the_line_and_says_so() {
     assert!(titles().is_empty());
 }
 
+/// A read that keeps failing is still a report: the line is not closed as
+/// "no longer reported" after a day and a half of the device's heartbeats.
+#[test]
+fn regression_2014_an_unread_update_count_never_closes_the_line() {
+    let dir = Tmp::new("haupunread");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let say = |at: i64, updates: Option<&str>, stale: bool| {
+        let mut e = supervisor_sample(at, "", "");
+        if let Some(u) = updates {
+            e = e.with_field("updates", u);
+        }
+        if stale {
+            e = e.with_field("updates_stale", "true");
+        }
+        send(&kora, &k, "DV-6", vec![e], at);
+    };
+    say(T0, Some("2"), false);
+    // 40 hours of heartbeats, every ten minutes; no count is ever read again:
+    // first no count at all, then an older Tentacle's 0 without "healthy"
+    for i in 1..=240 {
+        let at = T0 + i * HOUR / 6;
+        beat(&kora, &k, "DV-6", at);
+        if i % 6 == 0 {
+            if i <= 120 {
+                say(at + 1, None, true);
+            } else {
+                say(at + 1, Some("0"), false);
+            }
+        }
+    }
+    let open = kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count());
+    assert_eq!(open, 1);
+}
+
 const SUPERVISOR_PREFIX: &str = "cond:DV-6:ha_supervisor:";
 const RPI: &str = "rpi_firmware_update_blocked";
 

@@ -146,10 +146,12 @@ impl Engine {
         match (open, n, said) {
             // nothing new is known: the last answer stays, marked
             (Some(r), None, _) if stale => {
+                // still being reported: it must not age out as unheard
+                r.unheard = Default::default();
+                self.dirty.insert(r.id.clone());
                 if !r.cause.message.ends_with(NOT_READ) {
                     r.cause.message.push_str(NOT_READ);
                     r.title = format!("{}: {}", e.device, r.cause.message);
-                    self.dirty.insert(r.id.clone());
                 }
             }
             // a count of none closes it only when the Supervisor itself was
@@ -158,8 +160,10 @@ impl Engine {
                 if e.field("healthy").is_some() {
                     r.closed_ms = Some(now_ms);
                     r.last_ms = e.time_ms.max(r.opened_ms);
-                    self.dirty.insert(r.id.clone());
+                } else {
+                    r.unheard = Default::default();
                 }
+                self.dirty.insert(r.id.clone());
             }
             (Some(r), Some(_), Some(said)) => {
                 r.title = format!("{}: {said}", e.device);
