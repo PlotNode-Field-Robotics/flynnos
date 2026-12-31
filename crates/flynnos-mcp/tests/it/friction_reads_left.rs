@@ -337,3 +337,17 @@ fn unknown_fields_are_named_by_find_and_get_alike() {
     );
     assert!(f["results"][0].get("warnings").is_none());
 }
+
+// FT-336: `v` is on every row, and an unknown field without kinds does not
+// list every field there is
+#[test]
+fn asking_for_v_is_no_mistake_and_the_warning_stays_short() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    cap(&d, "short warning", "k-rl-0336");
+    let r = d.ok("find", json!({"queries": [{"fields": ["v", "nonesuch"]}]}));
+    let said = r["results"][0]["warnings"].to_string();
+    assert!(!said.contains("unknown field v"), "{r}");
+    assert!(said.contains("unknown field nonesuch"), "{r}");
+    assert!(said.len() < 200, "{said}");
+}
