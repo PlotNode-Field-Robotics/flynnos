@@ -56,7 +56,7 @@ function mark(n: Notice): string {
 
 export function isCleared(n: Notice): boolean {
   const i = n.item;
-  if (i?.v) return i.cleared === true || (cleared.pending[i.id] === i.v && cleared.talk[i.id] === i.comment_no);
+  if (i?.v) return i.cleared === true || (cleared.pending[i.id] === i.v && cleared.talk[i.id] === (i.comment_no ?? 0));
   return cleared.here[n.key] === mark(n);
 }
 
@@ -65,7 +65,8 @@ export function clear(rows: Notice[]) {
   for (const n of rows) {
     if (n.item?.v) {
       cleared.pending[n.item.id] = n.item.v;
-      if (n.item.comment_no) cleared.talk[n.item.id] = n.item.comment_no;
+      // 0: no comment yet, so one made before the write still shows the row
+      cleared.talk[n.item.id] = n.item.comment_no ?? 0;
     } else cleared.here[n.key] = mark(n);
     batch.push(n.key);
   }
@@ -99,7 +100,7 @@ export async function commit() {
   const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [op], idempotency_key: `bell-clear-${crypto.randomUUID()}` };
   try {
     await confirmed(postJson<unknown>('/command', env));
-    for (const r of light.digest?.needs_flynn.rows ?? []) if (items[r.id] === r.v && comments[r.id] === r.comment_no) r.cleared = true;
+    for (const r of light.digest?.needs_flynn.rows ?? []) if (items[r.id] === r.v && comments[r.id] === (r.comment_no ?? 0)) r.cleared = true;
   } catch (e) {
     cleared.failed = `Not cleared. ${failText(e)}`;
     void reloadLight();

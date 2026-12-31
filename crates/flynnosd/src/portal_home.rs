@@ -1512,6 +1512,29 @@ mod tests {
         // and clearing it again, at the same version, holds
         t.mark_seen(&flynn, &[(1, Some(4))]).unwrap();
         assert_eq!(cleared(), json!(true));
+
+        // cleared with no comment on screen, written after one was made: the
+        // page says 0, so the comment is not taken as seen
+        run(
+            "key-wait-0006",
+            json!([{"op":"create","kind":"task","fields":
+                {"subject":"fan","status":"waiting","waiting_on":"owner"}}]),
+        );
+        t.apply_inline(
+            &who,
+            &json!([{"op":"comment","id":"FT-2","body":"made before the write, synthetic"}]),
+            "key-wait-0007",
+        )
+        .unwrap();
+        t.mark_seen_inline(
+            &flynn,
+            &json!([{"op":"mark_seen","items":{"FT-2":"v:1"},"comments":{"FT-2":0}}]),
+            "key-wait-0008",
+        )
+        .unwrap();
+        let rows = home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"].clone();
+        assert_eq!(rows[1]["id"], "FT-2");
+        assert!(rows[1].get("cleared").is_none());
     }
 
     /// FT-2022: "Not now" takes a ticket and a question out of the digest and
