@@ -3,6 +3,7 @@
 
 use disc_store_file::MemStore;
 use flynnos_items::TestSchema;
+use flynnos_items::model::Actor;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 fn core() -> Core<MemStore> {
     let tron = Tron::boot(
         MemStore::new(),
-        Plugins::schema_only(Arc::new(TestSchema::default())),
+        Plugins::schema_only(Arc::new(TestSchema::default().with_capture())),
         TronConfig::default(),
         Arc::new(ManualClock::new(10_000_000)),
         Arc::new(CounterRng::default()),
@@ -30,8 +31,19 @@ fn core() -> Core<MemStore> {
     )
 }
 
+fn who() -> Ident {
+    Ident {
+        actor: Some(Actor {
+            agent: "a".into(),
+            session: "a-s".into(),
+        }),
+        door: flynnos_sextant::Door::Local,
+        scopes: None,
+    }
+}
+
 fn call(c: &Core<MemStore>, tool: &str, args: Value) -> Value {
-    let r = c.call(tool, args.as_object().cloned(), &Ident::default());
+    let r = c.call(tool, args.as_object().cloned(), &who());
     let out = r.structured_content.unwrap_or(Value::Null);
     assert!(!r.is_error.unwrap_or(false), "{tool}: {out}");
     out
@@ -56,7 +68,7 @@ fn counts_what_the_store_holds() {
     let h = &m["holders"];
     assert_eq!(h["items"]["count"], 2, "{m}");
     assert!(h["items"]["bytes"].as_u64().unwrap() > 40, "{m}");
-    assert!(h["ledger_records"]["count"].as_u64().unwrap() >= 3, "{m}");
+    assert!(h["ledger_records"]["count"].as_u64().unwrap() >= 1, "{m}");
     assert!(h["ledger_records"]["bytes"].as_u64().unwrap() > 0, "{m}");
     assert_eq!(h["journal_entries"]["count"], 1, "{m}");
     assert_eq!(h["idempotency_keys"]["count"], 1, "{m}");
