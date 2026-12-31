@@ -615,6 +615,13 @@ where
             .as_ref()
             .map(|m| result::named_ids(m, 5))
             .unwrap_or_default();
+        // the plan an apply names, for the journal (its id is not an item's)
+        let plan = args
+            .as_ref()
+            .and_then(|m| m.get("plan_id"))
+            .and_then(Value::as_str)
+            .filter(|p| p.starts_with("pl-"))
+            .map(str::to_owned);
         let started = std::time::Instant::now();
         let r = self.dispatch_inner(name, args, who, &mut note);
         let r = result::refine(name, &named, r);
@@ -625,6 +632,7 @@ where
         let ids: Vec<String> = named
             .into_iter()
             .filter(|s| parse_id(&**self.store.schema(), s).is_ok())
+            .chain(plan)
             .collect();
         crate::journal::after_call(self, name, &ids, &r, &note, ms);
         (r, note)
