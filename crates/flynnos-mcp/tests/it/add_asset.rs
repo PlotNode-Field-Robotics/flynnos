@@ -225,3 +225,48 @@ fn a_plain_create_of_an_asset_points_at_add_asset() {
         "{sc}"
     );
 }
+
+/// All or nothing (FT-2012): a part that is not there is named as sent, and
+/// no asset is left behind.
+#[test]
+fn a_bad_part_is_named_as_sent_and_nothing_is_added() {
+    let c = core();
+    let missing = format!("blob:sha256:{}", "0".repeat(64));
+    for (part, value, at) in [
+        ("photos", json!([missing]), "/ops/0/photos/0/blob"),
+        (
+            "links",
+            json!([{"type": "about", "from": "FT-99"}]),
+            "/ops/0/links/0/from",
+        ),
+        ("place", json!("PL-99"), "/ops/0/place"),
+    ] {
+        let mut op = json!({"op": "add_asset", "fields": {"name": "Test crane"}});
+        op[part] = value;
+        let (sc, err) = call(
+            &c,
+            "apply",
+            json!({"ops": [op], "idempotency_key": format!("k-bad-{part}")}),
+        );
+        assert!(err, "{part}: {sc}");
+        assert_eq!(sc["error"]["problems"][0]["path"], json!(at), "{sc}");
+    }
+    let (sc, err) = call(
+        &c,
+        "plan",
+        json!({"ops": [{"op": "add_asset", "fields": {"name": "Test crane", "external_ids": "x"},
+                        "ids": {"mac": "02:00:00:00:00:02"}}]}),
+    );
+    assert!(err, "{sc}");
+    assert_eq!(
+        sc["error"]["problems"][0]["path"],
+        json!("/ops/0/fields/external_ids"),
+        "{sc}"
+    );
+    let g = ok(
+        &c,
+        "find",
+        json!({"queries": [{"kinds": ["asset"], "filter": {"confirm": "unconfirmed"}, "count_only": true}]}),
+    );
+    assert_eq!(g["results"][0]["counts"]["total"], json!(0), "{g}");
+}
