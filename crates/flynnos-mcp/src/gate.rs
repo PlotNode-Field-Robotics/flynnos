@@ -294,6 +294,9 @@ where
         who: &Ident,
         note: &mut CallNote,
     ) -> Option<CallToolResult> {
+        if let Some(r) = crate::takeover::refuse(self, name, args, who, note) {
+            return Some(r);
+        }
         if name == "plan" || !gated::<S>(name, args) || self.gate_principal(who).is_none() {
             return None;
         }

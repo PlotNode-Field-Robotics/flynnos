@@ -2,7 +2,7 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: c7a6e6a6479ee7c4
+spec_hash: e9f27b007e9dc24a
 ---
 
 # brief
@@ -20,6 +20,7 @@ Every argument is optional. `brief {}` is a good first call.
 - `model`: the model you are, such as `"claude-opus-4-5"`: 1 to 80 printable ASCII characters, single spaces only. RL-77 asks for agent and model on every write. It is self-reported and never checked: `@sessions` lists it as `model_claimed`, and the journal record of each write by that session keeps it as `model`. Sending it again replaces it; leaving it out keeps what is on record. A write by a session with none still goes through; the first such write's answer carries `model_warning`, and no later one does until the session takes another full brief or the service restarts.
 - `focus`: an item id, or a project name (case does not matter). The answer adds `focus` and `focus_items`. A focus that does not resolve is not recorded for the session.
 - `budget`: about how many tokens you want, 500 to 50000. It is a target, not a ceiling: tokens are estimated and some parts are never cut, so an answer can come out larger. Lists are trimmed from the bottom and `cut` names what was dropped; `cut_read` then gives, for each cut part that has one, the call that reads it in full (such as `next` -> `find` with `ready: true`, `blocked` -> `find` with `blocked: true`, `devices.list` -> `get @devices`, `model` -> `get @kinds`). The reference lists go first (`devices.your_jobs`, `kora.top`, `devices.list`; their totals stay), then the work lists (including the `check_live` rows; its `total` stays); `focus_items` keeps its first five rows. With a budget you send, the work lists are filled first and the `model` text comes only if the whole answer still fits with nothing cut; otherwise `model` is a one-line pointer that says `get @kinds` reads it and names a budget that brings it with every list in full. With a `focus`, the budget must also hold the focus rows before the model text is sent. Without a budget, a default too small for the model text turns it into a pointer to `get @kinds`. A budget you send counts the rules too: if the answer still does not fit once the lists are cut, the safety rules come in full and every other rule comes in `rules_short` as its id and first 60 characters, `cut` names `rules`, and `rules_note` says which budget brings them all. No rule ever disappears entirely: at the smallest budgets `rules_short` holds the ids alone. Retractions are never cut either: every row that would come without a budget comes with one. When rows of `changes.recent` are cut, `changes.digest` lists the items that changed most (id and count, top 10), `changes.more` is `true`, and `cut_read` gives the call that reads them from `changes.next_since`; your next brief starts after them. Rules cut to `rules_short` are not counted as sent, so your next brief has them in full. When even the parts never cut are bigger than the budget, `over_budget` gives `tokens_est` and says which parts are the biggest. Without `budget` the rules are not counted.
+- `work`, `client_session`, `lost_context`: for a session bound to a work order (the order's id, the id the program running you gives this conversation, and `true` after your context was summarized). Not built yet: a call that sends any of them is refused as `not_supported`, and nothing is read.
 - `mode`: `"session"` gives a helper only a handle and the safety rules. Only `session`, `focus` and `model` go with it. See "A session-only brief".
 - `limit`: not in the tool's schema, but accepted: rows per list, 1 to 50, default 10.
 - `rules_v`: the `rules_v` of the full rules you still hold. If it is the current one, only the safety rules and a `rules_note` come back. If the rules changed, they all come again. Leave it out when you no longer have the rules, for example after your context was summarized.
@@ -61,8 +62,9 @@ The freshness gate guards `plan`, `apply`, `comment` and `claim`. In `warn` mode
 
 ## When it fails
 
-`brief` refuses only an argument it cannot read:
+`brief` refuses only an argument it cannot read, or one that is not built yet:
 
+- `not_supported` on `/work`, `/client_session` or `/lost_context`: leave it out.
 - `invalid_argument` on `/since`: it is not a marker or a time, or it is ahead of the head (the error names the head). Use one a `brief` or `history` returned, like `"m:120"`.
 - `invalid_argument` on a wrong type or an unknown argument, such as `budget` below 500: fix it as the message says.
 - `reconcile.ack` ids that are not yours or not open are not a failure. They come back under `reconcile.unknown`.

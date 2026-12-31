@@ -418,13 +418,16 @@ fn limit_is_accepted_and_the_schema_does_not_advertise_it() {
         props,
         [
             "budget",
+            "client_session",
             "focus",
+            "lost_context",
             "mode",
             "model",
             "reconcile",
             "rules_v",
             "session",
-            "since"
+            "since",
+            "work"
         ]
     );
 }
