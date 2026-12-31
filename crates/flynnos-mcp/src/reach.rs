@@ -16,13 +16,14 @@ use flynnos_items::model::{ItemState, View};
 use flynnos_tron::Tron;
 use flynnos_tron::device_accept::same_name;
 use flynnos_tron::interim::reach::{
-    Command, JOB_KEPT_MS, JobOf, NOT_STARTED, RESTARTING, job_id, jobs_by, parse_job,
+    Command, JOB_KEPT_MS, JobOf, NOT_STARTED, RESTARTING, UNKNOWN, job_id, jobs_by, parse_job,
 };
 use flynnos_tron::principal::Principal;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -43,16 +44,18 @@ const STOPPED_IN_LINE: &str = "was stopped while it waited in line: nothing was 
 const LEFT_IN_LINE: &str = "FlynnOS stopped before its turn in line came: nothing was sent";
 /// What the record says of a command whose device left the list in line.
 const DEVICE_GONE: &str = "the device left the list while it waited in line: nothing was sent";
-/// What the record says of a command its device knows nothing of.
-const NO_TRACE: &str = "the device has no trace of it, so it most likely never started (FlynnOS restarted before or while sending it)";
+/// What the record says of a command its device knows nothing of, with no
+/// proof that it was never sent.
+const NO_TRACE: &str = "the device has no trace of it: it may have run; look before you run it again (FlynnOS restarted before or while sending it)";
 
-/// Is it known that job `job` never reached its device? Only for what the
-/// line wrote itself. Any other `not_started` may come from a connection that
-/// failed with the command already there.
+/// Is it proven that job `job` never reached its device? Only for what the
+/// line wrote itself, under its lock. A device that knows nothing of a job
+/// proves nothing (it may be asked before the command arrives), and any other
+/// `not_started` may come from a connection that failed with it already there.
 fn never_sent(job: &JobOf) -> bool {
     job.summary
         .as_deref()
-        .is_some_and(|s| [STOPPED_IN_LINE, LEFT_IN_LINE, DEVICE_GONE, NO_TRACE].contains(&s))
+        .is_some_and(|s| [STOPPED_IN_LINE, LEFT_IN_LINE, DEVICE_GONE].contains(&s))
 }
 
 /// A recorded command, everything that sending it needs.
@@ -187,12 +190,12 @@ fn recorded_json(no: u64, job: &JobOf, note: &str) -> Value {
     if let Some(s) = &job.summary {
         o["summary"] = json!(s);
     }
-    let unknown = job.state == NOT_STARTED && !never_sent(job);
+    let unknown = job.state == UNKNOWN || (job.state == NOT_STARTED && !never_sent(job));
     if unknown {
         o["state"] = json!("unknown");
         o["ok"] = Value::Null;
         o["hint"] = json!(format!(
-            "{note}. Whether it started is not known and it may be running: do not run it again before a check reaches the device"
+            "{note}. It may have run, or be running: look before you run it again"
         ));
     }
     if unknown || job.state == "running" {
@@ -868,18 +871,28 @@ where
         let (tell, told) = sync_channel(1);
         let later = Arc::clone(later);
         let calls = Arc::clone(&self.calls_in_flight);
+        // set once the line calls it: until then nothing can have been sent
+        let called = Arc::new(AtomicBool::new(false));
+        let theirs = Arc::clone(&called);
         spot.submit(
             no,
             Box::new(move |turn| {
+                theirs.store(true, Ordering::SeqCst);
                 // a stopping service waits for it, as for any call
                 let _flight = crate::core::InFlight::new(&calls);
                 let _ = tell.send(later(q, turn));
             }),
         );
+        // no answer will come: dropped by a stop, or its thread died sending
         let gone = || {
+            let what = if called.load(Ordering::SeqCst) {
+                "was being sent when that failed: it may have run; look before you run it again"
+            } else {
+                STOPPED_IN_LINE
+            };
             error(
                 "unavailable",
-                format!("{} {STOPPED_IN_LINE}", job_id(no)),
+                format!("{} {what}", job_id(no)),
                 json!({"device": m.id, "job": job_id(no), "trouble": "not_now"}),
                 &[],
             )
@@ -1022,35 +1035,64 @@ where
                 read_ok(
                     json!({"device": m.id, "job": job_id(no), "state": "lost", "exit": null,
                     "ok": false, "command": job.command.chars().take(500).collect::<String>(),
-                    "hint": "past its time limit, and the device does not answer now: it ended (the device stopped it at the limit, or restarted). Nothing more to check; run it again if it is still needed"}),
+                    "hint": "past its time limit, and the device does not answer now: it ended (the device stopped it at the limit, or restarted). Nothing more to check; it may have run; look before you run it again"}),
                 )
             }
-            // FT-2016: on its way there now, so not there yet
-            Err(f) if f.trouble == Trouble::NoSuchJob && reach.line.sending(no) => {
-                read_ok(recorded_json(
-                    no,
-                    &job,
-                    "it is being sent right now; ask again in a moment",
-                ))
-            }
-            // a stop of one the line never sent: the device agrees
-            Err(f) if f.trouble == Trouble::NoSuchJob && never_sent(&job) => {
-                read_ok(recorded_json(no, &job, "it never started on the device"))
-            }
-            // FT-2016: recorded, never heard of again, and the device has
-            // nothing: a restart took it out of the line
-            Err(f)
-                if f.trouble == Trouble::NoSuchJob
-                    && ((job.state == "running" && job.summary.is_none())
-                        || job.state == NOT_STARTED)
-                    && self.tron.reader().now_ms() - job.started_ms < JOB_KEPT_MS =>
-            {
-                self.end_job_note(no);
-                self.never_started(&p, reach, no, false, NO_TRACE)
+            // FT-2016: asked and not there. That says nothing by itself: the
+            // question may have overtaken the command
+            Err(f) if f.trouble == Trouble::NoSuchJob => {
+                // the line first, the record after: a send writes its outcome
+                // before it stops being "sending"
+                let sending = reach.line.sending(no);
+                let Some(now) = self.tron.device_job(no) else {
+                    return self.trouble(&m, Some(no), &f);
+                };
+                let silent = now.state == "running" && now.summary.is_none();
+                if sending {
+                    read_ok(recorded_json(
+                        no,
+                        &now,
+                        "it is being sent right now; ask again in a moment",
+                    ))
+                } else if never_sent(&now) {
+                    read_ok(recorded_json(no, &now, "it never started on the device"))
+                } else if now.state != job.state || now.summary != job.summary {
+                    read_ok(recorded_json(
+                        no,
+                        &now,
+                        "its record changed while the device was asked; check again",
+                    ))
+                } else if now.state == UNKNOWN {
+                    read_ok(recorded_json(no, &now, &f.message))
+                } else if (silent || now.state == NOT_STARTED)
+                    && self.tron.reader().now_ms() - now.started_ms < JOB_KEPT_MS
+                {
+                    // recorded and never heard of again: a restart, most often
+                    self.end_job_note(no);
+                    self.outcome_unknown(&p, reach, no)
+                } else {
+                    self.trouble(&m, Some(no), &f)
+                }
             }
             // not known to have started or not, and the device cannot say now
-            Err(f) if job.state == NOT_STARTED => read_ok(recorded_json(no, &job, &f.message)),
+            Err(f) if job.state == NOT_STARTED || job.state == UNKNOWN => {
+                read_ok(recorded_json(no, &job, &f.message))
+            }
             Err(f) => self.trouble(&m, Some(no), &f),
+        }
+    }
+
+    /// Record that nothing says whether job `no` ran, and say so.
+    fn outcome_unknown(&self, p: &Principal, reach: &Reach, no: u64) -> CallToolResult {
+        let recorded = self.tron.device_outcome_unknown(p, reach, no, NO_TRACE);
+        match (recorded, self.tron.device_job(no)) {
+            (Ok(_), Some(job)) => read_ok(recorded_json(no, &job, "the device has no trace of it")),
+            _ => error(
+                "unavailable",
+                format!("{} {NO_TRACE}. That could not be recorded", job_id(no)),
+                json!({"job": job_id(no)}),
+                &[],
+            ),
         }
     }
 

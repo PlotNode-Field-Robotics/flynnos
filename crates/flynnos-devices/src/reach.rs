@@ -96,6 +96,7 @@ none() { cat > /dev/null; rm -rf "$D" 2>/dev/null; echo "hydrap0id nohome"; exit
 no() { cat > /dev/null; echo "hydrap0id $1"; exit 0; }
 ours() {
   [ -d "$D" ] || return 1
+  [ -s "$D/pid" ] || [ -f "$D/exit" ] || return 1
   [ -z "$T" ] || [ ! -f "$D/tag" ] || [ "$(cat "$D/tag")" = "$T" ]
 }
 report() {
@@ -959,7 +960,15 @@ impl Reach {
                 Trouble::Broke,
                 format!("{} gave an answer FlynnOS does not know", m.name),
             ),
-            None => Err(self.said(m, &out)),
+            // ssh ends with 255 for its own failures; any other code is the
+            // device's, so the script ran there and a start may have happened
+            None => {
+                let mut f = self.said(m, &out);
+                if verb[0] == "start" && out.status != 255 {
+                    f.trouble = Trouble::Broke;
+                }
+                Err(f)
+            }
         }
     }
 
@@ -1153,6 +1162,17 @@ fn explain(m: &Machine, out: &Raw) -> Failed {
                 "{} does not have the identity FlynnOS remembers: it was set up anew, or another machine has its address. If Flynn wiped it, run the setup line on it again",
                 m.name
             ),
+        )
+    } else if has(&[
+        "Read from remote host",
+        "closed by remote host",
+        "client_loop:",
+        "packet_write_wait",
+    ]) {
+        // the session was up and then dropped: whatever was sent may run
+        (
+            Trouble::Broke,
+            format!("the connection to {} broke after it was made", m.name),
         )
     } else if has(&["Permission denied", "Too many authentication failures"]) {
         (

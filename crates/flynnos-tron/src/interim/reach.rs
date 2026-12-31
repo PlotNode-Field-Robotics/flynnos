@@ -229,7 +229,7 @@ where
     }
 
     /// Job `no` was recorded and never reached its device: the line was
-    /// left, the service stopped, or the device has no trace of it.
+    /// left, or the service stopped, before it was sent.
     /// `stopped`: somebody asked for that with `stop`.
     pub fn device_never_started(
         &self,
@@ -245,6 +245,26 @@ where
             message: why.to_owned(),
         });
         self.note_outcome(who, reach, no, action, &r)
+    }
+
+    /// Job `no` was handed over, or may have been, and nothing says what came
+    /// of it (FT-2016): the record says it may have run.
+    pub fn device_outcome_unknown(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        no: u64,
+        why: &str,
+    ) -> Result<u64, String> {
+        let mut rec = self.intent_to_answer(no)?;
+        rec.phase = "outcome".into();
+        rec.action = RUN.into();
+        rec.args = None;
+        rec.intent = Some(no);
+        rec.ok = None;
+        rec.code = Some(UNKNOWN.into());
+        rec.summary = Some(reach.masker().text(why).chars().take(200).collect());
+        self.note_device(who, rec)
     }
 
     /// What the device knows job `no` by: its number, and when it was
@@ -404,8 +424,8 @@ where
         let r = reach.check(m, self.reader.now_ms(), &self.job_key(no), wait_s, bytes);
         let was = self.device_job(no).map(|j| j.state).unwrap_or_default();
         let ended = was == "running" && r.as_ref().is_ok_and(|j| j.state != JobState::Running);
-        // recorded as not started, and the device has it: the record was wrong
-        if ended || (was == NOT_STARTED && r.is_ok()) {
+        // recorded as not started or unknown, and the device has it
+        if ended || ((was == NOT_STARTED || was == UNKNOWN) && r.is_ok()) {
             let _ = self.note_outcome(who, reach, no, RUN, &r);
         }
         r
@@ -430,6 +450,9 @@ where
 
 /// The outcome code of a command that was recorded and never ran.
 pub const NOT_STARTED: &str = "not_started";
+
+/// The outcome code of a command that may or may not have run.
+pub const UNKNOWN: &str = "unknown";
 
 /// The outcome code of a command that restarted or shut down its device.
 pub const RESTARTING: &str = "restarting";

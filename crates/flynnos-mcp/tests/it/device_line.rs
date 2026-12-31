@@ -31,11 +31,15 @@ struct State {
     cut: bool,
 }
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// A device whose commands end only when the test says.
 #[derive(Default)]
 struct Slow {
     state: Mutex<State>,
     changed: Condvar,
+    /// Run once, as the next look or stop reaches the device.
+    asked: Mutex<Option<Hook>>,
 }
 
 impl Slow {
@@ -63,6 +67,13 @@ impl Carry for Slow {
     }
     fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
         let verb = args.last().unwrap().rsplit("hydrap0id ").next().unwrap();
+        if !verb.starts_with("start ") {
+            let hook = self.asked.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        assert!(stdin != b"boom", "synthetic: the send dies");
         let mut s = self.state.lock().unwrap();
         if s.cut && verb.starts_with("start ") {
             return Ok(Raw {
@@ -322,7 +333,7 @@ fn runtime_close(r: &Rig) {
 }
 
 #[test]
-fn ft2016_a_job_a_crash_took_out_of_the_line_is_said_never_started() {
+fn ft2016_a_job_a_crash_left_with_no_trace_is_said_to_maybe_have_run() {
     let r = rig(2);
     // recorded, and then nothing: what a crash leaves behind
     let m = flynnos_devices::reach::Machine {
@@ -353,8 +364,112 @@ fn ft2016_a_job_a_crash_took_out_of_the_line_is_said_never_started() {
         .unwrap();
     r.fake.state.lock().unwrap().forgot = true;
     let v = r.ok("device", json!({"do": "check", "job": format!("J-{no}")}));
-    assert_eq!(v["state"], "not_started", "{v}");
-    assert!(v["summary"].as_str().unwrap().contains("no trace"), "{v}");
+    assert_eq!(v["state"], "unknown", "{v}");
+    assert!(
+        v["summary"].as_str().unwrap().contains("may have run"),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("never started"), "{v}");
+    assert_eq!(r.state_of(no), "unknown");
+    // asked again it says the same, and a device that has it corrects it
+    let v = r.ok("device", json!({"do": "check", "job": format!("J-{no}")}));
+    assert_eq!(v["state"], "unknown", "{v}");
+    r.fake.state.lock().unwrap().forgot = false;
+    let v = r.ok(
+        "device",
+        json!({"do": "check", "job": format!("J-{no}"), "wait_s": 0}),
+    );
+    assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(r.state_of(no), "running");
+}
+
+/// The race: the device is asked before the start arrives, and the send is
+/// over before the line is asked. The hook runs exactly in between.
+#[test]
+fn ft2016_a_check_that_overtakes_the_send_does_not_say_never_started() {
+    for what in ["check", "stop"] {
+        let r = rig(2);
+        r.fake.state.lock().unwrap().forgot = true;
+        std::thread::scope(|s| {
+            s.spawn(|| r.send("held"));
+            r.fake.until("it starts", |st| st.running == 1);
+            let (fake, tron) = (r.fake.clone(), Arc::clone(&r.core.tron));
+            let line = Arc::clone(&r.core.reach.as_deref().unwrap().line);
+            *r.fake.asked.lock().unwrap() = Some(Box::new(move || {
+                fake.release(1);
+                let end = Instant::now() + LONG;
+                while line.sending(1) || tron.device_job(1).unwrap().state != "done" {
+                    assert!(Instant::now() < end, "the send does not end");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }));
+            let v = r.ok("device", json!({"do": what, "job": "J-1"}));
+            assert_eq!(v["state"], "done", "{what}: {v}");
+            assert!(!v.to_string().contains("never started"), "{v}");
+        });
+        assert_eq!(r.state_of(1), "done", "{what}");
+    }
+}
+
+#[test]
+fn ft2016_a_send_that_dies_is_not_said_to_have_sent_nothing() {
+    let r = rig(1);
+    std::thread::scope(|s| {
+        s.spawn(|| r.send("held"));
+        r.fake.until("it starts", |st| st.running == 1);
+        let queued = s.spawn(|| {
+            r.call(
+                "device",
+                json!({"do": "run", "device": "bench", "command": "boom",
+                    "why": "synthetic check", "wait_s": 30}),
+            )
+        });
+        let line = &r.core.reach.as_deref().unwrap().line;
+        let end = Instant::now() + LONG;
+        while line.place(2).is_none() {
+            assert!(Instant::now() < end, "it does not wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        r.fake.release(2);
+        let (v, err) = queued.join().unwrap();
+        assert!(err && v.to_string().contains("may have run"), "{v}");
+        assert!(!v.to_string().contains("nothing was sent"), "{v}");
+    });
+}
+
+#[test]
+fn ft2016_no_job_is_ever_sent_twice() {
+    let r = rig(2);
+    r.fake.release(1000);
+    let line = &r.core.reach.as_deref().unwrap().line;
+    std::thread::scope(|s| {
+        let senders: Vec<_> = (0..4)
+            .map(|t| {
+                let r = &r;
+                s.spawn(move || {
+                    (0..10)
+                        .map(|n| {
+                            let v = r.send(&format!("echo {t}-{n}"));
+                            v["job"].as_str().unwrap()[2..].parse::<u64>().unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        // every way the line is moved along, at once with the sends
+        while !senders.iter().all(|h| h.is_finished()) {
+            line.pump();
+            r.call("device", json!({"do": "check", "job": "J-1", "wait_s": 0}));
+        }
+        for job in senders.into_iter().flat_map(|h| h.join().unwrap()) {
+            r.wait_for(job, "done");
+        }
+    });
+    let mut got = r.fake.started();
+    assert_eq!(got.len(), 40);
+    got.sort();
+    got.dedup();
+    assert_eq!(got.len(), 40, "a command was sent twice");
 }
 
 #[test]
@@ -367,6 +482,8 @@ fn ft2016_a_connection_cut_mid_run_is_not_taken_as_never_started() {
     );
     assert!(err, "{v}");
     assert!(v.to_string().contains("may be running"), "{v}");
+    // it had arrived: the record must not say it never started
+    assert_eq!(r.state_of(1), "running");
     // a stop reaches the device
     let v = r.ok("device", json!({"do": "stop", "job": "J-1"}));
     assert_eq!(r.fake.state.lock().unwrap().others, 1, "{v}");

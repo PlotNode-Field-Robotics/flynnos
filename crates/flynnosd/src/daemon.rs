@@ -173,6 +173,9 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
                     let list = tron
                         .reader()
                         .read(|v, _| flynnos_mcp::reach::ready_machines(v));
+                    // FT-2016: a command left waiting because no thread could
+                    // start goes without the next device call
+                    reach.line.pump();
                     let short = reach.look(&list, crate::up::now_ms());
                     if short != one_by_one {
                         one_by_one = short;
