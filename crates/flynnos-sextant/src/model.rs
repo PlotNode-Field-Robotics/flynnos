@@ -194,7 +194,7 @@ pub struct Retraction {
     pub acked_ms: Option<i64>,
 }
 
-// made once per call and matched at once: boxing the session buys nothing
+// `Ok` is 248 bytes, the next variant 24; returned by `resolve` once per call and matched at once, never stored
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolved {
