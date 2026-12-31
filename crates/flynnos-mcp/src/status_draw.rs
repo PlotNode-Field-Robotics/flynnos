@@ -12,7 +12,7 @@
 //! A range is read as of its end: a ticket closed after `to_m` is still open
 //! there, so a written update draws the same way later.
 
-use crate::core::{Core, norm_id};
+use crate::core::{Core, Ident, norm_id};
 use flynnos_items::ids::{display, make_id};
 use flynnos_items::model::{Event, HistEntry, ItemState, View, id_of_ref};
 use flynnos_items::plan::parse_id;
@@ -712,7 +712,12 @@ fn written(su: &ItemState, local: &dyn Fn(i64) -> String) -> Value {
 
 /// The fields of `get @status` and `get @status/<SU-n>`; `id` is the whole id
 /// asked for. `None`: not found.
-pub(crate) fn registry<S: disc::Store>(core: &Core<S>, id: &str, max_bytes: usize) -> Option<Value>
+pub(crate) fn registry<S: disc::Store>(
+    core: &Core<S>,
+    id: &str,
+    _who: &Ident,
+    max_bytes: usize,
+) -> Option<Value>
 where
     S::Error: std::fmt::Debug,
 {

@@ -45,13 +45,14 @@ where
                 return None;
             }
             let (order, holder) = superseded(core, v, ticket, sid)?;
-            core.first_time(sid, &format!("takeover-{ticket}")).then(|| {
-                (
-                    id_str(core, v, ticket),
-                    id_str(core, v, order),
-                    holder.to_owned(),
-                )
-            })
+            core.first_time(sid, &format!("takeover-{ticket}"))
+                .then(|| {
+                    (
+                        id_str(core, v, ticket),
+                        id_str(core, v, order),
+                        holder.to_owned(),
+                    )
+                })
         })
     });
     let (ticket, order, holder) = found?;
