@@ -35,6 +35,8 @@ export interface ActionSpec {
   shortcut?: string;
   /** A second key for the same action, such as `/`. */
   also?: string;
+  /** False while the screen on show answers `also` itself. */
+  alsoEnabled?: () => boolean;
   touch: Touch;
   /** With `touch: 'menu'`: the key of the menu entry whose screen holds the button. */
   via?: string;
@@ -144,7 +146,7 @@ export function startShortcuts(): () => void {
     if (typing(e.target) || document.querySelector('dialog[open]:not([data-palette])')) return;
     if (e.key.length !== 1) return;
     const seq = pending ? `${pending} ${e.key}` : e.key;
-    const hit = live.find((a) => a.shortcut === seq || a.also === seq);
+    const hit = live.find((a) => a.shortcut === seq || (a.also === seq && (a.alsoEnabled?.() ?? true)));
     if (hit) {
       e.preventDefault();
       clear();

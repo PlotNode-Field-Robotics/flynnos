@@ -52,6 +52,8 @@ export function registerGlobalActions(): () => void {
       label: 'Go to Search',
       shortcut: 'g s',
       also: '/',
+      // the ticket list has its own search box and answers / with it
+      alsoEnabled: () => !document.querySelector('input[aria-label="Search tickets"]'),
       // the magnifying glass at the top right of every signed-in screen
       touch: 'button',
       run: () => {
