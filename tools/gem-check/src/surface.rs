@@ -451,7 +451,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "assets",
         "/assets",
-        "Assets: a shell until the data routes exist",
+        "Assets: every asset with picture, type, place and state, with search, filters and a sort",
     ),
     (
         "more",

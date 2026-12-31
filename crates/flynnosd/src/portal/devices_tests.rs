@@ -406,3 +406,25 @@ fn only_a_marked_and_silent_device_is_down() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_ready_device_names_the_asset_it_is() {
+    let (core, tron, reach) = rig("asset");
+    write(
+        &core,
+        json!({"op": "create", "kind": "asset", "fields": {"name": "Synthetic bench box"}}),
+        "k-dev-asset-1",
+    );
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "bench",
+            "addresses": ["192.0.2.10"], "host_keys": [KEY], "asset": "AS-1"}}),
+        "k-dev-asset-2",
+    );
+    ready(&core, "k-dev-asset-ready");
+    let v = StoreDevices::new(Arc::clone(&tron), Some(reach)).view();
+    assert_eq!(
+        v["devices"][0]["asset"],
+        json!({"id": "AS-1", "title": "Synthetic bench box"})
+    );
+}
