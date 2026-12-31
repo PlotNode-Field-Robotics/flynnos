@@ -4,5 +4,5 @@ DISC:0 · session:0 · retractions:0 · safe:yes · gate:refused(no_session) · 
 ---
 Applied: 1 operation(s), 1 item(s) written, created FT-1.
 {"data":{"created_ids":["FT-1"],"ledger":{"first_seq":0,"head":"0a579c72e32a","receipt":"rc-1","records":3},"receipt":{"record_hash":"0a579c72e32abfc147642e991fbd2598856051439b81ffa6548e3ed33600616e","seq_first":0,"seq_last":2,"tree_size":3},"undo":{"op":"undo","receipt":"rc-1","tool":"plan","within_s":900}},"mws":{"applied_count":1,"changed":["/fields/category","/fields/status","/fields/subject"],"items":[{"id":"FT-1","outcome":"applied","version":"v:1"}],"operation":"apply","outcome":"applied","read_with":{"arguments":{"ids":["FT-1"],"view":"work"},"tool":"get"},"repeat":"same_key","shape":"write-result/0.2"}}
-Warning: no model on record for this session, and RL-77 asks for agent and model on every write: call brief {"mode":"session","session":"s-1-0123","model":"<your model id>"}
+Warning: RL-77, no model on record: pass model on brief: brief {"mode":"session","session":"s-1-0123","model":"<your model id>"}
 DISC:1 · session:0 · retractions:0 · safe:yes

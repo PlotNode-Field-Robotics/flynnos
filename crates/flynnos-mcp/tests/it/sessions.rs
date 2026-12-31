@@ -583,6 +583,32 @@ fn ft1913_a_write_with_no_model_on_record_is_warned_not_refused() {
     );
     assert_eq!(out["model_warning"]["rule"], "RL-77", "{out}");
     assert_eq!(t.journal_model(), None);
+    // told once: the next write says nothing
+    let write = |key: &str| {
+        t.ok(
+            "comment",
+            json!({"id":"FT-1","body":"x","idempotency_key":key,"session":s}),
+            &a,
+        )
+    };
+    let out = write("key-nomodel-03");
+    assert!(out.get("model_warning").is_none(), "{out}");
+    // until the session takes another brief
+    t.ok("brief", json!({"session":s}), &a);
+    let out = write("key-nomodel-04");
+    assert_eq!(out["model_warning"]["rule"], "RL-77", "{out}");
+    let out = write("key-nomodel-05");
+    assert!(out.get("model_warning").is_none(), "{out}");
+    // or the service restarts
+    let again = Sextant::open(
+        Box::new(t.ops.clone()),
+        t.clock.clone(),
+        Arc::new(CounterRng::default()),
+        SextantConfig::default(),
+    )
+    .unwrap();
+    assert!(again.tell_no_model(&s));
+    assert!(!again.tell_no_model(&s));
     let plan = t.ok(
         "plan",
         json!({"ops":[{"op":"create","kind":"task","fields":{"title":"two"}}],"session":s}),
