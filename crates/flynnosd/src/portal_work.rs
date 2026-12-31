@@ -906,7 +906,7 @@ mod tests {
         run(
             &h.tron,
             &Principal::mcp("claude", "s1"),
-            json!([{"op":"close","id":h.question,"expected_version":"v:1","resolution":"dropped"}]),
+            json!([{"op":"close","id":h.question,"expected_version":"v:1","resolution":"dropped","reason":"no longer needed"}]),
             "key-held-0006",
         );
         h.release();
