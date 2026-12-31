@@ -35,11 +35,12 @@ where
     S::Error: std::fmt::Debug,
 {
     let sid = cx.session?.id.as_str();
+    let shown = super::shown(core, cx.session);
     let rows: Vec<Value> = cx
         .targets
         .iter()
         .filter_map(|id| {
-            let seen = cx.shown.get(id)?;
+            let seen = shown.get(id)?;
             let it = cx.v.items.get(id)?;
             let mut what = BTreeSet::new();
             let mut by = None;
