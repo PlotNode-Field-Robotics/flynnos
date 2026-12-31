@@ -845,6 +845,8 @@ pub struct LinkWant {
     out: bool,
     ty: Option<String>,
     end: Option<flynnos_links::Ref>,
+    /// only links made from text (true), only recorded ones (false), or both
+    from_text: Option<bool>,
     /// `pr`: the pull request number, and its repo when given
     pr: Option<(Option<String>, u64)>,
     /// `pr` with no number: any `gh:` end
@@ -873,6 +875,7 @@ impl LinkWant {
             out,
             ty: None,
             end: None,
+            from_text: None,
             pr: None,
             gh_only: false,
             exists: true,
@@ -936,6 +939,8 @@ impl LinkWant {
                     match (k.as_str(), x) {
                         ("exists", Value::Bool(b)) => want.exists = *b,
                         ("exists", _) => return Err("exists takes true or false".into()),
+                        ("from_text", Value::Bool(b)) => want.from_text = Some(*b),
+                        ("from_text", _) => return Err("from_text takes true or false".into()),
                         ("type", Value::String(t)) => {
                             if !types.contains(&t.as_str()) {
                                 return Err(format!(
@@ -948,7 +953,7 @@ impl LinkWant {
                         (f, Value::String(s)) if f == far => want.end = Some(end_of(s)?),
                         _ => {
                             return Err(format!(
-                                "{key} takes an id such as \"FT-5\", or {{\"type\":\"blocks\",\"{far}\":\"FT-5\"}} (either part), or {{\"exists\":true}}; not {k}"
+                                "{key} takes an id such as \"FT-5\", or {{\"type\":\"blocks\",\"{far}\":\"FT-5\"}} (either part), {{\"exists\":true}} or {{\"from_text\":false}}; not {k}"
                             ));
                         }
                     }
@@ -990,6 +995,7 @@ impl LinkWant {
             crate::model::id_of_ref(far).is_none_or(seen)
                 && self.ty.as_ref().is_none_or(|t| *t == l.ty)
                 && self.end.as_ref().is_none_or(|e| e == far)
+                && self.from_text.is_none_or(|w| w == l.from_text())
                 && match (far, &self.pr) {
                     (flynnos_links::Ref::Gh { repo, n }, Some((r, want))) => {
                         n == want && r.as_ref().is_none_or(|r| r.eq_ignore_ascii_case(repo))

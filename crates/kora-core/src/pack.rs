@@ -23,6 +23,10 @@ pub const PLAYBOOK_FILES: &[(&str, &str)] = &[
         include_str!("../playbooks/ha_supervisor_issue.toml"),
     ),
     (
+        "ha_update_waiting.toml",
+        include_str!("../playbooks/ha_update_waiting.toml"),
+    ),
+    (
         "alpine_repo_unreachable.toml",
         include_str!("../playbooks/alpine_repo_unreachable.toml"),
     ),

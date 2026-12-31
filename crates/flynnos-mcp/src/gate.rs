@@ -13,20 +13,28 @@
 //!   `orient_required` and attaches a briefing that counts as the caller's
 //!   orient.
 //! - Footer: one short text block appended last to every result.
+//! - A session bound to a work order is judged inside its scope: drift and
+//!   changed reads count only what the scope holds, and its footer also says
+//!   `restarted HH:MM` (once), `rules:changed` and `wake:<ticket>`. A session
+//!   with no order is told exactly what it was before.
 //! - Card: `get @card` and `resources/read flynn://orientation/card`.
 
 use crate::core::{BEFORE_FIRST, Core, Ident, first_unseen, id_str};
 use crate::result;
+use crate::scope::{Scope, scope_of};
 use crate::sessions::gated;
+use crate::wait::{WaitCx, WaitState, wait_of};
 use flynnos_items::plan::parse_id;
 use flynnos_sextant::card::{Card, CardInput, CardSafe};
-use flynnos_sextant::footer::{FooterIn, Safe, footer, safe_from};
+use flynnos_sextant::footer::{FooterIn, News, Safe, footer_with, safe_from};
 use flynnos_sextant::gate::{GateMode, GateOutcome, GateView, Targets, Verdict, decide, is_exempt};
 use flynnos_sextant::retract::{classify, compute};
-use flynnos_sextant::rules::WaitingRule;
-use flynnos_sextant::{Principal, RClass, Resolved, Retraction, Sextant};
+use flynnos_sextant::rules::{WaitingRule, rules_v};
+use flynnos_sextant::{Principal, RClass, Resolved, Retraction, Session, Sextant};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Budget of the briefing a refusal carries, in approximate tokens.
 pub const REFUSAL_BRIEF_BUDGET: usize = 3000;
@@ -43,10 +51,42 @@ pub(crate) struct CallNote {
     pub session: Option<String>,
     /// The gate's outcome for this call: only `Warn` and `Refuse` are kept.
     pub gate: Option<GateOutcome>,
+    /// A takeover warning for this call, shown by the footer.
+    pub warning: Option<String>,
     /// The draft this call's `fix_draft` came from (FT-1643), and the ops
     /// it expanded to, for the activity feed.
     pub draft: Option<String>,
     pub expanded: Option<(Vec<lightcycle::PlannedOp>, u32)>,
+}
+
+/// One sextant this process has served: when it was first seen, and which of
+/// its sessions have been told of that start.
+struct Start {
+    sx: Weak<Sextant>,
+    at: i64,
+    told: BTreeSet<String>,
+}
+
+/// Memory only: a restart empties it, which is how a restart is noticed.
+static STARTS: Mutex<Vec<Start>> = Mutex::new(Vec::new());
+
+/// Runs `f` on `sx`'s start record, made with time `now` on first sight.
+fn with_start<T>(sx: &Arc<Sextant>, now: i64, f: impl FnOnce(&mut Start) -> T) -> T {
+    let mut all = STARTS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|s| s.sx.strong_count() > 0);
+    let key = Arc::downgrade(sx);
+    let i = match all.iter().position(|s| s.sx.ptr_eq(&key)) {
+        Some(i) => i,
+        None => {
+            all.push(Start {
+                sx: key,
+                at: now,
+                told: BTreeSet::new(),
+            });
+            all.len() - 1
+        }
+    };
+    f(&mut all[i])
 }
 
 /// What a gated call touches, before it is resolved to ids.
@@ -89,6 +129,15 @@ where
                             a.iter().filter_map(Value::as_str).for_each(&mut one)
                         }
                         ("targets", Value::Object(t)) => t.keys().for_each(|s| one(s)),
+                        // add_asset's links name their other end without an op
+                        ("links", Value::Array(a))
+                            if m.get("op").and_then(Value::as_str) == Some("add_asset") =>
+                        {
+                            a.iter()
+                                .flat_map(|l| [&l["from"], &l["to"]])
+                                .filter_map(Value::as_str)
+                                .for_each(&mut one)
+                        }
                         ("from" | "to", Value::String(s))
                             if m.get("op").and_then(Value::as_str) == Some("link") =>
                         {
@@ -109,6 +158,54 @@ where
         }
     }
 
+    /// Notes the time of this process's first call on this sextant. Asked
+    /// before any handler can mint a session, so a session older than that
+    /// time is one that lived through a restart.
+    fn note_start(&self) {
+        if let Some(sx) = self.sextant.as_ref() {
+            let now = self.store.read(|_, now| now);
+            with_start(sx, now, |_| ());
+        }
+    }
+
+    /// The local `HH:MM` of the restart `s` lived through, the first time it
+    /// is asked for; `None` after that and for a session minted since.
+    fn take_restart(&self, sx: &Arc<Sextant>, s: &Session) -> Option<String> {
+        let now = self.store.read(|_, now| now);
+        let at = with_start(sx, now, |start| {
+            (s.created_ms < start.at && start.told.insert(s.id.clone())).then_some(start.at)
+        })?;
+        self.cfg.time_zone.format(at).get(11..16).map(str::to_owned)
+    }
+
+    /// The scope of a session bound to a work order; `None` for any other.
+    fn bound_scope(&self, sx: &Sextant, s: &Session) -> Option<Scope> {
+        s.work?;
+        let shown = sx.shown(&s.id);
+        Some(self.store.read(|v, now| scope_of(v, now, s, &shown)))
+    }
+
+    /// Have the rules this session is served changed since it was served
+    /// them? False until a brief has recorded which it got.
+    fn rules_changed(&self, agent: &str, s: &Session) -> bool {
+        let Some(served) = s.rules_v.as_deref() else {
+            return false;
+        };
+        let rules = self
+            .store
+            .read(|v, _| self.rules_for(v, Some(agent), s.focus.as_deref()));
+        rules_v(&rules) != served
+    }
+
+    /// The scope's ticket, when what it waits for has come.
+    fn met_wait(&self, scope: &Scope) -> Option<String> {
+        let ticket = scope.ticket?;
+        self.store.read(|v, now| {
+            let (_, state, _) = wait_of(v, &WaitCx::of(self, now), ticket)?;
+            (state == WaitState::Met).then(|| id_str(self, v, ticket))
+        })
+    }
+
     /// Events by other sessions after the session's cursor. When the marker
     /// distance is already within the limit it is returned as is (an upper
     /// bound that cannot trip the limit), so the history scan runs only for
@@ -123,19 +220,28 @@ where
     /// it: whether a brief has something to set out, that is, another session
     /// wrote on a rule, a decision or the like (read or not), or a change
     /// retracts what was read.
-    fn read_changed(&self, sx: &Sextant, sid: &str, cursor: Option<u64>) -> (Vec<String>, bool) {
+    ///
+    /// With a `scope` (a bound session) only items it holds are looked at.
+    fn read_changed(
+        &self,
+        sx: &Sextant,
+        sid: &str,
+        cursor: Option<u64>,
+        scope: Option<&Scope>,
+    ) -> (Vec<String>, bool) {
         let Some(c) = cursor else {
             return (Vec::new(), false);
         };
         let lo = first_unseen(c);
         let shown = sx.shown(sid);
         let schema = self.store.schema();
+        let inside = |id: u64| scope.is_none_or(|s| s.holds(id));
         let (mut found, due): (Vec<(u64, u64)>, bool) = self.store.read(|v, _| {
             let theirs = |seq: u64, by: &str| seq >= lo && by != sid;
             let due = !compute(sid, &shown, v).retractions.is_empty()
                 || v.items
                     .values()
-                    .filter(|it| classify(it) != RClass::Informational)
+                    .filter(|it| inside(it.id) && classify(it) != RClass::Informational)
                     .any(|it| {
                         let notes = v.comments.get(&it.id).into_iter().flatten();
                         it.history.iter().any(|h| theirs(h.seq, &h.meta.session))
@@ -143,6 +249,7 @@ where
                     });
             let found = shown
                 .iter()
+                .filter(|(id, _)| inside(**id))
                 .filter_map(|(id, read)| {
                     let it = v.items.get(id).filter(|it| !schema.quiet(&it.kind))?;
                     let new = |seq: u64, by: &str| seq >= lo && seq > read.m && by != sid;
@@ -187,6 +294,18 @@ where
                 .values()
                 .flat_map(|it| it.history.iter())
                 .filter(|h| h.seq >= lo && h.meta.session != sid)
+                // links made from an item's text are derived: a status
+                // update counts once, not once a mention (FT-2023)
+                .filter(|h| {
+                    use flynnos_items::model::Event::{LinkAdded, LinkRemoved};
+                    let (LinkAdded { link } | LinkRemoved { link }) = &h.ev else {
+                        return true;
+                    };
+                    !link
+                        .meta
+                        .as_ref()
+                        .is_some_and(flynnos_links::index::is_text_link_meta)
+                })
                 .count();
             let notes = v
                 .comments
@@ -214,7 +333,12 @@ where
         let resolved = sx.resolve(&p.agent, note.handle.as_deref());
         let (events, open) = match &resolved {
             Resolved::Ok(s) => (
-                self.events_by_others(&s.id, effective_cursor(s)),
+                match self.bound_scope(sx, s) {
+                    Some(scope) => self
+                        .store
+                        .read(|v, _| scope.changes_by_others(v, &s.id, effective_cursor(s))),
+                    None => self.events_by_others(&s.id, effective_cursor(s)),
+                },
                 sx.open_retractions(&s.id),
             ),
             _ => (0, Vec::new()),
@@ -294,6 +418,8 @@ where
         who: &Ident,
         note: &mut CallNote,
     ) -> Option<CallToolResult> {
+        note.warning = crate::takeover::warning(self, name, args, note);
+        self.note_start();
         if name == "plan" || !gated::<S>(name, args) || self.gate_principal(who).is_none() {
             return None;
         }
@@ -467,6 +593,8 @@ where
         let Some(sx) = self.sextant.as_ref() else {
             return;
         };
+        // a call refused before the gate still counts as the first one
+        self.note_start();
         let agent = who.actor.as_ref().map(|a| a.agent.as_str());
         let sc = r.structured_content.as_ref();
         // handles a result itself carries: a brief's own session, and the
@@ -522,12 +650,16 @@ where
                 _ => None,
             })
             .unwrap_or_else(|| self.safe_state(who, &ack_open, false).0);
-        let drift = session.as_ref().map_or(0, |s| {
-            self.others_since(
+        let scope = session.as_ref().and_then(|s| self.bound_scope(sx, s));
+        let drift = session.as_ref().map_or(0, |s| match &scope {
+            Some(scope) => self
+                .store
+                .read(|v, _| scope.changes_by_others(v, &s.id, effective_cursor(s))),
+            None => self.others_since(
                 &s.id,
                 effective_cursor(s),
                 self.brief_cfg.drift_quiet.saturating_sub(1),
-            )
+            ),
         });
         let session_capable = self
             .principal_of(who)
@@ -536,9 +668,37 @@ where
         let changed = session
             .as_ref()
             .filter(|_| drift >= self.brief_cfg.drift_quiet)
-            .map(|s| self.read_changed(sx, &s.id, effective_cursor(s)));
+            .map(|s| self.read_changed(sx, &s.id, effective_cursor(s), scope.as_ref()));
         let (changed, brief_due) = changed.map_or((None, false), |(c, due)| (Some(c), due));
-        let text = footer(&FooterIn {
+        let wrote = wrote(name, r);
+        let means = footer_means(&Means {
+            wrote,
+            handle_sent: note.handle.is_some(),
+            has_session: session.is_some(),
+            session_capable,
+            acks: &ack_open,
+            gate: note.gate.as_ref(),
+            drift: drift >= self.brief_cfg.drift_quiet
+                && session
+                    .as_ref()
+                    .is_some_and(|s| effective_cursor(s).is_some()),
+            changes: drift,
+            changed: changed.as_deref(),
+            brief_due,
+        });
+        // the news is only for a session bound to a work order
+        let bound = session.as_ref().filter(|s| s.work.is_some());
+        let restarted = bound.and_then(|s| self.take_restart(sx, s));
+        let rules_changed = bound
+            .zip(agent)
+            .is_some_and(|(s, a)| self.rules_changed(a, s));
+        let wake = scope.as_ref().and_then(|s| self.met_wait(s));
+        let news = News {
+            restarted: restarted.as_deref(),
+            rules_changed,
+            wake: wake.as_deref(),
+        };
+        let line = FooterIn {
             head,
             has_session: session.is_some(),
             session_capable,
@@ -553,14 +713,23 @@ where
             changed_read: changed.as_deref(),
             brief_due,
             gate: note.gate.as_ref(),
-        });
+        };
+        let mut text = footer_with(&line, &news);
         // FT-977: clients show the structured answer when there is one, so
         // a footer that says something to act on (drift, an ack, the gate,
         // call brief) goes in it too, as `_footer`
-        if footer_acts(&text)
+        if let Some(w) = &note.warning {
+            text = format!("{text}\n{w}");
+        }
+        if (footer_acts(&text) || note.warning.is_some())
             && let Some(Value::Object(m)) = r.structured_content.as_mut()
         {
             m.insert("_footer".into(), json!(text));
+            // not on a brief: it says all this itself, and the words would
+            // push a small budget over (FT-887)
+            if let Some(means) = means.filter(|_| name != "brief") {
+                m.insert("_footer_means".into(), json!(means));
+            }
         }
         r.content.push(ContentBlock::text(text));
     }
@@ -695,6 +864,120 @@ fn effective_cursor(s: &flynnos_sextant::Session) -> Option<u64> {
     s.cursor.or_else(|| s.last_brief_ms.map(|_| BEFORE_FIRST))
 }
 
+/// What the answer says became of a gated call.
+#[derive(Clone, Copy)]
+enum Wrote {
+    /// A plan: a dry run.
+    DryRun,
+    /// The call did not succeed.
+    Failed,
+    /// A write that this call applied.
+    Applied,
+    /// Anything else, such as a replay or a write that changed nothing.
+    Unsaid,
+}
+
+fn wrote(name: &str, r: &CallToolResult) -> Wrote {
+    let mws = r.structured_content.as_ref().and_then(|v| v.get("mws"));
+    let applied =
+        mws.is_some_and(|m| m["outcome"] == "applied" && m["replayed"].as_bool() != Some(true));
+    match (r.is_error == Some(true), name) {
+        (true, _) => Wrote::Failed,
+        (false, "plan") => Wrote::DryRun,
+        (false, _) if applied => Wrote::Applied,
+        _ => Wrote::Unsaid,
+    }
+}
+
+/// What a footer that asks for something was worked out from.
+struct Means<'a> {
+    wrote: Wrote,
+    /// A session handle came with the call, good or not.
+    handle_sent: bool,
+    has_session: bool,
+    session_capable: bool,
+    acks: &'a [Retraction],
+    gate: Option<&'a GateOutcome>,
+    /// The footer shows its drift part.
+    drift: bool,
+    changes: u64,
+    changed: Option<&'a [String]>,
+    brief_due: bool,
+}
+
+/// The footer's short marks in plain words (FT-336): what happened and
+/// whether the caller has to do anything. `None` when nothing is asked.
+fn footer_means(m: &Means<'_>) -> Option<String> {
+    let mut say: Vec<String> = Vec::new();
+    match m.gate.map(|g| (g.verdict, g.reason_names().join(","))) {
+        Some((Verdict::Warn, why)) => {
+            let what = match m.wrote {
+                Wrote::DryRun => {
+                    "a dry run, nothing was written; the server only warns. Call brief before apply."
+                }
+                Wrote::Failed => {
+                    "this call failed: see the error for what was written. Call brief before trying again."
+                }
+                Wrote::Applied => {
+                    "this write went through; the server only warns. Call brief before the next one."
+                }
+                Wrote::Unsaid => {
+                    "the server only warns; the answer says what was written. Call brief before the next write."
+                }
+            };
+            say.push(format!("gate:warn({why}): {what}"));
+        }
+        Some((Verdict::Refuse, why)) => {
+            say.push(format!("gate:refused({why}): nothing was written."));
+        }
+        _ => {}
+    }
+    if !m.has_session {
+        if m.session_capable {
+            say.push(if m.handle_sent {
+                "The session handle sent is unknown or not yours: call brief and pass the session it gives.".into()
+            } else {
+                "No session came with this call: call brief and pass its session.".into()
+            });
+        }
+    } else {
+        let ids: Vec<&str> = m
+            .acks
+            .iter()
+            .filter(|r| r.class.ack_required())
+            .take(3)
+            .map(|r| r.id.as_str())
+            .collect();
+        if !ids.is_empty() {
+            say.push(format!(
+                "Acknowledge {}: call brief with reconcile.ack.",
+                ids.join(", ")
+            ));
+        }
+        if m.drift {
+            match m.changed.and_then(|c| c.split_first()) {
+                Some((id, rest)) => {
+                    let more = match rest.len() {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
+                    say.push(format!(
+                        "{id}{more}, which you read, changed since your last brief: get before relying on it."
+                    ));
+                }
+                None => say.push(format!(
+                    "{} changes by others since your last brief.",
+                    m.changes
+                )),
+            }
+        }
+        if m.brief_due {
+            say.push("A rule, decision or retraction is new: call brief to see it.".into());
+        }
+    }
+    (!say.is_empty()).then(|| say.join(" "))
+}
+
 /// Does a footer say something to act on, beyond the plain counts (FT-977)?
 fn footer_acts(text: &str) -> bool {
     [
@@ -702,8 +985,60 @@ fn footer_acts(text: &str) -> bool {
         " · changed:",
         " · ack:",
         " · gate:",
+        " · wake:",
         "call brief",
     ]
     .iter()
     .any(|k| text.contains(k))
+}
+
+#[cfg(test)]
+mod footer_means_tests {
+    use super::{Means, Wrote, footer_means};
+
+    fn base() -> Means<'static> {
+        Means {
+            wrote: Wrote::Unsaid,
+            handle_sent: false,
+            has_session: true,
+            session_capable: true,
+            acks: &[],
+            gate: None,
+            drift: false,
+            changes: 0,
+            changed: None,
+            brief_due: false,
+        }
+    }
+
+    #[test]
+    fn says_nothing_when_nothing_is_asked() {
+        assert_eq!(footer_means(&base()), None);
+    }
+
+    #[test]
+    fn names_what_changed_and_what_to_do() {
+        let ids = vec!["FT-4".to_owned(), "FT-9".to_owned()];
+        let said = footer_means(&Means {
+            drift: true,
+            changes: 30,
+            changed: Some(&ids),
+            ..base()
+        })
+        .unwrap();
+        assert!(
+            said.starts_with("FT-4 and 1 more, which you read"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_call_without_a_session_is_told_to_brief() {
+        let said = footer_means(&Means {
+            has_session: false,
+            ..base()
+        })
+        .unwrap();
+        assert!(said.contains("call brief"), "{said}");
+    }
 }

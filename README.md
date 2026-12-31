@@ -32,7 +32,7 @@ This repository is the OS itself. It is a normal Rust workspace with normal CI.
 | [`flynnos-links`](crates/flynnos-links) | The typed link graph (WP-2): each link is its own record `LK-n`, reference namespaces, the rules table per link type, a derived backlink index that is never written, and the pure batch checks (cycles, cardinality, dangling). No I/O, no store. |
 | [`flynnos-tickets`](crates/flynnos-tickets) | The tickets plugin (WP-4), the content of Sea: eleven ticket kinds (`FT-n`) with statuses and groups, base and per-kind fields, two-level categories, tags with `similar_tag`, computed fields (group, lane, ready, overdue, due soon, urgency), CLU rules `TK-n`, and the ticket ops (`ask`/`answer`, close, move, bulk). Registers with TRON; writes only through it. |
 | [`flynnos-mcp`](crates/flynnos-mcp) | The MCP server (MCP 2026-07-28, rmcp): a few general tools (`brief`, `find`, `get`, `plan`, `apply`, plus `comment`, `claim`, `release`, `history`, `upload`; F-023), registry reads (`get @...`, including the shared viewer's `@view/sha256:<hex>`), `resources/read` for blob links and viewer page pictures (`flynn://view/...`), the stdio transport Claude's app and PORTAL use through a forced-command ssh key, the hub socket to the ledger service, and the remote OAuth router (built, switched off). Never writes itself: every write is a call into TRON. |
-| [`flynnos-sextant`](crates/flynnos-sextant) | Orientation, Stage 2 (pure logic, no MCP, no async): sessions and the read log kept in small append-only day files (`<data>/sextant/YYYY-MM-DD.jsonl`, replayed at start, pruned by retention), retractions computed from what a session was shown, the freshness gate decision (`off`, `warn`, `enforce`), the drift footer, and the signed anchor card (Ed25519 through `ring` behind the default `sign` feature; the seed type never prints). Time and randomness are injected. `flynnosd` opens the store, prunes it daily and writes `<data>/sextant/card.json`; `flynnosd sextant keygen` makes the card key in the secrets store. Dependencies: `flynnos-items`, `serde_json`, `ring`. |
+| [`flynnos-sextant`](crates/flynnos-sextant) | Orientation, Stage 2 (pure logic, no MCP, no async): sessions and the read log kept in small append-only day files (`<data>/sextant/YYYY-MM-DD.jsonl`, replayed at start; older ones are moved to `sextant/archive/`), retractions computed from what a session was shown, the freshness gate decision (`off`, `warn`, `enforce`), the drift footer, and the signed anchor card (Ed25519 through `ring` behind the default `sign` feature; the seed type never prints). Time and randomness are injected. `flynnosd` opens the store, archives old day files daily and writes `<data>/sextant/card.json`; `flynnosd sextant keygen` makes the card key in the secrets store. Dependencies: `flynnos-items`, `serde_json`, `ring`. |
 | [`flynnos-junk`](crates/flynnos-junk) | A generator of malformed and adversarial ledger exports and segment files, for fuzz seeds and the Smoke Runner bots. std only. |
 | [`trail`](crates/trail) | The event log read through upcasters (old payload versions are upgraded on read), plus a projection fold and a "rebuild from empty equals incremental" check. |
 | [`flynnos-platform`](crates/flynnos-platform) | Everything that differs between macOS and Linux, in one small crate: data/config/log directories per OS (with overrides), launchd and systemd service install/uninstall/status, the single-instance lock on the data dir, clean shutdown on signals. Dependencies: `signal-hook` and `jiff` (the home time zone, `HomeZone`, with the tz database bundled). |
@@ -138,23 +138,25 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-CI (`.github/workflows/ci.yml`) runs these checks. One job, `checks`, runs the
-small ones in sequence (each its own named step, all reported even when one
-fails): `cargo fmt --all --check`, `cargo deny check` (licenses, advisories,
+CI (`.github/workflows/ci.yml`) runs these checks. One job, `checks`, runs
+these in sequence (each its own named step, all reported even when one fails):
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked --
+-D warnings` on Linux x86_64, `cargo deny check` (licenses, advisories,
 sources), `skill-check`, the optional-feature builds and tests of
-`flynnos-recur` and `flynnos-periscope` (`recur-serde`), the Chrome extension
-checks, and the MCP conformance suite for both spec revisions. `clippy`
-(`cargo clippy --workspace --all-targets --locked -- -D warnings`) is its own job
-on Linux x86_64 (the `cargo build` line above is not a separate CI job). `cargo
-test --workspace --locked` runs on Linux aarch64 on every pull request and in
-the merge queue, and on Linux x86_64 on pushes to main and by hand
-(`workflow_dispatch`). A push to main is a commit the merge queue already
-tested, so it skips the aarch64 tests, clippy, `checks` and the web jobs and
-runs `warm-cache` too, which keeps both Rust caches warm for pull requests.
-A pull request that changes only documentation text (`docs/` outside
-`docs/gem/`, `skills/`, top-level `*.md`) skips the test legs (`rust-changes`);
-the web jobs run only when `web/` or the Caddy template changed. The single
-required check `ci` treats those skips as passes. ARCADE is aarch64 Debian.
+`flynnos-recur`, `flynnos-periscope` and `flynnos-resolver`, the Chrome
+extension checks, the MCP conformance suite for both spec revisions, and a few
+script and packaging checks (the `cargo build` line above is not a separate CI
+step). `cargo test --workspace --locked` (run with cargo-nextest, plus the
+doctests) runs on Linux aarch64 on every pull request and in the merge queue,
+and on Linux x86_64 on pushes to main and by hand (`workflow_dispatch`). A push
+to main is a commit the merge queue already tested, so it skips the aarch64
+tests, `checks` and the web jobs and runs `warm-cache`, which keeps both Rust
+caches warm for pull requests. One job, `changes`, says which paths a change
+touched. A pull request that changes only documentation text (`docs/` outside
+`docs/gem/`, `skills/`, top-level `*.md`) runs no tests (the test job starts,
+asks the same question and stops there); the web, Fire TV and updater jobs run
+only when their own paths changed. The single required check `ci` accepts those
+skips and no others. ARCADE is aarch64 Debian.
 The development machines are arm64 Macs: CI does not test there (FT-1693).
 Before each Tentacle release the Mac tests are run by hand on a Mac with
 `scripts/mac-tests.sh`, and `mac-install.yml` (weekly and by hand, not

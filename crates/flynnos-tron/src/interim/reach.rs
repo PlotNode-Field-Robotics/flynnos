@@ -12,7 +12,7 @@ use crate::Tron;
 use crate::principal::Principal;
 use flynnos_devices::reach::{Failed, JobReport, JobState, Machine, Reach, Trouble};
 use flynnos_items::canon::{hash_value, sha256_hex};
-use flynnos_items::model::{DeviceActionRec, View};
+use flynnos_items::model::{DeviceActionRec, DeviceActionState, View};
 use serde_json::{Value, json};
 
 /// The action name of a command.
@@ -66,17 +66,21 @@ impl JobOf {
     /// now, whatever the last record says (FT-883). A job with no recorded
     /// limit is never taken as over.
     pub fn past_limit(&self, now_ms: i64) -> bool {
-        self.limit_s.is_some_and(|l| {
-            let l = i64::try_from(l)
-                .unwrap_or(i64::MAX / 2)
-                .saturating_mul(1000);
-            now_ms
-                > self
-                    .started_ms
-                    .saturating_add(l)
-                    .saturating_add(PAST_LIMIT_GRACE_MS)
-        })
+        past_limit(self.started_ms, self.limit_s, now_ms)
     }
+}
+
+/// [`JobOf::past_limit`] from what the read model keeps of every job.
+fn past_limit(started_ms: i64, limit_s: Option<u64>, now_ms: i64) -> bool {
+    limit_s.is_some_and(|l| {
+        let l = i64::try_from(l)
+            .unwrap_or(i64::MAX / 2)
+            .saturating_mul(1000);
+        now_ms
+            > started_ms
+                .saturating_add(l)
+                .saturating_add(PAST_LIMIT_GRACE_MS)
+    })
 }
 
 /// `J-41`.
@@ -126,7 +130,7 @@ fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
         }
         // the connection broke after the command was sent: it may be running
         Err(f) if f.trouble == Trouble::Broke => (None, "running".into(), f.message.clone()),
-        Err(f) => (Some(false), "not_started".into(), f.message.clone()),
+        Err(f) => (Some(false), NOT_STARTED.into(), f.message.clone()),
     }
 }
 
@@ -157,19 +161,21 @@ where
         m: &Machine,
         c: Command<'_>,
     ) -> Result<(u64, Result<JobReport, Failed>), String> {
-        self.device_run_noting(who, reach, m, c, |_| {})
+        let no = self.device_record_run(who, reach, m, &c)?;
+        let r = self.device_send_run(who, reach, m, no, c.text, c.wait_s, c.limit_s, c.bytes);
+        Ok((no, r))
     }
 
-    /// [`Tron::device_run`] with `starting` called with the job's number
-    /// once it is recorded and before the command is sent (FT-1403).
-    pub fn device_run_noting(
+    /// Write the intent of a command and give its job number; nothing is
+    /// sent. The command waits in line or is sent with
+    /// [`Tron::device_send_run`] (FT-2016).
+    pub fn device_record_run(
         &self,
         who: &Principal,
         reach: &Reach,
         m: &Machine,
-        c: Command<'_>,
-        starting: impl FnOnce(u64),
-    ) -> Result<(u64, Result<JobReport, Failed>), String> {
+        c: &Command<'_>,
+    ) -> Result<u64, String> {
         let hide = reach.masker();
         let args = command_args(&hide.text(c.label.unwrap_or(c.text)), c.text, c.limit_s);
         let intent = DeviceActionRec {
@@ -191,20 +197,54 @@ where
             snapshot: None,
             snapshot_hash: None,
         };
-        let no = self.note_device(who, intent)?;
-        starting(no);
+        self.note_device(who, intent)
+    }
+
+    /// Send the command of job `no`, already recorded, and record how it
+    /// stands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn device_send_run(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        m: &Machine,
+        no: u64,
+        text: &str,
+        wait_s: u32,
+        limit_s: u32,
+        bytes: usize,
+    ) -> Result<JobReport, Failed> {
         let r = reach.start(
             m,
             self.reader.now_ms(),
             &self.job_key(no),
-            c.text,
-            c.wait_s,
-            c.limit_s,
-            c.bytes,
+            text,
+            wait_s,
+            limit_s,
+            bytes,
         );
         // the command ran: a lost outcome record must not hide its answer
         let _ = self.note_outcome(who, reach, no, RUN, &r);
-        Ok((no, r))
+        r
+    }
+
+    /// Job `no` was recorded and never reached its device: the line was
+    /// left, the service stopped, or the device has no trace of it.
+    /// `stopped`: somebody asked for that with `stop`.
+    pub fn device_never_started(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        no: u64,
+        stopped: bool,
+        why: &str,
+    ) -> Result<u64, String> {
+        let action = if stopped { STOP } else { RUN };
+        let r = Err(Failed {
+            trouble: Trouble::NotNow,
+            message: why.to_owned(),
+        });
+        self.note_outcome(who, reach, no, action, &r)
     }
 
     /// What the device knows job `no` by: its number, and when it was
@@ -225,13 +265,7 @@ where
         action: &str,
         r: &Result<JobReport, Failed>,
     ) -> Result<u64, String> {
-        let Some(mut rec) = self.reader.read_chain(|v, s| {
-            v.device_actions
-                .get(&no)
-                .map(|d| d.full_rec(s).into_owned())
-        }) else {
-            return Err("no such job".into());
-        };
+        let mut rec = self.intent_to_answer(no)?;
         let (ok, code, summary) = outcome_of(r);
         rec.phase = "outcome".into();
         rec.action = action.into();
@@ -242,6 +276,20 @@ where
         rec.code = Some(code);
         rec.summary = Some(reach.masker().text(&summary).chars().take(200).collect());
         self.note_device(who, rec)
+    }
+
+    /// The whole record of job `no`, to write its outcome from. One that
+    /// cannot be read back is refused: an outcome written from blanks would
+    /// be in the ledger for good.
+    fn intent_to_answer(&self, no: u64) -> Result<DeviceActionRec, String> {
+        self.reader
+            .read_chain(|v, s| v.device_actions.get(&no).map(|d| d.full_rec(s)))
+            .ok_or("no such job")?
+            .map_err(|e| {
+                // most callers drop this error: leave a trace of it
+                eprintln!("no outcome written for job {}: {e}", job_id(no));
+                e.to_string()
+            })
     }
 
     /// What the ledger knows about job `no`; `None` if it is none.
@@ -288,14 +336,25 @@ where
     /// past their time limit (FT-883), newest first.
     pub fn device_jobs_running(&self, max: usize, now_ms: i64) -> Vec<(u64, JobOf)> {
         let nos: Vec<u64> = self.reader.read(|v, _| {
+            // a job's newest outcome is the one that counts (FT-2016)
+            let mut seen = std::collections::BTreeSet::new();
             let mut ended = std::collections::BTreeSet::new();
             let mut open = Vec::new();
             for (no, d) in v.device_actions.iter().rev() {
                 match (d.rec.phase.as_str(), d.rec.intent) {
-                    ("outcome", Some(i)) if d.rec.code.as_deref() != Some("running") => {
-                        ended.insert(i);
+                    ("outcome", Some(i)) => {
+                        if seen.insert(i) && d.rec.code.as_deref() != Some("running") {
+                            ended.insert(i);
+                        }
                     }
-                    ("intent", _) if d.rec.action == RUN && !ended.contains(no) => open.push(*no),
+                    // judged before anything is read back from the ledger
+                    ("intent", _)
+                        if d.rec.action == RUN
+                            && !ended.contains(no)
+                            && !past_limit(d.meta.t, d.rec.limit_s, now_ms) =>
+                    {
+                        open.push(*no)
+                    }
                     _ => {}
                 }
             }
@@ -303,7 +362,6 @@ where
         });
         nos.into_iter()
             .filter_map(|n| Some((n, self.device_job(n)?)))
-            .filter(|(_, j)| !j.past_limit(now_ms))
             .take(max)
             .collect()
     }
@@ -317,13 +375,7 @@ where
         reach: &Reach,
         no: u64,
     ) -> Result<u64, String> {
-        let Some(mut rec) = self.reader.read_chain(|v, s| {
-            v.device_actions
-                .get(&no)
-                .map(|d| d.full_rec(s).into_owned())
-        }) else {
-            return Err("no such job".into());
-        };
+        let mut rec = self.intent_to_answer(no)?;
         rec.phase = "outcome".into();
         rec.action = RUN.into();
         rec.args = None;
@@ -350,8 +402,10 @@ where
         bytes: usize,
     ) -> Result<JobReport, Failed> {
         let r = reach.check(m, self.reader.now_ms(), &self.job_key(no), wait_s, bytes);
-        let was_running = self.device_job(no).is_some_and(|j| j.state == "running");
-        if was_running && r.as_ref().is_ok_and(|j| j.state != JobState::Running) {
+        let was = self.device_job(no).map(|j| j.state).unwrap_or_default();
+        let ended = was == "running" && r.as_ref().is_ok_and(|j| j.state != JobState::Running);
+        // recorded as not started, and the device has it: the record was wrong
+        if ended || (was == NOT_STARTED && r.is_ok()) {
             let _ = self.note_outcome(who, reach, no, RUN, &r);
         }
         r
@@ -374,6 +428,9 @@ where
     }
 }
 
+/// The outcome code of a command that was recorded and never ran.
+pub const NOT_STARTED: &str = "not_started";
+
 /// The outcome code of a command that restarted or shut down its device.
 pub const RESTARTING: &str = "restarting";
 
@@ -382,6 +439,22 @@ const ENDED_WITH: &str = "ended with code ";
 
 /// What `v` and its ledger know about job `no`; `None` if it is none.
 pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
+    job_from(v, Some(ledger), no)
+}
+
+/// [`job_in`] for a caller with no ledger at hand (an op handler). A job too
+/// old to be kept whole (`DEVICE_FULL`) has no command, why, summary or limit
+/// here; its state is the same.
+pub fn job_in_view(v: &View, no: u64) -> Option<JobOf> {
+    job_from(v, None, no)
+}
+
+fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
+    // with no ledger, what the view still holds
+    let whole = |d: &DeviceActionState| match ledger {
+        Some(l) => d.full_rec(l).map(Some).map_err(|e| e.to_string()),
+        None => Ok(d.held_rec()),
+    };
     let d = v.device_actions.get(&no)?;
     if d.rec.action != RUN || d.rec.phase != "intent" {
         return None;
@@ -391,14 +464,24 @@ pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
         .range(no + 1..)
         .rev()
         .find(|(_, o)| o.rec.intent == Some(no))
-        .map(|(_, o)| o.full_rec(ledger));
-    let rec = d.full_rec(ledger);
+        .map(|(_, o)| o);
+    // a record that cannot be read back says so where its text would be
+    let (command, why) = match whole(d) {
+        Ok(None) => Default::default(),
+        Ok(Some(r)) => {
+            let command = r.args.as_ref().and_then(|a| a["command"].as_str());
+            (command.unwrap_or("").to_owned(), r.why)
+        }
+        Err(e) => (e.clone(), e),
+    };
     let state = last
-        .as_ref()
-        .and_then(|r| r.code.clone())
+        .and_then(|o| o.rec.code.clone())
         .unwrap_or_else(|| JobState::Running.as_str().to_owned());
-    let ok = last.as_ref().and_then(|r| r.ok);
-    let summary = last.and_then(|r| r.summary.clone());
+    let ok = last.and_then(|o| o.rec.ok);
+    let summary = last.and_then(|o| match whole(o) {
+        Ok(r) => r?.summary,
+        Err(e) => Some(e),
+    });
     let exit = match (state.as_str(), ok) {
         ("done", Some(true)) => Some(0),
         ("done", _) => summary
@@ -409,13 +492,8 @@ pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
     };
     Some(JobOf {
         device: d.rec.device.clone(),
-        command: rec
-            .args
-            .as_ref()
-            .and_then(|a| a["command"].as_str())
-            .unwrap_or("")
-            .to_owned(),
-        why: rec.why.clone(),
+        command,
+        why,
         started_ms: d.meta.t,
         by: d.meta.agent.clone(),
         session: d.meta.session.clone(),
@@ -423,7 +501,7 @@ pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
         ok,
         summary,
         exit,
-        limit_s: rec.args.as_ref().and_then(|a| a["limit_s"].as_u64()),
+        limit_s: d.rec.limit_s,
     })
 }
 
@@ -439,6 +517,21 @@ pub const RECENT_MS: i64 = 24 * 3600 * 1000;
 pub fn jobs_by(
     v: &View,
     ledger: &disc::State,
+    agent: &str,
+    now_ms: i64,
+    max: usize,
+) -> Vec<(u64, JobOf)> {
+    jobs_from(v, Some(ledger), agent, now_ms, max)
+}
+
+/// [`jobs_by`] for a caller with no ledger at hand; see [`job_in_view`].
+pub fn jobs_by_view(v: &View, agent: &str, now_ms: i64, max: usize) -> Vec<(u64, JobOf)> {
+    jobs_from(v, None, agent, now_ms, max)
+}
+
+fn jobs_from(
+    v: &View,
+    ledger: Option<&disc::State>,
     agent: &str,
     now_ms: i64,
     max: usize,
@@ -471,7 +564,7 @@ pub fn jobs_by(
         }
     }
     nos.into_iter()
-        .filter_map(|n| Some((n, job_in(v, ledger, n)?)))
+        .filter_map(|n| Some((n, job_from(v, ledger, n)?)))
         .collect()
 }
 

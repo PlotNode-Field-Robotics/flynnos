@@ -33,12 +33,14 @@
 #![allow(clippy::result_large_err)]
 
 pub mod core;
+pub mod day_hash;
 pub mod device_accept;
 pub mod interim;
 pub mod mws;
 pub mod plugin;
 pub mod principal;
 mod rules;
+pub mod said;
 pub mod settings;
 pub mod step_up;
 pub mod undo;
@@ -53,6 +55,7 @@ pub use plugin::{
     Mode, OpCtx, OpHandler, OpSpec, Plugin, Plugins, PluginsBuilder, Rule, RulePack, RuleSet,
 };
 pub use principal::{Channel, OwnerProof, OwnerVerifier, Principal, Role};
+pub use rules::CARD_STEP_OWNED;
 pub use settings::{SeenChange, SeenOut, SeenRow};
 pub use undo::UNDO_WINDOW_MS;
 

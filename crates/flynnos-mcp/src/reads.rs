@@ -1055,6 +1055,8 @@ where
         // `extra` holds a changed kind's old values and is readable (FT-1018);
         // each name is listed once
         known.push("extra".to_owned());
+        // every row carries its version, so asking for it is no mistake
+        known.push("v".to_owned());
         let mut seen = std::collections::BTreeSet::new();
         known.retain(|k| seen.insert(k.clone()));
         let mut out = Vec::new();
@@ -1083,13 +1085,18 @@ where
                         .collect();
                     format!("unknown field {f}: ignored; {}", per.join("; "))
                 }
-                None => {
-                    let of = match kinds {
-                        Some(k) if !k.is_empty() => format!("fields of {}", k.join(", ")),
-                        _ => "fields".to_owned(),
-                    };
-                    format!("unknown field {f}: ignored; {of}: {}", known.join(", "))
-                }
+                None => match kinds {
+                    Some(k) if !k.is_empty() => format!(
+                        "unknown field {f}: ignored; fields of {}: {}",
+                        k.join(", "),
+                        known.join(", ")
+                    ),
+                    // every field of every kind is over a kilobyte of text
+                    // that answers nothing (FT-336)
+                    _ => format!(
+                        "unknown field {f}: ignored; get @kinds lists each kind's fields, or name kinds"
+                    ),
+                },
             });
         }
         out
@@ -2098,6 +2105,11 @@ where
                         && !PSEUDO.contains(&f.as_str())
                         && !shown.is_empty()
                         && !shown.iter().any(|it| schema.computes(&it.kind, f))
+                        // a name one kind computes can be a stored field of
+                        // another (waiting_on): these rows do carry it
+                        && !shown
+                            .iter()
+                            .any(|it| schema.kind(&it.kind).is_some_and(|k| k.field(f).is_some()))
                     {
                         let mut m = format!(
                             "{f} is computed for other kinds, not for these rows: left out"

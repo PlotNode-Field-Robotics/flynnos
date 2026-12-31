@@ -105,6 +105,10 @@ pub fn would_have_row(w: &StoredWouldHave, verdict: Option<&crate::model::Mark>)
     })
 }
 
+/// The chosen rows for the owner, in Kora's data directory.
+pub const FOR_YOU_FILE: &str = "for_you.json";
+const MAX_FOR_YOU: usize = 20;
+
 /// Most occurrences a row names beyond those whose score it shows.
 const MAX_LEFT_OUT_NAMED: usize = 200;
 
@@ -117,6 +121,8 @@ pub struct WouldHaveQuery {
     /// Home time zone day, `YYYY-MM-DD`.
     pub day: Option<String>,
     pub playbook: Option<String>,
+    /// Only the rows holding one of these ids.
+    pub ids: Option<Vec<String>>,
     /// Only those with no mark yet.
     pub unscored: bool,
     /// Only those with a mark.
@@ -417,11 +423,32 @@ impl Kora {
                 } else {
                     self.explain_field(&r.id)
                 };
-                incident_json(r, now_ms, ex)
+                let mut row = incident_json(r, now_ms, ex);
+                if ns != LAB {
+                    let server = r.devices.iter().any(|d| eng.may_be_server(d, now_ms));
+                    if let Some((what, todo)) = self.advice(r, server) {
+                        row["what"] = json!(what);
+                        row["todo"] = json!(todo);
+                    }
+                    row["snoozed_until"] = json!(self.phone_snoozed(&r.fingerprint, now_ms));
+                    let several = r.cross.as_deref().and_then(|x| eng.incident(x));
+                    row["shared_notice"] = json!(
+                        several.is_some_and(|x| x.urgency == kora_core::wire::Urgency::Urgent)
+                    );
+                }
+                row
             })
             .collect();
+        // phone notices that are due and could not be sent
+        let undelivered = if ns == LAB {
+            Vec::new()
+        } else {
+            self.phone_owed()
+        };
         json!({"ns": if ns == LAB { LAB } else { REAL }, "open_only": open_only,
-               "total": total, "incidents": rows, "provenance": PROVENANCE})
+            "phone": self.phone_on(),
+               "total": total, "incidents": rows, "undelivered": undelivered,
+               "provenance": PROVENANCE})
     }
 
     /// `get @kora` over MCP (FT-1002): read-only, from the same data as the
@@ -488,7 +515,10 @@ impl Kora {
                 limit: Some(5),
                 ..WouldHaveQuery::default()
             })),
-            id if ["inc-", "xinc-", "sinc-"].iter().any(|p| id.starts_with(p)) => {
+            // anything else is an incident id. Every id a list shows opens,
+            // whatever its prefix: inc-, rinc- (repeating errors), kinc-,
+            // uinc- and the rest (FT-336)
+            id => {
                 let g = lock(&self.inner);
                 // the id as listed, then `inc-<listed id>`, then the bare hash
                 // of a silence or cross incident (FT-1422)
@@ -503,7 +533,6 @@ impl Kora {
                 v["provenance"] = json!(PROVENANCE);
                 Some(v)
             }
-            _ => None,
         }
     }
 
@@ -586,6 +615,31 @@ impl Kora {
         Ok(q)
     }
 
+    /// The rows chosen for the owner to mark: the ids in [`FOR_YOU_FILE`]
+    /// (a JSON list in Kora's data directory, read each time).
+    pub fn for_you_view(&self) -> Value {
+        let read = lock(&self.inner)
+            .real
+            .store
+            .load_json_checked::<Vec<String>>(FOR_YOU_FILE);
+        let (mut ids, problem) = match read {
+            Ok(v) => (v.unwrap_or_default(), None),
+            Err(w) => (Vec::new(), Some(w)),
+        };
+        ids.truncate(MAX_FOR_YOU);
+        let chosen = ids.len();
+        let mut out = self.would_haves_view(&WouldHaveQuery {
+            ids: Some(ids),
+            limit: Some(MAX_FOR_YOU),
+            ..WouldHaveQuery::default()
+        });
+        out["chosen"] = json!(chosen);
+        if let Some(p) = problem {
+            out["problem"] = json!(p);
+        }
+        out
+    }
+
     /// "What Kora would have done": newest first, with evidence lines,
     /// preconditions, the exact actions and the expected result. More rows
     /// than `limit` are read page by page with `next_cursor` ([`listing`]).
@@ -617,7 +671,10 @@ impl Kora {
             let unscored = of.is_none_or(|o| o.current().is_none());
             // a row that counts up is found by when it was last seen too
             let last = eng.seen_of(&w.plan.id).or(w.seen).map(|(_, l)| l);
-            if q.device.as_deref().is_some_and(|d| d != w.plan.device)
+            if q.ids
+                .as_ref()
+                .is_some_and(|ids| !ids.iter().any(|i| grp.ids.contains(&i.as_str())))
+                || q.device.as_deref().is_some_and(|d| d != w.plan.device)
                 || q.playbook.as_deref().is_some_and(|p| p != w.plan.playbook)
                 || q.day.as_deref().is_some_and(|d| {
                     d != (self.day)(at_ms) && last.is_none_or(|l| d != (self.day)(l))

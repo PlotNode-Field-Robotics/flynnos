@@ -26,7 +26,7 @@ function registry() {
   return r;
 }
 
-async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof field>[] = []) {
+async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof field>[] = [], others: string[] = []) {
   const detail = structuredClone(newState().detail) as Record<string, unknown>;
   detail['AS-1'] = {
     id: 'AS-1',
@@ -41,12 +41,16 @@ async function openAsset(page: Page, type = 'tool', extra: ReturnType<typeof fie
     parent: null,
     children: [],
     links: [],
-    link_choices: [{ ty: 'about', dir: 'in', says: 'subject of', ends: ['FT'] }],
+    link_choices: [
+      { ty: 'about', dir: 'in', says: 'subject of', ends: ['FT'] },
+      ...(others.length > 0 ? [{ ty: 'relates', dir: 'out', says: 'relates to', ends: ['FT', 'CDX', 'AS', 'DV'] }] : []),
+    ],
     attachments: [],
     history: [],
     asset: { meters: [{ name: 'runtime', unit: 'h', kind: 'counter', value: 12, at: '2026-01-02' }], location: null, log: [], devices: [] },
   };
-  const state = await openShell(page, '/', { detail, registry: registry() } as never);
+  const found = others.map((id) => ({ id, kind: id.startsWith('DV') ? 'device' : 'asset', title: `Synthetic ${id}`, status: null, tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 1 }));
+  const state = await openShell(page, '/', { detail, registry: registry(), items: [...newState().items, ...found] } as never);
   const asset = (state.detail as Record<string, unknown>)['AS-1'] as Asset;
   await page.goto('/i/AS-1');
   const panel = page.getByTestId('asset-panel');
@@ -82,6 +86,14 @@ test('an asset is edited on its page; only what changed is sent', async ({ page 
   const sent = await commands(page);
   await expect(panel).toContainText('No place yet');
   await expect(panel).toContainText('12 h');
+
+  // a lower counter value asks why before it is recorded
+  await panel.getByLabel('New reading of runtime').fill('5');
+  await panel.getByRole('button', { name: 'Record' }).click();
+  await expect(panel.getByRole('alert')).toContainText('lower than the last reading');
+  await panel.getByRole('button', { name: 'The counter was reset' }).click();
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  expect(sent.splice(0)).toEqual([{ op: 'record_meter', asset: 'AS-1', meter: 'runtime', value: 5, reset: true }]);
   await panel.getByRole('button', { name: 'Edit' }).click();
   await expect(form.getByLabel('New serial number')).toHaveValue('');
   await form.getByLabel('Model').fill('M2');
@@ -227,4 +239,109 @@ test('a refused link save on an asset is said, not left on Adding', async ({ pag
   await form.getByRole('button', { name: /FT-1 / }).click();
   await form.getByRole('button', { name: 'Save link' }).click();
   await expect(page.getByTestId('save-note')).toContainText('a synthetic reason');
+});
+
+test('a new currency alone is judged and never dropped quietly', async ({ page }) => {
+  const stored = { name: 'price', type: 'money', value: { amount: '99.00', currency: 'USD' }, prov: 'agent' };
+  const { panel, form } = await openAsset(page, 'tool', [stored as never]);
+  const sent = await commands(page);
+  await panel.getByRole('button', { name: 'Edit' }).click();
+  await form.getByLabel('Currency').fill('JPY');
+  await form.getByRole('button', { name: 'Save' }).click();
+  // yen takes no decimals, so "99.00" is refused out loud
+  await expect(form.getByRole('alert')).toContainText('not an amount');
+  expect(sent).toEqual([]);
+  await form.getByLabel('Price').fill('99');
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(panel).toContainText('Saved.');
+  expect(sent).toEqual([{ op: 'update', id: 'AS-1', expected_version: 'v:3', set: { price: { amount: '99', currency: 'JPY' } } }]);
+});
+
+test('the answer to a keyboard save is not hidden under the comment box', async ({ page }) => {
+  const { panel, form } = await openAsset(page);
+  await commands(page, { status: 422, body: { error: 'refused', problems: [{ message: 'a synthetic reason' }] } });
+  await panel.getByRole('button', { name: 'Edit' }).click();
+  await form.getByLabel('Model').fill('M2');
+  await form.getByLabel('Model').press('Enter');
+  const note = form.getByRole('alert');
+  await expect(note).toContainText('a synthetic reason');
+  // on top at its own middle: nothing lies over it
+  await expect
+    .poll(() =>
+      note.evaluate((e) => {
+        const r = e.getBoundingClientRect();
+        return e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      }),
+    )
+    .toBe(true);
+});
+
+test('an asset is linked to another asset and to a device', async ({ page }) => {
+  const { state } = await openAsset(page, 'tool', [], ['AS-2', 'DV-1']);
+  const area = page.getByRole('main');
+  await area.getByRole('tab', { name: /^Links/ }).click();
+  const links = area.getByRole('tabpanel');
+  for (const id of ['AS-2', 'DV-1']) {
+    await links.getByTestId('add-link').click();
+    const form = links.getByTestId('link-form');
+    await form.getByRole('searchbox', { name: 'Ticket, article, asset or device' }).fill(id);
+    await form.getByRole('button', { name: new RegExp(id) }).click();
+    await form.getByRole('button', { name: 'Save link' }).click();
+    await expect(links.getByRole('button', { name: new RegExp(`^Remove link: .*${id}$`) })).toBeVisible();
+  }
+  const planned = state.commands.filter((c) => c.mode === 'plan').flatMap((c) => c.ops as Record<string, unknown>[]);
+  expect(planned).toEqual([
+    { op: 'link', from: 'AS-1', type: 'relates', to: 'AS-2' },
+    { op: 'link', from: 'AS-1', type: 'relates', to: 'DV-1' },
+  ]);
+});
+
+test('a typed VIN is sent alone, for the server to keep the other ids', async ({ page }) => {
+  const { panel, form } = await openAsset(page, 'vehicle');
+  const sent = await commands(page);
+  await panel.getByRole('button', { name: 'Edit' }).click();
+  await form.getByLabel('New VIN').fill('SYNTH-VIN-9');
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(panel).toContainText('Saved.');
+  expect(sent).toEqual([{ op: 'update', id: 'AS-1', expected_version: 'v:3', set: { external_ids: { vin: 'SYNTH-VIN-9' } } }]);
+});
+
+test('after a move to a new place the form is empty, so no second place is made', async ({ page }) => {
+  const { panel } = await openAsset(page);
+  const sent = await commands(page);
+  const move = panel.getByRole('form', { name: 'Move to' });
+  await move.getByRole('combobox').selectOption('new');
+  await move.getByLabel('Name of the new place').fill('Synthetic shed');
+  await move.getByRole('button', { name: 'Move' }).click();
+  await expect(move.getByRole('status')).toHaveText('Moved to Synthetic shed.');
+  await expect(move.getByRole('button', { name: 'Move' })).toBeDisabled();
+  await expect(move.getByLabel('Name of the new place')).toHaveCount(0);
+  expect(sent).toEqual([
+    { op: 'create', kind: 'place', as: '$place', fields: { name: 'Synthetic shed' } },
+    { op: 'locate', asset: 'AS-1', place: '$place' },
+  ]);
+});
+
+test('a new place typed with the name of a known one moves there instead', async ({ page }) => {
+  const { panel } = await openAsset(page, 'tool', [], ['PL-1']);
+  const sent = await commands(page);
+  const move = panel.getByRole('form', { name: 'Move to' });
+  await expect(move.getByRole('combobox').locator('option[value="PL-1"]')).toHaveCount(1);
+  await move.getByRole('combobox').selectOption('new');
+  await move.getByLabel('Name of the new place').fill('synthetic pl-1');
+  await move.getByRole('button', { name: 'Move' }).click();
+  await expect(move.getByRole('status')).toHaveText('Moved to Synthetic PL-1.');
+  expect(sent).toEqual([{ op: 'locate', asset: 'AS-1', place: 'PL-1' }]);
+});
+
+test('the page says whether you or an agent confirmed it', async ({ page }) => {
+  const { state, panel } = await openAsset(page);
+  await expect(panel.getByTestId('asset-confirmed-by')).toHaveCount(0);
+  const asset = (state.detail as Record<string, { asset: Record<string, unknown> }>)['AS-1']!;
+  asset.asset.confirmed = { you: false, agent: 'desk-b' };
+  await page.reload();
+  await expect(panel.getByTestId('asset-confirmed-by')).toHaveText('Confirmed by an agent (desk-b), not by you.');
+  asset.asset.confirmed = { you: true, agent: null };
+  await page.reload();
+  await expect(panel.getByTestId('asset-confirmed-by')).toHaveText('Confirmed by you.');
 });

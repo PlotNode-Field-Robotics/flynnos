@@ -2,6 +2,7 @@
 // match crates/flynnosd/src/portal_item.rs) and the plain words it shows.
 
 import { BUILD_HEADER, BUILD_ID, failure, getJson, postJson } from './api';
+import type { Proposal } from './proposal';
 
 /** Who made a change, and from what kind of source (F-065.2). */
 export type Prov = 'flynn' | 'agent' | 'outside';
@@ -35,6 +36,15 @@ export interface ItemAttachment {
   forgotten?: { at: number };
 }
 
+export interface ChildCount {
+  done: number;
+  /** Open ones and done ones; a canceled child is in neither. */
+  total: number;
+  open: number;
+  /** Every child the page may name, canceled ones too. */
+  all: number;
+}
+
 export interface ItemPeer {
   id: string;
   kind: string;
@@ -52,6 +62,8 @@ export interface ItemLink {
   dir: 'out' | 'in';
   /** The link in words, seen from this item: "blocks", "blocked by". */
   says?: string;
+  /** Made from a mention in some item's text, not linked by anyone. */
+  from_text?: boolean;
   /** A plain unlink takes it away (false: the server wrote it). */
   removable?: boolean;
   /** An item at the other end. */
@@ -250,10 +262,18 @@ export interface AssetView {
   log: ItemPeer[];
   /** The device records that are this asset. */
   devices: ItemPeer[];
+  /** It waits for the owner's confirm (FT-2012). Absent from an older server. */
+  waiting?: boolean;
+  /** Which of serial, plate and vin he has not confirmed. */
+  unchecked?: string[];
+  /** Who confirmed it: Flynn, or the agent named. Null while unconfirmed. */
+  confirmed?: { you: boolean; agent: string | null } | null;
 }
 
 /** GET /api/v1/items/{id} */
 export interface ItemResponse {
+  /** A proposed rule or procedure, as it is read before a yes (FT-483). */
+  proposal?: Proposal;
   id: string;
   kind: string;
   v: string;
@@ -265,6 +285,8 @@ export interface ItemResponse {
   fields: ItemField[];
   parent: ItemPeer | null;
   children: ItemPeer[];
+  /** Counts over every child, past the list's cap. Absent from an older server. */
+  child_count?: ChildCount;
   links: ItemLink[];
   /** What a ticket or an asset may be linked to, in the order offered. Absent for other items and from an older server. */
   link_choices?: LinkChoice[];

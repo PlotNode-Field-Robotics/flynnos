@@ -2,7 +2,7 @@
 id: chore
 kind: item-kind
 summary: A small everyday job with nothing to wait for, in four statuses
-spec_hash: 408b791753612d33
+spec_hash: 898a15e38eee8989
 ---
 
 # chore
@@ -11,7 +11,9 @@ A chore (`FT-n`) is a small everyday job that is quick to start and has no waiti
 
 ## Fields
 
-A chore has only the fields every ticket has. Only `subject` is required. The fields are `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. A chore has no waiting status, so `waiting_on` has nothing to do here. `get @kinds` lists every kind with its statuses and extra fields.
+A chore has only the fields every ticket has. Only `subject` is required. The fields are `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. A chore has no waiting status, so `waiting_on` has nothing to do here. `get @kinds` lists every kind with its statuses and extra fields.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 

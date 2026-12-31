@@ -1,22 +1,21 @@
-# Checkpoint and handoff: reference
+# Work orders: reference
 
-Rests on: RL-15, RL-28, RL-51, RL-72, F-060.4.
+Rests on: RL-15, RL-18, RL-51, RL-93.
 
-## Before you hand off
+## Sending the ops
 
-- Every PR you opened is linked from its ticket, and each ticket says its true state.
-- Every spoken or implied "later" is an open loop.
-- Decisions heard this session are recorded (`decision-round`).
-- Claims are released or named in the handoff.
-- Nothing in the handoff is a secret, a token, or private data.
-- You can say in one line what the next session does first.
+`create` of a handoff goes straight to `apply` with an `idempotency_key`. If `apply` will not take `accept_handoff` or `return_work` inline, `plan` it, then `apply` the plan. A `not_supported` answer means that part is not on this server yet: say so, and do not invent another shape.
 
-## Example checkpoint
+## Relaying his answer
 
-`{"op":"create","kind":"checkpoint","fields":{"summary":"FT-123 reviewed; waiting on CI","done":["FT-123 PR opened"],"next":["merge after CI is green"],"blocked":[],"loops":["OL-4"],"by_kind":"written"}}`
+`{"op":"relay_answer","about":"FT-12","qs":[{"n":1,"q":"Keep the old light?","rec":"yes","gate":"other"}],"answers":[{"n":1,"choice":"yes"}],"words":"yes keep it","said_at":"2026-03-09T17:29"}`
 
-## Example handoff
+`words` holds only what he typed. Leave out a question he did not answer.
 
-`{"op":"create","kind":"handoff","fields":{"objective":"Finish FT-123 and close it naming the PR","established":["F-058 decided","PR 7 open"],"remaining":["get one independent review","merge"],"constraints":["reviewer must not be the author (RL-69)"],"branch":"ft-123","receiver":"any"}}`
+## A handoff with no ticket
 
-A handoff that nobody accepts expires; nothing is deleted when it does.
+For a later chat with no order to issue, a plain handoff still works: `{"op":"create","kind":"handoff","fields":{"objective":"<line>","remaining":["<left>"],"receiver":"any"}}`. The receiver takes it with `accept_handoff`.
+
+## Before you say done
+
+Every done-line answered, every PR on its ticket, every "later" a ticket, claims released.

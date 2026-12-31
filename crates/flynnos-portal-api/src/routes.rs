@@ -161,8 +161,12 @@ pub struct ApiState {
     pub(crate) assets: Option<Arc<dyn crate::assets::AssetsSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
+    /// The board behind `GET /api/v1/now` (`None`: 501 after the gate).
+    pub(crate) now: Option<Arc<dyn crate::now::NowSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// The day's answers behind `GET /api/v1/said` (`None`: 501 after the gate).
+    pub(crate) said: Option<Arc<dyn crate::said::SaidSource>>,
     /// Flynn's devices behind `GET /api/v1/devices` (`None`: 501 after the gate).
     pub(crate) devices: Option<Arc<dyn crate::devices::DeviceSource>>,
     /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
@@ -173,6 +177,8 @@ pub struct ApiState {
     pub(crate) kora: Option<Arc<dyn crate::kora::KoraSource>>,
     /// The help pages behind `GET /api/v1/gem` (`None`: 501 after the gate).
     pub(crate) gem: Option<Arc<dyn crate::gem::GemSource>>,
+    /// The search behind `GET /api/v1/search` (`None`: 501 after the gate).
+    pub(crate) search: Option<Arc<dyn crate::search::SearchSource>>,
     /// The setup line of a new device (`None`: 404).
     pub(crate) setup: Option<Arc<dyn crate::setup::SetupDesk>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
@@ -181,6 +187,8 @@ pub struct ApiState {
     pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
     /// Slots for downloads in flight (a download holds one until it ends).
     pub(crate) blob_slots: Arc<Semaphore>,
+    /// Places in the short line for a download slot.
+    pub(crate) blob_waiters: Arc<Semaphore>,
     /// Where `POST /api/v1/upload` stores a file (`None`: 501 after the gate).
     pub(crate) uploads: Option<Arc<dyn crate::upload::UploadSink>>,
     /// Slots for uploads in flight (one is held until the file is stored).
@@ -225,16 +233,20 @@ impl ApiState {
             categories: None,
             assets: None,
             work: None,
+            now: None,
             loops: None,
+            said: None,
             devices: None,
             decisions: None,
             github: None,
             kora: None,
             gem: None,
+            search: None,
             setup: None,
             items: None,
             blobs: None,
             blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
+            blob_waiters: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_WAITERS)),
             uploads: None,
             upload_slots: Arc::new(Semaphore::new(crate::upload::MAX_UPLOADS)),
             review: None,
@@ -300,6 +312,12 @@ impl ApiState {
     /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
     pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
         self.github = Some(github);
+        self
+    }
+
+    /// What answers `GET /api/v1/search`.
+    pub fn with_search(mut self, search: Arc<dyn crate::search::SearchSource>) -> ApiState {
+        self.search = Some(search);
         self
     }
 
@@ -372,6 +390,12 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/now` reads the board from.
+    pub fn with_now(mut self, now: Arc<dyn crate::now::NowSource>) -> ApiState {
+        self.now = Some(now);
+        self
+    }
+
     /// Where `GET /api/v1/work` reads the work overview from.
     pub fn with_work(mut self, work: Arc<dyn crate::work::WorkSource>) -> ApiState {
         self.work = Some(work);
@@ -387,6 +411,12 @@ impl ApiState {
     /// Where `GET /api/v1/loops` reads checkpoints and open loops from.
     pub fn with_loops(mut self, loops: Arc<dyn crate::loops::LoopsSource>) -> ApiState {
         self.loops = Some(loops);
+        self
+    }
+
+    /// Where `GET /api/v1/said` reads the day's answers from.
+    pub fn with_said(mut self, said: Arc<dyn crate::said::SaidSource>) -> ApiState {
+        self.said = Some(said);
         self
     }
 
@@ -512,8 +542,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/assets", any(crate::assets::assets))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
+        // the "Now" board: who is doing what and what waits, read only
+        .route("/api/v1/now", any(crate::now::now))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
+        // "Said today" (FT-1913): read only; yes and wrong use /command
+        .route("/api/v1/said", any(crate::said::said))
         // Flynn's devices (FT-745): read only
         .route("/api/v1/devices", any(crate::devices::devices))
         // the decision register (stage 6): read only
@@ -523,11 +557,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/github", any(crate::github::github))
         // Kora (FT-793): device health, incidents, would-haves, scorecard
         .route("/api/v1/kora/score", any(crate::kora::score))
+        .route("/api/v1/kora/snooze", any(crate::kora::snooze))
         .route("/api/v1/kora/{view}", any(crate::kora::view))
         // the help pages: same gate, read only, compiled in
         .route("/api/v1/gem", any(crate::gem::list))
         .route("/api/v1/gem/search", any(crate::gem::search))
         .route("/api/v1/gem/{kind}/{name}", any(crate::gem::page))
+        // one search over everything written (FT-2011): same gate, read only
+        .route("/api/v1/search", any(crate::search::search))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
         // an attached file (stage 8): same gate, only what the item page may show
@@ -544,6 +581,14 @@ pub fn router(state: ApiState) -> Router {
         // the owner step-up (FT-466): a fresh passkey for one planned action
         .route("/api/v1/owner/begin", any(crate::owner::begin))
         .route("/api/v1/owner/finish", any(crate::owner::finish))
+        .route(
+            "/api/v1/owner/reveal/begin",
+            any(crate::owner_reveal::begin),
+        )
+        .route(
+            "/api/v1/owner/reveal/finish",
+            any(crate::owner_reveal::finish),
+        )
         .route("/api/v1/owner/file", any(crate::owner::file))
         .route("/api/v1/owner/files", any(crate::owner::files))
         // the bytes of one of those files, a download only

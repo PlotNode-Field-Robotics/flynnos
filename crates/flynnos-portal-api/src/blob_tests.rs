@@ -92,6 +92,19 @@ impl BlobSource for Fixed {
         })
     }
 
+    fn unattached_page(&self, hex: &str, page: u32, width: u32) -> PageAnswer {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("loose {hex}?page={page}&w={width}"));
+        if hex == PDF_HASH && page == 1 {
+            let png = b"\x89PNG\r\n\x1a\nloose".to_vec();
+            PageAnswer::Png { png, pages: 1 }
+        } else {
+            PageAnswer::NotFound
+        }
+    }
+
     fn variant(&self, hex: &str, width: u32) -> VariantAnswer {
         self.asked.lock().unwrap().push(format!("{hex}?w={width}"));
         match hex {
@@ -371,6 +384,51 @@ async fn too_many_downloads_at_once_get_503_and_a_slot_comes_back() {
 }
 
 #[tokio::test]
+async fn regression_2010_a_download_waits_for_a_slot_and_holds_up_no_other_request() {
+    let rig = Rig::new();
+    let src = Arc::new(Fixed::new());
+    let app = router(rig.state().with_blobs(src.clone()).with_blob_slots(1));
+    let cookie = rig.first_session(&app, &phone()).await;
+    let huge = format!("/api/v1/blob/{HUGE_HASH}");
+    let first = tower::ServiceExt::oneshot(app.clone(), get(&huge, Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let png = get(&format!("/api/v1/blob/{PNG_HASH}"), Some(&cookie));
+    let waiting = tokio::spawn(tower::ServiceExt::oneshot(app.clone(), png));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "it was refused without waiting");
+    // the waiter has not reached the source, and another signed-in request is answered
+    assert_eq!(src.asked.lock().unwrap().len(), 1);
+    let other = send(&app, get("/api/v1/no-such-route", Some(&cookie))).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    assert!(!waiting.is_finished());
+    // the slot comes free: the waiter gets it
+    drop(first);
+    assert_eq!(waiting.await.unwrap().unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn regression_2010_a_full_line_of_waiting_downloads_is_refused_at_once() {
+    let rig = Rig::new();
+    let state = rig
+        .state()
+        .with_blobs(Arc::new(Fixed::new()))
+        .with_blob_slots(0);
+    let line = state.blob_waiters.clone();
+    let app = router(state);
+    let cookie = rig.first_session(&app, &phone()).await;
+    let _full = line
+        .try_acquire_many(u32::try_from(crate::blob::MAX_BLOB_WAITERS).unwrap())
+        .unwrap();
+    let png = get(&format!("/api/v1/blob/{PNG_HASH}"), Some(&cookie));
+    let r = tokio::time::timeout(std::time::Duration::from_secs(1), send(&app, png))
+        .await
+        .expect("it waited although the line was full");
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
 async fn a_size_variant_is_a_png_with_strict_headers() {
     let r = rigged().await;
     for w in [400, 1200] {
@@ -497,4 +555,23 @@ async fn a_page_query_with_another_spelling_is_refused_before_the_worker() {
         assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{q}");
     }
     assert!(r.src.asked.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_loose_file_has_pdf_pages_and_no_other_query() {
+    let r = rigged().await;
+    let at = |q: &str| format!("/api/v1/owner/files/{PDF_HASH}?{q}");
+    let resp = send(&r.app, get(&at("page=1&w=1200"), Some(&r.cookie))).await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(h(&resp, "content-type"), "image/png");
+    assert_eq!(h(&resp, "x-content-type-options"), "nosniff");
+    assert_eq!(h(&resp, "x-page-count"), "1");
+    // unlike an attached file's pages, never kept by the browser
+    assert_eq!(h(&resp, "cache-control"), "private, no-store");
+    let resp = send(&r.app, get(&at("w=400"), Some(&r.cookie))).await;
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        *r.src.asked.lock().unwrap(),
+        vec![format!("loose {PDF_HASH}?page=1&w=1200")]
+    );
 }

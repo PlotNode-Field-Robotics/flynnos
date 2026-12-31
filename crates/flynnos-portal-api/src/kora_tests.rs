@@ -14,6 +14,7 @@ struct Fake {
     seen: Mutex<Vec<(String, BTreeMap<String, String>)>>,
     scores: Mutex<Vec<(String, String, String, String)>>,
     occurrences: Mutex<Vec<Option<i64>>>,
+    snoozes: Mutex<Vec<(String, Option<u32>)>>,
 }
 
 impl KoraSource for Fake {
@@ -40,6 +41,13 @@ impl KoraSource for Fake {
         self.occurrences.lock().unwrap().push(occurrence);
         Ok(json!({"ok": true}))
     }
+    fn snooze(&self, incident: &str, hours: Option<u32>) -> Result<Value, String> {
+        if incident != "sinc-1" {
+            return Err("no such incident".into());
+        }
+        self.snoozes.lock().unwrap().push((incident.into(), hours));
+        Ok(json!({"incident": incident}))
+    }
 }
 
 #[tokio::test]
@@ -50,6 +58,7 @@ async fn signed_out_every_kora_route_is_401() {
         ("GET", "/api/v1/kora/health"),
         ("GET", "/api/v1/kora/incidents?open=1"),
         ("POST", "/api/v1/kora/score"),
+        ("POST", "/api/v1/kora/snooze"),
         ("GET", "/api/v1/kora/nope"),
     ] {
         let r = send(&app, rq(m, p).body(Body::empty()).unwrap()).await;
@@ -73,6 +82,7 @@ async fn signed_in_the_views_are_served_with_checked_parameters() {
         "scorecard",
         "grants",
         "unexplained",
+        "for-you",
     ] {
         let r = send(&app, get(&format!("/api/v1/kora/{v}"), Some(&cookie))).await;
         assert_eq!(r.status, StatusCode::OK, "{v}");
@@ -164,6 +174,27 @@ async fn a_score_is_taken_by_post_only_and_the_writer_is_the_session() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // an agent's token is not the owner: no mark and no undo through here
+    let marked = fake.scores.lock().unwrap().len();
+    for body in [
+        json!({"target": "wh-1", "verdict": "agreed"}),
+        json!({"target": "wh-1", "undo": true}),
+    ] {
+        let mut req = post("/api/v1/kora/score", &body, None);
+        req.headers_mut()
+            .insert("authorization", "Bearer agent-token".parse().unwrap());
+        let r = send(&app, req).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    assert_eq!(fake.scores.lock().unwrap().len(), marked);
+    // undo alone, or a verdict alone
+    for bad in [
+        json!({"target": "wh-1", "undo": true, "verdict": "agreed"}),
+        json!({"target": "wh-1"}),
+    ] {
+        let r = send(&app, post("/api/v1/kora/score", &bad, Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
     let r = send(&app, get("/api/v1/kora/score", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
@@ -175,4 +206,43 @@ async fn without_a_source_the_routes_are_501_after_the_gate() {
     let cookie = rig.first_session(&app, &phone()).await;
     let r = send(&app, get("/api/v1/kora/health", Some(&cookie))).await;
     assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn a_snooze_is_a_same_origin_post_about_a_known_incident() {
+    let rig = Rig::new();
+    let fake = Arc::new(Fake::default());
+    let app = router(
+        rig.state()
+            .with_kora(Arc::clone(&fake) as Arc<dyn KoraSource>),
+    );
+    let cookie = rig.first_session(&app, &phone()).await;
+    let url = "/api/v1/kora/snooze";
+    let body = json!({"incident": "sinc-1", "hours": 24});
+    // from another site, with the person's cookie
+    let mut req = post(url, &body, Some(&cookie));
+    req.headers_mut()
+        .insert("origin", "https://other.example.test".parse().unwrap());
+    req.headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    let r = send(&app, req).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let r = send(&app, get(url, Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(fake.snoozes.lock().unwrap().is_empty());
+    for bad in [
+        json!({"incident": "sinc-9"}),
+        json!({"incident": "a b"}),
+        json!({"incident": "sinc-1", "hours": -1}),
+        json!({"incident": "sinc-1", "by": "someone"}),
+    ] {
+        let r = send(&app, post(url, &bad, Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r = send(&app, post(url, &body, Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        *fake.snoozes.lock().unwrap(),
+        [("sinc-1".to_string(), Some(24))]
+    );
 }

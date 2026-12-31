@@ -171,7 +171,8 @@ fn kinds_says_types_limits_and_values() {
     assert_eq!(types["priority"], "none|low|normal|high|urgent", "{types}");
     assert_eq!(types["subject"], "text<=80", "{types}");
     assert_eq!(
-        types["acceptance"], "list<=30 of {text<=200,done:bool}",
+        types["acceptance"],
+        "list<=30 of {text<=200,done:bool,check?:merged|live|ci_green:<n>|kora_quiet:<kind>:<days>,due?:date,how?:said|ran|seen|confirmed,ref?:text<=200}",
         "{types}"
     );
 }

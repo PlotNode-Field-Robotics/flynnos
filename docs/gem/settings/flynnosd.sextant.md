@@ -105,11 +105,27 @@ retention_days = 90
 
 Value: bool, default true: keep the day files that leave the live set in sextant/archive/; false deletes them
 
-Whether the read log is kept for good. With `true` (the default) a day file that leaves the live set is moved, unchanged, to `sextant/archive/` in the data folder. The service never replays it and never deletes it, so it costs disk space only; remove files by hand if you ever want to. A name already there is never written over: the newer file gets a number (`2026-01-01.1.jsonl`). The `sextant open` log line gives `archived_files` and `archived_bytes`. With `false` the file is deleted, as before; files already in the archive stay.
+Whether the read log is kept for good. With `true` (the default) a day file that leaves the live set is moved, unchanged, to `sextant/archive/` in the data folder. The service never replays it and never deletes it, so it costs disk space only; remove files by hand if you ever want to. A name already there is never written over: the newer file gets a number (`2026-01-01.1.jsonl`). The `sextant open` log line gives `archived_files` and `archived_bytes`. With `false` the file is deleted, as before; files already in the archive stay. This setting and `retention_days` are read by flynnosd only: a hub or stdio server that serves a data folder without flynnosd always keeps 90 days live and archives the older files.
 
 ```toml
 [sextant]
 archive = true
+```
+
+### sextant.journal
+<!-- gem: config-key/flynnosd.sextant.journal | eff85e15d477afcc -->
+
+Value: bool, default true: note refused calls and advice, shape only, in journal/ (kept like the day files above) and put one hash a day of it and of the read log in the ledger
+
+Whether FlynnOS keeps a journal of what went wrong. With `true` (the default) each refused call, each plan that was never applied and each piece of advice shown is one line in a day file under `journal/` in the data folder. A line holds the shape only: the time, the session, its work order, the tool, how long the call took, a result code and item ids. It never holds what was sent or any text. The files follow [sextant.retention_days](#sextantretention_days) and [sextant.archive](#sextantarchive). A day's file stops growing at 16 MiB. If the disk is full or the file cannot be written, lines are lost and the call goes on; the service log says how many.
+
+Once a day is over, the ledger records one hash and line count of its journal file and one of its read log, once each, so a later change to either file shows. A day missed while the service was off is made up for up to seven days back. With `false` nothing new is written or hashed, and files already there stay. Restart to change.
+
+Plans waiting to be applied are watched in memory, so a restart forgets them and they are not noted.
+
+```toml
+[sextant]
+journal = true
 ```
 
 ### sextant.budget_default

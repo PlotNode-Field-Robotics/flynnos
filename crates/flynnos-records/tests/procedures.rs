@@ -942,3 +942,12 @@ fn an_edit_outside_the_digest_after_the_confirm_read_is_refused_at_apply() {
         assert_eq!(field(&t, &p, "confirmed_hash"), Value::Null);
     }
 }
+
+/// FT-483: nobody but the owner puts words of a yes on a proposed procedure.
+#[test]
+fn an_agent_cannot_plant_the_owners_words_on_a_proposed_procedure() {
+    let t = boot();
+    let p = propose(&t, "orient", "", json!([]));
+    let plant = json!([upd(&t, &p, json!({"confirm_note":"chat: yes"}))]);
+    refused(run(&t, &agent(), plant), &["RC-003"]);
+}

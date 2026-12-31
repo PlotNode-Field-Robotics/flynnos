@@ -3,6 +3,7 @@
   // The moving floor is decoration only (it shows no value and never delays
   // anything); it stops under reduced motion (base.css).
   import type { Snippet } from 'svelte';
+  import { deviceClear } from './deviceClear.svelte';
 
   let { children }: { children: Snippet } = $props();
 </script>
@@ -12,6 +13,12 @@
   <div class="horizon" aria-hidden="true"></div>
   <section class="card">
     <h1 class="mark">FlynnOS</h1>
+    {#if deviceClear.failed}
+      <p class="left" role="alert">
+        Saved copies could not be removed from this device. Reload to try again, or clear this
+        site's data in the browser.
+      </p>
+    {/if}
     {@render children()}
   </section>
 </main>
@@ -64,6 +71,11 @@
     text-align: center;
     width: 100%;
     max-width: 380px;
+  }
+
+  .left {
+    color: var(--needs);
+    font-size: var(--fs-s);
   }
 
   .mark {

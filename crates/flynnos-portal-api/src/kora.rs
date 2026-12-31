@@ -4,6 +4,7 @@
 //! * `GET /api/v1/kora/health`: each Tentacle's state and the keys waiting.
 //! * `GET /api/v1/kora/incidents?open=1&ns=real&limit=50`
 //! * `GET /api/v1/kora/would-haves?ns=real&device=DV-13&day=2026-12-15&playbook=oom_kill&unscored=1&limit=100`
+//! * `GET /api/v1/kora/for-you`: the rows chosen for the owner to mark.
 //! * `GET /api/v1/kora/scorecard?ns=real&days=14` (`ns=lab`: the Proving
 //!   Ground results)
 //! * `GET /api/v1/kora/grants`: watcher grants (FT-821), waiting ones first,
@@ -12,6 +13,9 @@
 //! * `GET /api/v1/kora/unexplained` (FT-1360): per device, the error lines no
 //!   playbook explains (count, first and last seen, a sample, what a full
 //!   table dropped); Critical first. They are not incidents.
+//! * `POST /api/v1/kora/snooze` with `{"incident","hours"}`: stop phone
+//!   notices about an incident's problem for `hours` (0: tell me again;
+//!   absent: until it clears). Nothing on any device changes.
 //! * `POST /api/v1/kora/score` with `{"ns","target","verdict","note","occurrence"}`:
 //!   `occurrence` is the one the page showed (a row's `occurrence`, 0 when it
 //!   has none, or one of its `earlier_scores`; FT-1402); without it, a row
@@ -20,6 +24,8 @@
 //!   would-have `missed`. A mark made here is Flynn's (the signed-in person);
 //!   an agent scores through the MCP (`kora_score`, `kora_miss`, FT-1363),
 //!   its marks show apart (`score.who`) and Flynn's mark on a row wins.
+//!   With `"undo": true` (and no verdict) it takes back Flynn's newest mark
+//!   of that occurrence.
 //!
 //! Same gate as every other `/api/v1` route (a signed-in person; an agent
 //! token is refused), `no-store`, parameters checked by shape before the
@@ -55,9 +61,25 @@ pub trait KoraSource: Send + Sync + 'static {
         by: &str,
         occurrence: Option<i64>,
     ) -> Result<Value, String>;
+    /// Take back Flynn's newest mark of a row (the same door as `score`).
+    fn unscore(
+        &self,
+        _ns: &str,
+        _target: &str,
+        _by: &str,
+        _occurrence: Option<i64>,
+    ) -> Result<Value, String> {
+        Err("there is nothing to undo here".into())
+    }
+    /// Stop (or with 0 hours, resume) phone notices about an incident's
+    /// problem.
+    fn snooze(&self, _incident: &str, _hours: Option<u32>) -> Result<Value, String> {
+        Err("there are no phone notices here".into())
+    }
 }
 
-const VIEWS: [&str; 6] = [
+const VIEWS: [&str; 7] = [
+    "for-you",
     "health",
     "incidents",
     "would-haves",
@@ -161,7 +183,10 @@ struct ScoreBody {
     #[serde(default)]
     ns: Option<String>,
     target: String,
+    #[serde(default)]
     verdict: String,
+    #[serde(default)]
+    undo: bool,
     #[serde(default)]
     note: String,
     #[serde(default)]
@@ -208,12 +233,19 @@ pub(crate) async fn score(State(s): State<ApiState>, req: Request) -> Response {
                 bad("ns is real or lab".into())
             } else if !value_ok(&b.target) {
                 bad("target is a would-have or incident id".into())
+            } else if b.undo != b.verdict.is_empty() {
+                bad("send a verdict, or undo alone".into())
             } else {
                 // the writer comes from the session alone: a signed-in
                 // Portal person (the body cannot name one)
                 tokio::task::spawn_blocking(move || {
                     let by = "flynn (portal)";
-                    match src.score(&ns, &b.target, &b.verdict, &b.note, by, b.occurrence) {
+                    let done = if b.undo {
+                        src.unscore(&ns, &b.target, by, b.occurrence)
+                    } else {
+                        src.score(&ns, &b.target, &b.verdict, &b.note, by, b.occurrence)
+                    };
+                    match done {
                         Ok(v) => reply(StatusCode::OK, v),
                         Err(e) => reply(
                             StatusCode::BAD_REQUEST,
@@ -225,6 +257,47 @@ pub(crate) async fn score(State(s): State<ApiState>, req: Request) -> Response {
                 .unwrap_or_else(|_| internal())
             }
         }
+    };
+    crate::gate::with_cookie(r, &access)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnoozeBody {
+    incident: String,
+    #[serde(default)]
+    hours: Option<u32>,
+}
+
+/// `POST /api/v1/kora/snooze`.
+pub(crate) async fn snooze(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return crate::routes::gated_unknown(State(s), req).await;
+    }
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(src) = s.kora.clone() else {
+        return crate::gate::with_cookie(not_impl(), &access);
+    };
+    let bad = |m: String| {
+        reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_request", "message": m}),
+        )
+    };
+    let body = axum::body::to_bytes(req.into_body(), MAX_BODY).await;
+    let r = match body.map(|b| serde_json::from_slice::<SnoozeBody>(&b)) {
+        Err(_) => bad("the body is too large".into()),
+        Ok(Err(e)) => bad(format!("not a snooze: {e}")),
+        Ok(Ok(b)) if !value_ok(&b.incident) => bad("incident is an incident id".into()),
+        Ok(Ok(b)) => tokio::task::spawn_blocking(move || match src.snooze(&b.incident, b.hours) {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => bad(e),
+        })
+        .await
+        .unwrap_or_else(|_| internal()),
     };
     crate::gate::with_cookie(r, &access)
 }

@@ -28,6 +28,8 @@
 //! or show a top-level category).
 
 use flynnos_items::Actor;
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// What a principal may do (defined by CLU, which reads it).
 pub use clu::Role;
@@ -89,6 +91,13 @@ pub struct Principal {
     /// left out of equality and hashing (a plan stays its maker's when the
     /// model is first named between `plan` and `apply`).
     model: Option<String>,
+    /// Journal receipt keys the server adds ([`Principal::with_server`]).
+    /// Left out of equality and hashing, like `model`.
+    server: BTreeMap<&'static str, Value>,
+    /// Journal receipt keys the caller asked for
+    /// ([`Principal::with_asked`]): also part of the request hash. Left out of
+    /// equality and hashing, like `model`.
+    asked: BTreeMap<&'static str, Value>,
 }
 
 impl PartialEq for Principal {
@@ -127,6 +136,40 @@ impl Principal {
 
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    /// The same caller, whose writes also carry `key` in their journal blob.
+    /// For what the server knows by itself: it is not part of the request
+    /// hash, so a retry replays even when the value has moved. A key the
+    /// engine writes itself keeps the engine's value, and a key also given to
+    /// [`Principal::with_asked`] keeps this one.
+    pub fn with_server(mut self, key: &'static str, v: Value) -> Self {
+        self.server.insert(key, v);
+        self
+    }
+
+    /// The same caller, whose writes carry `key` in their journal blob and in
+    /// their request hash. For what the caller sent: the same key with another
+    /// value is a reused idempotency key. A call without it hashes as if this
+    /// did not exist.
+    ///
+    /// Hashed by: comment, upload, claim, renew, release, apply (of a plan or
+    /// inline, `mark_seen` included). Not hashed by the apply of a device plan
+    /// or of a forget plan, though their receipts carry it.
+    pub fn with_asked(mut self, key: &'static str, v: Value) -> Self {
+        self.asked.insert(key, v);
+        self
+    }
+
+    /// What goes into the journal blob beside the engine's own keys. The
+    /// server's come first: the first value of a key is the one written.
+    pub(crate) fn extras(&self) -> impl Iterator<Item = (&'static str, &Value)> {
+        self.server.iter().chain(&self.asked).map(|(k, v)| (*k, v))
+    }
+
+    /// What goes into the request hash.
+    pub(crate) fn asked(&self) -> &BTreeMap<&'static str, Value> {
+        &self.asked
     }
 
     /// A caller on the MCP server: always an agent.
@@ -229,6 +272,8 @@ impl Principal {
             channel: ch,
             passkey: None,
             model: None,
+            server: BTreeMap::new(),
+            asked: BTreeMap::new(),
         }
     }
 

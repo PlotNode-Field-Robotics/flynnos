@@ -33,7 +33,10 @@ use disc_store_file::FileStore;
 use flynnos_auth::portal_session::{LinkKind, OwnerPath, PortalError};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
-use flynnos_items::plan::parse_id;
+use flynnos_items::plan::{
+    MAX_LINKS, MAX_TEXT_LINKS, TEXT_LINK_KEY, TEXT_LINK_VALUE, capped_text_links,
+    missing_text_links, parse_id,
+};
 use flynnos_items::schema::Schema;
 use flynnos_items::store::{OsRng, Rng};
 use flynnos_platform::Shutdown;
@@ -42,6 +45,7 @@ use flynnos_records::kinds::{INSTRUCTION, RULE};
 use flynnos_tron::interim::{ApplyErr, Done};
 use flynnos_tron::{OwnerProof, OwnerVerifier, Principal, Tron};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -257,10 +261,45 @@ fn respond(
             .map(|shown| json!({"ok": true, "show": shown}))
             .map_err(|m| refuse("not_found", m));
     }
-    let ops = req
-        .get("ops")
-        .filter(|o| o.is_array())
-        .ok_or_else(|| refuse("invalid_argument", "the request needs an `ops` list"))?;
+    // `owner backfill-status-links`: one batch of the missing text links a
+    // request (FT-2023), so a run that stops part way is just run again
+    let mut backfill = None;
+    if let Some(want) = req.get("backfill_links") {
+        let schema = tron.reader().schema().clone();
+        let (missing, capped) = tron.reader().read(|v, _| {
+            (
+                missing_text_links(&*schema, v),
+                capped_text_links(&*schema, v),
+            )
+        });
+        let capped: Vec<Value> = capped
+            .into_iter()
+            .map(|(id, named)| json!({"id": display(id), "named": named}))
+            .collect();
+        let items: BTreeSet<u64> = missing.iter().map(|m| m.0).collect();
+        let ops: Vec<Value> = missing
+            .iter()
+            .take(MAX_LINKS)
+            .map(|(from, ty, to)| {
+                json!({"op": "link", "from": display(*from), "type": ty, "to": display(*to),
+                    "meta": {(TEXT_LINK_KEY): TEXT_LINK_VALUE}})
+            })
+            .collect();
+        if want["apply"] != json!(true) || ops.is_empty() {
+            return Ok(json!({
+                "ok": true, "linked": 0, "remaining": missing.len(), "items": items.len(),
+                "capped": capped,
+            }));
+        }
+        backfill = Some((Value::Array(ops), missing.len(), capped));
+    }
+    let ops = match &backfill {
+        Some((ops, ..)) => ops,
+        None => req
+            .get("ops")
+            .filter(|o| o.is_array())
+            .ok_or_else(|| refuse("invalid_argument", "the request needs an `ops` list"))?,
+    };
     let schema = tron.reader().schema().clone();
     if let Some(id) = tron
         .reader()
@@ -313,10 +352,17 @@ fn respond(
                     ("created", &created.join(",")),
                 ],
             );
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true, "applied": a.ops, "created": created,
                 "warnings": a.warnings, "session": session,
-            }))
+            });
+            if let Some((batch, missing, capped)) = &backfill {
+                reply["capped"] = json!(capped);
+                let linked = batch.as_array().map_or(0, Vec::len);
+                reply["linked"] = json!(linked);
+                reply["remaining"] = json!(missing.saturating_sub(linked));
+            }
+            Ok(reply)
         }
         Ok(_) => Err(refuse(
             "conflict",
@@ -593,11 +639,12 @@ fn show_record(it: &ItemState) -> Value {
 }
 
 /// The fields of a rule or an instruction the owner reads before he confirms.
-const RECORD_FIELDS: &[&str] = &[
+pub(crate) const RECORD_FIELDS: &[&str] = &[
     "file",
     "code",
     "strength",
     "scope",
+    "applies_to",
     "decisions",
     "goes_live",
     "text",
@@ -658,8 +705,13 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
                 .into(),
         );
     }
+    if let OwnerCmd::BackfillStatusLinks { apply } = cmd {
+        return backfill_status_links(&socket_path(&ctx.dirs.data), *apply);
+    }
     let mut file_sha256 = None;
     let ops = match cmd {
+        // handled above: it asks more than once
+        OwnerCmd::BackfillStatusLinks { .. } => return Err("not an ops request".into()),
         OwnerCmd::AddCategory { code, label } => {
             json!([{"op": "add_category", "code": code, "label": label}])
         }
@@ -824,6 +876,58 @@ pub fn run(ctx: &Ctx, cmd: &OwnerCmd) -> Result<u8, String> {
         }
     }
     Err(msg)
+}
+
+/// `owner backfill-status-links [apply]`: asks for one batch at a time,
+/// with a line for each. Without `apply` it only counts.
+fn backfill_status_links(socket: &Path, apply: bool) -> Result<u8, String> {
+    let mut total = 0;
+    let mut left = None;
+    for batch in 1.. {
+        let reply = send_request(socket, &json!({"v": 1, "backfill_links": {"apply": apply}}))?;
+        if reply["ok"] != json!(true) {
+            return Err(format!(
+                "{}: {} ({total} link(s) were made before this; run it again to go on)",
+                clean(reply["code"].as_str().unwrap_or("refused")),
+                clean(reply["message"].as_str().unwrap_or("refused"))
+            ));
+        }
+        let linked = reply["linked"].as_u64().unwrap_or(0);
+        let remaining = reply["remaining"].as_u64().unwrap_or(0);
+        // the same in every answer: said once, before anything else
+        if batch == 1 {
+            for c in reply["capped"].as_array().into_iter().flatten() {
+                println!(
+                    "{} names {} items; only the first {MAX_TEXT_LINKS} are linked",
+                    clean(c["id"].as_str().unwrap_or("?")),
+                    c["named"].as_u64().unwrap_or(0)
+                );
+            }
+        }
+        if !apply {
+            println!(
+                "{remaining} link(s) missing on {} item(s); nothing was written. To make them: sudo flynnosd owner backfill-status-links apply",
+                reply["items"].as_u64().unwrap_or(0)
+            );
+            return Ok(0);
+        }
+        total += linked;
+        if linked > 0 {
+            println!("batch {batch}: {linked} link(s) made, {remaining} to go");
+        }
+        // a batch that did not shrink what is missing would run for ever
+        if linked > 0 && left.is_some_and(|l| remaining >= l) {
+            return Err(format!(
+                "stopped: {remaining} link(s) still missing after {total} were made"
+            ));
+        }
+        left = Some(remaining);
+        if linked == 0 || remaining == 0 {
+            break;
+        }
+    }
+    println!("done: {total} link(s) made");
+    Ok(0)
 }
 
 /// What `owner portal-enrol-link` prints: the link, how long it lives and what
@@ -1099,6 +1203,18 @@ mod tests {
             "expires_in_s": 1, "kind": "first"});
         let t = enrol_link_text(&evil);
         assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
+    }
+
+    /// The owner reads where a rule applies before he confirms it.
+    #[test]
+    fn show_text_prints_where_a_rule_applies() {
+        let s = json!({"record":"rule","id":"RL-1","v":"v:1","state":"proposed",
+            "fields":{"text":"Check first","applies_to":["op:close+kind:build"]}});
+        let o = show_text(&s);
+        assert!(
+            o.contains("applies_to:") && o.contains("op:close+kind:build"),
+            "{o}"
+        );
     }
 
     #[test]

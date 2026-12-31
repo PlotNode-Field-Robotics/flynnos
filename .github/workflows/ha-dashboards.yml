@@ -35,6 +35,7 @@ jobs:
           python3 -c "import json;json.load(open('dashboards/flynnos.json'))"
           python3 -c "import yaml,sys;[yaml.safe_load(open(f)) for f in ('addons/flynnos-dashboards/config.yaml','addons/flynnos-dashboards/themes/flynnos-plotnode.yaml')]"
           bash -n addons/flynnos-dashboards/run.sh
+          python3 dashboards/test_fill.py
       - name: Install Playwright (Python client only; uses the runner's Chrome)
         run: python3 -m pip install --user playwright==1.63.0
       - name: Render all views

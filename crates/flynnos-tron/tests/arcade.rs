@@ -223,21 +223,22 @@ fn logs_apply_without_a_plan_capped_masked_and_unrecorded() {
     );
     // a log read leaves one record: who, why, the unit and the count asked,
     // the summary; never the text
-    t.reader().read(|v, _| {
+    t.reader().read_chain(|v, l| {
         let recs: Vec<_> = v.device_actions.values().collect();
         assert_eq!(recs.len(), 1);
         let r = &recs[0];
+        let full = r.full_rec(l).unwrap();
         assert_eq!(r.rec.phase, "read");
         assert_eq!(r.rec.action, "arcade.logs.tail");
         assert_eq!(r.meta.agent, "claude");
-        assert_eq!(r.rec.why, "check the box after the update");
+        assert_eq!(full.why, "check the box after the update");
         assert_eq!(
-            r.rec.args,
+            full.args,
             Some(json!({"unit": "flynnosd.service", "lines": 400}))
         );
         assert_eq!(r.rec.ok, Some(true));
         assert_eq!(r.rec.fence, 0);
-        let all = serde_json::to_string(&r.rec).unwrap();
+        let all = serde_json::to_string(&full).unwrap();
         assert!(!all.contains("login") && !all.contains("hunter2"), "{all}");
     });
     assert!(a.results[0].receipt.is_some());
@@ -474,7 +475,7 @@ fn backup_now_needs_a_plan_shows_what_will_run_and_is_recorded() {
         ]
     );
     // the ledger has the intent and the outcome: who, when, why
-    t.reader().read(|v, _| {
+    t.reader().read_chain(|v, l| {
         let recs: Vec<_> = v.device_actions.values().collect();
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].rec.phase, "intent");
@@ -483,12 +484,12 @@ fn backup_now_needs_a_plan_shows_what_will_run_and_is_recorded() {
             assert_eq!(r.rec.action, "arcade.backup.now");
             assert_eq!(r.rec.device, "arcade");
             assert_eq!(r.rec.risk, "R2");
-            assert_eq!(r.rec.why, "check the box after the update");
+            assert_eq!(r.full_rec(l).unwrap().why, "check the box after the update");
             assert_eq!(r.meta.agent, "claude");
             assert!(r.meta.t > 0);
         }
         assert_eq!(recs[1].rec.ok, Some(true));
-        assert_eq!(recs[1].rec.args, Some(json!({})));
+        assert_eq!(recs[1].full_rec(l).unwrap().args, Some(json!({})));
     });
     // once per 10 minutes
     let p = t

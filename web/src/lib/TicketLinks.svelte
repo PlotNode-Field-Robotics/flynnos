@@ -18,12 +18,15 @@
     item,
     editable = false,
     busy = false,
+    hideChildren = false,
     save,
   }: {
     item: ItemResponse;
     /** Offer adding, removing and the parent epic. */
     editable?: boolean;
     busy?: boolean;
+    /** The page lists the children itself (an epic). */
+    hideChildren?: boolean;
     /** Write one op; resolves true when the server took it. */
     save?: (op: Record<string, unknown>, doing: string, done: string) => Promise<boolean>;
   } = $props();
@@ -35,7 +38,8 @@
   // a link it has can still be taken off
   const canChange = $derived(editable && !item.closed);
   const canLink = $derived(canChange && (item.link_choices?.length ?? 0) > 0);
-  const empty = $derived(!item.parent && item.children.length === 0 && item.links.length === 0);
+  const children = $derived(hideChildren ? [] : item.children);
+  const empty = $derived(!item.parent && children.length === 0 && item.links.length === 0);
 
   // the search and the epics come from the copy on this device
   $effect(() => {
@@ -134,7 +138,8 @@
 
 {#snippet remove(l: ItemLink | null)}
   <span class="lx">
-    {#if l && editable && l.removable && l.link}
+    <!-- an article's page changes only its links to assets (FT-2012) -->
+    {#if l && editable && l.removable && l.link && (!item.article || l.id?.startsWith('AS-'))}
       <button class="x" type="button" title="Remove this link" aria-label="Remove link: {linkWords(l)} {l.id ?? l.ref}" disabled={busy} onclick={() => void removeLink(l)}>✕</button>
     {/if}
   </span>
@@ -148,7 +153,7 @@
       <button class="btn" type="button" data-testid="add-link" aria-expanded={open === 'link'} disabled={busy} onclick={() => (open === 'link' ? (open = null) : openLink())}>Add link</button>
     {/if}
     <!-- an asset's parent is another asset, never an epic -->
-    {#if !item.asset}
+    {#if !item.asset && !item.article}
       <button class="btn" type="button" data-testid="set-parent" aria-expanded={open === 'parent'} disabled={busy} onclick={() => (open === 'parent' ? (open = null) : openParent())}
         >{item.parent ? 'Change parent epic' : 'Set parent epic'}</button
       >
@@ -159,7 +164,7 @@
 {#if canLink && open === 'link'}
   <form class="box" aria-label="Add link" data-testid="link-form" onsubmit={addLink}>
     {#if !far}
-      <ItemSearch items={linkable(items, item)} label="Ticket, article or asset" focus note={already} onpick={pick} />
+      <ItemSearch items={linkable(items, item)} label={item.article ? 'Asset' : item.link_choices?.some((c) => c.ends.includes('DV')) ? 'Ticket, article, asset or device' : 'Ticket, article or asset'} focus note={already} onpick={pick} />
     {:else}
       <div class="far" data-testid="link-far">
         <KindIcon kind={far.kind} size={14} />
@@ -214,7 +219,7 @@
       {@const p = item.parent}
       {@render peerRow('parent', 'Part of', p.id, p.kind, p.title, p.status, p.closed, null)}
     {/if}
-    {#each item.children as c (c.id)}
+    {#each children as c (c.id)}
       {@render peerRow('child', 'Contains', c.id, c.kind, c.title, c.status, c.closed, null)}
     {/each}
     {#each item.links as l, i (l.link ?? i)}

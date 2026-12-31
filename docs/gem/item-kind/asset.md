@@ -2,7 +2,7 @@
 id: asset
 kind: item-kind
 summary: A thing you own and look after, with its meters, where it is now and the work done to it
-spec_hash: 92aaa395d190448a
+spec_hash: 075668836a19b059
 ---
 
 # asset
@@ -27,6 +27,7 @@ An asset (`AS-n`) is a thing you own and look after: the truck, a charge control
 | `import` | `{source, external_id, seen_at}`: where an importer found it. Set by `import_asset`, and sensitive. |
 | `review` | `{confidence, reason, by, at}`: how sure an assessment was, from 0 to 1. Set by `assess`. |
 | `meter_defs` | Its meters, up to 30, each `{name, unit, kind}`. Add them with `add_meter`. |
+| `checked` | When the owner last confirmed it, and the version he saw. A serial, plate or VIN written after that by anyone else waits for him again. Only the owner writes it (rule `AS-012`). |
 | `show_in_ha` | `true` shows it as a device in Home Assistant. Default is off, and only the owner may switch it on (rule `AS-010`). |
 | `plate`, `tire_size` | For a `vehicle` or a `trailer`. `plate` is sensitive. Another type is refused. |
 | `fuel` | For a `vehicle` only |
@@ -35,16 +36,20 @@ An asset (`AS-n`) is a thing you own and look after: the truck, a charge control
 
 Sensitive fields show as `•••` in every read, and no filter or text search can use them.
 
+A `create` also takes `vin` as a plain field: it is stored as `external_ids.vin`, beside the other ids. A different VIN given in both places is refused.
+
 Assets nest: give a child a `parent` of another asset, such as a radio inside the truck. Tickets point at an asset with an `about` link, so everything done to the truck is the truck's `log`.
 
 Worked out on every read, never stored: `meters` (the latest reading of each meter), `location` (where it is now, see `locate`) and `log` (the ten most recently changed items with an `about` link to it).
 
 ## Review
 
-Every asset is `unconfirmed` until someone confirms it, and an import always arrives unconfirmed. Unconfirmed and ignored assets stay out of reads until a query filters on `confirm`. The brief lists the unconfirmed ones as `review`, most confident first.
+An asset you add yourself in the Portal is confirmed as it is made. Any other asset is `unconfirmed` until someone confirms it, and an import always arrives unconfirmed. The answer of the `apply` that adds one warns `waits_for_confirm`, with the page's `url`. Unconfirmed and ignored assets stay out of reads until a query filters on `confirm`. The brief lists the unconfirmed ones as `review`, most confident first.
+
+The asset's page says who confirmed it: you, or an agent by name.
 
 - `assess` records a confidence from 0 to 1 and needs a `reason`.
-- `confirm` is for the owner, or for an agent whose assessment says 0.9 or more (rule `AS-002`). An agent never assesses or confirms an asset it created itself, under any name used in the session that made it, unless the owner or a person wrote the review (rule `AS-011`); an import is not the agent's own. A connector can never assess or confirm (rule `AS-007`).
+- `confirm` is for the owner, or for an agent whose assessment says 0.9 or more (rule `AS-002`); the one exception is your own new asset in the Portal. An agent never assesses or confirms an asset it created itself, under any name used in the session that made it, unless the owner or a person wrote the review (rule `AS-011`); an import is not the agent's own. A connector can never assess or confirm (rule `AS-007`).
 - `ignore` needs a short `reason` unless the owner does it (rule `AS-006`).
 
 ## Example

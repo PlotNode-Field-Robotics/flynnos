@@ -13,7 +13,7 @@
 //! |---|---|
 //! | RC-001 | `state` becomes `confirmed`, `live` or `retired` only by the owner (one exception: `switch_live`) |
 //! | RC-002 | a non-owner edit of a confirmed or live record drops it to `proposed` |
-//! | RC-003 | `confirmed_hash` is written only by the owner |
+//! | RC-003 | `confirmed_hash` and `confirm_note` are written only by the owner |
 //! | RC-004 | a confirmed or live record's hash matches its content |
 //! | RC-005 | a retired record names the decision that retired it |
 //! | RC-006 | a project is confirmed only by the owner |
@@ -137,6 +137,7 @@ fn gated(kind: &str) -> &'static [&'static str] {
             "scope",
             "decisions",
             "goes_live",
+            "applies_to",
         ],
         PROCEDURE => PROCEDURE_CONTENT,
         _ => &["file", "code", "md", "goes_live"],
@@ -156,9 +157,9 @@ fn changed_field(before: &ItemState, after: &ItemState) -> Option<&'static str> 
 
 /// The content hash a record is confirmed under: `c-` and the first 8 hex
 /// digits of the SHA-256 of the canonical JSON (RFC 8785) of
-/// `{code, text, strength, scope}` for a rule and `{file, code, md}` for an
-/// instruction. For a procedure it is the full manifest digest
-/// ([`crate::procedure::digest_of`]). `None` for another kind or when a field
+/// `{code, text, strength, scope}` for a rule, with `applies_to` when the rule
+/// has one, and `{file, code, md}` for an instruction. For a procedure it is
+/// the full manifest digest ([`crate::procedure::digest_of`]). `None` for another kind or when a field
 /// is missing. The owner's `confirm` writes it; `RC-004` and the brief's rule
 /// source check it.
 pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
@@ -171,6 +172,13 @@ pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
     let mut o = serde_json::Map::new();
     for n in names {
         o.insert((*n).to_owned(), fields.get(*n)?.clone());
+    }
+    // where a rule applies is the owner's too; a rule without it hashes as it
+    // did before there was such a field, so its confirmation stands
+    if kind == RULE
+        && let Some(a) = fields.get("applies_to")
+    {
+        o.insert("applies_to".to_owned(), a.clone());
     }
     let h = canon::hash_value(&Value::Object(o));
     Some(format!("c-{}", &h[..8]))
@@ -232,6 +240,7 @@ pub const RC_002: Rule = Rule {
             "scope",
             "decisions",
             "goes_live",
+            "applies_to",
             "file",
             "md",
             "name",
@@ -259,21 +268,25 @@ fn edit_drops_to_proposed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     changed_field(b, a).map(Witness::at)
 }
 
-/// RC-003: `confirmed_hash` is the owner's field.
+/// RC-003: `confirmed_hash` and `confirm_note` (the owner's words of the
+/// yes) are the owner's fields.
 pub const RC_003: Rule = Rule {
     id: "RC-003",
-    rev: 2,
-    says: "Only the owner writes confirmed_hash",
-    fix: "leave confirmed_hash alone; the owner's confirm writes it",
+    rev: 3,
+    says: "Only the owner writes confirmed_hash and confirm_note",
+    fix: "leave confirmed_hash and confirm_note alone; the owner's confirm writes them",
     gem: "rules/RC-003",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(CLASS2, &["confirmed_hash"], &[]),
+    watch: watch(CLASS2, &["confirmed_hash", "confirm_note"], &[]),
     check: Check::Change(hash_is_the_owners),
 };
 
 fn hash_is_the_owners(c: &Change<'_>) -> Option<Witness> {
-    (c.field == "confirmed_hash" && c.role != Role::Owner).then(|| Witness::at("confirmed_hash"))
+    let field = ["confirmed_hash", "confirm_note"]
+        .into_iter()
+        .find(|f| *f == c.field)?;
+    (c.role != Role::Owner).then(|| Witness::at(field))
 }
 
 /// RC-004: what is confirmed is what was read: the hash matches the content.
@@ -294,6 +307,7 @@ pub const RC_004: Rule = Rule {
             "text",
             "strength",
             "scope",
+            "applies_to",
             "file",
             "md",
             "name",
@@ -380,6 +394,7 @@ pub const RC_007: Rule = Rule {
             "scope",
             "decisions",
             "goes_live",
+            "applies_to",
             "file",
             "md",
             "name",

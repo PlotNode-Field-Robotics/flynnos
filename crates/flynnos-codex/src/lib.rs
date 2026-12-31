@@ -85,10 +85,13 @@ pub fn plugin() -> flynnos_tron::Plugin {
     }
 }
 
-/// How much an article is used: changes to it, comments on it and links in.
+/// How much an article is used: changes to it, comments on it and links in
+/// (not links made from a mention in some text, FT-2023).
 /// (Reads are not written to the ledger; PORTAL adds its own opens.)
 fn touches(view: &View, it: &ItemState) -> usize {
-    it.history.len() + view.comments.get(&it.id).map_or(0, Vec::len) + view.backlinks(it.id).len()
+    let links = view.backlinks(it.id);
+    let recorded = links.iter().filter(|l| !l.from_text()).count();
+    it.history.len() + view.comments.get(&it.id).map_or(0, Vec::len) + recorded
 }
 
 fn bad(path: String, msg: impl Into<String>) -> Problem {

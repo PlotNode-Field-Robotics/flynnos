@@ -13,8 +13,8 @@ export function phrase(says: string): string {
 
 /** A link in words, seen from the page it is on. An answer from an older server has no words: its type name is shown. */
 export function linkWords(l: ItemLink): string {
-  if (l.says) return phrase(l.says);
-  return phrase(l.dir === 'out' ? l.ty : `${l.ty} (from)`);
+  const words = phrase(l.says ?? (l.dir === 'out' ? l.ty : `${l.ty} (from)`));
+  return l.from_text ? `${words} (mention)` : words;
 }
 
 const prefixOf = (id: string): string => id.split('-')[0] ?? '';

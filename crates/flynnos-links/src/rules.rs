@@ -128,6 +128,7 @@ impl LinkRule {
         let inward = match name {
             "needs" => "needed by".to_owned(),
             "tracks" => "tracked by".to_owned(),
+            "follows" => "followed by".to_owned(),
             _ => format!("{name} (inward)"),
         };
         // the projects pack's rules: PJ-002 (stage to stage), PJ-003 (a step
@@ -136,6 +137,7 @@ impl LinkRule {
         let (hint_from, hint_to) = match name {
             "needs" => (vec![pre("ST")], vec![pre("ST")]),
             "tracks" => (vec![pre("SP")], vec![pre("FT"), pre("CDX"), pre("AS")]),
+            "follows" => (vec![pre("SU")], vec![pre("SU")]),
             _ => (Vec::new(), Vec::new()),
         };
         LinkRule {
@@ -214,7 +216,8 @@ impl LinkTable {
         LinkTable::default()
     }
 
-    /// The thirteen link types of the tickets spec (section 3).
+    /// The thirteen link types of the tickets spec (section 3), and
+    /// `corrects` (FT-1913).
     pub fn standard() -> Self {
         let mut parent = rule(
             "parent",
@@ -274,6 +277,16 @@ impl LinkTable {
             vec![End::Any],
             vec![End::SameAsFrom],
             "replaces another item of the same family",
+        );
+
+        // what a wrong statement was put right by; the old one stays as it is
+        let corrects = rule(
+            "corrects",
+            "corrects",
+            "corrected by",
+            vec![End::Any],
+            vec![End::Any],
+            "puts right something the other item says; changes and closes nothing by itself",
         );
 
         let mut sparked = rule(
@@ -360,6 +373,7 @@ impl LinkTable {
                 duplicates,
                 fixes,
                 supersedes,
+                corrects,
                 sparked,
                 references,
                 about,
@@ -421,9 +435,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_standard_table_has_the_thirteen_types_with_both_wordings() {
+    fn the_standard_table_has_the_fourteen_types_with_both_wordings() {
         let t = LinkTable::standard();
-        assert_eq!(t.rules().len(), 13);
+        assert_eq!(t.rules().len(), 14);
         let b = t.get("blocks").unwrap();
         assert_eq!((b.phrase(false), b.phrase(true)), ("blocks", "blocked by"));
         assert!(b.acyclic);
@@ -447,6 +461,27 @@ mod tests {
         assert!(!f.acyclic && !f.symmetric);
         assert_eq!((f.max_out, f.max_in), (None, None));
         assert_eq!((f.set_by, f.requires.is_none()), (SetBy::Link, true));
+    }
+
+    /// FT-1913: `corrects` joins any item to any item, one way round.
+    #[test]
+    fn corrects_joins_any_item_to_any_item() {
+        let t = LinkTable::standard();
+        let c = t.get("corrects").unwrap();
+        assert_eq!(
+            (c.phrase(false), c.phrase(true)),
+            ("corrects", "corrected by")
+        );
+        for from in ["FT", "CDX", "F", "SU", "NT", "AS", "CP"] {
+            for to in ["FT", "CDX", "F", "SU", "NT", "AS", "CP"] {
+                let (a, b) = (Ref::item(from, 1), Ref::item(to, 2));
+                assert!(c.fits(&a, &b), "{from} {to}");
+                assert_eq!(c.canonical_ends(b.clone(), a.clone()), (b, a));
+            }
+        }
+        assert!(!c.accepts_to(&Ref::Url("https://x.test".into()), &Ref::item("FT", 1)));
+        assert!(!c.acyclic && !c.symmetric);
+        assert_eq!((c.max_out, c.max_in, c.set_by), (None, None, SetBy::Link));
     }
 
     /// FT-860: a note is about any item; a ticket is still about an asset
@@ -483,6 +518,8 @@ mod tests {
         let mut t = LinkTable::standard();
         t.declare("tracks", false, "x");
         t.declare("needs", true, "x");
+        t.declare("follows", false, "x");
+        assert_eq!(t.get("follows").unwrap().phrase(true), "followed by");
         assert_eq!(t.get("tracks").unwrap().phrase(true), "tracked by");
         assert_eq!(t.get("needs").unwrap().phrase(true), "needed by");
     }

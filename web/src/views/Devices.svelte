@@ -357,6 +357,9 @@
             {#if show !== 'all' && !shownMachines.length && !(show === 'screens' && screens.length)}
               <p class="quiet" data-testid="none-shown">None right now.</p>
             {/if}
+            {#if openId && !open}
+              <p class="quiet" role="status" data-testid="no-device">There is no device {openId}.</p>
+            {/if}
           </div>
         {/if}
       </div>
@@ -490,12 +493,12 @@
                 {#if open.asset}
                   {@const a = open.asset}
                   <dt>Asset</dt>
-                  <dd data-testid="asset"><a href={itemHref(a.id)} onclick={(e) => openItem(e, a.id)}><span class="mono">{a.id}</span>{a.title ? ` ${a.title}` : ''}</a></dd>
+                  <dd data-testid="asset"><a href={itemHref(a.id)} onclick={(e) => openItem(e, a.id)}><span class="mono">{a.id}</span>{a.title ? ` ${a.title}` : ''}</a>{a.closed ? ' (closed)' : ''}</dd>
                 {/if}
                 <dt>Codex page</dt>
                 <dd data-testid="codex">
                   {#if open.codex?.length}
-                    {#each open.codex as c, i (c.id)}{#if i}, {/if}<a href={itemHref(c.id)} onclick={(e) => openItem(e, c.id)}><span class="mono">{c.id}</span>{c.title ? ` ${c.title}` : ''}</a>{/each}
+                    {#each open.codex as c, i (c.id)}{i ? ', ' : ''}<a href={itemHref(c.id)} onclick={(e) => openItem(e, c.id)}><span class="mono">{c.id}</span>{c.title ? ` ${c.title}` : ''}</a>{/each}
                   {:else}
                     No Codex page yet
                   {/if}

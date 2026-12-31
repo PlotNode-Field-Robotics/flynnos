@@ -30,6 +30,12 @@ fn parse_prefixed(s: &str, prefix: &str) -> Option<u64> {
     s.strip_prefix(prefix)?.parse().ok()
 }
 
+/// A handle `add_asset` made up for itself: the caller never named it, so the
+/// answer leaves it out (`created_ids` still has the id).
+fn unnamed(handle: &str) -> bool {
+    handle.starts_with("$addasset")
+}
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
@@ -78,7 +84,7 @@ where
         } else {
             Principal::mcp(a.agent.clone(), a.session.clone())
         };
-        p.with_model(self.claimed_model(a))
+        crate::session_card::dress(self, a, p.with_model(self.claimed_model(a)))
     }
 
     fn ledger(c: &Committed) -> Value {
@@ -317,6 +323,29 @@ where
         at: &mut Vec<String>,
         leaky: &mut bool,
     ) {
+        // add_asset's `ids` is `external_ids`, masked whole: left unfilled,
+        // the text is refused as no object rather than stored
+        if op["op"] == "add_asset"
+            && let Some(ids) = op.get_mut("ids")
+        {
+            *ids = json!(SENSITIVE_PLACEHOLDER);
+            let mut parts = base.to_vec();
+            parts.push("ids".into());
+            at.push(pointer(&parts));
+        }
+        // a field add_asset was given beside `fields`, like a create's
+        if op["op"] == "add_asset"
+            && let Some(m) = op.as_object_mut()
+        {
+            for (k, v) in m.iter_mut() {
+                if k != "ids" && self.is_sensitive_name(k) {
+                    *v = json!(SENSITIVE_PLACEHOLDER);
+                    let mut parts = base.to_vec();
+                    parts.push(k.clone());
+                    at.push(pointer(&parts));
+                }
+            }
+        }
         for key in ["set", "fields"] {
             let Some(m) = op.get_mut(key).and_then(Value::as_object_mut) else {
                 continue;
@@ -603,8 +632,12 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
+        let by = match crate::impact::dress(self, args, self.principal(&actor)) {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
         if args.get("comments").is_some() {
-            return self.comment_batch(args, &actor);
+            return self.comment_batch(args, &by);
         }
         if args.get("id").is_none() || args.get("body").is_none() {
             return arg_refused(
@@ -621,12 +654,10 @@ where
             Err(e) => return arg_refused(self.def(op), &[e]),
         };
         let key = Self::key_of(args);
-        match self.tron.comment(
-            &self.principal(&actor),
-            id,
-            args["body"].as_str().unwrap_or(""),
-            &key,
-        ) {
+        match self
+            .tron
+            .comment(&by, id, args["body"].as_str().unwrap_or(""), &key)
+        {
             Ok(Done::Applied(c)) => self.comment_done(&c, id, &key, false),
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
@@ -635,7 +666,7 @@ where
     }
 
     /// Many comments, one DISC batch, one key: all or nothing.
-    fn comment_batch(&self, args: &Value, actor: &Actor) -> CallToolResult {
+    fn comment_batch(&self, args: &Value, by: &Principal) -> CallToolResult {
         let op = "comment";
         if args.get("id").is_some() || args.get("body").is_some() {
             return arg_refused(
@@ -665,7 +696,7 @@ where
             return arg_refused(self.def(op), &errs);
         }
         let key = Self::key_of(args);
-        match self.tron.comment_many(&self.principal(actor), &list, &key) {
+        match self.tron.comment_many(by, &list, &key) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -729,6 +760,9 @@ where
                     ));
                     data["warnings"] = json!(warnings);
                 }
+                if let Some(n) = self.said_note(&c) {
+                    data["said"] = json!(n);
+                }
                 sentence.push_str(&format!(
                     "\nSend the call again only with the same idempotency_key {key:?}."
                 ));
@@ -736,6 +770,19 @@ where
             }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// What a comment call adds when the server kept Flynn's words from it
+    /// (FT-1913): that it did, and the op that keeps the question too.
+    fn said_note(&self, c: &Committed) -> Option<&'static str> {
+        let kept = self.store.read(|v, _| {
+            v.journal
+                .get(&c.no)
+                .is_some_and(|j| j.blob.get("said").is_some())
+        });
+        kept.then_some(
+            "Kept as his words, relayed (get @said). Next time, apply op relay_answer keeps the question and your recommendation too: get @gem/plan-op/relay_answer.",
+        )
     }
 
     fn comment_done(&self, c: &Committed, item: u64, key: &str, replayed: bool) -> CallToolResult {
@@ -754,9 +801,13 @@ where
         if replayed {
             mws["replayed"] = json!(true);
         }
+        let mut data = json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)});
+        if let Some(n) = self.said_note(c) {
+            data["said"] = json!(n);
+        }
         write_done(
             mws,
-            json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)}),
+            data,
             &format!(
                 "Applied: commented on {label}.\nSend the call again only with the same idempotency_key {key:?}."
             ),
@@ -817,7 +868,10 @@ where
             },
             None => None,
         };
-        let who = self.principal(&actor);
+        let who = match crate::claim_scope::dress(self, args, self.principal(&actor)) {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
         let note = args.get("note");
         if let Some(n) = renew_no {
             return match self.tron.renew(
@@ -849,7 +903,7 @@ where
             return r;
         }
         match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
-            Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+            Ok(Done::Replay { rc, token }) => self.claim_replayed(args, &actor, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(g)) => {
                 // The claim generation is not the item's version (FT-629):
@@ -883,6 +937,7 @@ where
                     }
                     (gens, rows, took)
                 });
+                let claimed: Vec<u64> = g.items.keys().copied().collect();
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
@@ -910,11 +965,14 @@ where
                         names.join(", ")
                     )
                 };
+                let scope_text =
+                    crate::claim_scope::answer(self, args, &actor, &claimed, &mut data)
+                        .map_or_else(String::new, |line| format!("\n{line}"));
                 write_done(
                     mws,
                     data,
                     &format!(
-                        "Applied: claimed {} as cl-{} for {} s.{took_text}\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
+                        "Applied: claimed {} as cl-{} for {} s.{took_text}{scope_text}\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
                         gens.keys().cloned().collect::<Vec<_>>().join(", "),
                         g.claim,
                         ttl_ms / 1000
@@ -924,6 +982,33 @@ where
             }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// A repeated `claim` answers as the first did, with what `claim_scope`
+    /// adds too.
+    fn claim_replayed(
+        &self,
+        args: &Value,
+        actor: &Actor,
+        rc: u64,
+        token: Option<String>,
+    ) -> CallToolResult {
+        let items: Vec<u64> = self.store.read(|v, _| {
+            v.claims
+                .values()
+                .find(|c| c.rc == rc)
+                .map_or_else(Vec::new, |c| c.items.keys().copied().collect())
+        });
+        let mut r = self.replay("claim", rc, token);
+        if let Some(data) = r
+            .structured_content
+            .as_mut()
+            .and_then(|s| s.get_mut("data"))
+            && let Some(line) = crate::claim_scope::answer(self, args, actor, &items, data)
+        {
+            r.content.push(rmcp::model::ContentBlock::text(line));
+        }
+        r
     }
 
     /// The open-PR cap (FT-1130, Bosun): with `[sextant].open_pr_cap` set to N
@@ -976,8 +1061,14 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
+        let mut args = args.clone();
+        let by = match crate::wait::dress(self, &mut args, self.principal(&actor)) {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+        let args = &args;
         if args.get("claims").is_some() {
-            return self.release_batch(args, &actor);
+            return self.release_batch(args, &actor, &by);
         }
         if args.get("claim").is_none() {
             return arg_refused(
@@ -1006,13 +1097,10 @@ where
             Ok(r) => r,
             Err(r) => return r,
         };
-        match self.tron.release(
-            &self.principal(&actor),
-            n,
-            args["token"].as_str(),
-            reason.as_deref(),
-            &key,
-        ) {
+        match self
+            .tron
+            .release(&by, n, args["token"].as_str(), reason.as_deref(), &key)
+        {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -1166,7 +1254,7 @@ where
     }
 
     /// Many claims, one DISC batch, one key: all or nothing.
-    fn release_batch(&self, args: &Value, actor: &Actor) -> CallToolResult {
+    fn release_batch(&self, args: &Value, actor: &Actor, by: &Principal) -> CallToolResult {
         let op = "release";
         if args.get("claim").is_some() || args.get("token").is_some() {
             return arg_refused(
@@ -1212,10 +1300,7 @@ where
                 .filter(|n| v.claims.get(n).is_some_and(|c| c.released))
                 .collect()
         });
-        match self
-            .tron
-            .release_many(&self.principal(actor), &list, reason.as_deref(), &key)
-        {
+        match self.tron.release_many(by, &list, reason.as_deref(), &key) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -1318,6 +1403,7 @@ where
                 .and_then(Value::as_object)
                 .map(|m| {
                     m.iter()
+                        .filter(|(h, _)| !unnamed(h))
                         .filter_map(|(h, i)| Some((h.clone(), json!(created_ids.get(usize::try_from(i.as_u64()?).ok()?)?))))
                         .collect()
                 })
@@ -1428,6 +1514,11 @@ where
         });
         if mws["object"].is_null() {
             mws.as_object_mut().map(|m| m.remove("object"));
+        }
+        let mut data = data;
+        if op == "apply" {
+            crate::work_order::answer(self, rc, &mut data);
+            crate::takeover::after_apply(self, rc, &mut data);
         }
         write_done(mws, data, &text, false)
     }
@@ -1803,6 +1894,18 @@ where
             }
             Err(e) => return arg_refused(self.def(op), &e),
         };
+        let mut by = self.principal(&actor);
+        let filled;
+        let args = match crate::work_order::fill(self, &args["ops"], &actor, None, &mut by) {
+            Err(r) => return *r,
+            Ok(None) => args,
+            Ok(Some(ops)) => {
+                let mut a = args.clone();
+                a["ops"] = ops;
+                filled = a;
+                &filled
+            }
+        };
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
             let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
             return self.gate_after_plan(who, note, r, Vec::new());
@@ -1815,10 +1918,7 @@ where
             let r = self.plan_kora_ops(&args["ops"], who, &actor);
             return self.gate_after_plan(who, note, r, Vec::new());
         }
-        match self
-            .tron
-            .plan(&self.principal(&actor), &args["ops"], presented.clone())
-        {
+        match self.tron.plan(&by, &args["ops"], presented.clone()) {
             Err(r) => {
                 let by = self.principal(&actor);
                 let r = self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor));
@@ -1865,6 +1965,8 @@ where
                 if omitted > 0 {
                     out["preview_omitted"] = json!({"no_change_rows": omitted, "send": "preview:\"full\" lists every row"});
                 }
+                let session = note.session.as_deref();
+                crate::advice::for_plan(self, who, session, &args["ops"], &targets, &mut out);
                 self.gate_after_plan(who, note, crate::result::read_ok(out), targets)
             }
         }
@@ -1975,6 +2077,35 @@ where
         }
         Some(json!({"tool": "plan", "args": {"ops": again},
             "why": "the same ops with each item's current v filled in; look at current_state first, you still send the version yourself"}))
+    }
+
+    /// One note for each asset this write added: it is unreviewed until it
+    /// is confirmed (by Flynn, or by another agent under AS-002), and where
+    /// its page is when the Portal has an address.
+    fn waiting_assets(&self, ids_created: &[String]) -> Vec<Value> {
+        let waiting: Vec<&String> = self.store.read(|v, _| {
+            ids_created
+                .iter()
+                .filter(|id| {
+                    v.items.values().any(|it| {
+                        it.kind == flynnos_assets::kinds::ASSET
+                            && it.fields.get("confirm") != Some(&json!("confirmed"))
+                            && id_str(self, v, it.id) == **id
+                    })
+                })
+                .collect()
+        });
+        waiting
+            .into_iter()
+            .map(|id| {
+                let mut w = json!({"path": "/ops", "code": "waits_for_confirm",
+                    "message": format!("{id} is added and unreviewed until Flynn (Face ID or Touch ID) or another agent under AS-002 confirms it")});
+                if let Some(u) = self.portal_url(id) {
+                    w["url"] = json!(u);
+                }
+                w
+            })
+            .collect()
     }
 
     /// The exact `plan` call for ops `apply` refused to take without a plan
@@ -2212,6 +2343,21 @@ where
         if inline.is_none() && crate::kora_score::is_plan_id(pid) {
             return self.apply_kora_plan(pid, &key, args["expect_rows"].as_u64(), who, &actor);
         }
+        let mut by = if form_answered {
+            let form = Principal::mcp_form(actor.agent.clone(), actor.session.clone())
+                .with_model(self.claimed_model(&actor));
+            crate::session_card::dress(self, &actor, form)
+        } else {
+            self.principal(&actor)
+        };
+        let filled = match inline {
+            Some(ops) => match crate::work_order::fill(self, ops, &actor, Some(&key), &mut by) {
+                Ok(f) => f,
+                Err(r) => return *r,
+            },
+            None => None,
+        };
+        let inline = filled.as_ref().or(inline);
         let n = if inline.is_some() {
             Some(0)
         } else {
@@ -2247,18 +2393,10 @@ where
             None => self.tron.step_up_ops(&self.principal(&actor), n),
         };
         let result = match inline {
-            Some(ops) => self.tron.apply_inline_claimed(
-                &if form_answered {
-                    Principal::mcp_form(actor.agent.clone(), actor.session.clone())
-                        .with_model(self.claimed_model(&actor))
-                } else {
-                    self.principal(&actor)
-                },
-                ops,
-                &key,
-                inline_claim.clone(),
-            ),
-            None => self.tron.apply(&self.principal(&actor), n, &key),
+            Some(ops) => self
+                .tron
+                .apply_inline_claimed(&by, ops, &key, inline_claim.clone()),
+            None => self.tron.apply(&by, n, &key),
         };
         let done = match result {
             Err(ApplyErr::Refused(r)) => {
@@ -2379,7 +2517,7 @@ where
                 let c = done.committed;
                 let (items, created, labels) = self.store.read(|v, _| {
                     let items: Vec<Value> = c.touched.iter().map(|(i, ver)| json!({"id": id_str(self, v, *i), "version": vtok(*ver), "outcome": "applied"})).collect();
-                    let created: serde_json::Map<String, Value> = c.handles.iter().map(|(h, i)| (h.clone(), json!(id_str(self, v, *i)))).collect();
+                    let created: serde_json::Map<String, Value> = c.handles.iter().filter(|(h, _)| !unnamed(h)).map(|(h, i)| (h.clone(), json!(id_str(self, v, *i)))).collect();
                     let labels: Vec<String> = c.touched.keys().map(|i| id_str(self, v, *i)).collect();
                     (items, created, labels)
                 });
@@ -2561,8 +2699,15 @@ where
                     data["comments"] = json!(comment_ids);
                     data["comment_items"] = json!(comment_pairs);
                 }
-                if !done.warnings.is_empty() {
-                    data["warnings"] = json!(done.warnings);
+                let waiting = self.waiting_assets(&ids_created);
+                let mut warnings = done.warnings;
+                if !waiting.is_empty() {
+                    // the plan's note, said again with the id and the page
+                    warnings.retain(|w| w["code"] != json!("waits_for_confirm"));
+                    warnings.extend(waiting);
+                }
+                if !warnings.is_empty() {
+                    data["warnings"] = json!(warnings);
                 }
                 if !c.replanned.is_empty() {
                     data["replanned"] =
@@ -2572,6 +2717,8 @@ where
                     data["undo"] = h;
                 }
                 put_links(&mut data, &linked);
+                crate::work_order::answer(self, c.no, &mut data);
+                crate::takeover::after_apply(self, c.no, &mut data);
                 // the plan's would_assign ids were advisory: say which moved
                 let moved: Vec<Value> = done
                     .would_assign
@@ -2606,10 +2753,7 @@ where
                             } else {
                                 format!(", {} comment(s) added", comment_ids.len())
                             },
-                            linked
-                                .iter()
-                                .map(|l| format!(", {}", l.words))
-                                .collect::<String>()
+                            linked_words(&linked)
                         )
                     },
                     false,
@@ -2750,9 +2894,13 @@ fn locked_comment_next(problems: &[Value], ops: Option<&Value>) -> Option<Value>
         .iter()
         .filter(|o| o["op"] == "comment")
         .filter_map(|o| {
+            let mut args = json!({"id": o["id"].as_str()?, "body": o["body"].as_str()?, "idempotency_key": key});
+            if let Some(r) = o.get("reverses") {
+                args["reverses"] = r.clone();
+            }
             Some(json!({"tool": "comment",
                 "why": "comments are never locked: the refusal took yours with the rest; send it on its own",
-                "args": {"id": o["id"].as_str()?, "body": o["body"].as_str()?, "idempotency_key": key}}))
+                "args": args}))
         })
         .collect();
     (!rows.is_empty()).then(|| json!(rows))
@@ -3105,7 +3253,12 @@ struct LinkWritten {
     /// the item that got (or lost) a file, when this is an attachment link
     /// (FT-1063)
     file_on: Option<String>,
+    /// made from an item's text, not asked for (FT-2023)
+    text: bool,
 }
+
+/// How many ids of the links made from text an answer names.
+const TEXT_LINK_IDS: usize = 5;
 
 /// `data.links_added` lists the link records the batch added (`data.links`
 /// says the same for one more release); `links_removed` the ones it took
@@ -3114,24 +3267,51 @@ fn put_links(data: &mut Value, linked: &[LinkWritten]) {
     if linked.is_empty() {
         return;
     }
-    let added: Vec<&str> = linked
-        .iter()
-        .filter(|l| !l.gone)
-        .map(|l| l.label.as_str())
-        .collect();
+    let of = |gone: bool, text: bool| {
+        linked
+            .iter()
+            .filter(|l| l.gone == gone && l.text == text)
+            .map(|l| l.label.as_str())
+            .collect::<Vec<_>>()
+    };
+    let added = of(false, false);
     if !added.is_empty() {
         // `links_added` is the name; `links` stays for one release (FT-1063)
         data["links_added"] = json!(added);
         data["links"] = json!(added);
     }
-    let gone: Vec<&str> = linked
-        .iter()
-        .filter(|l| l.gone)
-        .map(|l| l.label.as_str())
-        .collect();
+    let gone = of(true, false);
     if !gone.is_empty() {
         data["links_removed"] = json!(gone);
     }
+    // links made from text: how many and the first few, apart from those
+    // somebody asked for (FT-2023)
+    for (key, ids_key, ids) in [
+        ("added", "added_ids", of(false, true)),
+        ("removed", "removed_ids", of(true, true)),
+    ] {
+        if !ids.is_empty() {
+            data["text_links"][key] = json!(ids.len());
+            data["text_links"][ids_key] = json!(ids[..ids.len().min(TEXT_LINK_IDS)]);
+        }
+    }
+}
+
+/// The links of a write in the answer's words: each one somebody asked for,
+/// and those made from text as a count.
+fn linked_words(linked: &[LinkWritten]) -> String {
+    let mut out: String = linked
+        .iter()
+        .filter(|l| !l.text)
+        .map(|l| format!(", {}", l.words))
+        .collect();
+    for (gone, what) in [(false, "added"), (true, "removed")] {
+        let n = linked.iter().filter(|l| l.text && l.gone == gone).count();
+        if n > 0 {
+            out.push_str(&format!(", {n} text link(s) {what}"));
+        }
+    }
+    out
 }
 
 /// Records in a batch that wrote nothing but itself: its journal record and
@@ -3151,7 +3331,9 @@ fn changed_nothing(count: u32, no_items: bool, no_links: bool, no_created: bool)
 fn link_answer(mws: &mut Value, mut read_ids: Vec<String>, linked: &[LinkWritten]) {
     let items_empty = mws["items"].as_array().is_none_or(Vec::is_empty);
     for l in linked {
-        for e in &l.ends {
+        // of a text link, only the item whose text it is: not all it names
+        let ends = if l.text { 1 } else { l.ends.len() };
+        for e in l.ends.iter().take(ends) {
             if !read_ids.contains(e) {
                 read_ids.push(e.clone());
             }
@@ -3189,6 +3371,7 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         words,
         gone,
         file_on,
+        text: r.from_text(),
     }
 }
 

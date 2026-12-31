@@ -2,7 +2,7 @@
 id: bug
 kind: item-kind
 summary: Something that does not work as it should, with the steps to make it happen
-spec_hash: af8f2f8a5b62a64f
+spec_hash: 39b649cda30f6250
 ---
 
 # bug
@@ -19,7 +19,9 @@ Besides the fields every ticket has, a bug has three:
 | `repro` | The steps that make it happen |
 | `repo` | The code project it belongs to |
 
-All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. Only `subject` is required.
+All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Only `subject` is required.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 
@@ -70,7 +72,7 @@ Work has stopped because of something outside. Say what in `waiting_on`: `owner`
 {"op":"update","id":"FT-12","expected_version":"v:3","set":{"status":"waiting","waiting_on":"part"}}
 ```
 
-`waiting_on: owner` puts the bug in the group that needs Flynn. A bug that only waits for another ticket does not need this status: add a `blocks` link from that ticket, and the bug shows as blocked until that ticket is closed.
+`waiting_on: owner` puts the bug in the group that needs Flynn, unless its `start` is still ahead (he put it off until then), or it only waits on an asked question, which is then the thing listed. A bug that only waits for another ticket does not need this status: add a `blocks` link from that ticket, and the bug shows as blocked until that ticket is closed.
 
 ### fixed
 <!-- gem: status/bug.fixed | 301f12ce999fa88d -->

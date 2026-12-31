@@ -1,0 +1,10 @@
+{
+  "id": "now",
+  "path": "/now",
+  "order": 105,
+  "label": "Now",
+  "hint": "Who is doing what, and what is stuck",
+  "component": "Now",
+  "under": "more",
+  "show": "refused"
+}

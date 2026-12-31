@@ -25,6 +25,7 @@ You open the Portal on your phone and land on Sign in. You press Sign in with a 
 ## When something goes wrong
 
 - **Offline or no answer:** the line says "Cannot reach the server" and Try again appears. Nothing personal is shown.
+- **Saved copies could not be removed:** after signing out, a message says so and the offline articles are not listed. Reload to try again, or clear this site's data in the browser.
 - **No passkey support:** "This browser cannot use passkeys here. Open FlynnOS in Safari or Chrome at its own https address."
 - **The check fails or is cancelled:** a short message says what happened, and you press the button again.
 

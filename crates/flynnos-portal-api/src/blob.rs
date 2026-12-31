@@ -19,13 +19,16 @@
 //!   from the attachment, cut to one safe name (see [`content_disposition`]).
 //! * The body is streamed from the file in small chunks, never read whole,
 //!   and a file over [`MAX_BLOB_BYTES`] is refused (413). At most
-//!   [`MAX_BLOB_STREAMS`] downloads run at once; the next gets 503 `busy`.
+//!   [`MAX_BLOB_STREAMS`] downloads run at once; the next waits a moment, then gets 503 `busy`.
 //!   A client that takes no chunk for [`DOWNLOAD_STALL`] is cut off, so it
 //!   does not keep a slot.
 //!
 //! `GET /api/v1/owner/files/{hex}` is the same download for a file that is on
-//! no item ([`BlobSource::unattached`], FT-1554): same gate and headers, no
-//! query, never inline.
+//! no item ([`BlobSource::unattached`], FT-1554): same gate and headers, never
+//! inline. Its one query is `?page=N&w=...`, a PDF page drawn as a PNG
+//! ([`BlobSource::unattached_page`], FT-2010). The Portal shows such a file by
+//! reading the bytes and drawing them itself (text as text, pictures in an
+//! `img`); the headers here do not change for that.
 //!
 //! **Size variants (Codex C1, FT-1028).** `?w=400` or `?w=1200` (the only
 //! query this route takes, see [`VARIANT_WIDTHS`]) asks for a picture scaled
@@ -57,6 +60,10 @@ use tokio_stream::wrappers::ReceiverStream;
 pub const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// At most this many downloads stream at once, in all.
 pub const MAX_BLOB_STREAMS: usize = 8;
+/// At most this many requests wait for a slot; a waiter holds a connection.
+pub(crate) const MAX_BLOB_WAITERS: usize = 16;
+/// How long a request waits for a slot before it is told the server is busy.
+const SLOT_WAIT: Duration = Duration::from_secs(2);
 /// A download whose client takes nothing for this long is cut off.
 pub const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
 /// How much is read from the file at a time.
@@ -131,6 +138,13 @@ pub trait BlobSource: Send + Sync + 'static {
     /// Always a download (`show` false); `NotFound` for every other hash.
     fn unattached(&self, _hex: &str) -> BlobAnswer {
         BlobAnswer::NotFound
+    }
+
+    /// Page `page` of a PDF that is on no item, drawn `width` wide, so the
+    /// owner can look at it in the page (FT-2010). The same files as
+    /// [`BlobSource::unattached`]; `NotFound` for every other hash.
+    fn unattached_page(&self, _hex: &str, _page: u32, _width: u32) -> PageAnswer {
+        PageAnswer::NotFound
     }
 
     /// The picture with this hash scaled to `width` (one of
@@ -306,8 +320,22 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             &access,
         );
     };
-    // a slot for the whole download, taken before anything is opened
-    let Ok(permit) = s.blob_slots.clone().try_acquire_owned() else {
+    // A slot for the whole download, taken before anything is opened. A page asks
+    // for more pictures at once than there are slots, so a few requests wait a
+    // moment for one. The gate has answered and nothing is opened yet: a waiter
+    // holds no lock and no thread.
+    let permit = match s.blob_slots.clone().try_acquire_owned() {
+        Ok(p) => Some(p),
+        Err(_) => match s.blob_waiters.try_acquire() {
+            Ok(_waiting) => {
+                let free = s.blob_slots.clone().acquire_owned();
+                let got = tokio::time::timeout(SLOT_WAIT, free).await;
+                got.ok().and_then(Result::ok)
+            }
+            Err(_) => None,
+        },
+    };
+    let Some(permit) = permit else {
         let mut r = reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "busy", "message": "too many downloads at once; try again"}),
@@ -331,8 +359,8 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             json!({"error": "bad_hash", "message": "a file id is 64 lowercase hex digits"}),
         )
     } else if let Some(q) = req.uri().query() {
-        // a file on no item has no previews
-        match wanted(q).filter(|_| !loose) {
+        // a file on no item has PDF pages only, no size variants
+        match wanted(q).filter(|w| !loose || matches!(w, Wanted::Page(..))) {
             None => reply(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "bad_query", "message": "the query is w=400 or w=1200, or page=N&w=400 or page=N&w=1200"}),
@@ -341,12 +369,23 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
                 // the slot is held while the worker runs, even when the client goes away
                 match tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    source.page(&hex, n, w)
+                    if loose {
+                        source.unattached_page(&hex, n, w)
+                    } else {
+                        source.page(&hex, n, w)
+                    }
                 })
                 .await
                 {
                     Ok(PageAnswer::Png { png, pages }) => {
                         let mut r = variant_reply(png);
+                        // a loose file is never kept, its page pictures included
+                        if loose {
+                            r.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                HeaderValue::from_static("private, no-store"),
+                            );
+                        }
                         if r.status() == StatusCode::OK
                             && let Ok(v) = HeaderValue::from_str(&pages.to_string())
                         {

@@ -9,6 +9,7 @@
   import Sidebar from './lib/Sidebar.svelte';
   import TopBar from './lib/TopBar.svelte';
   import { isRail, shell, watchWidth } from './lib/shell.svelte';
+  import { clearSignedOut, finishOwedClear, onOtherTabSignedOut } from './lib/deviceClear.svelte';
   import { connectEvents } from './lib/events';
   import { markHook, sendKeptMarks, wipeMarks } from './lib/markHook';
   import { follow, onShow, startFollow } from './lib/follow.svelte';
@@ -16,8 +17,10 @@
   import { clearCategories } from './lib/categories.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
-  import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
+  import { light, lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
+  import { prune } from './lib/noticeClear.svelte';
+  import { noticeCount, notices } from './lib/notifications.svelte';
   import { clearKept } from './lib/offlineArticles';
   import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
@@ -60,7 +63,13 @@
     setSignedOutHandler(signedOutNow);
     const stopBoot = startBoot();
     void checkBuild();
-    void checkSession();
+    // a clear a closed tab still owes is finished first: until it is, the answer
+    // stays "checking" and no saved copy is shown
+    void finishOwedClear().then(checkSession);
+    // one tab signing out drops the others' copies too
+    const stopTabs = onOtherTabSignedOut(() => {
+      if (status.auth !== 'signed_out') signedOutNow();
+    });
     // the approval page runs under its own rules, with no worker at all
     // (worker-src 'none'): it never registers one
     if (!isApprovePath(location.pathname)) void startWorker();
@@ -69,6 +78,7 @@
     const stopWidth = watchWidth();
     return () => {
       setSignedOutHandler(undefined);
+      stopTabs();
       stopBoot();
       stop();
       stopWidth();
@@ -140,8 +150,7 @@
       if (auth === 'signed_out') {
         wasOut = true;
         clearCategories();
-        void clearIndex();
-        void clearKept();
+        void clearSignedOut();
         wipeMarks(false);
       } else if (auth === 'signed_in' && wasOut) {
         wasOut = false;
@@ -167,7 +176,12 @@
   });
   $effect(() => {
     if (!signedIn) return;
-    return paintChrome(lightNow(), place);
+    return paintChrome(lightNow(), place, noticeCount());
+  });
+  // a cleared row whose trouble is gone is forgotten on every new answer, with
+  // the list open or not, so the same trouble next time is listed again
+  $effect(() => {
+    if (signedIn && light.health && light.digest && !light.failed) prune(notices());
   });
   $effect(() => {
     const seq = status.lastSeq;

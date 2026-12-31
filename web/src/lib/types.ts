@@ -232,6 +232,29 @@ export interface NeedsRow {
   id: string;
   kind: string;
   title: string | null;
+  /** The version to write against; an older server sends none, and the row then has no buttons. */
+  v?: string;
+  /** One line: what he has to do (the `waiting_on` note without its "owner"). */
+  ask?: string;
+  /** Since when it has waited. */
+  since_ms?: number;
+  /** A waiting ticket: the status to hand it back in. */
+  back?: string;
+  /** The day it was put off to, when one is stored. */
+  start?: string;
+  /** A question that waits for his answer, with its choices. */
+  asked?: boolean;
+  choices?: string[];
+  /** The newest comment's number; a later one shows a cleared notice again. */
+  comment_no?: number;
+  /** He cleared its notice at this version: still waiting, just not listed. */
+  cleared?: boolean;
+}
+
+/** One group of the Focus section: how many, and the newest few. */
+export interface FocusGroup {
+  total: number;
+  rows: NeedsRow[];
 }
 
 export interface LoopRow {
@@ -241,6 +264,8 @@ export interface LoopRow {
 
 /** GET /api/v1/home/digest */
 export interface DigestResponse {
+  /** Proposed rules and procedures waiting for his yes (FT-483). */
+  proposals?: import('./proposal').Proposals;
   /** Where the window came from: the saved mark, a look-back, or nowhere. */
   mode: 'mark' | 'since' | 'hours' | 'none';
   /** The ledger position now; send it back to mark caught up. */
@@ -258,6 +283,8 @@ export interface DigestResponse {
   rolled: { readings: number; checkpoints: number };
   hidden_groups: number;
   needs_flynn: { total: number; rows: NeedsRow[] };
+  /** The Focus groups; an older server sends none. */
+  focus?: { asks: FocusGroup; doing: FocusGroup; waiting: FocusGroup };
   open_loops: { total: number; rows: LoopRow[] };
 }
 

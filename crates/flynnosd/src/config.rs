@@ -52,6 +52,7 @@
 //! peers_window_min = 30
 //! retention_days = 90
 //! archive = true                    # keep older day files in sextant/archive/; false deletes them
+//! journal = true                    # note refusals and advice in journal/; one hash a day in the ledger
 //! budget_default = 8000
 //! goal = ""                         # owner text on the card, up to 200 characters
 //! principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
@@ -72,6 +73,10 @@
 //! [custody]                         # signed C2SP checkpoints of the chain (needs the card key)
 //! origin = "flynnos/disc"           # the log's name on every checkpoint and its key
 //! checkpoint_every = 1000           # records between checkpoints (and one a day regardless)
+//!
+//! [memory]                          # handing freed memory back (Linux with glibc)
+//! trim = true                       # false: never trim
+//! trim_every_s = 300                # 60..3600
 //! ```
 
 use crate::logging::{Format, Level};
@@ -110,6 +115,10 @@ pub struct Sextant {
     pub retention_days: u32,
     /// Keep those files in `sextant/archive/`; `false` deletes them.
     pub archive: bool,
+    /// Write the journal of refusals and advice (`<data>/journal/`, kept and
+    /// archived like the day files above) and hash each day of it and of the
+    /// read log into the ledger.
+    pub journal: bool,
     /// The token budget `brief` uses when it is not given one.
     pub budget_default: u32,
     /// Owner text on the card.
@@ -151,6 +160,7 @@ impl Default for Sextant {
             peers_window_min: 30,
             retention_days: 90,
             archive: true,
+            journal: true,
             budget_default: 8000,
             goal: String::new(),
             principals: ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
@@ -357,6 +367,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # peers_window_min = 30
 # retention_days = 90               # day files replayed at start
 # archive = true                    # keep older ones in sextant/archive/; false deletes them
+# journal = true                    # refusals and advice, shape only, in journal/
 # budget_default = 8000
 # goal = \"\"                         # owner text on the card, up to 200 characters
 # principals = [\"desk-a\", \"desk-b\", \"code\", \"hook\", \"phone\", \"runner\"]
@@ -481,6 +492,12 @@ verify_on_start = true     # replay the whole hash chain at start
 # every_min = 60            # 15 or more
 # scale = 1                 # Home Assistant's value times this is the meter's unit
 
+# Freed memory is handed back to the system now and then (Linux with glibc;
+# defaults shown). A change needs a restart.
+# [memory]
+# trim = true
+# trim_every_s = 300                # 60..3600
+
 # Home Assistant's device, area and floor registries, read once in a while:
 # each device with no asset yet is suggested as an unconfirmed asset (Flynn
 # confirms by swipe), and floors and areas are imported as places once. Read
@@ -562,6 +579,26 @@ pub struct Config {
     pub records: Records,
     /// `[custody]`: the signed C2SP checkpoints.
     pub custody: Custody,
+    /// `[memory]`: the periodic trim.
+    pub memory: Memory,
+}
+
+/// `[memory]`: the periodic `malloc_trim` (FT-1913). Every field has a default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Memory {
+    /// Hand freed memory back now and then.
+    pub trim: bool,
+    /// Seconds between two trims.
+    pub trim_every_s: u32,
+}
+
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory {
+            trim: true,
+            trim_every_s: 300,
+        }
+    }
 }
 
 /// `[ssh]` keys of the removed certificate path (FT-1723). A file that still
@@ -586,6 +623,16 @@ pub struct SshSettings {
     /// host-name patterns. Every FlynnOS-managed `authorized_keys` line
     /// should carry a `from=` inside this list (`flynnos bridge doctor`).
     pub allowed_from: Vec<String>,
+    /// FT-2016: how many commands are sent to one device at once.
+    pub device_at_once: Option<u8>,
+}
+
+impl SshSettings {
+    /// `device_at_once`, or its default.
+    pub fn at_once(&self) -> usize {
+        self.device_at_once
+            .map_or(flynnos_devices::line::AT_ONCE_DEFAULT, usize::from)
+    }
 }
 
 impl Default for Config {
@@ -616,6 +663,7 @@ impl Default for Config {
             sextant: Sextant::default(),
             records: Records::default(),
             custody: Custody::default(),
+            memory: Memory::default(),
         }
     }
 }
@@ -889,6 +937,23 @@ fn ranged(
     }
 }
 
+fn memory(mut t: toml::Table) -> Result<Memory, ConfigError> {
+    let mut c = Memory::default();
+    if let Some(b) = boolean(&mut t, "trim", "memory.trim")? {
+        c.trim = b;
+    }
+    c.trim_every_s = ranged(
+        &mut t,
+        "trim_every_s",
+        "memory.trim_every_s",
+        60,
+        3600,
+        c.trim_every_s,
+    )?;
+    no_leftovers(&t, "memory.")?;
+    Ok(c)
+}
+
 /// A list of surface names: each a local agent name, no repeats, few.
 fn name_list(
     t: &mut toml::Table,
@@ -1007,6 +1072,9 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     )?;
     if let Some(b) = boolean(&mut t, "archive", "sextant.archive")? {
         c.archive = b;
+    }
+    if let Some(b) = boolean(&mut t, "journal", "sextant.journal")? {
+        c.journal = b;
     }
     c.budget_default = ranged(
         &mut t,
@@ -1281,6 +1349,15 @@ impl Config {
             }
             c.ssh.allowed_from = list;
         }
+        if let Some(n) = int(&mut ssh, "device_at_once", "ssh.device_at_once")? {
+            let max = flynnos_devices::line::AT_ONCE_MAX;
+            c.ssh.device_at_once = Some(
+                u8::try_from(n)
+                    .ok()
+                    .filter(|n| (1..=max).contains(&usize::from(*n)))
+                    .ok_or_else(|| invalid("ssh.device_at_once", "a number from 1 to 4"))?,
+            );
+        }
         no_leftovers(&ssh, "ssh.")?;
 
         if root.contains_key("ha_export") {
@@ -1340,6 +1417,7 @@ impl Config {
         c.sextant = sextant(section(&mut root, "sextant")?)?;
         c.records = records(section(&mut root, "records")?)?;
         c.custody = custody(section(&mut root, "custody")?)?;
+        c.memory = memory(section(&mut root, "memory")?)?;
 
         // [[device]] is the device hub's own section; it checks its own keys
         if root.remove("device").is_some() {
@@ -1931,6 +2009,34 @@ mod tests {
     }
 
     #[test]
+    fn regression_ft_1913_the_memory_trim_is_set_in_the_file_and_bounded() {
+        assert_eq!(Config::parse("").unwrap().memory, Memory::default());
+        let c = Config::parse("[memory]\ntrim = false\ntrim_every_s = 60\n").unwrap();
+        assert!(!c.memory.trim);
+        assert_eq!(c.memory.trim_every_s, 60);
+        let c = Config::parse("[memory]\ntrim_every_s = 3600\n").unwrap();
+        assert_eq!(c.memory.trim_every_s, 3600);
+        for bad in [
+            "trim = 1",
+            "trim_every_s = 59",
+            "trim_every_s = 3601",
+            "trim_every_s = \"300\"",
+        ] {
+            assert!(
+                matches!(
+                    Config::parse(&format!("[memory]\n{bad}\n")),
+                    Err(ConfigError::Invalid { .. })
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Config::parse("[memory]\nnope = 1"),
+            Err(ConfigError::Unknown("memory.nope".into()))
+        );
+    }
+
+    #[test]
     fn full_file() {
         let c = Config::parse(
             r#"
@@ -2229,6 +2335,11 @@ enabled = false
             vec![("runner".to_string(), "2027-01-31".to_string())]
         );
         assert!(Config::default().ssh.allowed_from.is_empty());
+        let at = |t: &str| Config::parse(t).map(|c| c.ssh.at_once());
+        assert_eq!(at("").unwrap(), 2);
+        assert_eq!(at("[ssh]\ndevice_at_once = 3").unwrap(), 3);
+        assert!(at("[ssh]\ndevice_at_once = 0").is_err());
+        assert!(at("[ssh]\ndevice_at_once = 5").is_err());
         let bad = |text: &str| matches!(Config::parse(text), Err(ConfigError::Invalid { .. }));
         assert!(bad("[ssh]\nallowed_from = [\"192.0.2.0/33\"]"));
         assert!(bad("[ssh]\nallowed_from = [\"!192.0.2.0/24\"]"));

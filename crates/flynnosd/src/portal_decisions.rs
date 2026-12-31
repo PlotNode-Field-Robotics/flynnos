@@ -251,35 +251,42 @@ pub fn list_from(v: &View, schema: &dyn Schema, q: &DecisionQuery) -> Value {
 /// The other links of a decision, out and in, to things that may be named.
 fn related(v: &View, schema: &dyn Schema, n: u64) -> Vec<Value> {
     let mut out = Vec::new();
-    for (dir, links) in [("out", v.links_out(n)), ("in", v.backlinks(n))] {
-        for l in links {
-            if !l.live() || l.ty == SUPERSEDES {
-                continue;
+    let out_links = v.links_out(n).into_iter().map(|l| ("out", l));
+    let mut links: Vec<_> = out_links
+        .chain(v.backlinks(n).into_iter().map(|l| ("in", l)))
+        .collect();
+    // links made by hand first: text mentions never push them past the cap
+    links.sort_by_key(|(_, l)| l.from_text());
+    for (dir, l) in links {
+        if !l.live() || l.ty == SUPERSEDES {
+            continue;
+        }
+        let end = if dir == "out" { &l.to } else { &l.from };
+        let mut o = Map::new();
+        o.insert("ty".into(), json!(l.ty));
+        o.insert("dir".into(), json!(dir));
+        if l.from_text() {
+            o.insert("from_text".into(), json!(true));
+        }
+        match id_of_ref(end) {
+            Some(id) => {
+                let Some(Value::Object(m)) = named(v, schema, id) else {
+                    continue;
+                };
+                o.extend(m);
             }
-            let end = if dir == "out" { &l.to } else { &l.from };
-            let mut o = Map::new();
-            o.insert("ty".into(), json!(l.ty));
-            o.insert("dir".into(), json!(dir));
-            match id_of_ref(end) {
-                Some(id) => {
-                    let Some(Value::Object(m)) = named(v, schema, id) else {
-                        continue;
-                    };
-                    o.extend(m);
+            // a GitHub reference is outside data and shown as given; any
+            // other outside end (a URL, a blob) is left out
+            None => match end.to_string() {
+                s if s.starts_with("gh:") => {
+                    o.insert("ref".into(), json!(clip(&s, 200)));
                 }
-                // a GitHub reference is outside data and shown as given; any
-                // other outside end (a URL, a blob) is left out
-                None => match end.to_string() {
-                    s if s.starts_with("gh:") => {
-                        o.insert("ref".into(), json!(clip(&s, 200)));
-                    }
-                    _ => continue,
-                },
-            }
-            out.push(Value::Object(o));
-            if out.len() == MAX_RELATED {
-                return out;
-            }
+                _ => continue,
+            },
+        }
+        out.push(Value::Object(o));
+        if out.len() == MAX_RELATED {
+            return out;
         }
     }
     out

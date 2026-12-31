@@ -20,7 +20,7 @@ A procedure (`PRC-n`) is one version of a skill that every Claude follows: a `SK
 | `focus_on` | Up to 10 item kinds or `tag:<tag>` that a brief focus names it for |
 | `state` | `proposed` (the default), `live` or `retired`. There is no `confirmed`: a procedure goes live on the owner's confirm. |
 | `confirmed_hash` | The digest the owner confirmed. Only the owner writes it. |
-| `confirm_note` | The owner's words of the yes, up to 500 characters |
+| `confirm_note` | The owner's words of the yes, up to 500 characters. Only the owner writes it. |
 | `confirmed_by` | Who confirmed, and the proof's session. The owner's. |
 | `proposed_by` | The agent that proposed it. Set when it is made, and it never changes. |
 | `retired_by` | The decision, or the newer version, that retired it |
@@ -45,7 +45,7 @@ Read the current live version with `get {"ids":["@skill/work-ticket"]}`.
 
 ## What is refused
 
-- Anyone but the owner confirming, retiring or writing `confirmed_hash` (rules `RC-001`, `RC-003`).
+- Anyone but the owner confirming, retiring or writing `confirmed_hash` or `confirm_note` (rules `RC-001`, `RC-003`).
 - A digest that does not match the files (rule `RC-030`), and a file that is not a recorded blob of the stated size (rule `RC-031`).
 - A change to the content of a live or retired version, by anyone (rule `RC-032`). Any other change to one is the owner's alone, and he may only retire a live version (rule `RC-036`).
 - Two records with the same name and version (rule `RC-033`).

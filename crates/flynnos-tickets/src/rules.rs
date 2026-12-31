@@ -5,6 +5,7 @@
 
 use crate::computed::status_of;
 use crate::kinds::{self, CATEGORY_KIND, CATEGORY_PREFIX, Group, UNSORTED};
+use crate::standing;
 use flynnos_items::model::ItemState;
 use flynnos_tron::clu::{
     Change, Check, Hop, ItemId, Look, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness,
@@ -73,7 +74,7 @@ pub const TK_002: Rule = Rule {
     rev: 1,
     says: "A ticket in a waiting status needs waiting_on",
     // FT-554: the fix is a valid op fragment the caller can paste
-    fix: "add waiting_on in the same set, e.g. \"set\":{\"status\":\"waiting\",\"waiting_on\":\"owner\"}; owner (or owner: <what>) means it needs Flynn (to ask him a question use op ask {subject, choices, on}), else part, weather, agent:<name> or a short note",
+    fix: "add waiting_on in the same set, e.g. \"set\":{\"status\":\"waiting\",\"waiting_on\":\"owner\"}; owner (or owner: <what>) means it needs Flynn, though not on a parked idea (to ask him a question use op ask {subject, choices, on}), else part, weather, agent:<name> or a short note",
     gem: "rules/TK-002",
     code: RuleCode::IllegalState,
     mode: Mode::Enforce,
@@ -492,13 +493,123 @@ fn security_kept_by_non_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     ((was_tagged || is_tagged) && to_backlog).then(|| Witness::at("status"))
 }
 
+/// TK-019 (A6): an agent only says so. `ran` and `seen` are FlynnOS's words
+/// and `confirmed` is Flynn's, on `known` and on an acceptance line alike,
+/// so an agent's update cannot type one (as `return_work` refuses it too).
+pub const TK_019: Rule = Rule {
+    id: "TK-019",
+    rev: 1,
+    says: "An agent says how it knows only as said; ran and seen are written by FlynnOS and confirmed is Flynn's (refusal approved by Flynn 2026-12-30); what they wrote stands until a reopen",
+    fix: "send how said (or leave how out) and put what shows it in ref",
+    gem: "rules/TK-019",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(TICKETS, &["known", "acceptance"]),
+    check: Check::Change(agent_update_only_says),
+};
+
+/// TK-020: the same on an item made in this batch, as a warning only: the
+/// close writes `said` and the reads judge by who wrote
+/// ([`crate::standing`]), so the typed word counts for nothing.
+pub const TK_020: Rule = Rule {
+    id: "TK-020",
+    rev: 1,
+    says: "A new ticket an agent makes says how it knows only as said",
+    fix: "send how said (or leave how out) and put what shows it in ref",
+    gem: "rules/TK-020",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Shadow,
+    watch: watch(TICKETS, &["known", "acceptance"]),
+    check: Check::Change(agent_create_only_says),
+};
+
+fn agent_update_only_says(c: &Change<'_>) -> Option<Witness> {
+    // on a create only `confirmed`, which is Flynn's word, is refused
+    let confirmed = |v: &Value| v.get("how").and_then(Value::as_str) == Some("confirmed");
+    agent_only_says(c).filter(|_| {
+        c.created_kind.is_none()
+            || c.value.is_some_and(|v| {
+                confirmed(v) || v.as_array().is_some_and(|a| a.iter().any(confirmed))
+            })
+    })
+}
+
+fn agent_create_only_says(c: &Change<'_>) -> Option<Witness> {
+    agent_only_says(c).filter(|_| c.created_kind.is_some())
+}
+
+fn agent_only_says(c: &Change<'_>) -> Option<Witness> {
+    if c.role.gate() != Role::Agent || c.writer_is_flynn {
+        return None;
+    }
+    let item = c.before.items.get(&c.item);
+    // a closed item here is being reopened by this batch: nothing stands
+    let open = item.filter(|it| it.closed.is_none());
+    let how = |v: &Value| v.get("how").and_then(Value::as_str).map(str::to_owned);
+    let stronger = |v: &Value| how(v).is_some_and(|h| h != "said");
+    let broken = match c.field {
+        "known" => {
+            let held = open.and_then(|it| it.fields.get("known"));
+            let typed = c
+                .value
+                .is_some_and(|v| stronger(v) && held.and_then(how) != how(v));
+            let changed = open.is_some_and(|it| {
+                held.is_some_and(stronger)
+                    && c.value != held
+                    && standing::vouched_known(c.before, it)
+            });
+            typed || changed
+        }
+        "acceptance" => {
+            let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+            let old = list(item.and_then(|it| it.fields.get("acceptance")));
+            let new = list(c.value);
+            let text = |v: &Value| v.get("text").and_then(Value::as_str).map(str::to_owned);
+            // the old line `o` is still there as `n`: a typo may be fixed,
+            // but not under `confirmed`
+            let kept = |o: &Value, n: &Value, texts: &[&str]| {
+                standing::same_but_text(o, n)
+                    && (text(o) == text(n)
+                        || (how(o).as_deref() != Some("confirmed")
+                            && text(o)
+                                .zip(text(n))
+                                .is_some_and(|(a, b)| standing::one_edit(&a, &b))
+                            && text(n)
+                                .is_some_and(|b| texts.iter().any(|a| standing::one_edit(a, &b)))))
+            };
+            let mut lost = false;
+            let mut carried = vec![false; new.len()];
+            for o in old.iter().filter(|o| stronger(o)) {
+                let Some(it) = item else { break };
+                let texts = standing::vouched_texts(c.before, it, o);
+                let found = (0..new.len())
+                    .filter(|&i| !carried[i] && kept(o, &new[i], &texts))
+                    .min_by_key(|&i| text(&new[i]) != text(o));
+                if let Some(i) = found {
+                    carried[i] = true;
+                } else if open.is_some() && !texts.is_empty() {
+                    lost = true;
+                }
+            }
+            // a line that already held that word is only being carried along
+            lost || new.iter().enumerate().any(|(i, n)| {
+                stronger(n)
+                    && !carried[i]
+                    && !old.iter().any(|o| text(o) == text(n) && how(o) == how(n))
+            })
+        }
+        _ => false,
+    };
+    broken.then(|| Witness::at(c.field))
+}
+
 /// The tickets plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "tickets",
         rules: vec![
             TK_001, TK_002, TK_003, TK_005, TK_006, TK_010, TK_011, TK_012, TK_013, TK_014, TK_015,
-            TK_016, TK_017, TK_018,
+            TK_016, TK_017, TK_018, TK_019, TK_020,
         ],
     }
 }

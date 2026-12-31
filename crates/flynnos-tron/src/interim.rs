@@ -19,12 +19,14 @@
 mod devices;
 pub mod forget;
 pub mod reach;
+mod reverses;
 pub mod sent;
 pub use devices::{DeviceApplyErr, DeviceApplyOk, DeviceOutcome, DevicePlanOut, StepResult};
 
 use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
 use crate::principal::{Principal, Role};
+use crate::said::{self, Relayed};
 use flynnos_items::canon::hash_value;
 use flynnos_items::model::{JournalRec, View};
 use flynnos_items::plan::{Op, Planned, Presented, Refused};
@@ -80,6 +82,8 @@ pub(crate) struct PlanRec {
     /// comments written in the same batch (FT-467), and where each sat
     comments: Vec<(u64, String)>,
     comment_paths: Vec<String>,
+    /// what `relay_answer` and `ask_round` made of `comments`, by their place there
+    relayed: Vec<(usize, Relayed)>,
     expires_ms: i64,
     /// creation order ([`Interim::next_made`]), what a full table trims by
     made: u64,
@@ -103,6 +107,12 @@ struct Expanded {
     comment_paths: Vec<String>,
     /// a `for_each` of comments was expanded (FT-1731)
     comment_each: bool,
+    /// the request ops that stand for several ops (`add_asset`)
+    added: Vec<String>,
+    /// what `relay_answer` and `ask_round` made of `comments`, by their place there
+    relayed: Vec<(usize, Relayed)>,
+    /// which of `ops` the server made (decision records), by place in `ops`
+    made: BTreeSet<usize>,
 }
 
 pub(crate) enum KeyState {
@@ -285,6 +295,9 @@ fn nothing_committed(planned: &Planned, comments: usize, t: i64) -> ApplyOk {
     }
 }
 
+/// Each comment a relayed round is written as, with what the receipt keeps.
+type RelayRows = Vec<((u64, String), Relayed)>;
+
 #[derive(Default)]
 pub(crate) struct Interim {
     plans: BTreeMap<u64, PlanRec>,
@@ -417,12 +430,22 @@ impl Interim {
 }
 
 /// The request hash of an upload: the blobs it names, in order.
-fn upload_hash(blobs: &[BlobIn]) -> String {
+fn upload_hash(blobs: &[BlobIn], who: &Principal) -> String {
     let list: Vec<Value> = blobs
         .iter()
         .map(|b| json!([b.hash, b.size, b.mime]))
         .collect();
-    hash_value(&json!({"op": "upload", "blobs": list}))
+    crate::step_up::request_hash(json!({"op": "upload", "blobs": list}), who)
+}
+
+/// For each round just asked, the text to show him, as a note on the answer.
+fn to_show<'a>(
+    relayed: &'a [(usize, Relayed)],
+    at: &'a [String],
+) -> impl Iterator<Item = Value> + 'a {
+    relayed.iter().filter_map(|(i, r)| {
+        Some(json!({"path": at.get(*i), "code": "show_him", "message": r.to_show()?}))
+    })
 }
 
 /// The idempotency gate, through the kernel's one decision function: `None`
@@ -547,7 +570,8 @@ where
     ) -> Result<Done<Committed>, Failure> {
         self.refuse_marks(who, &[item])?;
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "comment", "id": item, "body": body}));
+        let hash =
+            crate::step_up::request_hash(json!({"op": "comment", "id": item, "body": body}), who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -555,6 +579,7 @@ where
         // role and channel as an apply records them: the Portal reads who wrote
         // a comment (Flynn, agent, outside) from these, never from the writer
         let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        said::record(&mut blob, who, &[(item, body.to_owned())], &[]);
         crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
@@ -570,7 +595,7 @@ where
         list: &[(u64, String)],
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
-        self.comment_many_h(who, list, key, None)
+        self.comment_many_h(who, list, key, None, &[])
     }
 
     /// `comment_many`; `hash_of` names the whole request when these comments
@@ -581,19 +606,21 @@ where
         list: &[(u64, String)],
         key: &str,
         hash_of: Option<&Value>,
+        relayed: &[(usize, Relayed)],
     ) -> Result<Done<Committed>, Failure> {
         let ids: Vec<u64> = list.iter().map(|(i, _)| *i).collect();
         self.refuse_marks(who, &ids)?;
         let actor = who.actor();
         let hash = match hash_of {
-            Some(o) => hash_value(&json!({"op": "apply", "ops": o})),
-            None => hash_value(&json!({"op": "comment", "comments": list})),
+            Some(o) => crate::step_up::request_hash(json!({"op": "apply", "ops": o}), who),
+            None => crate::step_up::request_hash(json!({"op": "comment", "comments": list}), who),
         };
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
         let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>(), "role": who.role().as_str(), "channel": who.channel().as_str()});
+        said::record(&mut blob, who, list, relayed);
         crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
@@ -612,7 +639,10 @@ where
         key: &str,
     ) -> Option<Done<(Vec<bool>, Committed)>> {
         let im = self.im();
-        gate(&im, im.check(&who.actor().agent, key, &upload_hash(blobs)))
+        gate(
+            &im,
+            im.check(&who.actor().agent, key, &upload_hash(blobs, who)),
+        )
     }
 
     /// Record uploaded blobs (tickets-spec §6, the `upload` tool): the bytes
@@ -647,7 +677,7 @@ where
             });
         }
         let actor = who.actor();
-        let hash = upload_hash(blobs);
+        let hash = upload_hash(blobs, who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -686,8 +716,9 @@ where
         let actor = who.actor();
         // the token is a secret: it is not part of the request hash; the note
         // is hashed as sent and stored only when it is a string
-        let hash = hash_value(
-            &json!({"op": "claim", "ids": ids, "renew": Value::Null, "ttl_ms": ttl_ms, "note": note}),
+        let hash = crate::step_up::request_hash(
+            json!({"op": "claim", "ids": ids, "renew": Value::Null, "ttl_ms": ttl_ms, "note": note}),
+            who,
         );
         let note = note.and_then(Value::as_str).map(str::to_owned);
         let mut im = self.im();
@@ -726,8 +757,9 @@ where
         key: &str,
     ) -> Result<Done<(i64, Committed)>, Failure> {
         let actor = who.actor();
-        let hash = hash_value(
-            &json!({"op": "claim", "ids": Vec::<u64>::new(), "renew": claim, "ttl_ms": ttl_ms, "note": note}),
+        let hash = crate::step_up::request_hash(
+            json!({"op": "claim", "ids": Vec::<u64>::new(), "renew": claim, "ttl_ms": ttl_ms, "note": note}),
+            who,
         );
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
@@ -765,7 +797,7 @@ where
             // only when given, so the hash of a request without one is as before
             req["reason"] = json!(r);
         }
-        let hash = hash_value(&req);
+        let hash = crate::step_up::request_hash(req, who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -797,7 +829,7 @@ where
         if let Some(r) = &reason {
             req["reason"] = json!(r);
         }
-        let hash = hash_value(&req);
+        let hash = crate::step_up::request_hash(req, who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -865,20 +897,31 @@ where
         key: &str,
     ) -> Result<Done<crate::settings::SeenOut>, Failure> {
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "apply", "ops": ops}));
-        let marks = self.inline_marks(ops)?;
+        let hash = crate::step_up::request_hash(json!({"op": "apply", "ops": ops}), who);
+        let (marks, shown) = self.inline_marks(ops)?;
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let mut extra = Map::new();
-        extra.insert("interim".into(), json!(1));
-        extra.insert("op".into(), json!("apply"));
-        extra.insert("key".into(), json!(key));
-        extra.insert("hash".into(), json!(hash));
+        // the marks' own members are held while the caller's are added, so
+        // none of those can stand in for one of them
+        const OWN: [&str; 4] = ["settings", "ns", "user", "marks"];
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash});
+        for k in OWN {
+            blob[k] = Value::Null;
+        }
+        crate::step_up::model_mark(&mut blob, who);
+        let mut extra = match blob {
+            Value::Object(o) => o,
+            _ => Map::new(),
+        };
+        for k in OWN {
+            extra.remove(k);
+        }
         // One batch for the whole request, so it is all or nothing and the
         // key binds to the one receipt that holds every mark.
-        let out = self.mark_seen_with(who, &marks, crate::settings::MAX_SEEN_BATCH, extra)?;
+        let cap = crate::settings::MAX_SEEN_BATCH;
+        let out = self.mark_seen_with(who, &marks, &shown, cap, extra)?;
         if let Some(rc) = out.receipt {
             im.bind(&actor.agent, key, &hash, rc);
         }
@@ -907,7 +950,7 @@ where
         key: &str,
         rc: u64,
     ) -> Result<crate::settings::SeenOut, Failure> {
-        let marks = self.inline_marks(ops)?;
+        let (marks, _) = self.inline_marks(ops)?;
         let agent = who.agent().to_owned();
         let moved = self.reader.read(|v, _| {
             v.journal
@@ -931,10 +974,17 @@ where
     }
 
     /// The marks an inline batch asks for, or why it cannot be inline.
-    fn inline_marks(&self, ops: &Value) -> Result<Vec<(u64, Option<u32>)>, Failure> {
+    /// With `items`, `comments` may say the newest comment number the caller
+    /// was shown for an item (`{"FT-3": 12}`).
+    #[allow(clippy::type_complexity)]
+    fn inline_marks(
+        &self,
+        ops: &Value,
+    ) -> Result<(Vec<(u64, Option<u32>)>, BTreeMap<u64, u64>), Failure> {
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut marks = Vec::new();
+        let mut shown = BTreeMap::new();
         let list = ops.as_array().filter(|l| !l.is_empty() && l.len() <= 200);
         let Some(list) = list else {
             return Err(Failure {
@@ -960,7 +1010,7 @@ where
             let o = op.as_object().cloned().unwrap_or_default();
             if let Some(k) = o
                 .keys()
-                .find(|k| !["op", "ids", "items", "all"].contains(&k.as_str()))
+                .find(|k| !["op", "ids", "items", "all", "comments"].contains(&k.as_str()))
             {
                 problems.push(Problem::new(
                     format!("{path}/{k}"),
@@ -983,6 +1033,20 @@ where
                     .fix("{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}"),
                 );
                 continue;
+            }
+            if let Some(c) = o.get("comments") {
+                for (k, v) in c.as_object().into_iter().flatten() {
+                    match (flynnos_items::plan::parse_id(schema, k), v.as_u64()) {
+                        (Ok(n), Some(no)) => {
+                            shown.insert(n, no);
+                        }
+                        _ => problems.push(Problem::new(
+                            format!("{path}/comments/{k}"),
+                            "invalid_argument",
+                            "comments is an object of id to comment number, like {\"FT-3\":12}",
+                        )),
+                    }
+                }
             }
             if let Some(a) = o.get("all") {
                 if a == &json!(true) {
@@ -1047,7 +1111,7 @@ where
             }
         }
         if problems.is_empty() {
-            Ok(marks)
+            Ok((marks, shown))
         } else {
             Err(Failure {
                 code: problems[0].code,
@@ -1070,6 +1134,7 @@ where
         ops: &Value,
         presented: Option<Presented>,
     ) -> Result<PlanOut, Refused> {
+        self.reverses(ops)?;
         let mut left = None;
         let Expanded {
             ops: expanded,
@@ -1080,6 +1145,9 @@ where
             comments,
             comment_paths,
             comment_each,
+            added,
+            relayed,
+            made: _,
         } = match self.expand(who, ops, &mut left) {
             Ok(x) => x,
             Err(r) => {
@@ -1107,12 +1175,19 @@ where
                 &expanded,
                 comments.len(),
             )
-            .map_err(|r| match &paths {
-                Some(m) => crate::undo::remap_refused(r, m),
-                None => r,
+            .map_err(|r| {
+                let r = name_attach_blob(r, &expanded);
+                match &paths {
+                    Some(m) => name_link_from(crate::undo::remap_refused(r, m)),
+                    None => r,
+                }
             })?;
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &undos);
+        }
+        planned.warnings.extend(waits_for_confirm(&added));
+        if who.role() == Role::Agent {
+            planned.warnings.extend(use_add_asset(ops));
         }
         // the planner counts its own ops against the cap; a for_each of
         // comments is expanded outside it, so both are counted here
@@ -1131,7 +1206,7 @@ where
         if planned.ops.is_empty() {
             planned.digest = hash_value(&json!([planned.digest, comments]));
         }
-        self.judge_plan(who, &mut planned, &reasons)?;
+        self.judge_plan(who, &mut planned, &reasons, &plugin_ops)?;
         voided_comments(&planned, &comments, &comment_paths)?;
         comment_preview(&mut planned, &comments, &comment_paths);
         // an undo that voids what it made is the way back, not a void to
@@ -1190,6 +1265,7 @@ where
                     .collect(),
                 comments,
                 comment_paths,
+                relayed,
                 expires_ms: now + PLAN_TTL_MS,
                 made,
             },
@@ -1267,7 +1343,10 @@ where
         let mut im = self.im();
         // The request is the plan and what it was made from: its digest covers
         // the ops and the versions it read.
-        let hash = hash_value(&json!({"op": "apply", "plan_id": n, "digest": im.digest_of(n)}));
+        let hash = crate::step_up::request_hash(
+            json!({"op": "apply", "plan_id": n, "digest": im.digest_of(n)}),
+            who,
+        );
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
@@ -1388,6 +1467,10 @@ where
                     .collect::<Map<_, _>>(),
             );
         }
+        said::record(&mut blob, who, &rec.comments, &rec.relayed);
+        if let Some(r) = reverses::named(&rec.ops) {
+            blob[reverses::KEY] = json!(r);
+        }
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let reasons = &rec.reasons;
@@ -1403,7 +1486,17 @@ where
                 if let Some(action) = approved {
                     approved_still(schema, view, who, n, &rec.ops, &rec.planned.digest, action)?;
                 }
-                crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
+                crate::rules::under_lock(
+                    rules,
+                    schema,
+                    view,
+                    live,
+                    recs,
+                    reasons,
+                    &rec.plugin_ops,
+                    who,
+                    now,
+                )
             },
         ) {
             // a lock is someone else's claim, not a fault of the plan: the
@@ -1437,7 +1530,13 @@ where
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
                     ops: acting_ops(&rec.planned) + rec.comments.len(),
-                    warnings: rec.planned.warnings.iter().map(|w| w.to_json()).collect(),
+                    warnings: rec
+                        .planned
+                        .warnings
+                        .iter()
+                        .map(|w| w.to_json())
+                        .chain(to_show(&rec.relayed, &rec.comment_paths))
+                        .collect(),
                     would_assign: rec.planned.would_assign.clone(),
                 }))
             }
@@ -1478,7 +1577,8 @@ where
     ///   schema's capture kind setting only its required fields, with no
     ///   parent, links or handle;
     /// - such a `create` of a kind that stands alone
-    ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update);
+    ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update, a
+    ///   handoff);
     /// - `tag` / `untag` of one item by `id`, with no version;
     /// - `link` of `from` to `to` by id, with no version (FT-1654);
     /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); a list of
@@ -1486,7 +1586,8 @@ where
     ///   other ops are appended in those ops' batch (FT-467).
     ///
     /// `reason` is taken on any op (recorded, as plan does; KR-001 asks for
-    /// one on a tag of an owner-set list). Anything else is refused `not_supported` at its op, with the fix
+    /// one on a tag of an owner-set list). A batch of only `add_asset` is taken
+    /// too (FT-2012): it only adds. Anything else is refused `not_supported` at its op, with the fix
     /// "plan, then apply". Inside it is the same engine call as plan then
     /// apply: caps and plugin ops, the planner, CLU at plan and again under
     /// the writer lock, one DISC batch, the same idempotency and journal.
@@ -1511,9 +1612,7 @@ where
         let Some(list) = ops.as_array() else {
             return false;
         };
-        let mut core = list
-            .iter()
-            .filter(|o| o.get("op").and_then(Value::as_str) != Some("comment"));
+        let mut core = list.iter().filter(|o| !said::is_comment_op(o));
         let (Some(o), None) = (core.next(), core.next()) else {
             return false;
         };
@@ -1589,7 +1688,7 @@ where
                 None => return first,
             }
         }
-        let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
+        let is_comment = said::is_comment_op;
         let kept: Vec<Value> = list
             .iter()
             .enumerate()
@@ -1625,6 +1724,11 @@ where
         hash_of: Option<&Value>,
     ) -> Result<Done<ApplyOk>, ApplyErr> {
         let presented = presented.filter(|_| Self::is_inline_update(ops));
+        // on the receipt and in the request hash, only when sent
+        let who = &match self.reverses(ops).map_err(ApplyErr::Refused)? {
+            Some(r) => who.clone().with_asked(reverses::KEY, json!(r)),
+            None => who.clone(),
+        };
         let refuse = |path: String, code: &'static str, msg: String, fix: &str| {
             ApplyErr::Refused(Refused::one(Problem::new(path, code, msg).fix(fix)))
         };
@@ -1639,6 +1743,10 @@ where
                 ));
             }
         };
+        // the owner's taps are receipts of their own, never part of a batch
+        if list.iter().any(said::is_label_op) {
+            return self.label_said(who, list, key);
+        }
         // seen markers are a settings write, never part of an item batch
         if let Some(i) = list
             .iter()
@@ -1655,26 +1763,46 @@ where
                 "send the mark_seen ops alone: {\"ops\":[{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}]}",
             ));
         }
-        let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
+        let is_comment = said::is_comment_op;
         // only comments: their own append-only batch, as before; comments
         // beside merge-safe ops ride in the ops' batch (FT-467)
-        if list.iter().all(is_comment) {
+        // (a design-level answer also creates records, so it goes the long way)
+        if list.iter().all(is_comment)
+            && !self
+                .reader
+                .read(|v, _| list.iter().any(|o| said::writes_records(v, o)))
+        {
             return self.inline_comments(who, list, key, hash_of);
         }
         let schema = &**self.plugins.schema();
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "apply", "ops": hash_of.unwrap_or(ops)}));
+        let hash = crate::step_up::request_hash(
+            json!({"op": "apply", "ops": hash_of.unwrap_or(ops)}),
+            who,
+        );
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
+        // FT-2012: `add_asset` is one call with no plan. It makes a new asset
+        // nobody else can be writing to, and expands into the ops checked
+        // below by the planner and the rules like any plan's
+        let adding = list
+            .iter()
+            .all(|o| o.get("op").and_then(Value::as_str) == Some("add_asset"));
         // only merge-safe ops: checked on the request, then on what it parses to
         let mut problems = Vec::new();
         for (i, o) in list.iter().enumerate() {
             let name = o.get("op").and_then(Value::as_str).unwrap_or("");
             let has = |k: &str| o.get(k).is_some();
             let ok = match name {
-                "capture" | "create" | "comment" => true,
+                "capture" | "create" | "comment" | said::RELAY_OP | said::ASK_OP => true,
+                // a helper takes or returns its order: one update of the
+                // handoff, at the version the op itself reads
+                "accept_handoff" | "return_work" => {
+                    list.iter().filter(|x| !is_comment(x)).count() == 1
+                }
+                "add_asset" => adding,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
                 // a link takes no version: it commutes with other writers
                 // (FT-1654); by id only, never to a `$handle`
@@ -1729,12 +1857,7 @@ where
                     )
                 } else if !has("id") || !has("expected_version") {
                     Some("an inline update, close or reopen needs id and expected_version")
-                } else if list
-                    .iter()
-                    .filter(|x| x.get("op").and_then(Value::as_str) != Some("comment"))
-                    .count()
-                    > 1
-                {
+                } else if list.iter().filter(|x| !is_comment(x)).count() > 1 {
                     Some(
                         "an inline update, close or reopen is the only op of the call (comments may ride along)",
                     )
@@ -1759,7 +1882,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag, untag and link by id with no version, attach, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, a handoff, tag, untag and link by id with no version, attach, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1776,8 +1899,9 @@ where
         }
         // inline ops are capture, create, tag, untag, link, attach and plugin
         // ops on append-only kinds, each one create (checked above and again once
-        // parsed), so nothing expands into several ops; comments are taken
-        // out, and `paths` points what is left back into the request
+        // parsed), so nothing expands into several ops but `add_asset`;
+        // comments are taken out, and `paths` points what is left back into
+        // the request
         let Expanded {
             ops: expanded,
             reasons,
@@ -1785,6 +1909,9 @@ where
             paths,
             comments,
             comment_paths,
+            added,
+            relayed,
+            made,
             ..
         } = self
             .expand(who, ops, &mut None)
@@ -1796,17 +1923,29 @@ where
                     ..Default::default()
                 })
             })?;
+        // a design answer already recorded writes comments only (the key is
+        // hashed the same way both ways, so a retry still replays)
+        if expanded.as_array().is_some_and(Vec::is_empty) && !comments.is_empty() {
+            drop(im);
+            return self.inline_comments(who, list, key, hash_of);
+        }
         let back = |r: Refused| match &paths {
             Some(m) => crate::undo::remap_refused(r, m),
             None => r,
         };
-        let parsed = flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
-            ApplyErr::Refused(back(Refused {
-                problems,
-                ..Default::default()
-            }))
-        })?;
-        for so in &parsed {
+        // a design-level answer relayed again makes no record: comments are
+        // all there is, and the parser takes no empty list
+        let parsed = if !comments.is_empty() && expanded.as_array().is_some_and(Vec::is_empty) {
+            Vec::new()
+        } else {
+            flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
+                ApplyErr::Refused(back(Refused {
+                    problems,
+                    ..Default::default()
+                }))
+            })?
+        };
+        for so in parsed.iter().filter(|_| !adding) {
             let safe = match &so.op {
                 flynnos_items::plan::Op::Create { .. } => {
                     // a capture op may also carry body, tags and a parent
@@ -1833,16 +1972,33 @@ where
                 | flynnos_items::plan::Op::Reopen { expected, .. } => expected.is_some(),
                 _ => false,
             };
-            if !safe {
+            let server_made = so
+                .src
+                .strip_prefix("/ops/")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| made.contains(&n));
+            if !safe && !server_made {
                 problems.push(
                     Problem::new(
                         paths
                             .as_ref()
                             .map_or(so.src.clone(), |m| crate::undo::remap(&so.src, m)),
                         "not_supported",
-                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update), with no parent, links or handle",
+                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update, a handoff), with no parent, links or handle",
                     )
-                    .fix("send this batch to plan, then apply the plan_id"),
+                    .fix(
+                        if so
+                            .src
+                            .strip_prefix("/ops/")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .and_then(|n| expanded.get(n))
+                            .is_some_and(|o| o["op"] == "create" && o["kind"] == "asset")
+                        {
+                            "for a new asset send op add_asset instead: apply takes it without a plan"
+                        } else {
+                            "send this batch to plan, then apply the plan_id"
+                        },
+                    ),
                 );
             }
         }
@@ -1866,11 +2022,12 @@ where
                 &expanded,
                 comments.len(),
             )
-            .map_err(|r| ApplyErr::Refused(back(r)))?;
+            .map_err(|r| ApplyErr::Refused(name_link_from(back(name_attach_blob(r, &expanded)))))?;
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &[]);
         }
-        self.judge_plan(who, &mut planned, &reasons)
+        planned.warnings.extend(waits_for_confirm(&added));
+        self.judge_plan(who, &mut planned, &reasons, &plugin_ops)
             .map_err(ApplyErr::Refused)?;
         planned
             .warnings
@@ -1906,6 +2063,7 @@ where
                     .collect::<Map<_, _>>(),
             );
         }
+        said::record(&mut blob, who, &comments, &relayed);
         let rules = self.plugins.rules();
         match self.writer.commit_with_comments(
             &actor,
@@ -1915,7 +2073,17 @@ where
             &comments,
             blob,
             |view, live, recs| {
-                crate::rules::under_lock(rules, schema, view, live, recs, &reasons, who, now)
+                crate::rules::under_lock(
+                    rules,
+                    schema,
+                    view,
+                    live,
+                    recs,
+                    &reasons,
+                    &plugin_ops,
+                    who,
+                    now,
+                )
             },
         ) {
             Err(failure) => Err(ApplyErr::Failed {
@@ -1928,7 +2096,12 @@ where
                 Ok(Done::Applied(ApplyOk {
                     committed: c,
                     ops: acting_ops(&planned) + comments.len(),
-                    warnings: planned.warnings.iter().map(|w| w.to_json()).collect(),
+                    warnings: planned
+                        .warnings
+                        .iter()
+                        .map(|w| w.to_json())
+                        .chain(to_show(&relayed, &comment_paths))
+                        .collect(),
                     would_assign: Vec::new(),
                 }))
             }
@@ -1946,8 +2119,25 @@ where
     ) -> Result<Done<ApplyOk>, ApplyErr> {
         let mut problems = Vec::new();
         let mut out: Vec<(u64, String)> = Vec::new();
+        let mut relayed = Vec::new();
         for (i, o) in list.iter().enumerate() {
-            match self.comment_op(o, &format!("/ops/{i}")) {
+            let path = format!("/ops/{i}");
+            if matches!(
+                o.get("op").and_then(Value::as_str),
+                Some(said::RELAY_OP | said::ASK_OP)
+            ) {
+                match self.relay_op(who, o, &path) {
+                    Ok(made) => {
+                        for (c, r) in made {
+                            relayed.push((out.len(), r));
+                            out.push(c);
+                        }
+                    }
+                    Err(p) => problems.extend(p),
+                }
+                continue;
+            }
+            match self.comment_op(o, &path) {
                 Ok(c) => out.push(c),
                 Err(p) => problems.push(p),
             }
@@ -1958,19 +2148,31 @@ where
                 ..Default::default()
             }));
         }
-        match self.comment_many_h(who, &out, key, hash_of) {
+        // a relay_answer's text does not hold all it was sent, so its key
+        // stands for the ops themselves
+        let ops = Value::Array(list.to_vec());
+        let hash_of = hash_of.or_else(|| (!relayed.is_empty()).then_some(&ops));
+        // each comment's place in the request
+        let at: Vec<String> = list
+            .iter()
+            .enumerate()
+            .flat_map(|(i, o)| {
+                let n = match o.get("op").and_then(Value::as_str) {
+                    Some(said::RELAY_OP) => o["answers"].as_array().map_or(1, Vec::len),
+                    _ => 1,
+                };
+                std::iter::repeat_n(format!("/ops/{i}"), n)
+            })
+            .collect();
+        match self.comment_many_h(who, &out, key, hash_of, &relayed) {
             Ok(Done::Applied(c)) => Ok(Done::Applied(ApplyOk {
                 committed: c,
                 ops: out.len(),
-                warnings: duplicate_comment_warnings(
-                    &out,
-                    &(0..out.len())
-                        .map(|i| format!("/ops/{i}"))
-                        .collect::<Vec<_>>(),
-                )
-                .iter()
-                .map(|w| w.to_json())
-                .collect(),
+                warnings: duplicate_comment_warnings(&out, &at)
+                    .iter()
+                    .map(|w| w.to_json())
+                    .chain(to_show(&relayed, &at))
+                    .collect(),
                 would_assign: Vec::new(),
             })),
             Ok(Done::Replay { rc, token }) => Ok(Done::Replay { rc, token }),
@@ -1983,6 +2185,121 @@ where
         }
     }
 
+    /// `confirm_said` and `dispute_said`, one or many (a day at one tap): the
+    /// owner's taps, each kept as a receipt of its own that names the comment.
+    /// Every op is checked before the first is written. Only the last receipt
+    /// keeps the key, so a call cut short is done again whole.
+    fn label_said(
+        &self,
+        who: &Principal,
+        list: &[Value],
+        key: &str,
+    ) -> Result<Done<ApplyOk>, ApplyErr> {
+        let refused = |problems: Vec<Problem>| {
+            ApplyErr::Refused(Refused {
+                problems,
+                ..Default::default()
+            })
+        };
+        let mut marks = Vec::new();
+        let mut problems = Vec::new();
+        self.reader.read(|v, _| {
+            for (i, o) in list.iter().enumerate() {
+                let path = format!("/ops/{i}");
+                if !said::is_label_op(o) {
+                    problems.push(Problem::new(
+                        format!("{path}/op"),
+                        "invalid_argument",
+                        "confirm_said and dispute_said go with no other op",
+                    ));
+                    continue;
+                }
+                match said::label_op(who, v, o, &path) {
+                    Ok(m) => marks.push(m),
+                    Err(p) => problems.push(p),
+                }
+            }
+        });
+        // an agent is told first that this is not for it
+        problems.sort_by_key(|p| p.code != "not_permitted");
+        if !problems.is_empty() {
+            return Err(refused(problems));
+        }
+        let actor = who.actor();
+        let hash = crate::step_up::request_hash(json!({"op": "apply", "ops": list}), who);
+        let mut im = self.im();
+        if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
+            return Ok(d);
+        }
+        let mut last = None;
+        for (i, (cm, label)) in marks.iter().enumerate() {
+            let mut blob = json!({"interim": 1, "op": "apply",
+                "role": who.role().as_str(), "channel": who.channel().as_str(),
+                "label_of": {"to": format!("cm-{cm}"), "label": label}});
+            if i + 1 == marks.len() {
+                blob["key"] = json!(key);
+                blob["hash"] = json!(hash);
+            }
+            crate::step_up::marks(&mut blob, who);
+            let c = self
+                .writer
+                .journal_only(&actor, &self.stamp(who), blob)
+                .map_err(|failure| ApplyErr::Failed {
+                    failure,
+                    ops: Value::Array(list.to_vec()),
+                    presented: None,
+                })?;
+            last = Some(c);
+        }
+        let Some(c) = last else {
+            return Err(refused(vec![Problem::new(
+                "/ops",
+                "invalid_argument",
+                "no op to apply",
+            )]));
+        };
+        im.bind(&actor.agent, key, &hash, c.no);
+        Ok(Done::Applied(ApplyOk {
+            committed: c,
+            ops: marks.len(),
+            warnings: Vec::new(),
+            would_assign: Vec::new(),
+        }))
+    }
+
+    /// One `relay_answer` or `ask_round` at `path`: the comments it is written
+    /// as, and what the receipt keeps of each.
+    fn relay_op(&self, who: &Principal, o: &Value, path: &str) -> Result<RelayRows, Vec<Problem>> {
+        let ask = o.get("op").and_then(Value::as_str) == Some(said::ASK_OP);
+        let list = if ask {
+            vec![said::ask(who, o, path)?]
+        } else {
+            said::relay(who, o, path, |cm| {
+                self.reader.read(|v, _| said::asked(v, cm))
+            })?
+        };
+        let mut out = Vec::with_capacity(list.len());
+        for r in list {
+            let c = self.comment_op(&r.comment, path).map_err(|mut p| {
+                // the comment's `id` is this op's `about`
+                p.path = p.path.replace("/id", "/about");
+                vec![p]
+            })?;
+            // every other ticket a round names must be there too
+            if ask {
+                for (i, id) in r.about.iter().enumerate().skip(1) {
+                    let probe = json!({"op": "comment", "id": id, "body": "-"});
+                    self.comment_op(&probe, path).map_err(|mut p| {
+                        p.path = p.path.replace("/id", &format!("/about/{i}"));
+                        vec![p]
+                    })?;
+                }
+            }
+            out.push((c, r));
+        }
+        Ok(out)
+    }
+
     /// One `comment` op (`{op, id, body}`) at `path`: the item it names and
     /// its body, or the first thing wrong with it. The writer checks the
     /// item again under its lock.
@@ -1990,7 +2307,7 @@ where
         let schema = &**self.plugins.schema();
         if let Some(k) = o.as_object().and_then(|m| {
             m.keys()
-                .find(|k| !["op", "id", "body"].contains(&k.as_str()))
+                .find(|k| !["op", "id", "body", reverses::KEY].contains(&k.as_str()))
         }) {
             return Err(Problem::new(
                 format!("{path}/{k}"),
@@ -2097,6 +2414,7 @@ where
         who: &Principal,
         planned: &mut Planned,
         reasons: &ByOp,
+        plugin_ops: &ByOp,
     ) -> Result<(), Refused> {
         let tag_problems = self.reader.read(|v, now| {
             let mut out = crate::rules::portal_only_tag_problems(
@@ -2121,6 +2439,7 @@ where
                 "it is Flynn's own highlight or note on a page",
             ));
             out.extend(crate::rules::unvoid_problems(who, planned, v, now));
+            out.extend(crate::rules::handoff_problems(who, planned, v, plugin_ops));
             out
         });
         if !tag_problems.is_empty() {
@@ -2242,10 +2561,15 @@ where
                 comments: Vec::new(),
                 comment_paths: Vec::new(),
                 comment_each: false,
+                added: Vec::new(),
+                relayed: Vec::new(),
+                made: BTreeSet::new(),
             });
         };
         let mut comments = Vec::new();
         let mut comment_paths = Vec::new();
+        let mut relayed = Vec::new();
+        let mut made = BTreeSet::new();
         let mut taken_out = false;
         let mut any_comment_each = false;
         let schema = &**self.plugins.schema();
@@ -2255,6 +2579,7 @@ where
         // where each op of `out` sat in the request
         let mut paths: Vec<String> = Vec::with_capacity(list.len());
         let mut undos = Vec::new();
+        let mut added = Vec::new();
         // the fields each item has had set or unset by earlier ops of this
         // batch: a plugin op builds its update from the state before the
         // batch, so one that sets such a field again would drop the earlier
@@ -2380,7 +2705,21 @@ where
                     .and_then(|t| t.get("op"))
                     .and_then(Value::as_str)
                     == Some("comment");
-            if name == "comment" || comment_each {
+            // the owner's own tap: never part of a plan, never an agent's
+            if said::is_label_op(&op) {
+                let p = self.reader.read(|v, _| said::label_op(who, v, &op, &path));
+                problems.push(match p {
+                    Err(p) if p.code == "not_permitted" => p,
+                    _ => Problem::new(
+                        format!("{path}/op"),
+                        "not_supported",
+                        format!("{name} needs no plan: send it to apply as ops"),
+                    ),
+                });
+                continue;
+            }
+            let said_op = name == said::RELAY_OP || name == said::ASK_OP;
+            if name == "comment" || said_op || comment_each {
                 taken_out = true;
                 any_comment_each |= comment_each;
                 if reasons.remove(&i).is_some() {
@@ -2409,6 +2748,24 @@ where
                 } else {
                     vec![(op, path.clone())]
                 };
+                if said_op {
+                    match self.relay_op(who, &copies[0].0, &path) {
+                        Ok(list) => {
+                            for (k, (c, r)) in list.into_iter().enumerate() {
+                                if let Some(record) = &r.record {
+                                    made.insert(out.len());
+                                    out.push(record.clone());
+                                    paths.push(format!("{path}/decision/{k}"));
+                                }
+                                relayed.push((comments.len(), r));
+                                comments.push(c);
+                                comment_paths.push(path.clone());
+                            }
+                        }
+                        Err(p) => problems.extend(p),
+                    }
+                    continue;
+                }
                 for (o, at) in copies {
                     match self.comment_op(&o, &at) {
                         Ok(c) => {
@@ -2604,6 +2961,29 @@ where
             }
             let reason = reasons.get(&i).map(String::as_str);
             match self.plugin_op(who, &name, &op, list, &out, &path, reason) {
+                Ok(many) if many["op"] == crate::plugin::EXPAND => {
+                    paths.pop();
+                    plugin_ops.insert(i, name);
+                    for x in many["ops"].as_array().into_iter().flatten() {
+                        let at = format!("{path}{}", x[0].as_str().unwrap_or(""));
+                        let mut sub = x[1].clone();
+                        let sub_name = sub["op"].as_str().unwrap_or("").to_owned();
+                        if self.plugins.is_op(&sub_name) {
+                            match self.plugin_op(who, &sub_name, &sub, list, &out, &at, reason) {
+                                Ok(core) => sub = core,
+                                Err(ps) => problems.extend(ps),
+                            }
+                        } else if sub_name == "attach" {
+                            self.default_filename(&mut sub, who);
+                        } else if sub_name == "link" {
+                            self.default_link_filename(&mut sub, who);
+                        }
+                        note_written(&mut written, &sub);
+                        paths.push(at);
+                        out.push(sub);
+                    }
+                    added.push(path);
+                }
                 Ok(core) => {
                     if let Some((id, fields)) = update_fields(&core)
                         && let Some(f) = fields
@@ -2639,11 +3019,14 @@ where
                 ops: Value::Array(out),
                 reasons,
                 plugin_ops,
-                paths: (!undos.is_empty() || taken_out).then_some(paths),
+                paths: (!undos.is_empty() || taken_out || !added.is_empty()).then_some(paths),
+                added,
                 undos,
                 comments,
                 comment_paths,
                 comment_each: any_comment_each,
+                relayed,
+                made,
             })
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
@@ -2781,10 +3164,21 @@ where
                 .find(|o| o.op == name)
                 .and_then(|o| o.kinds.first())
                 .map(|k| (*k).to_owned()),
+            // the handle of an asset `add_asset` named itself is only on the
+            // create it spelled out, so the ops planned so far count too
             (Some(id), _) if id.starts_with('$') => all
                 .iter()
+                .chain(done)
                 .find(|o| o.get("as").and_then(Value::as_str) == Some(id))
-                .and_then(|o| o.get("kind").and_then(Value::as_str))
+                .and_then(|o| {
+                    // an expanding op (add_asset) names no kind: the first
+                    // one it is registered for is what it makes
+                    o.get("kind").and_then(Value::as_str).or_else(|| {
+                        let n = o.get("op")?.as_str()?;
+                        let spec = self.plugins.ops().iter().find(|s| s.op == n)?;
+                        spec.kinds.first().copied()
+                    })
+                })
                 .map(str::to_owned),
             (Some(id), _) => {
                 let n = flynnos_items::plan::parse_id(schema, id)
@@ -2867,7 +3261,9 @@ where
             (spec.handler)(&ctx, op)
         })?;
         match core.get("op").and_then(Value::as_str) {
-            Some(c) if crate::plugin::CORE_OPS.contains(&c) => Ok(core),
+            Some(c) if c == crate::plugin::EXPAND || crate::plugin::CORE_OPS.contains(&c) => {
+                Ok(core)
+            }
             _ => Err(vec![Problem::new(
                 path.to_owned(),
                 "internal_error",
@@ -3001,6 +3397,63 @@ fn voided_comments(p: &Planned, comments: &[(u64, String)], at: &[String]) -> Re
             ..Default::default()
         })
     }
+}
+
+/// The planner checks an `attach` as the link it makes; a refusal of its
+/// far end names `blob`, the field the caller sent.
+fn name_attach_blob(mut r: Refused, ops: &Value) -> Refused {
+    for p in &mut r.problems {
+        let attach = p
+            .path
+            .strip_prefix("/ops/")
+            .and_then(|x| x.strip_suffix("/to"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| ops.get(n))
+            .is_some_and(|o| o["op"] == "attach");
+        if attach {
+            p.path = format!("{}blob", p.path.trim_end_matches("to"));
+        }
+    }
+    r
+}
+
+/// A link of `add_asset` names its source `from`, but the planner refuses a
+/// missing or closed source as `id`; only `add_asset` has `links/` paths.
+fn name_link_from(mut r: Refused) -> Refused {
+    for p in &mut r.problems {
+        if p.path.contains("/links/") && p.path.ends_with("/id") {
+            p.path = format!("{}from", p.path.trim_end_matches("id"));
+        }
+    }
+    r
+}
+
+/// An agent's plain `create` of an asset is told, once a plan, of the one
+/// call that does it (FT-2012).
+fn use_add_asset(ops: &Value) -> Option<flynnos_items::schema::Warning> {
+    let at = ops
+        .as_array()?
+        .iter()
+        .position(|o| o["op"] == "create" && o["kind"] == "asset")?;
+    Some(flynnos_items::schema::Warning::new(
+        format!("/ops/{at}"),
+        "use_add_asset",
+        "next time use op add_asset: one apply call, no plan, with photos and links (get @gem/add_asset)",
+    ))
+}
+
+/// The plan's note on each asset `add_asset` adds: it is not confirmed yet.
+fn waits_for_confirm(added: &[String]) -> Vec<flynnos_items::schema::Warning> {
+    added
+        .iter()
+        .map(|path| {
+            flynnos_items::schema::Warning::new(
+                path.clone(),
+                "waits_for_confirm",
+                "added as unreviewed until Flynn (Face ID or Touch ID) or another agent under AS-002 confirms it; apply gives its id and page link",
+            )
+        })
+        .collect()
 }
 
 /// The same words twice on one item in one batch are both written; say so

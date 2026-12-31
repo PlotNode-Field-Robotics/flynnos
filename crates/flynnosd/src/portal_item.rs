@@ -63,7 +63,7 @@
 //!   `location`: the place and since when, never a map fix), `log` (the items
 //!   `about` it) and `devices` (the device records that name it). A sensitive
 //!   field (serial, plate, VIN) is left out as everywhere. Like a ticket, an
-//!   asset also gets `link_choices`.
+//!   asset also gets `link_choices`, and an article's are for assets only.
 //!
 //! * **Codex articles** (`article`, `CDX-n`, FT-291): the answer also carries
 //!   an `article` section for the reader view: the body and notes as plain
@@ -141,6 +141,8 @@ where
     reader: ItemReader<S>,
     /// The `[portal] code_folder`; with none, no answer has a `code_link`.
     code_folder: Option<String>,
+    /// The stored files, for a proposed procedure's text (FT-483).
+    blobs: Option<std::path::PathBuf>,
 }
 
 impl<S: disc::Store> StoreItem<S>
@@ -151,7 +153,14 @@ where
         StoreItem {
             reader,
             code_folder: None,
+            blobs: None,
         }
+    }
+
+    /// Read a proposed procedure's files from `dir`.
+    pub fn with_blob_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.blobs = Some(dir);
+        self
     }
 
     /// Add a `code_link` (FT-196) to every answer, opening Claude Code in `folder`.
@@ -170,7 +179,14 @@ where
         let Ok(n) = parse_id(&*schema, id) else {
             return ItemAnswer::NotFound;
         };
-        let found = self.reader.read(|v, now| render(&*schema, v, n, now));
+        let found = self.reader.read(|v, now| {
+            let mut page = render(&*schema, v, n, now)?;
+            let proposal = crate::portal_proposal::of_item(v, &*schema, self.blobs.as_deref(), n);
+            if let (Some(p), Some(o)) = (proposal, page.as_object_mut()) {
+                o.insert("proposal".into(), p);
+            }
+            Some(page)
+        });
         let Some(mut page) = found else {
             return ItemAnswer::NotFound;
         };
@@ -471,6 +487,40 @@ fn peer(schema: &dyn Schema, v: &View, id: u64) -> Option<Value> {
         "status": status,
         "closed": it.closed.is_some(),
     }))
+}
+
+/// Statuses that take a closed child out of the done count (the portal's
+/// `canceled` tone, `web/src/lib/ticketEdit.ts`).
+const DROPPED: [&str; 4] = ["canceled", "dropped", "skipped", "wont_fix"];
+
+/// The children the page lists, open ones first and at most [`MAX_RELATED`],
+/// and the counts over all of them, so the cap never changes the progress.
+fn children_of(schema: &dyn Schema, v: &View, n: u64) -> (Vec<Value>, Value) {
+    let mut kids: Vec<_> = v
+        .children
+        .get(&n)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| v.items.get(c))
+        .filter(|c| shown(c))
+        .collect();
+    let done = kids
+        .iter()
+        .filter(|c| {
+            let status = c.fields.get("status").and_then(Value::as_str);
+            c.closed.is_some() && !status.is_some_and(|s| DROPPED.contains(&s))
+        })
+        .count();
+    let open = kids.iter().filter(|c| c.closed.is_none()).count();
+    let count = json!({"done": done, "total": open + done, "open": open, "all": kids.len()});
+    // stable: within open and within closed the order stays by id
+    kids.sort_by_key(|c| c.closed.is_some());
+    let list = kids
+        .iter()
+        .filter_map(|c| peer(schema, v, c.id))
+        .take(MAX_RELATED)
+        .collect();
+    (list, count)
 }
 
 fn plain_names<'a>(
@@ -819,6 +869,18 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
     let near = Ref::item(here, 1);
     let mut out = Vec::new();
     for (ty, ends) in OFFERED {
+        let mut ends = ends.to_vec();
+        // an asset also relates to other assets and to devices (FT-2012)
+        if here == flynnos_assets::kinds::ASSET_PREFIX && ty == "relates" {
+            ends.extend([
+                flynnos_assets::kinds::ASSET_PREFIX,
+                flynnos_records::kinds::DEVICE_PREFIX,
+            ]);
+        }
+        // and an article relates to assets
+        if here == flynnos_codex::kinds::PREFIX && ty == "relates" {
+            ends.push(flynnos_assets::kinds::ASSET_PREFIX);
+        }
         let Some(rule) = table.get(ty).filter(|r| r.set_by == SetBy::Link) else {
             continue;
         };
@@ -848,13 +910,33 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
     out
 }
 
+/// What an article's page may link: assets only (FT-2012). Its other links
+/// are still read there, not edited.
+fn article_choices(table: &LinkTable) -> Vec<Value> {
+    let asset = flynnos_assets::kinds::ASSET_PREFIX;
+    link_choices(table, flynnos_codex::kinds::PREFIX)
+        .into_iter()
+        .filter_map(|mut c| {
+            let ends = c["ends"].as_array()?;
+            let takes = ends.iter().any(|e| e == asset);
+            takes.then(|| {
+                c["ends"] = json!([asset]);
+                c
+            })
+        })
+        .collect()
+}
+
 fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Value> {
     let mut out = Vec::new();
-    let ends = v
+    let mut ends: Vec<_> = v
         .links_out(n)
         .into_iter()
         .map(|r| ("out", r, &r.to))
-        .chain(v.backlinks(n).into_iter().map(|r| ("in", r, &r.from)));
+        .chain(v.backlinks(n).into_iter().map(|r| ("in", r, &r.from)))
+        .collect();
+    // links made by hand first: text mentions never push them past the cap
+    ends.sort_by_key(|(_, r, _)| r.from_text());
     for (dir, rec, far) in ends {
         if out.len() == MAX_RELATED {
             break;
@@ -878,6 +960,9 @@ fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Val
         };
         let rule = table.get(&rec.ty);
         o.insert("link".into(), json!(rec.display()));
+        if rec.from_text() {
+            o.insert("from_text".into(), json!(true));
+        }
         o.insert("ty".into(), json!(rec.ty));
         o.insert("dir".into(), json!(dir));
         o.insert(
@@ -938,7 +1023,35 @@ fn asset_of(schema: &dyn Schema, v: &View, it: &ItemState, now: i64) -> Value {
         .filter_map(|d| peer(schema, v, d.id))
         .take(MAX_RELATED)
         .collect();
-    json!({"meters": meters, "location": location, "log": log, "devices": devices})
+    json!({
+        "meters": meters,
+        "location": location,
+        "log": log,
+        "devices": devices,
+        "waiting": flynnos_assets::computed::waits_for_owner(v, it),
+        "unchecked": flynnos_assets::computed::unchecked(v, it),
+        "confirmed": confirmed_by(v, it),
+    })
+}
+
+/// Who confirmed an asset (FT-2012): `you` when Flynn did (a passkey check, or
+/// his own add in the Portal), else the name of the agent that wrote it under
+/// AS-002. `None` while it is not confirmed.
+fn confirmed_by(v: &View, it: &ItemState) -> Option<Value> {
+    if it.fields.get("confirm").and_then(Value::as_str) != Some("confirmed") {
+        return None;
+    }
+    let last = |ptr: &str| {
+        it.history
+            .iter()
+            .rev()
+            .find(|h| h.ev.changed().iter().any(|p| p == ptr))
+    };
+    let confirm = last("/fields/confirm")?;
+    // only he writes `checked`, so a check no older than the confirm is his
+    let you = last("/fields/checked").is_some_and(|c| c.seq >= confirm.seq)
+        || flynnos_tron::clu::set_by_owner(v, it.id, "confirm");
+    Some(json!({"you": you, "agent": (!you).then_some(&confirm.meta.agent)}))
 }
 
 /// The page's JSON for item `n`, or `None` when the page must say not found.
@@ -973,14 +1086,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         .history
         .first()
         .map_or("outside", |h| prov_of(v, &h.meta));
-    let children: Vec<Value> = v
-        .children
-        .get(&n)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| peer(schema, v, *c))
-        .take(MAX_RELATED)
-        .collect();
+    let (children, child_count) = children_of(schema, v, n);
     let article = (it.kind == ARTICLE).then(|| article_of(schema, spec, v, it, None));
     let fields = if article.is_some() {
         Vec::new()
@@ -1017,6 +1123,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         "fields": fields,
         "parent": it.parent.and_then(|p| peer(schema, v, p)),
         "children": children,
+        "child_count": child_count,
         "links": links,
         "attachments": attachments_of(v, n),
         "history": history_of(schema, v, it, spec, &labels),
@@ -1034,6 +1141,11 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
             "link_choices".into(),
             json!(link_choices(&table, flynnos_assets::kinds::ASSET_PREFIX)),
         );
+    }
+    if spec.is_some_and(|s| s.prefix == flynnos_codex::kinds::PREFIX)
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("link_choices".into(), json!(article_choices(&table)));
     }
     if let Some(s) = spec.filter(|s| s.prefix == flynnos_tickets::kinds::PREFIX)
         && let Some(o) = out.as_object_mut()
@@ -1829,6 +1941,39 @@ mod tests {
                 .iter()
                 .any(|l| l["dir"] == "in")
         );
+    }
+
+    /// However many updates mention an item, a link made by hand stays on
+    /// its page (FT-2023).
+    #[test]
+    fn text_mentions_never_push_a_hand_made_link_off_the_page() {
+        let s = schema();
+        let mut v = view();
+        let mut add = |no: u64, meta: Option<Value>| {
+            let id = flynnos_items::ids::make_id("FT", 100 + no).unwrap();
+            v.items
+                .insert(id, item(id, "note", json!({"title": "Synthetic"})));
+            let from = flynnos_items::model::ref_of_id(id).unwrap();
+            let to = flynnos_items::model::ref_of_id(NOTE).unwrap();
+            let mut rec = record(1000 + no, from, "references", to);
+            rec.meta = meta;
+            assert!(v.links.add(rec));
+        };
+        for no in 0..MAX_RELATED as u64 {
+            add(no, Some(json!({"made_from": "text"})));
+        }
+        add(500, None);
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        let links = out["links"].as_array().unwrap();
+        assert_eq!(links.len(), MAX_RELATED);
+        assert!(links.iter().any(|l| l["link"] == "LK-1500"), "{links:?}");
+        // and each mention says it is one
+        for l in links {
+            let mention = l["link"].as_str().unwrap_or("") != "LK-1500";
+            let flagged = l["from_text"] == true;
+            assert!(!flagged || mention, "{l}");
+        }
+        assert!(links.iter().any(|l| l["from_text"] == true), "{links:?}");
     }
 
     fn push_change(v: &mut View, seq: u64, rc: u64, ev: Event) {
@@ -2771,6 +2916,33 @@ mod tests {
     }
 
     #[test]
+    fn regression_ft2005_epic_count_covers_every_child() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        for no in 1..=130u64 {
+            let child = flynnos_items::ids::make_id("FT", 1000 + no).unwrap();
+            let mut c = item(child, "note", json!({"title": "Synthetic child"}));
+            c.parent = Some(id);
+            // the first hundred are done, the thirty newer ones open
+            c.closed = (no <= 100).then(|| flynnos_items::model::Closed {
+                resolution: None,
+                t: 100,
+                agent: "desk-a".into(),
+            });
+            v.items.insert(child, c);
+            v.children.entry(id).or_default().insert(child);
+        }
+        let out = render(&s, &v, id, 0).unwrap();
+        assert_eq!(
+            out["child_count"],
+            json!({"done": 100, "total": 130, "open": 30, "all": 130})
+        );
+        let kids = out["children"].as_array().unwrap();
+        assert_eq!(kids.len(), MAX_RELATED);
+        assert!(kids[..30].iter().all(|k| k["closed"] == false));
+    }
+
+    #[test]
     fn voided_and_hidden_peers_stay_out_of_an_article() {
         let s = article_schema();
         let (mut v, id) = article_view();
@@ -3499,12 +3671,36 @@ mod tests {
             rows,
             want.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
         );
-        // a ticket's page has the list; an article's, which only reads, does not
+        // a ticket's page has the list; an article's offers assets only
         let out = render(&schema(), &view(), NOTE, 0).unwrap();
         assert_eq!(out["link_choices"], json!(choices));
         let (v, n) = article_view();
         let out = render(&article_schema(), &v, n, 0).unwrap();
-        assert!(out.get("link_choices").is_none());
+        assert_eq!(
+            out["link_choices"],
+            json!(article_choices(&LinkTable::standard()))
+        );
+    }
+
+    #[test]
+    fn an_article_may_link_assets_and_nothing_else() {
+        let choices = article_choices(&LinkTable::standard());
+        assert!(choices.iter().any(|c| c["ty"] == "relates"), "{choices:?}");
+        for c in &choices {
+            assert_eq!(c["ends"], json!(["AS"]), "{c}");
+        }
+    }
+
+    #[test]
+    fn an_asset_may_also_relate_to_assets_and_devices() {
+        let ends = |here: &str| {
+            link_choices(&LinkTable::standard(), here)
+                .into_iter()
+                .find(|c| c["ty"] == "relates")
+                .map(|c| c["ends"].clone())
+        };
+        assert_eq!(ends("AS"), Some(json!(["FT", "CDX", "AS", "DV"])));
+        assert_eq!(ends("FT"), Some(json!(["FT", "CDX"])));
     }
 
     #[test]

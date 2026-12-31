@@ -47,6 +47,8 @@ const OWNER: &str = "flynn";
 const MAX_GROUPS: usize = 12;
 const SAMPLE: usize = 3;
 const MAX_ROWS: usize = 20;
+/// The most rows a Focus group lists; its total counts them all.
+const FOCUS_ROWS: usize = 5;
 const MAX_TITLE: usize = 120;
 /// Statuses that make a changed item "stuck".
 const STUCK: [&str; 3] = ["waiting", "blocked", "waiting_parts"];
@@ -407,19 +409,40 @@ fn status_back(it: &ItemState) -> Option<String> {
     )
 }
 
+/// The owner's seen markers: how far he has seen each item.
+struct Seen {
+    versions: BTreeMap<u64, u32>,
+    comments: BTreeMap<u64, u64>,
+}
+
 /// What a row of the Portal's waiting list needs beyond its title (FT-2022):
 /// the version to write against, what he has to do, since when, the status to
 /// hand it back in, and an asked question's choices. A field the kind marks
 /// sensitive is never read.
-fn add_waiting_detail(v: &View, schema: &dyn Schema, row: &mut Value) {
-    let Some(it) = row
+fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &Seen, row: &mut Value) {
+    let Some((n, it)) = row
         .get("id")
         .and_then(Value::as_str)
         .and_then(|s| flynnos_items::plan::parse_id(schema, s).ok())
-        .and_then(|n| v.items.get(&n))
+        .and_then(|n| v.items.get(&n).map(|it| (n, it)))
     else {
         return;
     };
+    // he cleared its notice at this version and comment; a later change or
+    // comment shows it again
+    let talk = v
+        .comments
+        .get(&n)
+        .and_then(|c| c.last())
+        .map_or(0, |c| c.no);
+    if talk > 0 {
+        row["comment_no"] = json!(talk);
+    }
+    if seen.versions.get(&n).is_some_and(|m| *m >= it.version)
+        && seen.comments.get(&n).copied().unwrap_or(0) >= talk
+    {
+        row["cleared"] = json!(true);
+    }
     let spec = schema.kind(&it.kind);
     let plain = |f: &str| spec.and_then(|s| plain_str(s, it, f));
     row["v"] = json!(format!("v:{}", it.version));
@@ -444,9 +467,47 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, row: &mut Value) {
     }
 }
 
+/// The Home screen's Focus groups (FT-2022): the owner's own open tickets,
+/// those being worked on, and those blocked or waiting. The lane is the
+/// tickets plugin's own computed field, the one behind the brief and the bell,
+/// so they cannot disagree. What needs him is `needs_flynn`, not repeated
+/// here. Newest change first.
+fn focus(v: &View, schema: &dyn Schema, now: i64) -> Value {
+    let (mut asks, mut doing, mut waiting) = (Vec::new(), Vec::new(), Vec::new());
+    let mut open: Vec<(&u64, &ItemState)> = v
+        .items
+        .iter()
+        .filter(|(_, it)| !it.voided && it.closed.is_none() && is_ticket(&it.kind))
+        .collect();
+    open.sort_by_key(|(n, it)| std::cmp::Reverse((it.updated.t, **n)));
+    for (n, it) in open {
+        let computed = schema.computed(v, it, now);
+        let lane = computed.get("lane").and_then(Value::as_str);
+        if lane == Some("done") {
+            continue;
+        }
+        let row = json!({"id": display(*n)});
+        if it.created.agent == OWNER {
+            asks.push(row.clone());
+        }
+        match lane {
+            Some("in_progress") => doing.push(row),
+            Some("blocked_waiting") => waiting.push(row),
+            _ => {}
+        }
+    }
+    let group = |rows: Vec<Value>| {
+        let (mut rows, _) = clean_needs(v, schema, &rows);
+        let total = rows.len();
+        rows.truncate(FOCUS_ROWS);
+        json!({"total": total, "rows": rows})
+    };
+    json!({"asks": group(asks), "doing": group(doing), "waiting": group(waiting)})
+}
+
 /// What needs the owner (from the tickets plugin's own computation, through
 /// the schema's public `brief`) and the open loops.
-fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
+fn needs_and_loops(v: &View, schema: &dyn Schema, seen: &Seen, now: i64) -> (Value, Value) {
     let sections = schema.brief(v, now, MAX_ROWS, None);
     let total = sections
         .get("needs_flynn_total")
@@ -461,7 +522,7 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
             .map_or(&[][..], Vec::as_slice),
     );
     for r in &mut rows {
-        add_waiting_detail(v, schema, r);
+        add_waiting_detail(v, schema, seen, r);
     }
     let total = total.saturating_sub(dropped as u64);
     let mut loops: Vec<(i64, u64, Value)> = v
@@ -481,7 +542,7 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
             (
                 it.created.t,
                 *n,
-                json!({"id": display(*n), "text": clip(text, MAX_TITLE)}),
+                json!({"id": display(*n), "text": clip_words(text, MAX_TITLE)}),
             )
         })
         .collect();
@@ -570,6 +631,11 @@ where
         let reader = self.tron.reader();
         let schema = reader.schema().clone();
         let mark = self.tron.portal_seen(OWNER);
+        // read before the read model: marking takes these two the other way round
+        let seen = Seen {
+            versions: self.tron.seen(OWNER),
+            comments: self.tron.seen_comments(OWNER),
+        };
         reader.read(|v, now| {
             let head = head_of(v);
             // which window: a look-back asked for, else the one mark, else none
@@ -587,14 +653,18 @@ where
                 }
             };
             let mut out = build_digest(v, &*schema, from);
-            let (needs, loops) = needs_and_loops(v, &*schema, now);
+            let (needs, loops) = needs_and_loops(v, &*schema, &seen, now);
             let o = out.as_object_mut().expect("object");
+            if let Some(p) = crate::portal_proposal::waiting(v, &*schema) {
+                o.insert("proposals".into(), p);
+            }
             o.insert("mode".into(), json!(mode));
             o.insert("head".into(), json!(head));
             o.insert("since".into(), json!(from));
             o.insert("since_ms".into(), json!(since_ms));
             o.insert("needs_flynn".into(), needs);
             o.insert("open_loops".into(), loops);
+            o.insert("focus".into(), focus(v, &*schema, now));
             out
         })
     }
@@ -624,6 +694,19 @@ where
             "devices": devices_json(&self.up, now),
         })
     }
+}
+
+/// At most `max` characters; a longer text ends at a whole word and says
+/// that there is more.
+fn clip_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head = clip(s, max.saturating_sub(1));
+    let whole = head
+        .rsplit_once(char::is_whitespace)
+        .map_or(&*head, |(a, _)| a);
+    format!("{}…", whole.trim_end())
 }
 
 fn pick(snap: &Value, ptr: &str) -> Value {
@@ -1288,6 +1371,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_loop_text_ends_at_a_word() {
+        assert_eq!(clip_words("copy the new file", 40), "copy the new file");
+        assert_eq!(
+            clip_words("copy the new tentacle file", 16),
+            "copy the new…"
+        );
+        assert_eq!(clip_words("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
     fn the_arcade_reading_is_real_values_or_null_with_a_plain_state() {
         // nothing collected yet
         let a = arcade_json(&json!({"at_ms": 0, "source": "linux"}), 10_000);
@@ -1452,5 +1545,171 @@ mod tests {
         assert_eq!(rows[0]["since_ms"], 2_000_000);
         assert_eq!(rows[0]["back"], "doing");
         assert_eq!(rows[0]["v"], "v:3");
+        assert!(rows[0].get("cleared").is_none());
+        // clearing its notice marks the row and changes neither the count nor the item
+        let flynn = Principal::web_human(OWNER, "portal:s-test-1");
+        t.mark_seen(&flynn, &[(1, Some(3))]).unwrap();
+        let needs = home(&t).digest(&DigestQuery::default())["needs_flynn"].clone();
+        assert_eq!(needs["total"], 1);
+        assert_eq!(needs["rows"][0]["cleared"], true);
+        assert_eq!(needs["rows"][0]["v"], "v:3");
+        // a later change brings the notice back
+        clock.advance(1_000_000);
+        run(
+            "key-wait-0004",
+            json!([{"op":"update","id":"FT-1","expected_version":"v:3",
+                    "set":{"waiting_on":"owner: plug the other lamp in"}}]),
+        );
+        let rows = home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"].clone();
+        assert!(rows[0].get("cleared").is_none());
+
+        // regression_2022_comment_brings_back_cleared: a comment changes no
+        // version, and still shows a cleared notice again
+        t.mark_seen(&flynn, &[(1, Some(4))]).unwrap();
+        t.apply_inline(
+            &who,
+            &json!([{"op":"comment","id":"FT-1","body":"still need you, synthetic"}]),
+            "key-wait-0005",
+        )
+        .unwrap();
+        let cleared = || {
+            home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"][0]["cleared"].clone()
+        };
+        assert_ne!(cleared(), json!(true));
+        // and clearing it again, at the same version, holds
+        t.mark_seen(&flynn, &[(1, Some(4))]).unwrap();
+        assert_eq!(cleared(), json!(true));
+
+        // cleared with no comment on screen, written after one was made: the
+        // page says 0, so the comment is not taken as seen
+        run(
+            "key-wait-0006",
+            json!([{"op":"create","kind":"task","fields":
+                {"subject":"fan","status":"waiting","waiting_on":"owner"}}]),
+        );
+        t.apply_inline(
+            &who,
+            &json!([{"op":"comment","id":"FT-2","body":"made before the write, synthetic"}]),
+            "key-wait-0007",
+        )
+        .unwrap();
+        t.mark_seen_inline(
+            &flynn,
+            &json!([{"op":"mark_seen","items":{"FT-2":"v:1"},"comments":{"FT-2":0}}]),
+            "key-wait-0008",
+        )
+        .unwrap();
+        let rows = home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"].clone();
+        assert_eq!(rows[1]["id"], "FT-2");
+        assert!(rows[1].get("cleared").is_none());
+    }
+
+    /// FT-2022: "Not now" takes a ticket and a question out of the digest and
+    /// out of its count, on the server's own rule.
+    #[test]
+    fn a_ticket_put_off_leaves_the_digest_and_its_count() {
+        let t = Arc::new(
+            Tron::boot(
+                MemStore::new(),
+                flynnos_mcp::default_plugins(&flynnos_platform::HomeZone::default()).unwrap(),
+                TronConfig::default(),
+                Arc::new(ManualClock::new(1_800_000_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap(),
+        );
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let run = |ops: Value, key: &str| {
+            let p = t.plan(&agent, &ops, None).unwrap();
+            let done = t.apply(&agent, p.n, key).unwrap();
+            assert!(matches!(done, flynnos_tron::Done::Applied(_)), "{done:?}");
+        };
+        run(
+            json!([{"op":"create","kind":"task","fields":
+                {"subject":"synthetic lamp","status":"waiting","waiting_on":"owner"}}]),
+            "key-off-0001",
+        );
+        run(
+            json!([{"op":"ask","subject":"Which synthetic colour?"}]),
+            "key-off-0002",
+        );
+        let h = home(&t);
+        let waiting = || {
+            let d = h.digest(&DigestQuery::default());
+            let n = &d["needs_flynn"];
+            (
+                n["total"].as_u64().unwrap(),
+                n["rows"].as_array().unwrap().len(),
+            )
+        };
+        assert_eq!(waiting(), (2, 2));
+        run(
+            json!([
+                {"op":"update","id":"FT-1","expected_version":"v:1","set":{"start":"2999-01-01"}},
+                {"op":"update","id":"FT-2","expected_version":"v:1","set":{"start":"2999-01-01"}},
+            ]),
+            "key-off-0003",
+        );
+        assert_eq!(waiting(), (0, 0));
+        run(
+            json!([
+                {"op":"update","id":"FT-1","expected_version":"v:2","unset":["start"]},
+                {"op":"update","id":"FT-2","expected_version":"v:2","unset":["start"]},
+            ]),
+            "key-off-0004",
+        );
+        assert_eq!(waiting(), (2, 2));
+    }
+
+    #[test]
+    fn focus_groups_follow_the_lanes_and_his_own_tickets() {
+        let mut b = Plugins::builder();
+        b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
+            .unwrap();
+        let t = Arc::new(
+            Tron::boot(
+                MemStore::new(),
+                b.build(),
+                TronConfig::default(),
+                Arc::new(ManualClock::new(1_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap(),
+        );
+        let run = |who: &Principal, key: &str, ops: Value| {
+            let p = t
+                .plan(who, &ops, None)
+                .unwrap_or_else(|r| panic!("{:?}", r.problems));
+            t.apply(who, p.n, key).unwrap();
+        };
+        let flynn = Principal::web_human(OWNER, "portal:s-test-1");
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        run(
+            &flynn,
+            "key-focus-0001",
+            json!([{"op":"create","kind":"task","fields":{"subject":"his ask","status":"todo"}}]),
+        );
+        run(
+            &agent,
+            "key-focus-0002",
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"being done","status":"doing"}},
+                {"op":"create","kind":"task","fields":{"subject":"on a part","status":"waiting","waiting_on":"part"}},
+                {"op":"create","kind":"task","fields":{"subject":"on him","status":"waiting","waiting_on":"owner"}},
+            ]),
+        );
+        let d = home(&t).digest(&DigestQuery::default());
+        let ids = |g: &str| {
+            d["focus"][g]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("asks"), ["FT-1"]);
+        assert_eq!(ids("doing"), ["FT-2"]);
+        assert_eq!(ids("waiting"), ["FT-3"]);
+        assert_eq!(d["needs_flynn"]["total"], 1);
     }
 }

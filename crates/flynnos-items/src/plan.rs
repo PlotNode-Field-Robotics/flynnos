@@ -26,6 +26,98 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_OPS: usize = 200;
 pub const MAX_CREATES: usize = 50;
 pub const MAX_LINKS: usize = 100;
+/// Most links one item's own text makes ([`Schema::derived_links`]); what
+/// is named past them is not linked, and the plan warns. They do not count
+/// against [`MAX_LINKS`].
+pub const MAX_TEXT_LINKS: usize = 40;
+/// The `meta` of a link made from an item's text. No `link` op can write
+/// it (only an attachment takes meta), so an edit of the text removes only
+/// links this made, never one somebody made by hand.
+pub const TEXT_LINK_KEY: &str = flynnos_links::index::TEXT_LINK_KEY;
+pub const TEXT_LINK_VALUE: &str = flynnos_links::index::TEXT_LINK_VALUE;
+
+/// What an item's fields name ([`Schema::derived_links`]), of the items that
+/// exist and are not voided: the first [`MAX_TEXT_LINKS`], and how many are
+/// named in all.
+fn named_text_links(
+    schema: &dyn Schema,
+    view: &View,
+    ks: &KindSpec,
+    fields: &FieldMap,
+) -> (Vec<(&'static str, u64)>, usize) {
+    named_among(schema, ks, fields, |n| {
+        view.items.get(&n).is_some_and(|it| !it.voided)
+    })
+}
+
+/// [`named_text_links`], with the caller saying which items are there.
+fn named_among(
+    schema: &dyn Schema,
+    ks: &KindSpec,
+    fields: &FieldMap,
+    there: impl Fn(u64) -> bool,
+) -> (Vec<(&'static str, u64)>, usize) {
+    let mut out: Vec<(&'static str, u64)> = schema
+        .derived_links(ks, fields)
+        .into_iter()
+        .filter_map(|(ty, to)| Some((ty, parse_id(schema, &to).ok()?)))
+        .filter(|(_, n)| there(*n))
+        .collect();
+    let named = out.len();
+    out.truncate(MAX_TEXT_LINKS);
+    (out, named)
+}
+
+/// The text links live items name and do not have yet, as `(from, type,
+/// to)` in id order: what a backfill makes (FT-2023). A text link somebody
+/// removed is not missing: it stays removed. Reads only.
+pub fn missing_text_links(schema: &dyn Schema, view: &View) -> Vec<(u64, &'static str, u64)> {
+    let mut out = Vec::new();
+    let removed: BTreeSet<(u64, &str, u64)> = view
+        .links
+        .records()
+        .filter(|l| !l.live() && l.from_text())
+        .filter_map(|l| Some((id_of_ref(&l.from)?, l.ty.as_str(), id_of_ref(&l.to)?)))
+        .collect();
+    for it in view.items.values().filter(|it| !it.voided) {
+        let Some(ks) = schema.kind(&it.kind) else {
+            continue;
+        };
+        let (named, _) = named_text_links(schema, view, ks, &it.fields);
+        if named.is_empty() {
+            continue;
+        }
+        let have = view.links_out(it.id);
+        out.extend(
+            named
+                .into_iter()
+                .filter(|(ty, to)| {
+                    *to != it.id
+                        && !removed.contains(&(it.id, *ty, *to))
+                        && !have
+                            .iter()
+                            .any(|l| l.ty == *ty && id_of_ref(&l.to) == Some(*to))
+                })
+                .map(|(ty, to)| (it.id, ty, to)),
+        );
+    }
+    out
+}
+
+/// The live items whose text names more than [`MAX_TEXT_LINKS`] items, as
+/// `(item, how many it names)` in id order: what a backfill leaves out.
+pub fn capped_text_links(schema: &dyn Schema, view: &View) -> Vec<(u64, usize)> {
+    view.items
+        .values()
+        .filter(|it| !it.voided)
+        .filter_map(|it| {
+            let ks = schema.kind(&it.kind)?;
+            let named = named_text_links(schema, view, ks, &it.fields).1;
+            (named > MAX_TEXT_LINKS).then_some((it.id, named))
+        })
+        .collect()
+}
+
 /// Stand-in number for an item the batch creates, in link checks (real
 /// numbers never get this far).
 const NEW_BASE: u64 = 1_000_000_000_000;
@@ -782,20 +874,24 @@ pub use crate::gem::OPS;
 /// answered with how to comment, and the others are applied by the server
 /// (`apply` inline ops, `plan` for a device, the owner's words, undo).
 #[cfg(test)]
-const OUTSIDE_THE_PARSER: [&str; 7] = [
+const OUTSIDE_THE_PARSER: [&str; 11] = [
+    "ask_round",
     "comment",
+    "confirm_said",
     "confirm_words",
     "device",
+    "dispute_said",
     "kora_miss",
     "kora_score",
     "mark_seen",
+    "relay_answer",
     "undo",
 ];
 /// Ops the plan parser does not take but the tools do (FT-638): named in the
 /// unknown-op hint so the list is whole.
 /// FT-759: a resolution is one of a few words; the reason goes in a comment.
 const RESOLUTION_HINT: &str = "resolution is one word: done, wont_do, duplicate or obsolete (at most 200 characters); put the reason in a comment, not here";
-const OP_NAMES_ELSEWHERE: &str = "comment (its own call), undo, confirm_words and mark_seen (apply, alone), device, kora_score and kora_miss (plan, alone)";
+const OP_NAMES_ELSEWHERE: &str = "comment (its own call), ask_round and relay_answer (plan or apply), confirm_said and dispute_said (apply, the owner on the Portal), undo, confirm_words and mark_seen (apply, alone), device, kora_score and kora_miss (plan, alone)";
 const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, unvoid, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
@@ -1143,18 +1239,19 @@ impl<'a> Parser<'a> {
             }
         }
         if let Some(m) = o.get("meta") {
-            let ok = m.as_object().is_some_and(|m| {
-                m.keys().all(|k| k == "filename" || k == "caption")
-                    && m.get("filename")
-                        .and_then(Value::as_str)
-                        .is_some_and(|f| flynnos_links::filename_ok(f).is_ok())
-                    && m.get("caption").is_none_or(|c| {
-                        c.as_str().is_some_and(|t| {
-                            t.chars().count() <= flynnos_links::MAX_CAPTION
-                                && flynnos_links::display_text_ok(t)
+            let ok = flynnos_links::index::is_text_link_meta(m)
+                || m.as_object().is_some_and(|m| {
+                    m.keys().all(|k| k == "filename" || k == "caption")
+                        && m.get("filename")
+                            .and_then(Value::as_str)
+                            .is_some_and(|f| flynnos_links::filename_ok(f).is_ok())
+                        && m.get("caption").is_none_or(|c| {
+                            c.as_str().is_some_and(|t| {
+                                t.chars().count() <= flynnos_links::MAX_CAPTION
+                                    && flynnos_links::display_text_ok(t)
+                            })
                         })
-                    })
-            });
+                });
             if ok {
                 x.meta = Some(m.clone());
             } else {
@@ -1213,7 +1310,10 @@ impl<'a> Parser<'a> {
         };
         let top: Vec<String> = o
             .keys()
-            .filter(|k| !own.contains(&k.as_str()) && ks.field(k).is_some())
+            .filter(|k| {
+                !own.contains(&k.as_str())
+                    && (ks.field(k).is_some() || self.schema.create_alias(kind, k).is_some())
+            })
             .cloned()
             .collect();
         if top.is_empty() {
@@ -1241,6 +1341,49 @@ impl<'a> Parser<'a> {
         }
         out.insert("fields".into(), Value::Object(fields));
         out
+    }
+
+    /// Puts each create alias ([`Schema::create_alias`]) into the object
+    /// field it names, keeping the members already there.
+    fn fold_aliases(&mut self, kind: &str, fields: &mut FieldMap, path: &str) {
+        let found: Vec<(String, &'static str, &'static str)> = fields
+            .keys()
+            .filter_map(|k| {
+                let (into, member) = self.schema.create_alias(kind, k)?;
+                Some((k.clone(), into, member))
+            })
+            .collect();
+        for (name, into, member) in found {
+            let at = format!("{path}/{name}");
+            let Some(v) = fields.remove(&name) else {
+                continue;
+            };
+            if !v.is_string() {
+                self.bad(&at, format!("{name} is a string"));
+                continue;
+            }
+            let object = fields
+                .entry(into.to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            // an `into` that is no object is refused by its own type check
+            let Some(m) = object.as_object_mut() else {
+                continue;
+            };
+            match m.get(member) {
+                Some(had) if *had != v => self.problems.push(
+                    Problem::new(
+                        at,
+                        "invalid_argument",
+                        format!("{name} and {into}.{member} say different things"),
+                    )
+                    .fix(format!("give {name} once")),
+                ),
+                Some(_) => {}
+                None => {
+                    m.insert(member.to_owned(), v);
+                }
+            }
+        }
     }
 
     fn both_places(&mut self, path: &str, k: &str) {
@@ -1936,6 +2079,7 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let mut fields = self.fields_of(o.get("fields"), &format!("{path}/fields"));
+                self.fold_aliases(&kind, &mut fields, &format!("{path}/fields"));
                 // a resolution is not a stored field: it closes the new item
                 // (given beside fields, or inside them when the kind has no
                 // field of that name)
@@ -3693,7 +3837,9 @@ impl<'a> Sim<'a> {
             );
             return false;
         };
-        if it.voided {
+        // one an earlier op of this plan brought back is there again, so
+        // that the undo of a void can put its links back
+        if it.voided && !self.cur.get(&id).is_some_and(|c| !c.voided) {
             // voided, not undone: its history still reads (FT-1003)
             self.errp(
                 Problem::new(
@@ -3817,6 +3963,8 @@ impl<'a> Sim<'a> {
                             self.view.is_open(**c)
                                 && !self.closed(**c)
                                 && !self.cur.get(c).is_some_and(|x| x.voided)
+                                // moved elsewhere by this plan (FT-2006)
+                                && self.parent_of(Tgt::Item(**c)) == Some(Tgt::Item(parent))
                         })
                         .map(|c| self.id_s(*c))
                         .collect()
@@ -4830,6 +4978,7 @@ impl<'a> Sim<'a> {
             self.handles.insert(h.clone(), idx);
             self.failed_handles.remove(h);
         }
+        let from_text = self.text_links(&ks, fields, path);
         for (li, (ty, t)) in ltgt.iter().enumerate() {
             self.lchanges.push(Change::Add {
                 at: format!("{path}/links/{li}"),
@@ -4838,6 +4987,7 @@ impl<'a> Sim<'a> {
                 to: *t,
             });
         }
+        let by_hand = ltgt.clone();
         self.effects.push(Effect::Create {
             idx,
             kind: kind.to_owned(),
@@ -4845,6 +4995,13 @@ impl<'a> Sim<'a> {
             parent: ptgt,
             links: ltgt,
         });
+        for (ty, to) in from_text {
+            let t = Tgt::Item(to);
+            // one the op asked for by hand stays a hand-made link
+            if !by_hand.iter().any(|(y, x)| y == ty && *x == t) {
+                self.add_text_link(path, Tgt::New(idx), ty, t);
+            }
+        }
         // made closed: a resolution, or a status of the kind's done or
         // canceled group, closes the item in the same op (FT-346)
         let closing = match (resolution, &given_status) {
@@ -4962,6 +5119,36 @@ impl<'a> Sim<'a> {
             self.clear_stale_wait(&ks, &mut after, &set, &[]);
             after.extend(set);
             self.store_new_fields(path, idx, after)?;
+        }
+        // as `known_at_close` does for an item that already exists
+        if res.as_deref() == Some("done") && ks.field("known").is_some() {
+            let how = if self.owner { "confirmed" } else { "said" };
+            let mut after = self.new[idx].fields.clone();
+            let mut known = after
+                .get("known")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let typed = known.get("how").and_then(Value::as_str);
+            if typed != Some(how) {
+                // the word is replaced before the rules look (TK-020), so
+                // say so here, as a close of an existing item does
+                if let Some(t) = typed.filter(|t| !self.owner && *t != "said") {
+                    self.warnings.push(Warning {
+                        path: path.to_owned(),
+                        code: "how_is_the_servers",
+                        message: format!(
+                            "this create and close writes known how said, not {t}: a caller only says so; FlynnOS writes ran and seen, and confirmed is Flynn's"
+                        ),
+                        score: None,
+                        rule: None,
+                        gem: None,
+                    });
+                }
+                known.insert("how".into(), Value::String(how.into()));
+                after.insert("known".into(), Value::Object(known));
+                self.store_new_fields(path, idx, after)?;
+            }
         }
         self.new_closed.insert(idx);
         self.effects.push(Effect::CloseNew {
@@ -5578,11 +5765,182 @@ impl<'a> Sim<'a> {
                 set: eff_set,
                 unset: eff_unset,
             });
+            self.sync_text_links(path, id, &ks, &it.fields);
             let mut row = json!({"i": i, "op": "update", "at": path, "id": self.id_s(id), "from_version": format!("v:{}", expected.unwrap_or(0)), "changes": changes});
             if !mapped.is_empty() {
                 row["mapped"] = json!(mapped);
             }
             self.preview.push(row);
+        }
+    }
+
+    /// What an item's own fields name, of the items that exist and are not
+    /// voided, at most [`MAX_TEXT_LINKS`], with a warning when more are
+    /// named.
+    fn text_links(
+        &mut self,
+        ks: &KindSpec,
+        fields: &FieldMap,
+        path: &str,
+    ) -> Vec<(&'static str, u64)> {
+        let (out, named) = named_among(self.schema, ks, fields, |n| self.there(n));
+        if named > out.len() {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "links_capped",
+                message: format!(
+                    "the text names {named} items; the first {MAX_TEXT_LINKS} are linked, the rest are not (the text is unchanged)"
+                ),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+        }
+        out
+    }
+
+    /// Is item `id` not voided, as the plan has it so far?
+    fn there(&self, id: u64) -> bool {
+        self.cur
+            .get(&id)
+            .or_else(|| self.view.items.get(&id))
+            .is_some_and(|x| !x.voided)
+    }
+
+    /// Whether the text of the existing item `from` names `to` as a link of
+    /// type `ty`: only such a link may say it was made from the text.
+    fn text_names(&self, from: Tgt, ty: &str, to: Tgt) -> bool {
+        let (Tgt::Item(f), Tgt::Item(t)) = (from, to) else {
+            return false;
+        };
+        // the fields as the plan has them so far: an undo reverts the text in
+        // an op before the link's own
+        let Some(it) = self.cur.get(&f).or_else(|| self.view.items.get(&f)) else {
+            return false;
+        };
+        let Some(ks) = self.schema.kind(&it.kind) else {
+            return false;
+        };
+        if self.there(t) {
+            return named_among(self.schema, ks, &it.fields, |n| self.there(n))
+                .0
+                .iter()
+                .any(|(y, n)| *y == ty && *n == t);
+        }
+        // a voided item the text names: an undo puts such a link back
+        self.view.items.contains_key(&t)
+            && self
+                .schema
+                .derived_links(ks, &it.fields)
+                .iter()
+                .any(|(y, to)| *y == ty && parse_id(self.schema, to).is_ok_and(|n| n == t))
+    }
+
+    fn add_text_link(&mut self, path: &str, from: Tgt, ty: &str, to: Tgt) {
+        match from {
+            Tgt::Item(id) => {
+                if let Some(c) = self.cur.get_mut(&id)
+                    && let Tgt::Item(n) = to
+                {
+                    c.links.push(Link {
+                        ty: ty.to_owned(),
+                        to: n,
+                    });
+                }
+                self.link_src.insert(self.effects.len(), id);
+            }
+            Tgt::New(n) => self.new[n].links.push((ty.to_owned(), to)),
+        }
+        self.lchanges.push(Change::Add {
+            at: path.to_owned(),
+            from,
+            ty: ty.to_owned(),
+            to,
+        });
+        self.effects.push(Effect::Link {
+            from,
+            ty: ty.to_owned(),
+            to,
+            extra: LinkExtra {
+                meta: Some(json!({ TEXT_LINK_KEY: TEXT_LINK_VALUE })),
+                ..LinkExtra::default()
+            },
+        });
+    }
+
+    /// Keep a changed item's text links in step with what it names now:
+    /// add the new ones, and remove those this made that are no longer
+    /// named. Does nothing when what is named has not changed. A text link
+    /// somebody removed does not come back while the text keeps naming its
+    /// item; taking the id out and writing it again does bring it back.
+    fn sync_text_links(&mut self, path: &str, id: u64, ks: &KindSpec, before: &FieldMap) {
+        let Some(fields) = self.cur.get(&id).map(|c| c.fields.clone()) else {
+            return;
+        };
+        let written = self.schema.derived_links(ks, &fields);
+        if self.schema.derived_links(ks, before) == written {
+            return;
+        }
+        let want = self.text_links(ks, &fields, path);
+        let had = named_among(self.schema, ks, before, |n| self.there(n)).0;
+        let removed: BTreeSet<(String, u64)> = ref_of_id(id)
+            .map(|r| {
+                self.view
+                    .links
+                    .records()
+                    .filter(|l| l.from == r && l.from_text())
+                    .filter(|l| !l.live() || self.unlinked.contains(&l.no))
+                    .filter_map(|l| Some((l.ty.clone(), id_of_ref(&l.to)?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // a voided item the text still names keeps its link, for when it is
+        // back
+        let voided: Vec<(&str, u64)> = written
+            .iter()
+            .filter_map(|(ty, to)| Some((*ty, parse_id(self.schema, to).ok()?)))
+            .filter(|(_, n)| self.view.items.contains_key(n) && !self.there(*n))
+            .collect();
+        let stale: Vec<(u64, String, u64)> = ref_of_id(id)
+            .map(|r| {
+                self.view
+                    .links
+                    .out_of(&r)
+                    .into_iter()
+                    .filter(|l| l.live() && !self.unlinked.contains(&l.no) && l.from_text())
+                    .filter_map(|l| Some((l.no, l.ty.clone(), id_of_ref(&l.to)?)))
+                    .filter(|(_, ty, to)| {
+                        let same = |(y, n): &(&str, u64)| *y == ty.as_str() && n == to;
+                        !want.iter().any(same) && !voided.iter().any(same)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (no, ty, to) in stale {
+            self.unlinked.insert(no);
+            if let Some(c) = self.cur.get_mut(&id) {
+                c.links.retain(|l| !(l.ty == ty && l.to == to));
+            }
+            self.lchanges.push(Change::Remove {
+                at: path.to_owned(),
+                from: Tgt::Item(id),
+                ty: ty.clone(),
+                to: Tgt::Item(to),
+            });
+            self.link_src.insert(self.effects.len(), id);
+            self.effects.push(Effect::Unlink {
+                id,
+                ty,
+                to,
+                lk: crate::ids::make_id(flynnos_links::LINK_PREFIX, no),
+            });
+        }
+        for (ty, to) in want {
+            let (f, t) = (Tgt::Item(id), Tgt::Item(to));
+            let taken_off = had.contains(&(ty, to)) && removed.contains(&(ty.to_owned(), to));
+            if to != id && !taken_off && !self.link_exists(f, ty, t, None) {
+                self.add_text_link(path, f, ty, t);
+            }
         }
     }
 
@@ -5907,19 +6265,22 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().voided = true;
         self.effects.push(Effect::Void { id });
         // links stay stored and are listed as dangling until unlinked
-        let live: Vec<(u64, String)> = self
+        let live: Vec<(u64, bool, String)> = self
             .view
             .links_out(id)
             .into_iter()
             .chain(self.view.backlinks(id))
             .filter(|r| !self.unlinked.contains(&r.no))
-            .map(|r| (r.no, format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to)))
+            .map(|r| {
+                let row = format!("LK-{} {} {} {}", r.no, r.from, r.ty, r.to);
+                (r.no, r.from_text(), row)
+            })
             .collect();
         let at = self.preview.len();
         self.preview.push(json!({"i": i, "op": "void", "at": path, "id": self.id_s(id), "open_children": open_children}));
         let mut unlinked = Vec::new();
         let mut dangling = Vec::new();
-        for (no, row) in live {
+        for (no, from_text, row) in live {
             // an attachment link goes too: left behind it would dangle in
             // every brief; the file stays stored (FT-1057)
             if unlink {
@@ -5927,7 +6288,8 @@ impl<'a> Sim<'a> {
                 // shown as its own preview row (FT-559)
                 self.unlink_lk(i, path, no);
                 unlinked.push(row);
-            } else {
+            } else if !from_text {
+                // a text link is derived: hidden with the item, back with it
                 dangling.push(row);
             }
         }
@@ -6316,8 +6678,21 @@ impl<'a> Sim<'a> {
             }
             Ref::Handle(_) => self.resolve(from, &format!("{path}/from"), i),
         };
+        // the text-link mark is not an attachment's meta: it is taken only
+        // for a link the source's own text names
+        let marked = extra
+            .meta
+            .as_ref()
+            .is_some_and(flynnos_links::index::is_text_link_meta);
         // the target of a link is referenced, not changed: its version is not read
         let t = match to {
+            // an undo puts a text link back on an item voided since; what
+            // the text names is checked below
+            LinkEnd::Ref(Ref::Id(n))
+                if marked && self.view.items.contains_key(n) && !self.there(*n) =>
+            {
+                Some(Tgt::Item(*n))
+            }
             LinkEnd::Ref(r) => self.resolve_r(r, &format!("{path}/to"), i, false),
             // outside the store: nothing to resolve; the source stands in
             LinkEnd::Ext(_) => f,
@@ -6347,6 +6722,14 @@ impl<'a> Sim<'a> {
                 None => return,
             },
         };
+        if marked && (ext.is_some() || !self.text_names(f, ty, t)) {
+            self.err(
+                format!("{path}/meta"),
+                "invalid_argument",
+                "only a link the item's own text names can say it was made from the text",
+            );
+            return;
+        }
         let probs = flynnos_links::check::check_shape(
             &self.table,
             &self.ns,
@@ -6362,7 +6745,7 @@ impl<'a> Sim<'a> {
                     .as_ref()
                     .and_then(|m| m.get("filename"))
                     .and_then(Value::as_str),
-                has_meta: extra.meta.is_some(),
+                has_meta: extra.meta.is_some() && !marked,
             },
         );
         if !probs.is_empty() {
@@ -6973,6 +7356,90 @@ impl<'a> Sim<'a> {
         self.link_problems(probs);
     }
 
+    /// What a done close writes into `known` (how the outcome is known), for
+    /// a kind that has the field; `None` when nothing is to be written. A
+    /// caller only ever says so (`said`; the owner `confirmed`): a stronger
+    /// word the caller typed is written back as that, with a warning. What
+    /// FlynnOS settled since the last reopen is kept, and what Flynn wrote is
+    /// never rewritten (TK-019 warns at the write that types a word).
+    fn known_at_close(
+        &mut self,
+        path: &str,
+        id: u64,
+        resolution: &Option<String>,
+    ) -> Option<Value> {
+        if resolution.as_deref() != Some("done") {
+            return None;
+        }
+        let it = self.cur.get(&id)?;
+        self.schema.kind(&it.kind)?.field("known")?;
+        let held = it.fields.get("known").cloned();
+        // who wrote the value the ledger holds, when no earlier step of this
+        // plan changed it, and whether a reopen came after (this plan's own
+        // reopen included)
+        let stored = self.view.items.get(&id);
+        let mut reopened = stored.is_some_and(|s| s.closed.is_some());
+        let writer = stored
+            .filter(|s| s.fields.get("known") == held.as_ref())
+            .and_then(|s| {
+                for h in s.history.iter().rev() {
+                    match &h.ev {
+                        crate::model::Event::Reopened { .. } => {
+                            reopened = true;
+                            continue;
+                        }
+                        crate::model::Event::Created { fields, .. }
+                            if fields.contains_key("known") => {}
+                        crate::model::Event::Patched { set, .. }
+                        | crate::model::Event::KindChanged { set, .. }
+                            if set.contains_key("known") => {}
+                        _ => continue,
+                    }
+                    let blob = &self.view.journal.get(&h.meta.rc)?.blob;
+                    let get = |k: &str| blob.get(k).and_then(Value::as_str);
+                    return Some((get("role")?, get("channel")));
+                }
+                None
+            });
+        if let Some((role, channel)) = writer {
+            let flynn = role == "owner" || (role == "human" && channel == Some("web"));
+            if !reopened && ((flynn && !self.owner) || role == "connector") {
+                return None;
+            }
+        }
+        let how = if self.owner { "confirmed" } else { "said" };
+        let mut new = serde_json::Map::new();
+        new.insert("how".into(), Value::String(how.into()));
+        if let Some(r) = held.as_ref().and_then(|k| k.get("ref")) {
+            new.insert("ref".into(), r.clone());
+        }
+        let new = Value::Object(new);
+        if held.as_ref() == Some(&new) {
+            return None;
+        }
+        let typed = held
+            .as_ref()
+            .and_then(|k| k.get("how"))
+            .and_then(Value::as_str);
+        // a value FlynnOS wrote before a reopen is only stale, not typed
+        let from_flynnos = writer.is_some_and(|(role, _)| role == "connector");
+        if !self.owner && !from_flynnos && typed.is_some_and(|t| t != "said") {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "how_is_the_servers",
+                message: format!(
+                    "{} closes with known how said, not {}: a caller only says so; FlynnOS writes ran and seen, and confirmed is Flynn's",
+                    self.id_s(id),
+                    typed.unwrap_or_default()
+                ),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+        }
+        Some(new)
+    }
+
     fn close(
         &mut self,
         i: usize,
@@ -7112,6 +7579,7 @@ impl<'a> Sim<'a> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.closed_from.insert(id, had);
+        let known = self.known_at_close(path, id, resolution);
         if let Some((_, st)) = &status_set {
             let ks = self
                 .cur
@@ -7133,7 +7601,23 @@ impl<'a> Sim<'a> {
             for u in &unset {
                 c.fields.remove(u);
             }
+            if let Some(k) = &known {
+                c.fields.insert("known".into(), k.clone());
+                set.insert("known".into(), k.clone());
+            }
             self.effects.push(Effect::Patch { id, set, unset });
+        } else if let Some(k) = known {
+            self.cur
+                .get_mut(&id)
+                .unwrap()
+                .fields
+                .insert("known".into(), k.clone());
+            let set = FieldMap::from_iter([("known".to_owned(), k)]);
+            self.effects.push(Effect::Patch {
+                id,
+                set,
+                unset: Vec::new(),
+            });
         }
         self.cur.get_mut(&id).unwrap().closed = Some(crate::model::Closed {
             resolution: resolution.clone(),
@@ -7210,6 +7694,17 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().closed = None;
         self.effects.push(Effect::Reopen { id });
         let mut row = json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)});
+        // a reopened "done" was wrong: `confirmed` goes with it, and only
+        // Flynn's own close sets it again
+        let unconfirmed = it
+            .as_ref()
+            .and_then(|it| it.fields.get("known"))
+            .filter(|k| k.get("how").and_then(Value::as_str) == Some("confirmed"))
+            .cloned()
+            .map(|mut k| {
+                k["how"] = json!("said");
+                k
+            });
         // back to the named status, else the open status it had before the
         // close, else the kind's own reopen status
         let target = status
@@ -7219,24 +7714,25 @@ impl<'a> Sim<'a> {
                 let (it, ks) = (it.as_ref()?, ks.as_ref()?);
                 self.schema.reopen_status(ks, &it.fields)
             });
+        let mut set = FieldMap::new();
         if let Some(it) = it
             && let Some(st) = target
             && it.fields.get("status").and_then(Value::as_str) != Some(st.as_str())
         {
             let from = it.fields.get("status").cloned();
-            self.cur
-                .get_mut(&id)
-                .unwrap()
-                .fields
-                .insert("status".into(), Value::String(st.clone()));
-            let mut set = FieldMap::new();
             set.insert("status".into(), Value::String(st.clone()));
+            row["status"] = json!({"from": from, "to": st});
+        }
+        if let Some(k) = unconfirmed {
+            set.insert("known".into(), k);
+        }
+        if !set.is_empty() {
+            self.cur.get_mut(&id).unwrap().fields.extend(set.clone());
             self.effects.push(Effect::Patch {
                 id,
                 set,
                 unset: Vec::new(),
             });
-            row["status"] = json!({"from": from, "to": st});
         }
         self.preview.push(row);
     }

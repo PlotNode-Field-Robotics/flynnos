@@ -89,6 +89,7 @@ pub fn collect() -> Vec<Item> {
     config(&mut v);
     web_screens(&mut v);
     guides(&mut v);
+    programs(&mut v);
     v.sort_by_key(Item::key);
     let mut seen = std::collections::BTreeSet::new();
     for i in &v {
@@ -276,6 +277,14 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
             .mentioning(k.fields.iter().map(|f| f.name.clone())),
         );
     }
+    for status in flynnos_projects::kinds::PROJECT_STATUSES {
+        v.push(Item::new(
+            "status",
+            format!("project.{status}"),
+            format!("status `{status}` of `project`"),
+            format!("kind=project status={status} group=stored"),
+        ));
+    }
     for k in flynnos_tickets::kinds::KINDS {
         for (status, group) in k.statuses {
             v.push(Item::new(
@@ -298,7 +307,7 @@ fn kinds(v: &mut Vec<Item>, schema: &dyn Schema) {
             format!("kind=stage status={status} group={group}"),
         ));
     }
-    for l in schema.link_types() {
+    for l in schema.link_table().rules() {
         v.push(Item::new(
             "link-type",
             l.name.clone(),
@@ -481,6 +490,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
     ),
     (
+        "now",
+        "/now",
+        "Now: what waits on you, then who is doing what and why each one is waiting, stuck ones in red (read only)",
+    ),
+    (
         "devices",
         "/devices",
         "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",
@@ -489,6 +503,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "guides",
         "/guides",
         "Guides: step-by-step setups for a bench instrument (the OWON meter first), the key or jack lit on its panel picture",
+    ),
+    (
+        "kora",
+        "/kora",
+        "Kora: what is wrong, on which device, what to do and since when; snooze its phone notices",
     ),
     (
         "loops",
@@ -580,10 +599,16 @@ fn web_screens(v: &mut Vec<Item>) {
 
 /// Guides that stand alone, each one a page of its own (the owner's yes for
 /// each row is given with its page).
-const GUIDES: &[(&str, &str)] = &[(
-    "add a device",
-    "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
-)];
+const GUIDES: &[(&str, &str)] = &[
+    (
+        "add a device",
+        "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
+    ),
+    (
+        "standing yes",
+        "A standing yes: the rule that answers one kind of question for the owner, how it is proposed, when it stops, and what it never covers",
+    ),
+];
 
 fn guides(v: &mut Vec<Item>) {
     for (id, what) in GUIDES {
@@ -593,6 +618,41 @@ fn guides(v: &mut Vec<Item>) {
             *what,
             format!("guide {id}: {what}"),
         ));
+    }
+}
+
+/// Command pages of programs that register no commands, each one a page of its
+/// own (the owner's yes, 2026-12-30). Id, and what it is.
+const PROGRAMS: &[(&str, &str)] = &[
+    ("tentacle", "tentacle: Kora's probe on each device"),
+    (
+        "tentacle-act",
+        "tentacle-act: the root helper for signed orders",
+    ),
+    (
+        "tentacle-fleet",
+        "tentacle-fleet: updates every device's Tentacle",
+    ),
+    (
+        "flynnos-preview",
+        "flynnos-preview: thumbnails and text from stored files",
+    ),
+    ("eg4-reader", "eg4-reader: EG4 inverters to Home Assistant"),
+    ("sok-reader", "sok-reader: a SOK battery to Home Assistant"),
+    (
+        "eero-reader",
+        "eero-reader: the eero network to Home Assistant",
+    ),
+    (
+        "ecoflow-reader",
+        "ecoflow-reader: an EcoFlow power station to Home Assistant",
+    ),
+];
+
+/// The spec keeps the `host:` text the pages were stamped with.
+fn programs(v: &mut Vec<Item>) {
+    for (id, what) in PROGRAMS {
+        v.push(Item::new("command", *id, *what, format!("host: {what}")));
     }
 }
 

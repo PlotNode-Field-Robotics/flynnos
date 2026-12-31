@@ -2,7 +2,7 @@
 id: build
 kind: item-kind
 summary: A piece of software to make, with a done-when checklist, its repository and its pull requests
-spec_hash: 79f504d271344267
+spec_hash: 6842cc9545cbf953
 ---
 
 # build
@@ -19,7 +19,11 @@ Besides the fields every ticket has, a build has three:
 | `acceptance` | A checklist of what must be true when it is done. Up to 30 entries, each `{"text":"...","done":false}` with text up to 200 characters. |
 | `prs` | The pull requests, as a list of up to 20 short texts such as a number or a link. |
 
-The shared fields are `subject`* (one line, at most 80 characters), `status`, `category`, `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. [task](../item-kind/task.md) explains each. Only `subject` is required.
+An entry may also carry `check` (how FlynnOS could tell: `merged`, `live`, `ci_green:<n>` or `kora_quiet:<kind>:<days>`, with `n` and `days` from 1 to 999), `due` (a date), `how` (`said`, `ran`, `seen` or `confirmed`) and `ref` (up to 200 characters). All four are optional.
+
+The shared fields are `subject`* (one line, at most 80 characters), `status`, `category`, `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. [task](../item-kind/task.md) explains each. Only `subject` is required.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 
@@ -65,7 +69,7 @@ The code is written and is being checked. It still counts as work in progress: t
 ### waiting
 <!-- gem: status/build.waiting | 2b4eab6a9fb90902 -->
 
-The build is stuck on something that is not code, such as an answer from Flynn, a decision or hardware. Name it in `waiting_on`; with it empty FlynnOS refuses the change (rule `TK-002`). Use `owner` when only Flynn can unblock it: the build then shows in the lane that needs him.
+The build is stuck on something that is not code, such as an answer from Flynn, a decision or hardware. Name it in `waiting_on`; with it empty FlynnOS refuses the change (rule `TK-002`). Use `owner` when only Flynn can unblock it: the build then shows in the lane that needs him, unless its `start` is still ahead (he put it off until then), or it only waits on an asked question, which is then the thing listed.
 
 ```
 {"op":"update","id":"FT-52","expected_version":"v:5","set":{"status":"waiting","waiting_on":"owner"}}

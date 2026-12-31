@@ -88,18 +88,21 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. Pass model (your model id). A brief without session mints one; send it with every call (or writes are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: full rules you hold; if current, only safety rules come. budget aims tokens, rules too. Read-only.".into(),
+            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. Without session one is minted; send it on every call, else writes warn. Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: full rules you hold; if current, only safety rules come. budget aims tokens, rules too. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A marker like \"m:120\" from a brief; omit for changes since your last."},
+                "since":{"type":"string","description":"Marker like \"m:120\"; default: your last."},
                 "focus":{"type":"string"},
-                "model":{"type":"string"},
+                "model":{"type":"string","description":"Your harness's model id, not a guess."},
+                "work":{"type":"string"},
+                "client_session":{"type":"string"},
+                "lost_context":{"type":"boolean"},
                 "mode":{"enum":["session"]},
                 "budget":{"type":"integer","minimum":500,"maximum":50000},
                 "rules_v":{"type":"string"},
                 "reconcile":{"type":"object","additionalProperties":false,"properties":{
                     "ack":{"type":"array","items":{"type":"string"}},
-                    "check":{"type":"array","items":{"type":"string","description":"Id at the version read, like \"FT-12@v:3\"."},"description":"Compare with what you read: stale, current, unknown or invalid."},
-                    "wake":{"type":"string","description":"Wake version you hold, like \"wake-1\"."}}}
+                    "check":{"type":"array","items":{"type":"string","description":"Like \"FT-12@v:3\"."},"description":"Still current?"},
+                    "wake":{"type":"string","description":"Wake version, like \"wake-1\"."}}}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },
@@ -178,7 +181,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "plan",
             title: "Plan a batch of changes (preview, nothing is written)",
-            description: "Preview (dry run) up to 200 ops (50 creates, 100 links), to check before doing; nothing is written. ops: create, capture, update, move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device, kora_score, kora_miss (each alone), ask. Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where instead of id). Returns plan_id (single use, expires) and apply call. Update, move, close, reopen, void, unlink need expected_version from a read; tag, untag, link do not. for_each {values, template}: an op per value ({i}, {value}; objects: {value.key}). New ids: \"as\":\"$a\".".into(),
+            description: "Preview (dry run) up to 200 ops (50 creates, 100 links), to check before doing; nothing is written. ops: create, add_asset, capture, update, move, link, unlink, close, reopen, void, tag, untag, for_each, undo, comment (or note on close/update), device, kora_score, kora_miss (each alone), ask. Examples: {\"op\":\"create\",\"kind\":\"bug\",\"subject\":\"...\"} (fields top level or in fields); {\"op\":\"update\",\"id\":\"FT-5\",\"expected_version\":\"v:2\",\"set\":{...}}; {\"op\":\"close\",\"where\":{\"filter\":{...}}} (where, not id). Returns plan_id (single use, expires), apply call. Update, move, close, reopen, void, unlink need expected_version from a read; tag, untag, link do not. for_each {values, template}: an op per value ({i}, {value}; objects: {value.key}). New ids: \"as\":\"$a\".".into(),
             schema: obj(json!({
                 "ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},
                 "claim":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}},"description":"Claim you hold, if the items are claimed."},
@@ -189,18 +192,20 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "apply",
             title: "Apply a plan (all or nothing)",
-            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, under one idempotency_key. If anything the plan read changed, nothing is written and you get a conflict. Same key retries safely. Example without a plan: ops (merge-safe: capture, a reading, a status_update create, tag/untag/link by id, comments, or only mark_seen; read-only device ops) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-<new key>\"}. One guarded update, close or reopen goes in ops too: {op,id,expected_version,set (update)}; comments may ride. Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes.".into(),
+            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, under one idempotency_key. If anything the plan read changed, nothing is written and you get a conflict. Same key retries safely. Example without a plan: ops (merge-safe: add_asset (new asset), capture, a reading, a status_update create, tag/untag/link by id, comments, or only mark_seen; read-only device ops) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-<new key>\"}. One guarded update, close or reopen goes in ops too: {op,id,expected_version,set (update)}; comments may ride. Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes.".into(),
             schema: obj(json!({"plan_id":{"type":"string"},"ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},"claim":{"type":"object"},"release_after":{"type":"boolean"},"expect_rows":{"type":"integer"},"idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: true, idempotent: true, write: true, always_load: true,
         },
         ToolDef {
             name: "claim",
             title: "Claim items (a lease) or renew one",
-            description: "Claim (lock, reserve, take, assign, own) items with a lease so others cannot change them until it expires. Returns claim id, a token (keep it) and a generation per item. Same idempotency_key: same token while the lease lives (memory only). Writes to claimed items must present the claim; a lapsed lease someone else took is stale_generation. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-<new key>\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},\"idempotency_key\":\"k-<new key>\"}.".into(),
+            description: "Claim (lock, reserve, take, assign, own) items with a lease: others cannot change them until it expires. Returns claim id, token (keep it), generations. Same idempotency_key: same token while leased, until a restart. Writes to claimed items need the claim; a lapsed lease another took is stale_generation. paths (file, dir/**), devices: what you touch. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-<new key>\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},...}.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
-                "ttl_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Lease length (default 900)."},
+                "ttl_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Default 900."},
                 "note":{"type":"string","maxLength":200},
+                "paths":{"type":"array","items":{"type":"string"},"maxItems":20},
+                "devices":{"type":"array","items":{"type":"string"},"maxItems":10},
                 "renew":{"type":"object","additionalProperties":false,"required":["id","token"],"properties":{"id":{"type":"string"},"token":{"type":"string"}}},
                 "idempotency_key": key_prop()
             }), vec!["idempotency_key"]),
@@ -215,6 +220,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
                 "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why; shown in each item's history. waiting needs WAKE: <if> -> <step>."},
                 "disposition":{"type":"string","enum":crate::writes::RELEASE_DISPOSITIONS},
+                "wake":{"type":"object","description":"{on,ref,then,by}"},
                 "idempotency_key": key_prop()}), vec!["disposition","idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },
@@ -225,6 +231,7 @@ pub fn catalog() -> Vec<ToolDef> {
             schema: obj(json!({
                 "id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000},
                 "comments":{"type":"array","minItems":1,"maxItems":50,"description":"Many comments at once; instead of id and body.","items":{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000}}}},
+                "reverses":{"type":"string","description":"cm-N or rc-N it takes back."},
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },
@@ -244,7 +251,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device",
             title: "Work on Flynn's devices over SSH",
-            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS logs in: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"<device>\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check (waits wait_s) or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
+            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS logs in: never ask Flynn for addresses or keys. do list: devices, up or off, how to add one. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"<device>\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Busy device: queued. Slower than wait_s: continues, job J-41; check (waits wait_s) or stop by number, from any chat. do accept: only after Flynn's yes for that device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
             schema: obj(json!({
                 "do":{"enum":["list","run","check","stop","accept"]},
                 "device":{"type":"string","maxLength":120},
@@ -279,13 +286,14 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "home_assistant",
             title: "Home Assistant",
-            description: "Everything in Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (with name: its arguments). do tool: run one. do ws: any WebSocket command, like trace/list, supervisor/api. do rest: \"GET /api/states\"; save an automation: \"POST /api/config/automation/config/<id>\". do card: add/replace/remove one dashboard card, name its url_path: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Example: {\"do\":\"ws\",\"name\":\"call_service\",\"args\":{\"domain\":\"light\",\"service\":\"turn_on\",\"target\":{\"entity_id\":\"light.porch\"}},\"why\":\"asked\"}. Saving overwrites: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
+            description: "Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (name: args). do tool: run one. do ws: trace/list, call_service (domain, service turn_on, target). do rest: \"GET /api/states\"; save: \"POST /api/config/automation/config/<id>\". do patch (that path, script, scene): change values: {\"edits\":[{\"at\":\"/actions/0/delay\",\"value\":5}]}; dry_run false saves. do card: add/replace/remove a card (name: url_path). Example: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Saves overwrite: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
             schema: obj(json!({
-                "do":{"enum":["tools","tool","ws","rest","card"]},
+                "do":{"enum":["tools","tool","ws","rest","card","patch"]},
                 "name":{"type":"string","maxLength":2000},
                 "args":{"type":"object"},
                 "why":{"type":"string","maxLength":200,"description":"Needed for changes."},
-                "match":{"type":"string","maxLength":120,"description":"Keep only list entries holding this text."},
+                "match":{"type":"string","maxLength":120,"description":"Keep entries with this text."},
+                "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Keep: /flow_id"},
                 "max_bytes":{"type":"integer"}
             }), vec!["do"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: true,

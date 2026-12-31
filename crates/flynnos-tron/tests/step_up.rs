@@ -306,3 +306,28 @@ fn an_mcp_agent_never_becomes_an_owner() {
         .unwrap_err();
     assert_eq!(codes(&r), ["not_permitted"]);
 }
+
+/// A list of confirms is for proposed rules that each name their version
+/// (FT-483): without versions, or on anything else, the whole list is refused
+/// before any passkey prompt, and nothing is written.
+#[test]
+fn a_list_of_confirms_that_are_not_versioned_rules_is_refused() {
+    let t = boot();
+    changed_by(&t, &agent());
+    let v = ver(&t, "FT-1");
+    for list in [
+        json!([{"op":"confirm","id":"FT-1","expected_version":v},{"op":"confirm","id":"FT-2","expected_version":"v:1"}]),
+        json!([{"op":"void","id":"FT-1","expected_version":v},{"op":"void","id":"FT-2","expected_version":"v:1"}]),
+        // one op alone, on what is not a proposed rule or procedure
+        json!([{"op":"void","id":"FT-1","expected_version":v}]),
+        json!([{"op":"confirm","id":"FT-1","expected_version":v}]),
+    ] {
+        assert!(
+            t.apply_inline(&step_up(), &list, "k-rule-list").is_err(),
+            "{list}"
+        );
+        let r = t.plan(&step_up(), &list, None).unwrap_err();
+        assert_eq!(codes(&r), ["not_permitted"], "{list}");
+    }
+    assert_eq!(status(&t, "FT-1"), json!("doing"), "nothing was written");
+}

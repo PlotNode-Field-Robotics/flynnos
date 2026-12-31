@@ -1,0 +1,23 @@
+{
+  "failure": 1,
+  "wrong": "The lead's context was summarised and the working agreement was lost.",
+  "epic": {
+    "subject": "Synthetic lantern push",
+    "orders": [
+      "no ticket per finding",
+      "no pull requests this wave"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Trim lantern wicks",
+      "acceptance": [
+        "wicks are trimmed",
+        "the trim is checked"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 3,
+  "words": "keep the brass lanterns"
+}

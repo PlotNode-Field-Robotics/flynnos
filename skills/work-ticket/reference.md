@@ -1,6 +1,6 @@
 # Work a ticket: reference
 
-Rests on: RL-15, RL-25, RL-51, RL-69, RL-72, RL-88, F-062.3, CLAUDE.md (PR flow).
+Rests on: RL-15, RL-25, RL-51, RL-72, RL-88, RL-94, F-062.3, CLAUDE.md (PR flow).
 
 ## Calls
 
@@ -9,7 +9,7 @@ Rests on: RL-15, RL-25, RL-51, RL-69, RL-72, RL-88, F-062.3, CLAUDE.md (PR flow)
 - Update: `apply {"ops":[{"op":"update","id":"FT-123","expected_version":"v:2","set":{"status":"doing"}}],"idempotency_key":"k-..."}`; take `expected_version` from your last read.
 - Comment: `comment {"id":"FT-123","body":"PR 7 opened; CI running."}`. Comments are never locked.
 - Close: a `close` op with a resolution, and a comment naming the PR. A claimed item's writes must present the claim.
-- Release: `release {"claim":"cl-3","token":"<token>","reason":"done"}`.
+- Release: `release {"claim":"cl-3","token":"<token>","disposition":"done","reason":"merged in PR 7","idempotency_key":"k-..."}`.
 
 The tokens above are placeholders. A real token never goes in a file, comment, commit or log.
 
@@ -19,9 +19,10 @@ All of these, in the ticket (the same list `review` checks and a later merge too
 
 - the PR is linked to the ticket;
 - CI (`ci`) is green on the merged commit;
-- a reviewer who is not the author reviewed it (RL-69);
+- it was reviewed as RL-94 says;
 - the ticket is closed and its closing comment names the PR (RL-88);
-- every follow-up is a ticket or an open loop, not a sentence in a chat.
+- every done-line of the work order is answered in `return_work`;
+- every follow-up is a ticket, not a sentence in a chat (RL-93).
 
 ## New tickets you create
 

@@ -8,7 +8,6 @@
 use flynnos_links::{LinkBody, LinkIndex, LinkRecord, Ref, Removal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use trail::{Entry, Projection};
 
@@ -363,42 +362,155 @@ pub struct DeviceActionRec {
 /// reads them back from it.
 pub const DEVICE_FULL: u64 = 2_000;
 
+/// What the read model keeps of every device action: a [`DeviceActionRec`]
+/// without its long texts (`args`, `why`, `summary`, `snapshot`), which only
+/// [`DeviceActionState::full_rec`] gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceActionRow {
+    pub phase: String,
+    pub device: String,
+    pub action: String,
+    pub version: u32,
+    pub risk: String,
+    pub plan: String,
+    pub args_hash: String,
+    pub hold: String,
+    pub fence: u64,
+    pub intent: Option<u64>,
+    pub ok: Option<bool>,
+    pub code: Option<String>,
+    pub snapshot_hash: Option<String>,
+    /// `args.limit_s`, kept so that asking whether a command is past its time
+    /// limit needs nothing read back.
+    pub limit_s: Option<u64>,
+}
+
+/// The long texts of a [`DeviceActionRec`].
+#[derive(Clone, Debug, PartialEq)]
+struct DeviceTexts {
+    args: Option<Value>,
+    why: String,
+    summary: Option<String>,
+    snapshot: Option<Value>,
+}
+
 /// A device action as the read model keeps it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceActionState {
     pub no: u64,
     pub seq: u64,
     pub meta: Meta,
-    /// Complete only while `trimmed` is false: read `args`, `why`, `summary`
-    /// and `snapshot` through [`DeviceActionState::full_rec`].
-    pub rec: DeviceActionRec,
-    pub trimmed: bool,
+    pub rec: DeviceActionRow,
+    /// `None` once trimmed.
+    texts: Option<Box<DeviceTexts>>,
 }
 
+/// The ledger record of a trimmed device action could not be read back. It
+/// was read when the read model was folded, so this is a fault of the server,
+/// not of the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    pub no: u64,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "internal error: the ledger record of device action {} cannot be read",
+            self.no
+        )
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
 impl DeviceActionState {
+    /// As it is folded from the ledger, with its texts.
+    pub fn new(no: u64, seq: u64, meta: Meta, rec: &DeviceActionRec) -> DeviceActionState {
+        let r = rec.clone();
+        DeviceActionState {
+            no,
+            seq,
+            meta,
+            rec: DeviceActionRow {
+                limit_s: r.args.as_ref().and_then(|a| a["limit_s"].as_u64()),
+                phase: r.phase,
+                device: r.device,
+                action: r.action,
+                version: r.version,
+                risk: r.risk,
+                plan: r.plan,
+                args_hash: r.args_hash,
+                hold: r.hold,
+                fence: r.fence,
+                intent: r.intent,
+                ok: r.ok,
+                code: r.code,
+                snapshot_hash: r.snapshot_hash,
+            },
+            texts: Some(Box::new(DeviceTexts {
+                args: r.args,
+                why: r.why,
+                summary: r.summary,
+                snapshot: r.snapshot,
+            })),
+        }
+    }
+
     /// Let go of the long texts. The ledger still has them.
     fn trim(&mut self) {
-        self.rec.args = None;
-        self.rec.why = String::new();
-        self.rec.summary = None;
-        self.rec.snapshot = None;
-        self.trimmed = true;
+        self.texts = None;
+    }
+
+    /// Have the long texts been let go of here?
+    pub fn trimmed(&self) -> bool {
+        self.texts.is_none()
+    }
+
+    /// The record as it was written while its texts are still held here;
+    /// `None` once it was trimmed.
+    pub fn held_rec(&self) -> Option<DeviceActionRec> {
+        let r = self.rec.clone();
+        let t = (**self.texts.as_ref()?).clone();
+        Some(DeviceActionRec {
+            phase: r.phase,
+            device: r.device,
+            action: r.action,
+            version: r.version,
+            risk: r.risk,
+            plan: r.plan,
+            args: t.args,
+            args_hash: r.args_hash,
+            why: t.why,
+            hold: r.hold,
+            fence: r.fence,
+            intent: r.intent,
+            ok: r.ok,
+            code: r.code,
+            summary: t.summary,
+            snapshot: t.snapshot,
+            snapshot_hash: r.snapshot_hash,
+        })
     }
 
     /// The record as it was written, from `ledger` when it was trimmed here.
-    /// `ledger` is the one this read model was folded from. Were its record
-    /// unreadable (it was read when folded), the trimmed one is returned.
-    pub fn full_rec(&self, ledger: &disc::State) -> Cow<'_, DeviceActionRec> {
-        if self.trimmed
-            && let Some(r) = ledger.record(self.seq)
-            && let Ok(Payload {
-                ev: Event::DeviceAction { rec, .. },
-                ..
-            }) = serde_json::from_slice(&r.payload)
-        {
-            return Cow::Owned(*rec);
+    /// `ledger` is the one this read model was folded from. Never a record
+    /// with blanks in it: a caller that writes from this must write nothing
+    /// on `Err`.
+    pub fn full_rec(&self, ledger: &disc::State) -> Result<DeviceActionRec, Unreadable> {
+        if let Some(r) = self.held_rec() {
+            return Ok(r);
         }
-        Cow::Borrowed(&self.rec)
+        let lost = Unreadable { no: self.no };
+        let r = ledger.record(self.seq).ok_or(lost)?;
+        match serde_json::from_slice::<Payload>(&r.payload) {
+            Ok(Payload {
+                ev: Event::DeviceAction { no, rec },
+                ..
+            }) if no == self.no => Ok(*rec),
+            _ => Err(lost),
+        }
     }
 }
 
@@ -1670,16 +1782,8 @@ impl Projection for ItemsProjection {
                 v.next_jn = v.next_jn.max(no + 1);
             }
             Event::DeviceAction { no, rec } => {
-                v.device_actions.insert(
-                    *no,
-                    DeviceActionState {
-                        no: *no,
-                        seq: e.seq,
-                        meta: m,
-                        rec: (**rec).clone(),
-                        trimmed: false,
-                    },
-                );
+                v.device_actions
+                    .insert(*no, DeviceActionState::new(*no, e.seq, m, rec));
                 // numbers are handed out one by one, so each new action
                 // pushes one out of the whole ones
                 if let Some(old) = no

@@ -63,9 +63,9 @@ export class PlanDiffers extends Error {}
  * stop it. Answers what the
  * apply answered.
  */
-export async function asOwner<R = unknown>(op: Record<string, unknown>, reason: string, shown?: string[], recheck?: (plan: object) => Promise<void>): Promise<R> {
+export async function asOwner<R = unknown>(op: Record<string, unknown> | Record<string, unknown>[], reason: string, shown?: string[], recheck?: (plan: object) => Promise<void>): Promise<R> {
   needPasskeys();
-  const env: CommandEnvelope = { v: 1, mode: 'plan', ops: [op], idempotency_key: newKey(), reason };
+  const env: CommandEnvelope = { v: 1, mode: 'plan', ops: Array.isArray(op) ? op : [op], idempotency_key: newKey(), reason };
   const p = await postJson<{ plan_id: string; preview?: { op?: string; id?: string }[]; step_up: RequestOptionsReply }>('/owner/begin', env);
   if (shown) {
     // one row per item; an op on several items also has a summary row first (op `bulk`, no id)
@@ -76,6 +76,27 @@ export async function asOwner<R = unknown>(op: Record<string, unknown>, reason: 
   const out = await getAssertion(p.step_up);
   return await confirmed(
     postJson<R>('/owner/finish', {
+      plan_id: p.plan_id,
+      idempotency_key: newKey(),
+      assertion: { challenge_id: p.step_up.challenge_id, ...out },
+    }),
+  );
+}
+
+/**
+ * One passkey check for a list of asset confirms (FT-2012), each naming the
+ * version shown. The server leaves out those that changed since and names
+ * them: `left` is told before the passkey is asked for.
+ */
+export async function confirmAssets(assets: { id: string; version: string }[], reason: string, left: (ids: string[]) => void): Promise<void> {
+  needPasskeys();
+  const ops = assets.map((a) => ({ op: 'confirm', id: a.id, expected_version: a.version }));
+  const env: CommandEnvelope = { v: 1, mode: 'plan', ops, idempotency_key: newKey(), reason };
+  const p = await postJson<{ plan_id: string; dropped?: string[]; step_up: RequestOptionsReply }>('/owner/begin', env);
+  left(p.dropped ?? []);
+  const out = await getAssertion(p.step_up);
+  await confirmed(
+    postJson<unknown>('/owner/finish', {
       plan_id: p.plan_id,
       idempotency_key: newKey(),
       assertion: { challenge_id: p.step_up.challenge_id, ...out },

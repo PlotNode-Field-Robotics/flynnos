@@ -1,4 +1,5 @@
-import { expect, openShell, test } from './fixtures';
+import { expect, openMenu, openShell, test } from './fixtures';
+import { HOSTILE_MD, expectInert, noOverflowAround, WIDE_MD } from './hostile';
 import { mockApi, newState, type MockState } from './mockapi';
 
 // Portal stage 8: the Codex article reader at /i/CDX-1 (read only). The API is
@@ -158,6 +159,24 @@ test('the files list the documents, with versions for a repeated name; pictures 
   await expect(pdf).toContainText('1.0 MB');
   await expect(pdf.getByRole('link', { name: 'manual.pdf' })).toHaveAttribute('href', `/api/v1/blob/${HASH_B}`);
   await expect(strip).toContainText('Plus 1 picture');
+});
+
+test('regression_2010_no doubled chip, caption or Files heading, and Codex stays lit', async ({ page }) => {
+  await open(page, {
+    ...article,
+    article: {
+      ...article.article,
+      tags: ['solar.synthetic', 'synthetic'],
+      body: ['## Files', '', 'Synthetic list.', '', '![wiring.png](file:wiring.png)'].join('\n'),
+    },
+  });
+  await expect(page.getByTestId('article').locator('.chip', { hasText: 'solar.synthetic' })).toHaveCount(1);
+  await expect(page.getByTestId('article-body').locator('figure')).toHaveCount(1);
+  await expect(page.getByTestId('article-body').locator('figcaption')).toHaveCount(0);
+  await expect(page.getByTestId('article').getByRole('heading', { name: 'Files', exact: true })).toHaveCount(1);
+  await expect(page.getByTestId('attachments').getByRole('heading', { name: 'Attachments' })).toBeVisible();
+  const nav = await openMenu(page);
+  await expect(nav.locator('a[aria-current="page"]')).toHaveAttribute('data-menu', 'codex');
 });
 
 test('the versions list marks the current one and who wrote each', async ({ page }) => {
@@ -567,4 +586,101 @@ test('a kept article reads offline, read-only, and sign-out forgets it', async (
   await page.reload();
   await expect(page.getByRole('status')).toContainText('Cannot reach the server');
   await expect(page.getByTestId('offline-shelf')).toHaveCount(0);
+});
+
+test('an attached Markdown file opens in the page, an HTML one as words (FT-2010)', async ({ page }) => {
+  const file = (name: string, hex: string) => ({ name, blob: `blob:sha256:${hex}`, size: 40, mime: 'text/plain', at: T0, by: 'desk-a', caption: null, versions: 1, older: [] });
+  const detail = { ...article, article: { ...article.article, files: [file('notes.md', HASH_A), file('page.html', HASH_B)] } };
+  await open(page, detail);
+  await page.route('**/api/v1/blob/*', (route) => route.fulfill({ contentType: 'text/plain', body: route.request().url().endsWith(HASH_A) ? '# Synthetic heading' : '<b>not bold</b>' }));
+  const files = page.getByTestId('attachments');
+  await files.getByRole('button', { name: 'Open notes.md' }).click();
+  await expect(files.getByRole('heading', { name: 'Synthetic heading' })).toBeVisible();
+  await files.getByRole('button', { name: 'Open page.html' }).click();
+  await expect(files.locator('pre')).toHaveText('<b>not bold</b>');
+});
+
+test('a tag that repeats the area is drawn once (FT-2010)', async ({ page }) => {
+  await open(page, { ...article, article: { ...article.article, area: 'solar', tags: ['Solar', 'bench'] } });
+  // in any case: the area chip is the only one of the two
+  const header = page.getByTestId('article-type').locator('..');
+  await expect(header.getByText(/^solar$/i)).toHaveCount(1);
+  await expect(header.getByText('bench', { exact: true })).toHaveCount(1);
+});
+
+test('the files entry says Attachments when the text has its own Files heading (FT-2010)', async ({ page }) => {
+  await open(page, withBody('## Files\n\nSynthetic words about files.'));
+  // the rail and the phone bar list the same sections; the rail may be hidden
+  const contents = page.getByRole('navigation', { name: 'Contents and facts', exact: true, includeHidden: true });
+  await expect(contents.getByRole('link', { name: 'Attachments', exact: true, includeHidden: true })).toHaveCount(1);
+  await expect(contents.getByRole('link', { name: 'Files', exact: true, includeHidden: true })).toHaveCount(1);
+});
+
+test('the files entry is just Files otherwise (FT-2010)', async ({ page }) => {
+  await open(page);
+  const contents = page.getByRole('navigation', { name: 'Contents and facts', exact: true, includeHidden: true });
+  await expect(contents.getByRole('link', { name: 'Files', exact: true, includeHidden: true })).toHaveCount(1);
+  await expect(contents.getByRole('link', { name: 'Attachments', exact: true, includeHidden: true })).toHaveCount(0);
+});
+
+const attachedWords = (name: string, hex: string) => ({ name, blob: `blob:sha256:${hex}`, size: 40, mime: 'text/plain', at: T0, by: 'desk-a', caption: null, versions: 1, older: [] });
+const withFiles = (files: unknown[]) => ({ ...article, article: { ...article.article, files } });
+
+test('a hostile attached Markdown file is inert (FT-2010)', async ({ page }) => {
+  const outside: string[] = [];
+  page.on('request', (r) => {
+    if (new URL(r.url()).hostname === 'example.test') outside.push(r.url());
+  });
+  await open(page, withFiles([attachedWords('notes.md', HASH_A)]));
+  await page.route('**/api/v1/blob/*', (route) => route.fulfill({ contentType: 'text/plain', body: HOSTILE_MD }));
+  await page.getByTestId('attachments').getByRole('button', { name: 'Open notes.md' }).click();
+  await expectInert(page, page.getByTestId('loose-view'));
+  expect(outside).toEqual([]);
+});
+
+test('a new version of an open attached file never keeps the old words (FT-2010)', async ({ page }) => {
+  const review = { state: 'unchecked', v: 3, note: 'unchecked', since: 1, agents: ['desk-a'] };
+  const at = (hex: string) => ({ ...article, article: { ...article.article, review, files: [attachedWords('notes.md', hex)] } });
+  const state = await mockApi(page, newState({ signedIn: true, detail: { 'CDX-1': at(HASH_A) } as MockState['detail'] }));
+  await page.route('**/api/v1/blob/*', (route) => route.fulfill({ contentType: 'text/plain', body: route.request().url().endsWith(HASH_A) ? 'the old words' : 'the new words' }));
+  // saving the receipt makes the page read the item again, and it has changed
+  await page.route('**/api/v1/items/CDX-1/reviewed', (route) => {
+    state.detail = { 'CDX-1': at(HASH_B) } as MockState['detail'];
+    return route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+  });
+  await page.goto('/i/CDX-1');
+  const files = page.getByTestId('attachments');
+  await files.getByRole('button', { name: 'Open notes.md' }).click();
+  await expect(files.locator('[data-testid="loose-view"]')).toContainText('the old words');
+  await page.getByTestId('mark-read').click();
+  await expect(files.getByText('the old words')).toHaveCount(0);
+  await files.getByRole('button', { name: 'Open notes.md' }).click();
+  await expect(files.locator('[data-testid="loose-view"]')).toContainText('the new words');
+});
+
+test('an opened attached file takes the whole row and nothing runs off the page (FT-2010)', async ({ page }) => {
+  await open(page, withFiles([attachedWords('notes.md', HASH_A), attachedWords('log.txt', HASH_B)]));
+  await page.route('**/api/v1/blob/*', (route) => route.fulfill({ contentType: 'text/plain', body: WIDE_MD }));
+  const files = page.getByTestId('attachments');
+  for (const name of ['notes.md', 'log.txt']) {
+    await files.getByRole('button', { name: `Open ${name}` }).click();
+    const card = files.locator(`[data-file="${name}"]`);
+    const view = card.getByTestId('loose-view');
+    await expect(view).toContainText('end of the wide file');
+    const list = await files.locator('ul.files').boundingBox();
+    expect(Math.abs((await card.boundingBox())!.width - list!.width)).toBeLessThanOrEqual(1);
+    await noOverflowAround(page, view);
+    await files.getByRole('button', { name: `Close ${name}` }).click();
+  }
+});
+
+test('the offline copy does not offer to open a file it cannot fetch (FT-2010)', async ({ page }) => {
+  await open(page, withFiles([attachedWords('notes.md', HASH_A)]));
+  await expect.poll(() => keptIds(page)).toEqual(['CDX-1']);
+  await page.route('**/api/v1/**', (route) => route.abort('failed'));
+  await page.reload();
+  await page.getByTestId('offline-shelf').getByTestId('offline-article').click();
+  const reader = page.getByTestId('offline-reader');
+  await expect(reader.getByRole('button', { name: 'Open notes.md' })).toBeDisabled();
+  await expect(reader).toContainText('Opening it needs the server.');
 });

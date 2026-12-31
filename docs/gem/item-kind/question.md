@@ -2,7 +2,7 @@
 id: question
 kind: item-kind
 summary: Something that needs an answer from Flynn, with options, a recommendation and a place for his own words
-spec_hash: 2050102f9b25203d
+spec_hash: 8a17557aca4cfe9a
 ---
 
 # question
@@ -21,7 +21,9 @@ Besides the fields every ticket has, a question has five:
 | `import_key` | Set by an importer, so a re-run finds the question again: `repo:path#anchor`, at most 200 characters |
 | `import_hash` | Set by an importer: the sha256 of the imported bytes, at most 64 characters |
 
-All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. Only `subject` is required.
+All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Only `subject` is required.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 
@@ -71,7 +73,7 @@ Written down, and not yet put to anyone. A new question starts here, and a reope
 ### asked
 <!-- gem: status/question.asked | 878ead7c73fb51d1 -->
 
-The question is with Flynn, and nothing can move until he answers. Use `ask`, which also marks the tickets it is about as waiting on him. An asked question shows in the lane that needs Flynn. Unlike other waiting statuses, it needs no `waiting_on`: it waits on the owner by what it is.
+The question is with Flynn, and nothing can move until he answers. Use `ask`, which also marks the tickets it is about as waiting on him. An asked question shows in the lane that needs Flynn, unless its `start` is still ahead (he put it off until then). Unlike other waiting statuses, it needs no `waiting_on`: it waits on the owner by what it is.
 
 ### answered
 <!-- gem: status/question.answered | 6cab1d52052f070d -->

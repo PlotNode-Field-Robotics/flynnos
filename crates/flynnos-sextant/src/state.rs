@@ -117,6 +117,9 @@ struct State {
     /// When gate recording began (the `h` line); see [`Line::GateOn`].
     gate_since: Option<i64>,
     degraded: bool,
+    /// Why the last housekeeping run could not expire old day files; kept
+    /// until a run succeeds (a good append says nothing about this).
+    upkeep_error: Option<String>,
     /// Sessions already told they named no model (RL-77), since their last
     /// brief. Memory only: a restart says it once more.
     told_no_model: BTreeSet<String>,
@@ -198,6 +201,12 @@ fn apply_line(st: &mut State, line: Line) {
                     wake: None,
                     key_fp: kf,
                     model: None,
+                    work: None,
+                    parent: None,
+                    client: None,
+                    rules_v: None,
+                    brief_hash: None,
+                    carded: false,
                     briefs: 0,
                     calls: 0,
                     writes: 0,
@@ -329,6 +338,13 @@ fn apply_line(st: &mut State, line: Line) {
                     key_fp: x.key_fp,
                     // said again by the `m` line that follows a snapshot
                     model: None,
+                    // said again by the `w` and `d` lines that follow
+                    work: None,
+                    parent: None,
+                    client: None,
+                    rules_v: None,
+                    brief_hash: None,
+                    carded: false,
                     briefs: x.briefs,
                     calls: x.calls,
                     writes: x.writes,
@@ -338,6 +354,32 @@ fn apply_line(st: &mut State, line: Line) {
         Line::Model { s, md } => {
             if let Some(x) = st.sessions.get_mut(&s) {
                 x.model = Some(md);
+            }
+        }
+        Line::Bind {
+            s,
+            w,
+            p,
+            cl,
+            rv,
+            bh,
+        } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                if w.is_some() && w != x.work {
+                    // another order: its own parent, and a card not yet written
+                    x.work = w;
+                    x.parent = None;
+                    x.carded = false;
+                }
+                x.parent = p.or(x.parent.take());
+                x.client = cl.or(x.client.take());
+                x.rules_v = rv.or(x.rules_v.take());
+                x.brief_hash = bh.or(x.brief_hash.take());
+            }
+        }
+        Line::Card { s } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                x.carded = true;
             }
         }
         Line::Fail { a, y, t, .. } => {
@@ -402,18 +444,19 @@ impl Inner {
         if self.store.sync().is_err() {
             self.st.degraded = true;
         }
+        // a move that fails part way still moved some: counted in the archive
+        let held = self.archive.then(|| self.store.archive_totals().0);
         let expired = if self.archive {
             self.store.archive(now, self.retention_days)
         } else {
             self.store.prune(now, self.retention_days)
         };
-        let pruned = match expired {
-            Ok(n) => n,
-            Err(_) => {
-                self.st.degraded = true;
-                0
-            }
-        };
+        self.st.upkeep_error = expired.as_ref().err().map(ToString::to_string);
+        let pruned = expired.unwrap_or_else(|_| {
+            held.map_or(0, |n| {
+                self.store.archive_totals().0.saturating_sub(n) as usize
+            })
+        });
         self.drop_stale(now);
         self.carry_forward(now);
         self.carry_gate_on(now);
@@ -461,6 +504,25 @@ impl Inner {
                     s: id.clone(),
                     md: md.clone(),
                 });
+            }
+            if x.work.is_some()
+                || x.parent.is_some()
+                || x.client.is_some()
+                || x.rules_v.is_some()
+                || x.brief_hash.is_some()
+            {
+                lines.push(Line::Bind {
+                    s: id.clone(),
+                    w: x.work,
+                    p: x.parent.clone(),
+                    cl: x.client.clone(),
+                    rv: x.rules_v.clone(),
+                    bh: x.brief_hash.clone(),
+                });
+            }
+            // after the bind: binding an order clears the mark
+            if x.carded {
+                lines.push(Line::Card { s: id.clone() });
             }
             for (i, sh) in self.st.shown.get(&id).into_iter().flatten() {
                 lines.push(Line::Shown {
@@ -568,18 +630,26 @@ impl Sextant {
             ..State::default()
         };
         let mut stats = ReplayStats::default();
+        // when each session's call was last logged: without it a restart
+        // logs the next call again, a line a running server would not write
+        let mut touched = BTreeMap::new();
         store.replay(&mut |l| match Line::decode(l) {
             Some(line) => {
                 stats.lines += 1;
+                if let Line::Touch { s, t, .. } = &line {
+                    touched.insert(s.clone(), *t);
+                }
                 apply_line(&mut st, line);
             }
             None => stats.skipped += 1,
         })?;
         let now = clock.now_ms();
+        // older ones are due again anyway
+        touched.retain(|s, t| now - *t < TOUCH_LOG_MS && st.sessions.contains_key(s));
         let mut inner = Inner {
             st,
             store,
-            last_touch_logged: BTreeMap::new(),
+            last_touch_logged: touched,
             last_day: day_of(now),
             retention_days: cfg.retention_days,
             archive: cfg.archive,
@@ -730,6 +800,91 @@ impl Sextant {
         let mut g = self.lock();
         let unnamed = g.st.sessions.get(handle).is_some_and(|s| s.model.is_none());
         unnamed && g.st.told_no_model.insert(handle.to_owned())
+    }
+
+    /// Binds the session to a work order, its parent session and the
+    /// harness's own session id. `None` keeps what is on record, except that
+    /// another `work` also drops the old parent and the card mark. Written
+    /// only when something changes. False for an unknown handle.
+    pub fn bind(
+        &self,
+        handle: &str,
+        work: Option<u64>,
+        parent: Option<&str>,
+        client: Option<&str>,
+    ) -> bool {
+        self.restate(handle, work, parent, client, None, None)
+    }
+
+    /// The rules version and brief hash the session was just served. `None`
+    /// keeps what is on record. False for an unknown handle.
+    pub fn set_served(
+        &self,
+        handle: &str,
+        rules_v: Option<&str>,
+        brief_hash: Option<&str>,
+    ) -> bool {
+        self.restate(handle, None, None, None, rules_v, brief_hash)
+    }
+
+    fn restate(
+        &self,
+        handle: &str,
+        work: Option<u64>,
+        parent: Option<&str>,
+        client: Option<&str>,
+        rules_v: Option<&str>,
+        brief_hash: Option<&str>,
+    ) -> bool {
+        let (mut g, _) = self.enter();
+        let Some(s) = g.st.sessions.get(handle) else {
+            return false;
+        };
+        let new =
+            |given: Option<&str>, had: &Option<String>| given.is_some() && given != had.as_deref();
+        if work.is_some() && work != s.work
+            || new(parent, &s.parent)
+            || new(client, &s.client)
+            || new(rules_v, &s.rules_v)
+            || new(brief_hash, &s.brief_hash)
+        {
+            g.commit(Line::Bind {
+                s: handle.to_string(),
+                w: work,
+                p: parent.map(str::to_string),
+                cl: client.map(str::to_string),
+                rv: rules_v.map(str::to_string),
+                bh: brief_hash.map(str::to_string),
+            });
+        }
+        true
+    }
+
+    /// The session's card is on a committed receipt. Call it after the write
+    /// committed. False for an unknown handle.
+    pub fn mark_carded(&self, handle: &str) -> bool {
+        let (mut g, _) = self.enter();
+        let Some(s) = g.st.sessions.get(handle) else {
+            return false;
+        };
+        if !s.carded {
+            g.commit(Line::Card {
+                s: handle.to_string(),
+            });
+        }
+        true
+    }
+
+    /// `agent`'s session with the harness id `client`: the one that called
+    /// last, then the newest.
+    pub fn by_client(&self, agent: &str, client: &str) -> Option<Session> {
+        self.lock()
+            .st
+            .sessions
+            .values()
+            .filter(|s| s.agent == agent && s.client.as_deref() == Some(client))
+            .max_by_key(|s| (s.last_call_ms, parse_handle(&s.id)))
+            .cloned()
     }
 
     /// A brief was DELIVERED to this session: cursor, `last_brief_ms`,
@@ -1062,9 +1217,24 @@ impl Sextant {
         u
     }
 
-    /// True while the last append failed (`health.why` store_degraded).
+    /// Where the read log stands: `(day, line)`, as [`OpStore::position`].
+    /// A write's receipt carries it, so what its session had been shown when
+    /// it wrote is the lines up to there. `None` when the store cannot say.
+    pub fn read_position(&self) -> Option<(i64, u64)> {
+        let (mut g, _) = self.enter();
+        g.store.position().ok()
+    }
+
+    /// True while the last append failed, or old day files could not be
+    /// expired (`health.why` store_degraded).
     pub fn degraded(&self) -> bool {
-        self.lock().st.degraded
+        let g = self.lock();
+        g.st.degraded || g.st.upkeep_error.is_some()
+    }
+
+    /// Why old day files could not be expired, until a later run succeeds.
+    pub fn upkeep_error(&self) -> Option<String> {
+        self.lock().st.upkeep_error.clone()
     }
 
     /// What the orientation windows can be trusted for.
@@ -1142,5 +1312,115 @@ fn status(s: &Session, now: i64) -> SessionStatus {
         SessionStatus::Idle
     } else {
         SessionStatus::Ended
+    }
+}
+
+#[cfg(test)]
+mod read_position_tests {
+    use super::*;
+    use crate::store::{FileStore, MemOpStore, file_name};
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use std::path::Path;
+
+    const NOON: i64 = 20_000 * MS_PER_DAY + MS_PER_DAY / 2;
+
+    fn open(dir: &Path, clock: &Arc<ManualClock>) -> Sextant {
+        Sextant::open(
+            Box::new(FileStore::open(dir, clock.clone()).unwrap()),
+            clock.clone(),
+            Arc::new(CounterRng::default()),
+            SextantConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn lines_in(dir: &Path, day: i64) -> u64 {
+        std::fs::read_to_string(dir.join(file_name(day)))
+            .unwrap()
+            .lines()
+            .count() as u64
+    }
+
+    #[test]
+    fn the_position_holds_across_a_day_change_and_a_restart() {
+        let dir = std::env::temp_dir().join(format!("sextant-rl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock = Arc::new(ManualClock::new(NOON));
+        let day = day_of(NOON);
+
+        let sx = open(&dir, &clock);
+        let s = sx.mint("desk-a", Door::Ssh, "stdio").id;
+        sx.record_shown(&s, &[(1, 1)], 10);
+        let (d, n) = sx.read_position().unwrap();
+        assert_eq!((d, n), (day, lines_in(&dir, day)));
+        sx.record_shown(&s, &[(2, 1)], 11);
+        assert_eq!(sx.read_position(), Some((day, n + 1)));
+        drop(sx);
+
+        // a restart counts what the file already holds
+        let sx = open(&dir, &clock);
+        assert_eq!(sx.read_position(), Some((day, n + 1)));
+        sx.record_shown(&s, &[(3, 1)], 12);
+        assert_eq!(sx.read_position(), Some((day, n + 2)));
+
+        // the next day counts its own file from the start
+        // past midnight, not a day on: an idle session is dropped after 24 h
+        clock.advance(MS_PER_DAY / 2 + 3_600_000);
+        let (d, first) = sx.read_position().unwrap();
+        assert_eq!(d, day + 1);
+        assert_eq!(first, lines_in(&dir, day + 1));
+        sx.record_shown(&s, &[(4, 1)], 13);
+        assert_eq!(sx.read_position(), Some((day + 1, first + 1)));
+        assert_eq!(lines_in(&dir, day), n + 2);
+        drop(sx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restarted server logs what a running one would: no second line for
+    /// a call inside the minute, so `rl` does not move by one.
+    #[test]
+    fn ft1913_a_restart_adds_no_touch_line() {
+        let clock = Arc::new(ManualClock::new(NOON));
+        let open = |mem: &MemOpStore| {
+            Sextant::open(
+                Box::new(mem.clone()),
+                clock.clone(),
+                Arc::new(CounterRng::default()),
+                SextantConfig::default(),
+            )
+            .unwrap()
+        };
+        let mem = MemOpStore::new(clock.clone());
+        let sx = open(&mem);
+        let s = sx.mint("desk-a", Door::Ssh, "stdio").id;
+        sx.touch(&s, true);
+        let before = mem.lines();
+        // a torn tail is skipped, not an error
+        mem.push_raw(day_of(NOON), "{\"k\":\"c");
+
+        let sx = open(&mem);
+        sx.touch(&s, true);
+        sx.touch(&s, false);
+        assert_eq!(mem.lines().len(), before.len() + 1, "only the torn one");
+
+        // once the minute is over the next call is logged, restart or not
+        clock.advance(TOUCH_LOG_MS);
+        let sx = open(&mem);
+        sx.touch(&s, false);
+        assert_eq!(mem.lines().len(), before.len() + 2);
+    }
+
+    #[test]
+    fn a_torn_last_line_is_counted_as_a_line() {
+        let dir = std::env::temp_dir().join(format!("sextant-rl-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = day_of(NOON);
+        std::fs::write(dir.join(file_name(day)), "junk\n{\"k\":\"r").unwrap();
+        let mut store = FileStore::open(&dir, Arc::new(ManualClock::new(NOON))).unwrap();
+        assert_eq!(store.position().unwrap(), (day, 2));
+        store.append("next").unwrap();
+        assert_eq!(store.position().unwrap(), (day, 3));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -234,3 +234,94 @@ test('a change notice during a walk owes one more pass', async ({ page }) => {
   release();
   await expect.poll(() => state.calls.filter((c) => c === 'GET /index').length).toBeGreaterThanOrEqual(2);
 });
+
+test('words in a body are found by the server, grouped, marked and opened', async ({ page }) => {
+  await openShell(page, '/');
+  const asked: string[] = [];
+  await page.route('**/api/v1/search?*', (r) => {
+    asked.push(new URL(r.request().url()).search);
+    return r.fulfill({
+      json: {
+        jump: null,
+        groups: [
+          {
+            type: 'tickets',
+            count: 1,
+            hits: [
+              { id: 'FT-2', kind: 'task', title: 'Synthetic porch', status: 'open', open: true, where: 'comment', snippet: 'the synthetic gasket leaks', marks: [[14, 20]] },
+            ],
+          },
+        ],
+      },
+    });
+  });
+  const { dlg, box } = await openFind(page);
+  await box.fill('gasket leaks');
+  const hit = dlg.locator('[data-find-hit]');
+  await expect(hit).toContainText('comment: the synthetic gasket leaks');
+  await expect(hit.locator('mark')).toHaveText('gasket');
+  await expect(dlg.locator('[data-find-group="tickets"]')).toContainText('Tickets 1');
+  expect(asked.at(-1)).toBe('?q=gasket%20leaks');
+  await hit.click();
+  await expect(page).toHaveURL(/\/i\/FT-2$/);
+});
+
+test('with no connection the box says only titles are searched', async ({ page }) => {
+  await openShell(page, '/');
+  await page.route('**/api/v1/search?*', (r) => r.abort('internetdisconnected'));
+  const { dlg, box } = await openFind(page);
+  await box.fill('generator');
+  await expect(dlg.locator('[data-find-card]')).toHaveCount(1);
+  await expect(dlg.getByText('only ids, titles and tags')).toBeVisible();
+});
+
+test('a chosen filter is asked of the server and survives a reload', async ({ page }) => {
+  await openShell(page, '/search');
+  const asked: string[] = [];
+  await page.route('**/api/v1/search?*', (r) => {
+    asked.push(new URL(r.request().url()).search);
+    return r.fulfill({ json: { jump: null, groups: [] } });
+  });
+  const box = page.getByRole('searchbox', { name: 'Search' });
+  await box.fill('gasket');
+  await page.locator('[data-find-type="assets"]').click();
+  await page.locator('[data-find-state="open"]').click();
+  await expect(page).toHaveURL(/\/search\?in=assets&state=open$/);
+  await expect.poll(() => asked.at(-1)).toBe('?q=gasket&types=assets&state=open');
+  await page.reload();
+  await expect(page.locator('[data-find-type="assets"]')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('the / key opens Search, and is a plain character while typing', async ({ page }) => {
+  await openShell(page, '/');
+  await page.keyboard.press('/');
+  await expect(page).toHaveURL(/\/search$/);
+  const box = page.getByRole('searchbox', { name: 'Search' });
+  await expect(box).toBeFocused();
+  await page.keyboard.type('a/b');
+  await expect(box).toHaveValue('a/b');
+});
+
+test('a hit in a comment opens the item at that comment', async ({ page }) => {
+  await openShell(page, '/');
+  await page.route('**/api/v1/search?*', (r) =>
+    r.fulfill({
+      json: {
+        jump: null,
+        groups: [
+          {
+            type: 'tickets',
+            count: 1,
+            hits: [{ id: 'FT-26', kind: 'task', title: 'Synthetic pump', status: 'open', open: true, where: 'comment', anchor: 'c3', snippet: 'float switch', marks: [] }],
+          },
+        ],
+      },
+    }),
+  );
+  const { dlg, box } = await openFind(page);
+  await box.fill('float switch');
+  await dlg.locator('[data-find-hit="FT-26"]').click();
+  await expect(page).toHaveURL(/\/i\/FT-26#c3$/);
+  // the comment sits in a folded run of agent entries: it is opened and shown
+  await expect(page.locator('[data-comment="3"]')).toBeInViewport();
+});
