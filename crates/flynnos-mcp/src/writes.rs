@@ -333,6 +333,19 @@ where
             parts.push("ids".into());
             at.push(pointer(&parts));
         }
+        // a field add_asset was given beside `fields`, like a create's
+        if op["op"] == "add_asset"
+            && let Some(m) = op.as_object_mut()
+        {
+            for (k, v) in m.iter_mut() {
+                if k != "ids" && self.is_sensitive_name(k) {
+                    *v = json!(SENSITIVE_PLACEHOLDER);
+                    let mut parts = base.to_vec();
+                    parts.push(k.clone());
+                    at.push(pointer(&parts));
+                }
+            }
+        }
         for key in ["set", "fields"] {
             let Some(m) = op.get_mut(key).and_then(Value::as_object_mut) else {
                 continue;

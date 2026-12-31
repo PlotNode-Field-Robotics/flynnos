@@ -984,7 +984,14 @@ fn add_asset(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
         Some(Value::Object(ids)) => {
             let mut all = match fields.remove("external_ids") {
                 Some(Value::Object(m)) => m,
-                _ => Map::new(),
+                None => Map::new(),
+                Some(_) => {
+                    errs.push(bad(
+                        format!("{path}/fields/external_ids"),
+                        "external_ids is an object",
+                    ));
+                    Map::new()
+                }
             };
             for (k, v) in ids {
                 if all.get(&k).is_some_and(|had| *had != v) {
