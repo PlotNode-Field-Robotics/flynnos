@@ -1,7 +1,7 @@
 import { expect, openShell, test } from './fixtures';
 
 // Many waiting assets on one passkey check (FT-2012). All data is synthetic;
-// the passkey answer is a stand-in, the server's check has its own tests.
+// the passkey answer is a stand-in that only Chromium takes; the server's check has its own tests.
 
 const row = (n: number) => ({
   id: `AS-${n}`,

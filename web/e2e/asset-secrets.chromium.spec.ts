@@ -2,7 +2,7 @@ import { expect, openShell, test } from './fixtures';
 import { newState } from './mockapi';
 
 // Serial, plate and VIN after a passkey check (FT-2012). All data is synthetic;
-// the passkey answer is a stand-in, the server's check has its own tests.
+// the passkey answer is a stand-in that only Chromium takes; the server's check has its own tests.
 
 test('hidden values show only after the passkey check and go when hidden', async ({ page }) => {
   await page.addInitScript(() => {
