@@ -19,7 +19,7 @@ Send `id` with `body`, or `comments`, not both.
 - `body`: 1 to 4000 characters, not blank.
 - `comments`: 1 to 50 objects `{"id":"FT-12","body":"..."}`. All or nothing: one bad id or body refuses all and names each problem. An item may appear more than once.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
-- `session`: your session handle, see [brief](../mcp-tool/brief.md). `comment` is gated by the freshness gate.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `comment` is gated by the freshness gate. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 

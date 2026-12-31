@@ -541,3 +541,43 @@ fn the_registry_reads_of_a_hundred_op_device_fit_the_token_budget() {
     assert!(ops <= 6_000, "ops catalogue {ops}");
     assert!(full <= 400, "one op {full}");
 }
+
+#[test]
+fn ft1913_a_device_write_record_carries_the_model() {
+    use flynnos_sextant::{MemOpStore, Sextant, SextantConfig};
+    let clock = Arc::new(ManualClock::new(10_000_000));
+    let sx = Arc::new(
+        Sextant::open(
+            Box::new(MemOpStore::new(clock.clone())),
+            clock,
+            Arc::new(CounterRng::default()),
+            SextantConfig::default(),
+        )
+        .unwrap(),
+    );
+    let c = core(true).with_sextant(sx);
+    let who = local();
+    let (b, err) = call(
+        &c,
+        "brief",
+        json!({"mode": "session", "model": "test-model-1"}),
+        &who,
+    );
+    assert!(!err, "{b}");
+    let s = b["session"].clone();
+    let (p, err) = call(
+        &c,
+        "plan",
+        json!({"ops": [set_op("eco")], "session": s}),
+        &who,
+    );
+    assert!(!err, "{p}");
+    let mut next = p["next_call"]["arguments"].clone();
+    next["session"] = s.clone();
+    let (a, err) = call(&c, "apply", next, &who);
+    assert!(!err, "{a}");
+    let rc = a["mws"]["steps"][0]["receipt"].clone();
+    let (got, err) = call(&c, "get", json!({"ids": [rc], "session": s}), &who);
+    assert!(!err, "{got}");
+    assert_eq!(got["items"][0]["model"], "test-model-1", "{got}");
+}

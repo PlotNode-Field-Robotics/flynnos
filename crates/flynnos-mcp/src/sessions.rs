@@ -192,6 +192,14 @@ where
         let Some(Value::Object(m)) = r.structured_content.as_mut() else {
             return;
         };
+        // a replay or a call that changed nothing keeps the one showing for
+        // a write that happens now
+        let fresh = m
+            .get("mws")
+            .is_some_and(|w| w["outcome"] == "applied" && w["replayed"] != true);
+        if !fresh {
+            return;
+        }
         let Some(sx) = self.sextant.as_ref() else {
             return;
         };

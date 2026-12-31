@@ -29,7 +29,7 @@ Reads up to 50 items or lookup lists by id in one call. Items are ids like `FT-1
 
 A lookup list comes as an item with `kind: "registry"` and its data under `fields`.
 
-`@sessions` (also `@sessions/live`) lists the live sessions and counts the others as `not_live`; `@sessions/all` lists every session the server has seen. A row leaves out a `cursor` or `focus` that holds nothing.
+`@sessions` (also `@sessions/live`) lists the live sessions (with `model_claimed` when a session named its model) and counts the others as `not_live`; `@sessions/all` lists every session the server has seen. A row leaves out a `cursor` or `focus` that holds nothing.
 
 ## When it fails
 

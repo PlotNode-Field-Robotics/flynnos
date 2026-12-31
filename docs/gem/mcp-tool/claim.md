@@ -26,7 +26,7 @@ Send exactly one of `ids` or `renew`.
 
 For a new lease: `claim` (like `cl-3`), `token`, `generations` (one number per item), `ttl_s` and `expires_in_s`, plus `ledger` and `receipt` as in [apply](../mcp-tool/apply.md). In `mws.items`, `version` is each item's own `v`, the one to send as `expected_version`, and `generation` is the claim generation: never send a generation as a version. Keep the token: you need it to write, renew and release. The same call with the same key returns the same token while the lease is live and the server has not restarted. A lost token cannot release: wait for the lease to end, or ask the owner.
 
-For a renew: `claim` and the new `expires_in_s`.
+For a renew: `claim` and the new `expires_in_s`. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 To change a claimed item, give the claim to `plan` (or to an inline `update` in `apply`), then pass `release_after` to `apply` to let go.
 

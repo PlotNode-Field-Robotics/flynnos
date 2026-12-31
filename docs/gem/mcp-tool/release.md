@@ -22,7 +22,7 @@ Send `claim`, or `claims`, not both.
 - `reason`: 1 to 500 characters, kept on the ledger with the release and shown with it in each item's [history](../mcp-tool/history.md). With a `disposition` at most 480.
 `waiting` needs a wake note in the `reason`: `WAKE: <condition> -> <next step>`. `blocked` and `yielded` need a `reason` that says what is left and what comes next. The tool's schema lists the four values.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
-- `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 
