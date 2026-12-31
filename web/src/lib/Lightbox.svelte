@@ -5,11 +5,34 @@
   // native modal dialog, so focus stays inside and comes back after. The side
   // panel says what the file is: name, caption, version, who added it, size,
   // and a link to the original.
+  import { explain } from './bulk';
   import { originalHref, type Pic } from './codex';
   import { sizeText } from './item';
   import Picture from './Picture.svelte';
 
-  let { pics, at = $bindable(-1) }: { pics: readonly Pic[]; at?: number } = $props();
+  let {
+    pics,
+    at = $bindable(-1),
+    oncover,
+  }: {
+    pics: readonly Pic[];
+    at?: number;
+    /** Make this file the article's cover; absent, no button is drawn. The first picture is the cover now. */
+    oncover?: (name: string) => Promise<void>;
+  } = $props();
+
+  let saving = $state(false);
+  let failed = $state<{ name: string; why: string } | null>(null);
+  async function cover(name: string) {
+    saving = true;
+    failed = null;
+    try {
+      await oncover?.(name);
+    } catch (e) {
+      failed = { name, why: explain(e) };
+    }
+    saving = false;
+  }
 
   let dialog: HTMLDialogElement | undefined = $state();
   const pic = $derived(at >= 0 ? (pics[at] ?? null) : null);
@@ -74,7 +97,11 @@
       <p class="bar">
         <span class="count">{at + 1} of {pics.length}</span>
         {#if pic.caption}<span class="cap">{pic.caption}</span>{/if}
+        {#if oncover && at > 0}
+          <button class="btn btn-quiet" type="button" data-testid="use-cover" title="No Face ID or Touch ID needed" disabled={saving} onclick={() => void cover(pic.name)}>{saving ? 'Saving…' : 'Use as cover'}</button>
+        {/if}
       </p>
+      {#if failed?.name === pic.name}<p class="bar" role="alert">{failed.why}</p>{/if}
     </div>
     <aside class="side">
       <h2 class="mono">{pic.name}</h2>
@@ -120,7 +147,7 @@
   .stage {
     position: relative;
     display: grid;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
     place-items: center;
     min-width: 0;
     min-height: 0;
@@ -148,6 +175,9 @@
 
   .bar {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
     gap: var(--sp-3);
     margin: var(--sp-2) 0 0;
     color: var(--text-dim);
@@ -245,7 +275,7 @@
     }
 
     .stage {
-      padding: 3.5rem var(--sp-2) var(--sp-4);
+      padding: 3.5rem var(--sp-2) calc(44px + var(--sp-4));
     }
 
     .x {

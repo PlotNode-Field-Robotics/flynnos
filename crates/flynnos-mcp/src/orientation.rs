@@ -326,7 +326,7 @@ fn how() -> Value {
         "open_loops": "open loop records (state open, not closed or voided) now: count, and oldest and median age in days (from when each was created).",
         "score": "score.line is one line for a screen: the newest exam reading with its home-zone date, and the 7d orient-first rate, exactly as reported in this registry: n/a with nothing to count, (partial) when the 7d window is not whole, never a number that is not there. score.exam and score.orient_first carry the same values as fields.",
         "exam": "the newest uncorrected reading of the orient-exam meter (flynnos-exam), a score out of 5; null when the exam never recorded one.",
-        "windows": "24h, 7d and 30d back from now; the sextant keeps its day files for retention_days (default 90)."
+        "windows": "24h, 7d and 30d back from now; the sextant counts from the day files of the last retention_days (default 90); older ones are archived, not counted."
     })
 }
 

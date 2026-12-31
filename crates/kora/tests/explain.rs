@@ -812,6 +812,7 @@ fn old_stored_incidents_are_sent_for_explanation_only_when_a_problem_has_a_playb
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         for r in [
             rec("inc-note", &["new_template"], false),

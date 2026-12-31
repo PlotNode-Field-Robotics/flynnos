@@ -38,6 +38,7 @@
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
   import TicketLinks from '../lib/TicketLinks.svelte';
+  import AssetPanel from '../lib/AssetPanel.svelte';
   import NotesAbout from '../lib/NotesAbout.svelte';
   import {
     categoryName,
@@ -1480,6 +1481,10 @@
         </section>
       {/if}
 
+      {#if item.asset}
+        {#key item.id}<AssetPanel {item} {defs} onchanged={() => reload(item!.id)} />{/key}
+      {/if}
+
       {#if editable || props.length}
         <section aria-label="Fields" class="props" data-testid="fields">
           {#if editable}
@@ -1643,7 +1648,7 @@
         {:else if tab === 'links'}
           {@render noteLine('links')}
           <!-- what is half filled in belongs to its ticket -->
-          {#key item.id}<TicketLinks {item} {editable} busy={saving} save={saveLinks} />{/key}
+          {#key item.id}<TicketLinks {item} editable={editable || !!item.asset} busy={saving} save={saveLinks} />{/key}
         {:else if tab === 'files'}
           {@render filesTab()}
         {:else}
@@ -1657,7 +1662,7 @@
     {#key item.id}<ForgetFile bind:this={forgetting} onchanged={() => void reload(item.id)} />{/key}
   {/if}
 
-  {#if item && !item.article && editable}
+  {#if item && !item.article && (editable || item.asset)}
     <!-- the comment box, pinned to the bottom of the box this page sits in -->
     <form class="composer" onsubmit={sendComment}>
       {@render noteLine('comment')}

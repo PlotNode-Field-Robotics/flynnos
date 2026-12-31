@@ -420,6 +420,7 @@ fn limit_is_accepted_and_the_schema_does_not_advertise_it() {
             "budget",
             "focus",
             "mode",
+            "model",
             "reconcile",
             "rules_v",
             "session",

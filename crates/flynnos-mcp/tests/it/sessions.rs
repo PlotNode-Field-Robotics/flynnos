@@ -504,3 +504,151 @@ fn release_without_the_token_is_refused_even_for_the_holding_session() {
     let got = t.ok("get", json!({"ids":["FT-1"],"view":"work"}), &a);
     assert!(got["items"][0]["claim"].is_object(), "{got}");
 }
+
+// ------------------------------------------------------- model on a session (RL-77)
+
+impl T {
+    /// The `model` of the newest journal record.
+    fn journal_model(&self) -> Option<String> {
+        self.core.store.read(|v, _| {
+            let j = v.journal.values().next_back().unwrap();
+            j.blob["model"].as_str().map(str::to_owned)
+        })
+    }
+}
+
+#[test]
+fn ft1913_the_model_brief_names_is_on_the_session_and_on_its_writes() {
+    let t = t(true);
+    let a = who("desk-a");
+    let brief = t.ok("brief", json!({"model":"test-model-1"}), &a);
+    let s = brief["session"].as_str().unwrap().to_owned();
+    assert_eq!(
+        t.sx.session(&s).unwrap().model.as_deref(),
+        Some("test-model-1")
+    );
+    t.create("one", "key-model-0001", Some(&s), &a);
+    assert_eq!(t.journal_model().as_deref(), Some("test-model-1"));
+    let r = t.ok(
+        "comment",
+        json!({"id":"FT-1","body":"x","idempotency_key":"key-model-0002","session":s}),
+        &a,
+    );
+    assert!(r.get("model_warning").is_none(), "{r}");
+    assert_eq!(t.journal_model().as_deref(), Some("test-model-1"));
+    let reg = t.ok("get", json!({"ids":["@sessions"],"session":s}), &a);
+    assert!(
+        reg.to_string()
+            .contains(r#""model_claimed":"test-model-1""#),
+        "{reg}"
+    );
+    // a later brief without one keeps it; the store replays to the same
+    t.ok("brief", json!({"session":s}), &a);
+    let again = Sextant::open(
+        Box::new(t.ops.clone()),
+        t.clock.clone(),
+        Arc::new(CounterRng::default()),
+        SextantConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        again.session(&s).unwrap().model.as_deref(),
+        Some("test-model-1")
+    );
+    assert_eq!(t.lines("m"), 1, "written only when it changes");
+}
+
+#[test]
+fn ft1913_a_write_with_no_model_on_record_is_warned_not_refused() {
+    let t = t(true);
+    let a = who("desk-a");
+    let s = t.ok("brief", json!({}), &a)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plan = t.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"one"}}],"session":s}),
+        &a,
+    );
+    assert!(
+        plan.get("model_warning").is_none(),
+        "a dry run writes nothing"
+    );
+    // naming the model between plan and apply leaves the plan the caller's
+    let out = t.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"key-nomodel-01","session":s}),
+        &a,
+    );
+    assert_eq!(out["model_warning"]["rule"], "RL-77", "{out}");
+    assert_eq!(t.journal_model(), None);
+    // told once: the next write says nothing
+    let write = |key: &str| {
+        t.ok(
+            "comment",
+            json!({"id":"FT-1","body":"x","idempotency_key":key,"session":s}),
+            &a,
+        )
+    };
+    let out = write("key-nomodel-03");
+    assert!(out.get("model_warning").is_none(), "{out}");
+    // until the session takes another brief
+    t.ok("brief", json!({"session":s}), &a);
+    let out = write("key-nomodel-04");
+    assert_eq!(out["model_warning"]["rule"], "RL-77", "{out}");
+    let out = write("key-nomodel-05");
+    assert!(out.get("model_warning").is_none(), "{out}");
+    // or the service restarts
+    let again = Sextant::open(
+        Box::new(t.ops.clone()),
+        t.clock.clone(),
+        Arc::new(CounterRng::default()),
+        SextantConfig::default(),
+    )
+    .unwrap();
+    assert!(again.tell_no_model(&s));
+    assert!(!again.tell_no_model(&s));
+    let plan = t.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"two"}}],"session":s}),
+        &a,
+    );
+    // the call the warning asks for
+    t.ok(
+        "brief",
+        json!({"mode":"session","session":s,"model":"test model 2"}),
+        &a,
+    );
+    let out = t.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"key-nomodel-02","session":s}),
+        &a,
+    );
+    assert!(out.get("model_warning").is_none(), "{out}");
+    assert_eq!(t.journal_model().as_deref(), Some("test model 2"));
+}
+
+#[test]
+fn ft1913_a_badly_shaped_model_is_refused_before_a_session_is_made() {
+    let t = t(true);
+    let a = who("desk-a");
+    let long = "m".repeat(81);
+    for bad in [
+        "",
+        " x",
+        "x ",
+        "a  b",
+        "a\tb",
+        "a\nb",
+        "modèle",
+        long.as_str(),
+    ] {
+        for args in [json!({"model":bad}), json!({"mode":"session","model":bad})] {
+            let (sc, err) = t.call("brief", args, &a);
+            assert!(err, "{bad:?}: {sc}");
+        }
+    }
+    assert_eq!(t.lines("s"), 0);
+    t.ok("brief", json!({"model":"m".repeat(80)}), &a);
+}
