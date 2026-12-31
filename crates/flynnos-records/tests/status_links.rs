@@ -198,25 +198,17 @@ fn links_past_the_cap_are_left_out_with_a_warning() {
 fn a_marked_link_needs_the_text_to_name_it() {
     let mut b = Ledger::new();
     b.run(tasks(2));
-    b.run(json!([status("FT-1")]));
-    let schema = b.t.reader().schema().clone();
-    let missing = |b: &Ledger| {
-        b.t.reader()
-            .read(|v, _| missing_text_links(&*schema, v).len())
-    };
-    assert_eq!(missing(&b), 0);
-    // as an update saved before there were text links
-    let n = b.id("SU-1");
-    let v = format!("v:{}", b.t.reader().read(|v, _| v.items[&n].version));
-    b.run(json!([
-        {"op":"unlink","id":"SU-1","type":"references","to":"FT-1","expected_version":v}
-    ]));
-    assert_eq!(missing(&b), 1);
+    // named before it exists: no link, as for an update saved before there
+    // were text links
+    b.run(json!([status("FT-3")]));
+    assert!(b.missing().is_empty());
+    b.run(tasks(1));
+    assert_eq!(b.missing().len(), 1);
     let who = Principal::mcp("claude", "s1");
     let marked = |to: &str| json!([{"op":"link","from":"SU-1","type":"references","to":to,"meta":{"made_from":"text"}}]);
     assert!(b.t.plan(&who, &marked("FT-2"), None).is_err());
-    b.run(marked("FT-1"));
-    assert_eq!(missing(&b), 0);
+    b.run(marked("FT-3"));
+    assert!(b.missing().is_empty());
     b.edit("SU-1", "nothing named");
     assert!(b.links("SU-1").is_empty());
 }
