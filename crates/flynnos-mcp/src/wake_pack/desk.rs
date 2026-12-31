@@ -87,7 +87,11 @@ fn row(it: &ItemState, ticket: Option<u64>, board: Option<&Value>, now: i64) -> 
     if board.is_none() && !needs_him {
         return None;
     }
-    let word = board.and_then(|b| b["state"].as_str()).unwrap_or(state);
+    // a returned order says so: the board's state is its session's
+    let word = board
+        .and_then(|b| b["state"].as_str())
+        .filter(|_| state != "returned")
+        .unwrap_or(state);
     text = format!("{text}: {word}");
     if state == "returned" {
         text = format!("{text} {}", field(it, "result").unwrap_or("done"));
