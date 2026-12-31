@@ -330,7 +330,11 @@ export function isLane(v: string): v is LaneId {
 export function laneOf(i: IndexItem): LaneId | null {
   if (needsYou(i) === true) return 'needs';
   switch (laneField(i)) {
-    case 'needs_flynn': // here only when put off
+    case 'needs_flynn':
+      // here only when put off: then the server's other lanes apply, a
+      // blocked ticket waiting and any other going by its status, below
+      if (i.blockedBy.length > 0 || i.otherBlockers > 0) return 'waiting';
+      break;
     case 'blocked_waiting':
       return 'waiting';
     case 'in_progress':

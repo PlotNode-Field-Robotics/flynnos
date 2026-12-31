@@ -23,11 +23,13 @@ const row = (n: number, title: string, over: Partial<MockItem> = {}): MockItem =
 
 test('a ticket put off to a later day does not say it needs you; one whose day came does', async ({ page }) => {
   await openShell(page, '/views?kind=task', {
-    items: [row(21, 'Synthetic put off', { start: '2999-01-01' }), row(22, 'Synthetic day came', { start: '2000-01-01' }), row(23, 'Synthetic no date')],
+    items: [row(21, 'Synthetic put off', { start: '2999-01-01' }), row(22, 'Synthetic day came', { start: '2000-01-01' }), row(23, 'Synthetic no date'), row(24, 'Synthetic put off, being done', { status: 'doing', start: '2999-01-01' })],
     head: 30,
   });
   await expect(page.locator('[data-lane="needs"]')).toHaveText(/Needs you\s*2/);
   await expect(page.locator('section.need [data-ticket]')).toHaveCount(2);
   await expect(page.locator('section.need [data-ticket="FT-21"]')).toHaveCount(0);
   await expect(page.locator('[data-lane="waiting"]')).toHaveText(/Blocked or waiting\s*1/);
+  // as Focus counts it: put off, a ticket being done is still in progress
+  await expect(page.locator('[data-lane="progress"]')).toHaveText(/In progress\s*1/);
 });

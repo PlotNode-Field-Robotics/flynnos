@@ -67,7 +67,7 @@ test('clear one: only that row goes, no ticket is written and the number drops',
   await expectNumber(page, 1);
   // written once the time for Undo is over, and it is only the seen marker
   await expect.poll(() => writes.length, { timeout: 15_000 }).toBeGreaterThan(0);
-  expect(writes.flatMap((w) => w.ops)).toEqual([{ op: 'mark_seen', items: { 'FT-960': 'v:2' } }]);
+  expect(writes.flatMap((w) => w.ops)).toEqual([{ op: 'mark_seen', items: { 'FT-960': 'v:2' }, comments: { 'FT-960': 0 } }]);
 });
 
 test('clear all, then Undo: everything comes back and nothing is written', async ({ page }) => {
