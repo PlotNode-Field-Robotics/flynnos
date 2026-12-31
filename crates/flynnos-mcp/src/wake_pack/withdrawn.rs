@@ -1,5 +1,6 @@
 //! The pack's `withdrawn` part (lane 2D): statements in the session's scope
-//! that no longer stand. Three sources feed one list of rows:
+//! that no longer stand. On a first wake (no earlier look) it lists every one
+//! in scope, however old. Three sources feed one list of rows:
 //!
 //! - [`linked`]: something in scope was superseded or corrected by another item;
 //! - [`dropped`]: a decision or rule in scope was withdrawn, rejected or
@@ -8,7 +9,8 @@
 //!   sextant's retractions).
 //!
 //! Lane 8D adds `reached`, the work done on a withdrawn statement, at the seam
-//! in [`part`]. A safety row is never cut.
+//! in [`part`]. A safety row is never cut. Rows over the cap are counted in
+//! `more`, and `more_read` is the call that reads them.
 //!
 //! Runs inside `store.read`, whose lock is not re-entrant: it reads `cx.v` and
 //! the sextant only.
@@ -130,10 +132,25 @@ fn end_word(kind: &str, ev: &Event) -> Option<&'static str> {
         .find(|w| *w == now)
 }
 
-/// Statements in scope (and safety rules anywhere) that someone ended.
+/// Whether the item still stands withdrawn with that word: one taken back to
+/// live since is not listed.
+fn still(it: &ItemState, word: &str) -> bool {
+    ["status", "state"]
+        .iter()
+        .any(|f| it.fields.get(*f).and_then(Value::as_str) == Some(word))
+}
+
+/// Statements in scope (and, since an earlier look, safety rules anywhere)
+/// that someone ended.
 fn dropped(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
+    let since_start = cx.since.is_none();
     for (id, it) in &cx.v.items {
         if !inside.contains(id) && !safety_rule(it) {
+            continue;
+        }
+        // a first wake also asks only about the job, not about every rule
+        // ever retired
+        if since_start && !inside.contains(id) {
             continue;
         }
         let ended = it
@@ -142,7 +159,9 @@ fn dropped(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
             .rev()
             .take_while(|h| h.seq >= lo)
             .find_map(|h| Some((h, end_word(&it.kind, &h.ev)?)));
-        if let Some((h, how)) = ended.filter(|(h, _)| h.meta.session != cx.session.id) {
+        if let Some((h, how)) =
+            ended.filter(|(h, how)| h.meta.session != cx.session.id && still(it, how))
+        {
             let mut row = about(cx, it, how, h);
             row.fields.insert("by".into(), json!(who_of(&h.meta)));
             rows.add(row);
@@ -194,17 +213,30 @@ where
     }
 }
 
-/// Safety rows first and all of them, then the newest others, and a count.
-fn cut(rows: Rows) -> (Vec<Value>, usize) {
+/// The most ids one `get` takes.
+const GET_IDS: usize = 50;
+
+/// The `get` calls that read `ids`. Text, not a list, so that nothing which
+/// trims the pack's lists can drop an id out of it.
+fn reads(ids: &[String]) -> String {
+    ids.chunks(GET_IDS)
+        .map(|c| format!("get {}", json!({"ids": c, "view": "work"})))
+        .collect::<Vec<_>>()
+        .join(" then ")
+}
+
+/// Safety rows first and all of them, then the newest others, and the ids of
+/// the rest.
+fn cut(rows: Rows) -> (Vec<Value>, Vec<String>) {
     let mut sorted: Vec<Row> = rows.0.into_values().collect();
     sorted.sort_by_key(|r| (!r.safety, std::cmp::Reverse(r.seq), r.key));
     let mut shown = Vec::new();
-    let (mut plain, mut more) = (0usize, 0usize);
+    let (mut plain, mut more) = (0usize, Vec::new());
     for mut r in sorted {
         if r.safety {
             r.fields.insert("safety".into(), json!(true));
         } else if plain == ROWS {
-            more += 1;
+            more.push(ids::display(r.key));
             continue;
         } else {
             plain += 1;
@@ -222,11 +254,10 @@ where
     inside.extend(cx.scope.work);
     inside.extend(cx.scope.ticket);
     let mut rows = Rows::default();
-    if let Some(marker) = cx.since {
-        let lo = first_unseen(marker);
-        linked(cx, &inside, lo, &mut rows);
-        dropped(cx, &inside, lo, &mut rows);
-    }
+    // no earlier look: from the start, so a new session is told too
+    let lo = cx.since.map_or(0, first_unseen);
+    linked(cx, &inside, lo, &mut rows);
+    dropped(cx, &inside, lo, &mut rows);
     read_log(core, cx, &mut rows);
     let reached: Option<Value> = crate::impact::reached(core, cx);
     let (shown, more) = cut(rows);
@@ -234,8 +265,9 @@ where
     if !shown.is_empty() {
         out.insert("rows".into(), Value::Array(shown));
     }
-    if more > 0 {
-        out.insert("more".into(), json!(more));
+    if !more.is_empty() {
+        out.insert("more".into(), json!(more.len()));
+        out.insert("more_read".into(), json!(reads(&more)));
     }
     if let Some(reached) = reached {
         out.insert("reached".into(), reached);
@@ -245,7 +277,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::since::tests::{core, marker, num, session, with_cx, write};
+    use super::super::since::tests::{call, core, marker, num, session, with_cx, write};
     use super::*;
 
     #[test]
@@ -292,6 +324,72 @@ mod tests {
             with_cx(&core, &s, &[], Some(from), |cx| part(&core, cx)),
             None
         );
+    }
+
+    #[test]
+    fn regression_ft1913_a_first_wake_lists_superseded_decisions_of_its_job() {
+        let core = core();
+        let made = write(
+            &core,
+            "desk-a",
+            json!([
+                {"op":"create","kind":"decision","fields":{"title":"Paint it red"}},
+                {"op":"create","kind":"decision","fields":{"title":"Paint it blue"}}
+            ]),
+            "k-wd-seed-0003",
+        );
+        write(
+            &core,
+            "helper",
+            json!([{"op":"link","from":made[1],"type":"supersedes","to":made[0]}]),
+            "k-wd-link-0003",
+        );
+        // the session is new: it has no earlier look and has read nothing
+        let s = session(&core);
+        let scope = [made[0].as_str()];
+        let got = with_cx(&core, &s, &scope, None, |cx| part(&core, cx)).expect("withdrawn");
+        let r = &got["rows"][0];
+        assert_eq!(r["id"], made[0].as_str(), "{got}");
+        assert_eq!(r["how"], "superseded", "{got}");
+        assert_eq!(r["by"], made[1].as_str(), "{got}");
+    }
+
+    #[test]
+    fn regression_ft1913_rows_over_the_cap_can_be_read_by_the_call_given() {
+        let core = core();
+        let new: Vec<Value> = (0..=ROWS + 2)
+            .map(|n| {
+                json!({"op":"create","kind":"decision",
+                            "fields":{"title":format!("synthetic choice {n}")}})
+            })
+            .collect();
+        let made = write(&core, "desk-a", json!(new), "k-wd-seed-0004");
+        let (by, old) = made.split_last().expect("decisions");
+        let links: Vec<Value> = old
+            .iter()
+            .map(|to| json!({"op":"link","from":by,"type":"supersedes","to":to}))
+            .collect();
+        write(&core, "helper", json!(links), "k-wd-link-0004");
+        let s = session(&core);
+        let scope: Vec<&str> = old.iter().map(String::as_str).collect();
+        let got = with_cx(&core, &s, &scope, None, |cx| part(&core, cx)).expect("withdrawn");
+        assert_eq!(got["rows"].as_array().unwrap().len(), ROWS, "{got}");
+        assert_eq!(got["more"], 2, "{got}");
+
+        let read = got["more_read"].as_str().expect("the call");
+        let args: Value =
+            serde_json::from_str(read.strip_prefix("get ").expect("a get")).expect("its args");
+        let answer = call(&core, "desk-a", "get", args);
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for list in [&got["rows"], &answer["items"]] {
+            seen.extend(
+                list.as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|r| r["id"].as_str()),
+            );
+        }
+        assert_eq!(seen, scope.iter().copied().collect(), "{got} {answer}");
     }
 
     #[test]
