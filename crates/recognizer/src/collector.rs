@@ -144,6 +144,7 @@ impl Collector {
             Metric::TopProcs => self.snap.top = s.top_processes(),
             Metric::Updates => self.snap.updates = s.updates(),
             Metric::Backup => self.snap.backup = s.backup(),
+            Metric::ServiceLimits => self.snap.service_limits = s.service_limits(),
         }
     }
 
@@ -195,7 +196,11 @@ impl Collector {
             // the Knowledge Store is not built yet (F-034): say so, not null
             "knowledge": {"built": false},
             "collected_ms": self.collected_ms.iter().map(|(m, t)| (m.name().to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),
-            "not_collected": NOT_COLLECTED,
+            "service_limits": s.service_limits.as_ref().map(|l| l.json()),
+            // what could not be read here is named, not made up
+            "not_collected": NOT_COLLECTED.iter().copied()
+                .chain(s.service_limits.is_none().then_some("service_limits"))
+                .collect::<Vec<_>>(),
         });
         if history {
             let h = |r: &Ring<f64>| r.iter().map(|&v| r1(v)).collect::<Vec<_>>();

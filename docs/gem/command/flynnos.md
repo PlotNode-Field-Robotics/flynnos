@@ -84,7 +84,7 @@ flynnos version
 
 Use: `flynnos help`
 
-Prints the list of commands with their options, and the options that choose the file, the machine and the state folder. Running `flynnos` with no command does the same. A command it does not know exits 2 and says `unknown command` with the words you typed.
+Prints the list of commands with their options, and the options that choose the file, the machine and the state folder. Running `flynnos` with no command does the same, and so does `--help` or `-h`, also after a command: the command is then not run. A command it does not know exits 2 and says `unknown command` with the words you typed.
 
 Changes: nothing, it only prints.
 
