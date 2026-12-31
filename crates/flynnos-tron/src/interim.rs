@@ -1113,7 +1113,7 @@ where
             .map_err(|r| {
                 let r = name_attach_blob(r, &expanded);
                 match &paths {
-                    Some(m) => crate::undo::remap_refused(r, m),
+                    Some(m) => name_link_from(crate::undo::remap_refused(r, m)),
                     None => r,
                 }
             })?;
@@ -1898,7 +1898,7 @@ where
                 &expanded,
                 comments.len(),
             )
-            .map_err(|r| ApplyErr::Refused(back(name_attach_blob(r, &expanded))))?;
+            .map_err(|r| ApplyErr::Refused(name_link_from(back(name_attach_blob(r, &expanded)))))?;
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &[]);
         }
@@ -3088,6 +3088,17 @@ fn name_attach_blob(mut r: Refused, ops: &Value) -> Refused {
             .is_some_and(|o| o["op"] == "attach");
         if attach {
             p.path = format!("{}blob", p.path.trim_end_matches("to"));
+        }
+    }
+    r
+}
+
+/// A link of `add_asset` names its source `from`, but the planner refuses a
+/// missing or closed source as `id`; only `add_asset` has `links/` paths.
+fn name_link_from(mut r: Refused) -> Refused {
+    for p in &mut r.problems {
+        if p.path.contains("/links/") && p.path.ends_with("/id") {
+            p.path = format!("{}from", p.path.trim_end_matches("id"));
         }
     }
     r
