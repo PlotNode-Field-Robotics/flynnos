@@ -5,7 +5,7 @@ use crate::common::{RecordingDoor, agent, core_of, rich_schema};
 use serde_json::json;
 
 #[test]
-fn reverses_is_refused_until_built_and_takes_no_key() {
+fn reverses_of_a_missing_comment_is_refused_and_takes_no_key() {
     let core = core_of(rich_schema());
     let a = RecordingDoor::new(&core, agent("a"));
     let id = a.make_item(
@@ -21,7 +21,7 @@ fn reverses_is_refused_until_built_and_takes_no_key() {
         args["reverses"] = json!("cm-1");
         let (r, err) = a.call("comment", args);
         assert!(err, "{r}");
-        assert_eq!(r["error"]["code"], "not_supported", "{r}");
+        assert_eq!(r["error"]["code"], "not_found", "{r}");
         assert_eq!(r["mws"]["argument"], "/reverses", "{r}");
     }
     // nothing was written, and the key is still free
