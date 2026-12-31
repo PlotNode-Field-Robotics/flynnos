@@ -39,9 +39,7 @@
 //! when the `since` sent is ahead of the server (a restored copy): the answer
 //! is then a full listing and the client drops its copy first.
 //!
-//! Readings are never listed: they have no title and the page never shows one
-//! from this copy. An asset that is not confirmed yet also carries
-//! `"unconfirmed": true`.
+//! An asset that is not confirmed yet also carries `"unconfirmed": true`.
 //!
 //! A row is `{"id","kind","title","status","tags","updated","v","category",
 //! "priority","parent","category_label","area_label","lane","needs_you","due",

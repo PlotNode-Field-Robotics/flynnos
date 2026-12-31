@@ -138,12 +138,12 @@ where
         let phase = rec.phase.clone();
         let role = who.role().as_str();
         self.writer
-            .device_action(
-                &who.actor(),
-                &self.stamp(who),
-                rec,
-                |no| json!({"interim": 1, "op": "device", "phase": phase, "da": no, "role": role}),
-            )
+            .device_action(&who.actor(), &self.stamp(who), rec, |no| {
+                let mut b =
+                    json!({"interim": 1, "op": "device", "phase": phase, "da": no, "role": role});
+                crate::step_up::model_mark(&mut b, who);
+                b
+            })
             .map(|(no, _)| no)
             .map_err(|f| f.message.chars().take(200).collect())
     }
