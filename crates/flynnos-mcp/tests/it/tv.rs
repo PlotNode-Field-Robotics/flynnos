@@ -291,10 +291,14 @@ impl Rig {
             .collect()
     }
     fn records(&self) -> String {
-        self.core.store.read(|v, _| {
+        self.core.store.read_chain(|v, l| {
             v.device_actions
                 .values()
-                .map(|d| serde_json::to_value(&d.rec).unwrap().to_string())
+                .map(|d| {
+                    serde_json::to_value(d.full_rec(l).unwrap())
+                        .unwrap()
+                        .to_string()
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -831,4 +835,24 @@ fn a_status_says_in_plain_words_what_the_screen_is_doing() {
     assert!(v["last_shown"]["what"].is_string(), "{v}");
     assert!(v["last_shown"]["at"].is_string(), "{v}");
     assert!(!v.to_string().contains("a private note"), "{v}");
+
+    // FT-1913: the same once the show's record is old enough to be trimmed
+    let before = v["last_shown"].clone();
+    let who = flynnos_tron::Principal::mcp("claude", "s1");
+    for n in 0..flynnos_items::model::DEVICE_FULL {
+        r.core
+            .tron
+            .sent_intent(&who, "DV-1", "shell.run", &format!("echo {n}"), "filler")
+            .unwrap();
+    }
+    r.core.store.read(|v, _| {
+        let shown = v
+            .device_actions
+            .values()
+            .find(|d| d.rec.phase == "intent" && d.rec.action.starts_with("tv."))
+            .unwrap();
+        assert!(shown.trimmed());
+    });
+    let v = r.ok("tv", json!({"do": "status"}));
+    assert_eq!(v["last_shown"], before, "{v}");
 }
