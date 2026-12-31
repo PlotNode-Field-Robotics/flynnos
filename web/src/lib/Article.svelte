@@ -1145,6 +1145,11 @@
     list-style: none;
   }
 
+  /* the text's list indent (.body ul) would else beat the `padding: 0` above */
+  .body .files {
+    padding-left: 0;
+  }
+
   .file {
     display: grid;
     grid-template-columns: 3rem minmax(0, 1fr);
