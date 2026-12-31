@@ -34,6 +34,7 @@ impl Journal for Kept {
 
 struct T {
     core: Core<MemStore>,
+    sx: Arc<Sextant>,
     tron: Arc<Tron<MemStore>>,
     clock: Arc<ManualClock>,
     kept: Arc<Kept>,
@@ -70,10 +71,11 @@ fn t() -> T {
             time_zone: HomeZone::default(),
         },
     )
-    .with_sextant(sx)
+    .with_sextant(sx.clone())
     .with_journal(kept.clone());
     T {
         core,
+        sx,
         tron,
         clock,
         kept,
@@ -185,6 +187,38 @@ fn what_followed_advice_is_noted() {
     assert_eq!(then.len(), 1, "{then:?}");
     assert_eq!(then[0].code.as_deref(), Some("dropped"));
     assert_eq!(then[0].s.as_deref(), Some(sid.as_str()));
+}
+
+#[test]
+fn a_line_names_the_work_order_as_cp_and_keeps_only_read_ids() {
+    let t = t();
+    let (brief, _) = t.call("brief", json!({}));
+    let sid = brief["session"].as_str().expect("a session").to_owned();
+    assert!(t.sx.bind(&sid, Some(812), None, None));
+    let (_, err) = t.call(
+        "get",
+        json!({"ids":["ft-999999", "QQ-1", SECRET], "view": SECRET, "session": sid}),
+    );
+    assert!(err);
+    let line = t.of(Kind::Refused).pop().expect("a line");
+    assert_eq!(line.w.as_deref(), Some("CP-812"));
+    // read as the schema reads it; an unknown prefix and free text are dropped
+    assert_eq!(line.ids, vec!["FT-999999".to_owned()]);
+}
+
+#[test]
+fn an_advice_line_keeps_its_code_and_ids() {
+    let line = Note {
+        t: 1,
+        s: Some("s-1-ab12".into()),
+        w: Some("CP-812".into()),
+        tool: "plan".into(),
+        ms: 2,
+        code: Some("cites+dead_ends+rules".into()),
+        ids: (1..=40).map(|n| format!("RL-{n}")).collect(),
+        kind: Kind::Advice,
+    };
+    assert_eq!(flynnos_mcp::journal::shape(line.clone()), line);
 }
 
 #[test]

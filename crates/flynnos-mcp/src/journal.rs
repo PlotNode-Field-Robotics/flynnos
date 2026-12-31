@@ -7,6 +7,7 @@
 
 use crate::core::Core;
 use crate::gate::CallNote;
+use flynnos_items::plan::parse_id;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,8 +65,8 @@ impl Journal for NoJournal {
     fn note(&self, _line: Note) {}
 }
 
-/// The most ids on one line.
-const MAX_IDS: usize = 10;
+/// The most ids on one line (an advice line names up to this many).
+const MAX_IDS: usize = 40;
 /// The most refusals one call writes (a `find` batch).
 const MAX_CODES: usize = 8;
 /// The most plans watched at once; the oldest is settled to make room.
@@ -111,7 +112,8 @@ pub fn shape(line: Note) -> Note {
         },
         ms: line.ms,
         code: line.code.map(|c| {
-            if word(&c, 48, b"_") {
+            // an advice line joins the names of its parts with `+`
+            if word(&c, 64, b"_+") {
                 c
             } else {
                 "unknown".into()
@@ -191,6 +193,16 @@ impl PlanWatch {
         (changed, out)
     }
 
+    /// Take the plan that was just applied.
+    fn take(&self, plan: &str) -> Option<Pending> {
+        self.lock().plans.remove(plan)
+    }
+
+    /// A `plan` call of this session made no plan: its advice goes with it.
+    fn forget(&self, session: &str) {
+        self.lock().advised.remove(session);
+    }
+
     /// Take the plans that can no longer be applied.
     fn expired(&self, now: i64) -> Vec<(String, Pending)> {
         let mut g = self.lock();
@@ -260,6 +272,21 @@ pub(crate) fn after_call<S: disc::Store>(
     S::Error: std::fmt::Debug,
 {
     let journal = &core.journal;
+    // never a string as sent: item ids read by the schema, and a plan's id
+    let schema = core.store.schema();
+    let mut applied_plan = None;
+    let ids: Vec<String> = ids
+        .iter()
+        .filter_map(|raw| {
+            if raw.starts_with("pl-") && is_id(raw) {
+                applied_plan = Some(raw.clone());
+                return Some(raw.clone());
+            }
+            parse_id(&**schema, raw)
+                .ok()
+                .map(flynnos_items::ids::display)
+        })
+        .collect();
     let watch = journal.plans();
     let codes = codes(result);
     let new_plan = match watch {
@@ -271,7 +298,7 @@ pub(crate) fn after_call<S: disc::Store>(
     }
     let now = core.store.read(|_, now| now);
     // the session and its work order, only when the handle is a real one
-    let (s, w) = if codes.is_empty() && new_plan.is_none() {
+    let (s, w) = if codes.is_empty() && tool != "plan" {
         (None, None)
     } else {
         let session = core.sextant.as_ref().and_then(|sx| {
@@ -281,7 +308,8 @@ pub(crate) fn after_call<S: disc::Store>(
         let w = session
             .as_ref()
             .and_then(|s| s.work)
-            .map(flynnos_items::ids::display);
+            // the work order's own number, not an item id
+            .map(|n| format!("CP-{n}"));
         (session.map(|s| s.id), w)
     };
     let tool = if core.knows(tool) { tool } else { "unknown" };
@@ -305,15 +333,26 @@ pub(crate) fn after_call<S: disc::Store>(
             tool: tool.into(),
             ms,
             code: Some(code),
-            ids: ids.to_vec(),
+            ids: ids.clone(),
             kind: Kind::Refused,
         }));
     }
     let Some(watch) = watch else { return };
+    if tool == "apply"
+        && result.is_error != Some(true)
+        && let Some(p) = applied_plan.and_then(|plan| watch.take(&plan))
+        && p.advised
+    {
+        journal.note(line(Kind::AdviceThen, Some("applied".into()), &p));
+    }
+    if tool == "plan"
+        && new_plan.is_none()
+        && let Some(s) = s.as_deref()
+    {
+        watch.forget(s);
+    }
     let mut settle = watch.expired(now);
     if let Some((plan, life)) = new_plan {
-        let mut ids: Vec<String> = ids.to_vec();
-        ids.retain(|i| is_id(i));
         let pending = Pending {
             at: now,
             until: now.saturating_add(life),
