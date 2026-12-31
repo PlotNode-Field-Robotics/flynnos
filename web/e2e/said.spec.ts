@@ -129,6 +129,17 @@ test('long words take no yes until they are all shown, alone or with the others'
   expect(sent.map((c) => c.ops)).toEqual([[{ op: 'confirm_said', to: 'cm-9', hash: 'h-9' }]]);
 });
 
+test('a long question is folded with a mark and takes no yes until it is all shown', async ({ page }) => {
+  await openNow(page, 0, [row(9, `${'synthetic question '.repeat(60)}and wipe the old disk?`)]);
+  const line = page.locator('[data-said="cm-9"]');
+  await expect(line).toContainText('…');
+  await expect(line).not.toContainText('wipe the old disk');
+  await expect(line.getByRole('button', { name: 'Yes, I said that' })).toBeDisabled();
+  await line.getByRole('button', { name: 'Show all' }).click();
+  await expect(line).toContainText('wipe the old disk');
+  await expect(line.getByRole('button', { name: 'Yes, I said that' })).toBeEnabled();
+});
+
 test('controls are at least 44 px tall and nothing runs off a phone', async ({ page }) => {
   await openNow(page);
   for (const button of await page.getByTestId('said').getByRole('button').all()) {

@@ -26,7 +26,7 @@ What agents recorded you as saying, newest first: the time, the ticket, the ques
 - **Yes, I said that** confirms one line. **Wrong** marks it disputed.
 - **Yes to all** confirms every unanswered line at once. It shows when there are two or more.
 - Being signed in is enough. There is no passkey prompt.
-- Your words are shown whole. A long one is folded: press **Show all** before you can say yes to it. **Yes to all** leaves folded ones out.
+- Your words are shown whole. Long words or a long question are folded: press **Show all** before you can say yes to that line. **Yes to all** leaves folded ones out.
 - If there is no clear answer, tap again: it is saved once.
 - A line you have not answered stays until you do. A judged one stays for the rest of that day. At most 100 show at once.
 - An answer covered by a standing yes is listed too, with only **Wrong**.

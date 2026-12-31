@@ -2,7 +2,8 @@
   // "Said today" (FT-1913, design 5.4): what agents recorded the signed-in
   // person as saying, newest first, each with yes or wrong, and one tap for
   // all of them. An unanswered one stays until judged; a standing answer can
-  // only be marked wrong. Long words are folded, and take no yes until opened.
+  // only be marked wrong. Long words or a long
+  // question are folded, and the line takes no yes until opened.
   // A tap sends the hash of what was shown, so changed text is not confirmed. Signed in is enough: no passkey prompt. A yes or a
   // wrong is one ordinary command; a try with no clear answer is sent again
   // with the same key, so it is written once. Nothing is shown that the server
@@ -115,8 +116,8 @@
   let opened = $state<Record<string, boolean>>({});
   const long = (words: string) => words.length > 280 || words.split('\n').length > 6;
   /** Folded text has not been read: it takes no yes, alone or with the others. */
-  const folded = (r: Row) => long(r.words) && !opened[r.hash];
-  const preview = (words: string) => `${words.split('\n').slice(0, 6).join('\n').slice(0, 280)}…`;
+  const folded = (r: Row) => !opened[r.hash] && (long(r.words) || (r.qs ?? []).some((q) => long(q.q)));
+  const preview = (text: string) => (long(text) ? `${text.split('\n').slice(0, 6).join('\n').slice(0, 280)}…` : text);
   const open = $derived((data?.rows ?? []).filter((r) => unanswered(r) && !folded(r)));
 
   /** "17:29", with the day too when it was not said today. */
@@ -154,7 +155,7 @@
             {#if r.title}{r.title}{/if}
           </p>
           {#each r.qs ?? [] as q (q.n)}
-            <p class="q">{q.q} <strong>{q.choice}</strong> {#if advised(q)}<span class="dim">({advised(q)})</span>{/if}</p>
+            <p class="q">{folded(r) ? preview(q.q) : q.q} <strong>{q.choice}</strong> {#if advised(q)}<span class="dim">({advised(q)})</span>{/if}</p>
           {/each}
           {#if r.words}<p class="words">“{folded(r) ? preview(r.words) : r.words}”</p>{/if}
           {#if folded(r)}
