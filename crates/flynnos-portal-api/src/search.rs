@@ -20,12 +20,17 @@ use axum::extract::{Request, State};
 use axum::response::Response;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 /// Where the answers come from. Blocking is allowed.
 pub trait SearchSource: Send + Sync + 'static {
     /// `types` empty means every group; `open` None means open and closed.
     fn search(&self, q: &str, types: &[String], open: Option<bool>) -> Value;
 }
+
+/// One search runs at a time: they share one index, and each is a pass over
+/// all of it. One that waits and is given up (the box typed on) never runs.
+static TURN: Semaphore = Semaphore::const_new(1);
 
 const MAX_QUERY: usize = 200;
 const MAX_TYPES: usize = 12;
@@ -97,7 +102,13 @@ pub(crate) async fn search(State(s): State<ApiState>, req: Request) -> Response 
         ),
         (Some(src), Some(a)) => {
             // the first search builds the index: off the async threads
-            match tokio::task::spawn_blocking(move || src.search(&a.q, &a.types, a.open)).await {
+            // the semaphore is never closed
+            let turn = TURN.acquire().await;
+            let found = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                src.search(&a.q, &a.types, a.open)
+            });
+            match found.await {
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(_) => reply(
                     StatusCode::INTERNAL_SERVER_ERROR,

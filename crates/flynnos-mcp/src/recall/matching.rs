@@ -27,12 +27,12 @@ pub struct Match {
 
 /// The indexed words `term` stands for, best first: at most one exact word,
 /// then longer words, then typos.
-pub fn matches(words: &Lexicon, term: &str) -> Vec<Match> {
+pub fn matches(words: &Lexicon, term: &str, portal: bool) -> Vec<Match> {
     let len = term.chars().count();
     let mut out = Vec::new();
     let mut held = 0u32;
     if let Some(word) = words.get(term) {
-        held = words.passages_with(word);
+        held = words.passages_with(word, portal);
         if held > 0 {
             out.push(Match { word, worth: 1.0 });
         }
@@ -44,7 +44,7 @@ pub fn matches(words: &Lexicon, term: &str) -> Vec<Match> {
     let mut longer: Vec<(u32, u32)> = words
         .iter()
         .filter(|(w, _)| w.len() > term.len() && w.starts_with(term))
-        .map(|(_, id)| (words.passages_with(id), id))
+        .map(|(_, id)| (words.passages_with(id, portal), id))
         .filter(|(n, _)| *n > 0)
         .collect();
     // the commonest first, then by number, so an answer never changes order
@@ -68,7 +68,9 @@ pub fn matches(words: &Lexicon, term: &str) -> Vec<Match> {
     let mut near: Vec<(usize, u32)> = words
         .iter()
         .filter(|(w, id)| {
-            words.passages_with(*id) > 0 && !out.iter().any(|m| m.word == *id) && w.len() > 2
+            words.passages_with(*id, portal) > 0
+                && !out.iter().any(|m| m.word == *id)
+                && w.len() > 2
         })
         .filter_map(|(w, id)| {
             let w: Vec<char> = w.chars().collect();
@@ -111,13 +113,16 @@ mod tests {
     fn lexicon(passages: &[&str]) -> Lexicon {
         let mut l = Lexicon::default();
         for p in passages {
-            l.add(p.split(' ').map(str::to_owned));
+            l.add(p.split(' ').map(str::to_owned), false);
         }
         l
     }
 
     fn found(l: &Lexicon, term: &str) -> Vec<(u32, f64)> {
-        matches(l, term).iter().map(|m| (m.word, m.worth)).collect()
+        matches(l, term, false)
+            .iter()
+            .map(|m| (m.word, m.worth))
+            .collect()
     }
 
     #[test]

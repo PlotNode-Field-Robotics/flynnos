@@ -26,14 +26,19 @@
 //! (a link to it, then a mention of it), times a weight for the kind of record
 //! (Codex first, status updates last).
 
+use super::hidden;
 use super::matching::{self, Match};
 use super::text::{self, Section};
 use super::words::{Counts, Lexicon};
 use flynnos_items::ids::{display, make_id};
-use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
+use flynnos_items::model::{Event, HIDDEN_KINDS, ItemState, Meta, View, id_of_ref};
+use flynnos_items::schema::{FieldType, Schema};
 use flynnos_links::Ref;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
 
 /// What a passage is, for ranking by authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -119,6 +124,8 @@ impl Class {
 /// The most memory the index may take. The service has a hard limit
 /// (FT-1913), so past this it holds titles only and says so.
 pub const MAX_BYTES: usize = 48 << 20;
+/// The word list is compacted once at least this many of its words are dead.
+const COMPACT_AT: usize = 1_000;
 
 /// One searchable unit.
 #[derive(Clone, Debug)]
@@ -141,7 +148,7 @@ pub struct Passage {
     pub outside: bool,
     terms: Counts,
     /// only the item's title was indexed: the index reached its limit
-    title_only: bool,
+    pub(super) title_only: bool,
     len: u32,
     /// entities named in it (by name or alias, case rules applied)
     mentions: BTreeSet<usize>,
@@ -233,7 +240,13 @@ pub struct Index {
     words: Lexicon,
     /// the words of all passages together
     total_len: u64,
-    avg_len: f64,
+    /// the passages only the Portal searches, and their words together
+    portal_passages: usize,
+    portal_len: u64,
+    /// which fields are sensitive is its to say
+    pub schema: Arc<dyn Schema>,
+    /// when a search last used it: an idle index is let go
+    pub used: Instant,
     /// first lower-case word of a name -> (entity, name)
     by_word: HashMap<String, Vec<(usize, usize)>>,
     /// every item that is not voided, with the kind a question sees it as
@@ -251,6 +264,7 @@ pub struct Index {
 /// What a build needs from the ledger, copied out so the build itself can
 /// run after the ledger is let go (FT-1485).
 pub struct Source {
+    schema: Arc<dyn Schema>,
     seq: u64,
     entities: Vec<Entity>,
     live: BTreeMap<u64, &'static str>,
@@ -338,6 +352,32 @@ fn ids_in(s: &str) -> BTreeSet<u64> {
     out
 }
 
+/// Does this type hold anything sensitive, however deep?
+fn holds_sensitive(ty: &FieldType) -> bool {
+    match ty {
+        FieldType::Sensitive(_) => true,
+        FieldType::Object { fields } => fields.iter().any(|f| holds_sensitive(&f.ty)),
+        FieldType::List { item, .. } => holds_sensitive(item),
+        FieldType::OneOf(options) => options.iter().any(holds_sensitive),
+        _ => false,
+    }
+}
+
+/// `it` without the fields its kind marks sensitive: nothing the index reads,
+/// names or shows comes from one.
+pub(super) fn plain<'a>(schema: &dyn Schema, it: &'a ItemState) -> Cow<'a, ItemState> {
+    let Some(spec) = schema.kind(&it.kind) else {
+        return Cow::Borrowed(it);
+    };
+    let hide = |name: &str| spec.field(name).is_some_and(|f| holds_sensitive(&f.ty));
+    if !it.fields.keys().any(|k| hide(k)) {
+        return Cow::Borrowed(it);
+    }
+    let mut out = it.clone();
+    out.fields.retain(|k, _| !hide(k));
+    Cow::Owned(out)
+}
+
 /// The time field `f` of `it` was last written.
 fn written_at(it: &ItemState, f: &str) -> i64 {
     it.history
@@ -365,10 +405,9 @@ fn class_of(kind: &str) -> Option<Class> {
     })
 }
 
-/// Kinds whose comments are never indexed: people (RL-53) and Flynn's
-/// own marks.
+/// Kinds that are never indexed: people (RL-53) and Flynn's own marks.
 fn private_kind(kind: &str) -> bool {
-    matches!(kind, "person" | "mark")
+    HIDDEN_KINDS.contains(&kind)
 }
 
 fn state_of(it: &ItemState, class: Class) -> &'static str {
@@ -508,7 +547,8 @@ fn file_raws(view: &View, it: &ItemState) -> Vec<(u64, Raw)> {
     view.attachments_of(it.id)
         .into_iter()
         .filter(|l| match &l.to {
-            Ref::Blob(hash) => !view.forgotten.contains_key(hash),
+            // nor one a hidden record has too: no page lists it
+            Ref::Blob(hash) => !view.forgotten.contains_key(hash) && !hidden::blob(view, hash),
             _ => false,
         })
         .filter_map(|l| {
@@ -632,8 +672,10 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
 /// caller then indexes again, so an excerpt never comes from a newer text
 /// than the score and the anchor. Comments are only ever added, so a write to
 /// their item does not change them.
-pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
+pub fn text_of(view: &View, schema: &dyn Schema, seq: u64, p: &Passage) -> Option<String> {
     let it = view.items.get(&p.item).filter(|it| !it.voided)?;
+    let it = plain(schema, it);
+    let it = &*it;
     if p.title_only {
         let written = it.history.last().is_some_and(|h| h.seq > seq);
         return (!written).then(|| title_of(it));
@@ -698,20 +740,24 @@ impl Source {
     /// Copy what the index is built from out of `view`. `outside` says
     /// whether a write (an item's creation, a comment) came from an outside
     /// source.
-    pub fn gather(view: &View, outside: &dyn Fn(&Meta) -> bool) -> Source {
-        Self::collect(view, outside, entities(view), None)
+    pub fn gather(
+        view: &View,
+        schema: &Arc<dyn Schema>,
+        outside: &dyn Fn(&Meta) -> bool,
+    ) -> Source {
+        Self::collect(view, schema, outside, entities(view, &**schema), None)
     }
 
     /// Copy only what changed since `ix` was built. When the entity directory
     /// changed, or the ledger went back, this is a whole build again.
     pub fn gather_since(view: &View, outside: &dyn Fn(&Meta) -> bool, ix: &Index) -> Source {
-        let entities = entities(view);
+        let entities = entities(view, &*ix.schema);
         // forgetting a file writes no item's history, so it is a whole build
         let same = view.last_seq >= ix.seq
             && entities == ix.entities
             && view.forgotten.len() == ix.forgotten;
         let changed = same.then(|| changed_since(view, ix));
-        Self::collect(view, outside, entities, changed)
+        Self::collect(view, &ix.schema, outside, entities, changed)
     }
 
     /// How many items are indexed again; None for a whole build.
@@ -721,11 +767,13 @@ impl Source {
 
     fn collect(
         view: &View,
+        schema: &Arc<dyn Schema>,
         outside: &dyn Fn(&Meta) -> bool,
         entities: Vec<Entity>,
         changed: Option<BTreeSet<u64>>,
     ) -> Source {
         let mut source = Source {
+            schema: Arc::clone(schema),
             seq: view.last_seq,
             entities,
             live: BTreeMap::new(),
@@ -750,6 +798,8 @@ impl Source {
             if private_kind(&it.kind) {
                 continue;
             }
+            let it = plain(&**schema, it);
+            let it = &*it;
             let own = class_of(&it.kind);
             let comments = view.comments.get(&it.id).map_or(&[][..], Vec::as_slice);
             let thing = thing_text(it);
@@ -884,6 +934,25 @@ fn changed_since(view: &View, ix: &Index) -> BTreeSet<u64> {
             out.extend([id_of_ref(&r.from), id_of_ref(&r.to)].into_iter().flatten());
         }
     }
+    // a file is hidden while a hidden record has it too, so whoever else has
+    // a file of a changed item, or one attached or detached, is read again
+    let mut files: BTreeSet<&str> = BTreeSet::new();
+    for r in view.links.records() {
+        if let Ref::Blob(hash) = &r.to
+            && (r.seq > since
+                || r.removed.as_ref().is_some_and(|x| x.seq > since)
+                || id_of_ref(&r.from).is_some_and(|id| out.contains(&id)))
+        {
+            files.insert(hash);
+        }
+    }
+    for hash in files {
+        out.extend(
+            view.blob_attachments(hash)
+                .into_iter()
+                .filter_map(|r| id_of_ref(&r.from)),
+        );
+    }
     let came_or_went: BTreeSet<u64> = out
         .iter()
         .copied()
@@ -918,6 +987,7 @@ impl Index {
 
     fn capped(source: Source, cap: usize) -> Index {
         let entities = source.entities;
+        let schema = source.schema;
         let mut by_word: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (e, ent) in entities.iter().enumerate() {
             for (n, name) in ent.names.iter().enumerate() {
@@ -938,7 +1008,10 @@ impl Index {
             entities,
             words: Lexicon::default(),
             total_len: 0,
-            avg_len: 1.0,
+            portal_passages: 0,
+            portal_len: 0,
+            schema,
+            used: Instant::now(),
             by_word,
             live: source.live,
             forgotten: source.forgotten,
@@ -964,11 +1037,17 @@ impl Index {
             return;
         };
         let (words, total_len) = (&mut self.words, &mut self.total_len);
+        let (portal_passages, portal_len) = (&mut self.portal_passages, &mut self.portal_len);
         let held = &mut self.held;
         self.passages.retain(|p| {
             let gone = changed.contains(&p.item);
             if gone {
-                words.remove(&p.terms);
+                let portal = p.class.portal_only();
+                words.remove(&p.terms, portal);
+                if portal {
+                    *portal_passages -= 1;
+                    *portal_len -= u64::from(p.len);
+                }
                 *total_len -= u64::from(p.len);
                 *held = held.saturating_sub(passage_bytes(p));
             }
@@ -985,6 +1064,16 @@ impl Index {
         self.live = source.live;
         self.forgotten = source.forgotten;
         self.add(source.items);
+        self.compact(COMPACT_AT);
+    }
+
+    /// Let go of the words edits left behind (see [`Lexicon::compact`]).
+    fn compact(&mut self, least: usize) {
+        if let Some(new) = self.words.compact(least) {
+            for p in &mut self.passages {
+                p.terms.renumber(&new);
+            }
+        }
     }
 
     fn add(&mut self, items: Vec<SourceItem>) {
@@ -1007,22 +1096,26 @@ impl Index {
                 self.keep_titles_only();
             }
         }
-        self.avg_len = (self.total_len as f64 / self.passages.len().max(1) as f64).max(1.0);
+        // growing doubles the list; do not keep the spare half
+        if self.passages.capacity() > self.passages.len() + self.passages.len() / 8 {
+            self.passages.shrink_to_fit();
+        }
     }
 
-    /// About how much memory the index takes: what it holds, counted, not
-    /// what the allocator has set aside.
+    /// About how much memory the index takes: what it holds and the spare
+    /// room of its lists, not what the allocator has set aside.
     pub fn bytes(&self) -> usize {
         let names: usize = self
             .entities
             .iter()
             .map(|e| 160 + e.names.iter().map(|n| 2 * n.text.len() + 96).sum::<usize>())
             .sum();
-        self.passages.len() * std::mem::size_of::<Passage>()
+        self.passages.capacity() * std::mem::size_of::<Passage>()
             + self.held
             + self.words.bytes()
             + names
             + self.live.len() * 40
+            + self.items.len() * 32
     }
 
     /// Drop everything but each item's title: the index reached its limit.
@@ -1035,6 +1128,8 @@ impl Index {
         let old = std::mem::take(&mut self.passages);
         self.words = Lexicon::default();
         self.total_len = 0;
+        self.portal_passages = 0;
+        self.portal_len = 0;
         self.held = 0;
         for info in self.items.values_mut() {
             info.mentions.clear();
@@ -1047,7 +1142,8 @@ impl Index {
                 continue;
             }
             let title = self.items.get(&p.item).map_or("", |i| i.title.as_str());
-            let (terms, len) = self.words.add(text::terms(title));
+            let portal = p.class.portal_only();
+            let (terms, len) = self.words.add(text::terms(&hidden::strip(title)), portal);
             p.terms = terms;
             p.len = len.max(1);
             p.title_only = true;
@@ -1056,10 +1152,13 @@ impl Index {
             p.mentions = BTreeSet::new();
             p.ids = BTreeSet::new();
             self.total_len += u64::from(p.len);
+            if portal {
+                self.portal_passages += 1;
+                self.portal_len += u64::from(p.len);
+            }
             self.held += passage_bytes(&p);
             self.passages.push(p);
         }
-        self.avg_len = (self.total_len as f64 / self.passages.len().max(1) as f64).max(1.0);
     }
 
     /// Everything a question can see, in a fixed order, to compare an updated
@@ -1087,7 +1186,7 @@ impl Index {
                         &p.mentions,
                         &p.ids,
                         self.words.spelled(&p.terms),
-                        text_of(view, self.seq, p)
+                        text_of(view, &*self.schema, self.seq, p)
                     ),
                 )
             })
@@ -1096,7 +1195,7 @@ impl Index {
         format!(
             "{} {} {:?} {:?}\n{}",
             self.seq,
-            self.avg_len,
+            self.avg_len(true),
             self.items,
             self.live,
             p.join("\n")
@@ -1122,13 +1221,25 @@ impl Index {
             indexed.push('\n');
         }
         indexed.push_str(&r.text);
-        let (terms, len) = self.words.add(text::terms(&indexed));
+        let portal = class.portal_only();
+        // the words and names leave hidden ids out; `ids` keeps them, for
+        // `recall`, which may be asked about one
+        let found = hidden::strip(&indexed);
+        let (terms, len) = self.words.add(text::terms(&found), portal);
         self.total_len += u64::from(len.max(1));
-        let mentions: BTreeSet<usize> = self.names_in(&indexed).into_iter().map(|m| m.0).collect();
+        if portal {
+            self.portal_passages += 1;
+            self.portal_len += u64::from(len.max(1));
+        }
+        let mentions: BTreeSet<usize> = self.names_in(&found).into_iter().map(|m| m.0).collect();
         let mut ids = ids_in(&indexed);
         ids.remove(&item);
-        info.mentions.extend(mentions.iter().copied());
-        info.ids.extend(ids.iter().copied());
+        // what the whole item names counts for `recall` too, so only from
+        // what `recall` reads
+        if !portal {
+            info.mentions.extend(mentions.iter().copied());
+            info.ids.extend(ids.iter().copied());
+        }
         let passage = Passage {
             item,
             kind,
@@ -1194,8 +1305,18 @@ impl Index {
         out
     }
 
-    fn idf(&self, df: u32) -> f64 {
-        let n = self.passages.len() as f64;
+    /// How many passages a search sees: `recall` does not see the Portal's.
+    pub fn seen(&self, portal: bool) -> usize {
+        self.passages.len() - if portal { 0 } else { self.portal_passages }
+    }
+
+    fn avg_len(&self, portal: bool) -> f64 {
+        let len = self.total_len - if portal { 0 } else { self.portal_len };
+        (len as f64 / self.seen(portal).max(1) as f64).max(1.0)
+    }
+
+    fn idf(&self, df: u32, portal: bool) -> f64 {
+        let n = self.seen(portal) as f64;
         let df = f64::from(df);
         (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
     }
@@ -1203,19 +1324,19 @@ impl Index {
     /// How rare the match `m` is, one of the matches `list` of a typed word:
     /// never rarer than that word itself, so a rare longer word (`writer`
     /// for `write`) cannot count for more than the word typed.
-    fn match_idf(&self, list: &[Match], m: &Match) -> f64 {
+    fn match_idf(&self, list: &[Match], m: &Match, portal: bool) -> f64 {
         let typed = list
             .first()
             .filter(|f| f.worth >= 1.0)
-            .map_or(0, |f| self.words.passages_with(f.word));
-        self.idf(self.words.passages_with(m.word).max(typed))
+            .map_or(0, |f| self.words.passages_with(f.word, portal));
+        self.idf(self.words.passages_with(m.word, portal).max(typed), portal)
     }
 
     /// The indexed words each typed term stands for.
-    pub fn wanted(&self, terms: &[String]) -> Vec<Vec<Match>> {
+    pub fn wanted(&self, terms: &[String], portal: bool) -> Vec<Vec<Match>> {
         terms
             .iter()
-            .map(|t| matching::matches(&self.words, t))
+            .map(|t| matching::matches(&self.words, t, portal))
             .collect()
     }
 
@@ -1228,9 +1349,14 @@ impl Index {
 
     /// What `title` adds to every passage of its item: a typed word in the
     /// title counts far more than one in the text.
-    pub fn title_score(&self, title: &str, wanted: &[Vec<Match>]) -> (f64, Vec<usize>) {
+    pub fn title_score(
+        &self,
+        title: &str,
+        wanted: &[Vec<Match>],
+        portal: bool,
+    ) -> (f64, Vec<usize>) {
         const TITLE: f64 = 2.5;
-        let held: Vec<u32> = text::terms(title)
+        let held: Vec<u32> = text::terms(&hidden::strip(title))
             .into_iter()
             .filter_map(|t| self.words.get(&t))
             .collect();
@@ -1240,7 +1366,7 @@ impl Index {
             let best = list
                 .iter()
                 .filter(|m| held.contains(&m.word))
-                .map(|m| TITLE * m.worth * self.match_idf(list, m))
+                .map(|m| TITLE * m.worth * self.match_idf(list, m, portal))
                 .max_by(f64::total_cmp);
             if let Some(b) = best {
                 score += b;
@@ -1251,19 +1377,19 @@ impl Index {
     }
 
     /// BM25 of passage `p` for the `wanted` words, and which terms matched.
-    pub fn bm25(&self, p: &Passage, wanted: &[Vec<Match>]) -> (f64, Vec<usize>) {
+    pub fn bm25(&self, p: &Passage, wanted: &[Vec<Match>], portal: bool) -> (f64, Vec<usize>) {
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
         let mut score = 0.0;
         let mut matched = Vec::new();
-        let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len);
+        let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len(portal));
         for (i, list) in wanted.iter().enumerate() {
             // the best word this passage holds for the typed one
             let best = list
                 .iter()
                 .filter_map(|m| {
                     let tf = f64::from(p.terms.times(m.word)?);
-                    Some(m.worth * self.match_idf(list, m) * tf * (K1 + 1.0) / (tf + norm))
+                    Some(m.worth * self.match_idf(list, m, portal) * tf * (K1 + 1.0) / (tf + norm))
                 })
                 .max_by(f64::total_cmp);
             if let Some(b) = best {
@@ -1275,8 +1401,8 @@ impl Index {
     }
 
     /// The idf of a set of related passages (for an entity's bonus).
-    pub fn idf_of_count(&self, n: usize) -> f64 {
-        self.idf(u32::try_from(n).unwrap_or(u32::MAX))
+    pub fn idf_of_count(&self, n: usize, portal: bool) -> f64 {
+        self.idf(u32::try_from(n).unwrap_or(u32::MAX), portal)
     }
 
     /// How passage `p` relates to a target (an entity or an item id):
@@ -1318,11 +1444,13 @@ pub struct Target {
 }
 
 /// The entity directory of `view`.
-fn entities(view: &View) -> Vec<Entity> {
+fn entities(view: &View, schema: &dyn Schema) -> Vec<Entity> {
     let mut out = Vec::new();
     let mut device_assets: BTreeMap<u64, usize> = BTreeMap::new();
     let mut tags: BTreeSet<String> = BTreeSet::new();
     for it in view.items.values().filter(|i| !i.voided) {
+        let it = plain(schema, it);
+        let it = &*it;
         match it.kind.as_str() {
             "device" => {
                 let Some(name) = s(it, "name").and_then(|n| Name::new(n, "name")) else {
@@ -1373,6 +1501,8 @@ fn entities(view: &View) -> Vec<Entity> {
         .values()
         .filter(|i| !i.voided && i.kind == "asset")
     {
+        let it = plain(schema, it);
+        let it = &*it;
         // like find: an asset counts once it is confirmed (absent means
         // unconfirmed; ignored never counts)
         if s(it, "confirm") != Some("confirmed") {
@@ -1430,6 +1560,10 @@ fn entities(view: &View) -> Vec<Entity> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn schema() -> Arc<dyn Schema> {
+        Arc::new(flynnos_items::TestSchema::default())
+    }
 
     /// An item written at ledger position 1.
     fn item(id: u64, kind: &str, fields: Value) -> ItemState {
@@ -1502,11 +1636,13 @@ mod tests {
                 meta: view.items[&first].created.clone(),
             }],
         );
-        let ix = Index::from_source(Source::gather(&view, &|_| false));
+        let ix = Index::from_source(Source::gather(&view, &schema(), &|_| false));
         let shown: Vec<String> = ix
             .passages
             .iter()
-            .map(|p| text_of(&view, ix.seq, p).unwrap_or_else(|| panic!("{}", p.anchor)))
+            .map(|p| {
+                text_of(&view, &*ix.schema, ix.seq, p).unwrap_or_else(|| panic!("{}", p.anchor))
+            })
             .collect();
         for want in [
             "empty body",
@@ -1554,11 +1690,14 @@ mod tests {
             ev: Event::Voided {},
         });
         view.items.insert(first, later.clone());
-        assert_eq!(text_of(&view, ix.seq, p), None);
-        assert_eq!(text_of(&view, ix.seq, c).as_deref(), Some("a comment"));
+        assert_eq!(text_of(&view, &*ix.schema, ix.seq, p), None);
+        assert_eq!(
+            text_of(&view, &*ix.schema, ix.seq, c).as_deref(),
+            Some("a comment")
+        );
         later.voided = true;
         view.items.insert(first, later);
-        assert_eq!(text_of(&view, ix.seq, c), None);
+        assert_eq!(text_of(&view, &*ix.schema, ix.seq, c), None);
     }
 
     #[test]
@@ -1659,6 +1798,7 @@ mod tests {
             items.push(made.item(id, "task", Class::File, &[6]));
         }
         Source {
+            schema: schema(),
             seq: 146_000,
             entities: Vec::new(),
             live: (1..=4_000).map(|id| (id, "item")).collect(),
@@ -1677,17 +1817,20 @@ mod tests {
 
     #[test]
     fn index_at_todays_scale_stays_under_its_limit() {
-        let before = resident();
-        let ix = Index::from_source(todays_scale());
-        let after = resident();
+        let empty = resident();
+        let source = todays_scale();
+        let ix = Index::from_source(source);
+        let built = resident();
+        let (passages, counted, titles_only) = (ix.passages.len(), ix.bytes(), ix.titles_only);
+        drop(ix);
+        // CI shows this line (.config/nextest.toml). Resident memory is of the
+        // whole test process, which runs this one test.
         println!(
-            "index at today's scale: {} passages, {} bytes counted, resident {:?} -> {:?}",
-            ix.passages.len(),
-            ix.bytes(),
-            before,
-            after
+            "index at today's scale: {passages} passages, {counted} bytes counted; resident \
+             {empty:?} empty, {built:?} with the index, {:?} after it is dropped",
+            resident()
         );
-        assert!(!ix.titles_only, "{} bytes", ix.bytes());
+        assert!(!titles_only, "{counted} bytes");
     }
 
     #[test]
