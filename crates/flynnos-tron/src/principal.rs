@@ -186,13 +186,6 @@ impl Principal {
         Self::make(agent, session, Role::FormAgent, Channel::Mcp)
     }
 
-    /// [`Self::mcp_form`] for the kernel's own unit tests, which may not name
-    /// it outside this file (tests/form_principal.rs).
-    #[cfg(test)]
-    pub(crate) fn form_in_tests() -> Self {
-        Self::mcp_form("a", "s")
-    }
-
     /// The MCP server's own `device` accept handler, writing the accept's ops
     /// after the agent relays Flynn's yes (FT-1075): role `agent_accept`, an
     /// agent in every gate, never the owner, and the only non-owner caller
