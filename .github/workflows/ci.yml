@@ -295,6 +295,17 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # FT-2013: the nightly virtual ARCADE builds the tests in release, where
+      # code under cfg(debug_assertions) is gone. Check our crates that way
+      # here. Dependencies keep assertions on, so clippy's artifacts are reused.
+      - name: compiles without debug assertions
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+        run: >
+          cargo check --workspace --all-targets --locked
+          --config 'profile.dev.package."*".debug-assertions=true'
+
       # FT-1159: Tentacle code changed without a version bump reaches no
       # device (a release is cut only when the version moves). Its own test
       # runs first. Pull requests only: the merge queue re-tests a PR that
