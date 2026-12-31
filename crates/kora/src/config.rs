@@ -12,6 +12,9 @@
 //! off_on_purpose = ["DV-5"]        # switched off on purpose: no silence, no alert, no ticket
 //! accepted_settings = { DV-9 = ["firewall", "filevault"] }  # off and accepted: not a problem
 //! alert_cooldown_min = 120
+//! phone = false                    # notices to the phone (FT-2014)
+//! phone_service = "notify.mobile_app_my_phone"
+//! portal_url = "https://portal.example"
 //! lab_repo = "owner/kora-proving-ground"
 //! lab_token_file = "/etc/flynnos/secrets/kora-lab-token"
 //! explain = false                  # plain-words explain line from Cloudflare Workers AI (FT-1144)
@@ -75,6 +78,18 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "kora.cross_min_devices",
         "integer 2 to 64, default 2; devices with the same problem at once that make one cross-device incident",
+    ),
+    (
+        "kora.phone",
+        "true or false, default false; send Kora's short list of problems to the phone as Home Assistant companion app notices (needs phone_service)",
+    ),
+    (
+        "kora.phone_service",
+        "a notify.mobile_app_... service, required with phone; the Home Assistant companion app service of the phone that gets Kora's notices",
+    ),
+    (
+        "kora.portal_url",
+        "https address, optional; the Portal's address, so a phone notice opens the incident's page",
     ),
     (
         "kora.alerts",
@@ -190,6 +205,10 @@ pub struct KoraConfig {
     pub incident_window_min: u32,
     pub cross_min_devices: u32,
     pub alerts: bool,
+    /// Send notices to the phone ([`crate::phone`]).
+    pub phone: bool,
+    pub phone_service: Option<String>,
+    pub portal_url: Option<String>,
     pub alert_cooldown_min: u32,
     pub tickets: bool,
     pub tickets_per_hour: u32,
@@ -278,6 +297,9 @@ impl Default for KoraConfig {
             incident_window_min: 30,
             cross_min_devices: 2,
             alerts: true,
+            phone: false,
+            phone_service: None,
+            portal_url: None,
             alert_cooldown_min: 120,
             tickets: true,
             tickets_per_hour: 10,
@@ -432,11 +454,49 @@ fn accepted_settings(
     Ok(out)
 }
 
+fn valid_phone_service(s: &str) -> bool {
+    s.len() <= 80
+        && s.strip_prefix("notify.mobile_app_").is_some_and(|n| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
 /// Parse the `[kora]` table (already taken out of the config file).
 pub fn parse(mut t: toml::Table) -> Result<KoraConfig, ConfigError> {
     let mut c = KoraConfig::default();
     boolean(&mut t, "enabled", &mut c.enabled)?;
     boolean(&mut t, "alerts", &mut c.alerts)?;
+    boolean(&mut t, "phone", &mut c.phone)?;
+    match t.remove("phone_service") {
+        None => {}
+        // only a phone's own notify service may be called (RL-62)
+        Some(toml::Value::String(s)) if valid_phone_service(&s) => c.phone_service = Some(s),
+        Some(_) => {
+            return Err(invalid(
+                "phone_service",
+                "a companion app service such as notify.mobile_app_my_phone",
+            ));
+        }
+    }
+    match t.remove("portal_url") {
+        None => {}
+        Some(toml::Value::String(s))
+            if s.len() <= 200
+                && s.strip_prefix("https://").is_some_and(|h| !h.is_empty())
+                && !s.contains(|c: char| c.is_whitespace() || c == '?' || c == '#') =>
+        {
+            c.portal_url = Some(s.trim_end_matches('/').to_string());
+        }
+        Some(_) => return Err(invalid("portal_url", "an https address")),
+    }
+    if c.phone && c.phone_service.is_none() {
+        return Err(invalid(
+            "phone_service",
+            "the phone's notify service when phone is on",
+        ));
+    }
     boolean(&mut t, "tickets", &mut c.tickets)?;
     boolean(&mut t, "explain", &mut c.explain)?;
     match t.remove("listen") {
@@ -591,6 +651,23 @@ mod tests {
     }
 
     #[test]
+    fn the_phone_is_off_and_takes_only_a_phones_service() {
+        assert!(!p("").unwrap().phone);
+        assert!(p("phone = true").is_err());
+        let c = p("phone = true\nphone_service = \"notify.mobile_app_x_1\"\nportal_url = \"https://a.example/\"").unwrap();
+        assert_eq!(c.portal_url.as_deref(), Some("https://a.example"));
+        for bad in [
+            "light.turn_off",
+            "notify.notify",
+            "notify.mobile_app_",
+            "notify.mobile_app_a/b",
+        ] {
+            assert!(p(&format!("phone_service = \"{bad}\"")).is_err(), "{bad}");
+        }
+        assert!(p("portal_url = \"http://a.example\"").is_err());
+    }
+
+    #[test]
     fn allow_addresses_must_be_ips_or_cidrs() {
         let c =
             p("explain_allow_addresses = [\"192.0.2.0/24\", \"2001:db8::/32\", \"198.51.100.7\"]")
@@ -692,7 +769,7 @@ mod tests {
 
     #[test]
     fn every_key_is_documented() {
-        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\noff_on_purpose = [\"DV-5\"]\naccepted_settings = { DV-9 = [\"sip\"] }\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_users = [\"ab\"]\nexplain_allow_addresses = [\"192.0.2.0/24\"]\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
+        let all = "enabled = true\nlisten = \"127.0.0.1:1\"\nretention_days = 2\nheartbeat_misses = 2\nsleepy_devices = [\"DV-7\"]\noff_on_purpose = [\"DV-5\"]\naccepted_settings = { DV-9 = [\"sip\"] }\nbatches_per_min = 2\nevents_per_min = 20\nincident_window_min = 2\ncross_min_devices = 2\nalerts = true\nphone = true\nphone_service = \"notify.mobile_app_x\"\nportal_url = \"https://p.example\"\nalert_cooldown_min = 2\ntickets = true\ntickets_per_hour = 5\nraw_mb_per_day = 10\nmaps_dir = \"/m\"\nlab_repo = \"a/b\"\nlab_token_file = \"/t\"\nlab_every_min = 30\nlab_max_bundles = 2\nexplain = true\nexplain_token_file = \"/e\"\nexplain_users = [\"ab\"]\nexplain_allow_addresses = [\"192.0.2.0/24\"]\nexplain_model = \"@cf/meta/llama-3.1-8b-instruct\"\nexplain_calls_per_day = 5\nexplain_timeout_s = 5\n";
         p(all).unwrap();
         let table: toml::Table = all.parse().unwrap();
         for k in table.keys() {

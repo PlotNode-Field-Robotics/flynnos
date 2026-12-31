@@ -4,6 +4,7 @@
   // (FT-1677). The capture is put on this device first and then sent, so with no
   // connection it waits here ("waiting to send") and goes, in order and with
   // its own key, when the server is back (captureQueue.svelte.ts).
+  import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { CAPTURE_TARGETS, firstTarget, maxFor } from '../lib/capture.svelte';
@@ -134,7 +135,7 @@
   </form>
 
   <div class="msg" role="status" aria-live="polite">
-    {#if say && say.tone === 'ok'}{say.words}{/if}
+    {#if say && say.tone === 'ok'}<Linked text={say.words} />{/if}
   </div>
   {#if say && say.tone === 'bad'}<p class="bad" role="alert">{say.words}</p>{/if}
 
