@@ -39,7 +39,7 @@ Claude Code runs this on a hook event. It reads the event as JSON on standard in
 {"env": {"FLYNNOS_ANCHOR_BRIEF_CMD": "ssh flynnos-mcp-host"}}
 ```
 
-Use your own line: an ssh host whose key runs the server, or `flynnos-mcp --data <data dir>/disc.seg` on the machine that holds the ledger. Then a session start calls `brief` and adds the answer instead of the reminder, passing Claude Code's session id as `client_session`, and `lost_context` after a compaction. The command runs without a shell and does its own sign-in; neither it nor its errors are printed. A failure, a refusal or 8 seconds with no answer gives the reminder. Helper sessions always get only the reminder.
+Use your own line: an ssh host whose key runs the server, or `flynnos-mcp --data <data dir>/disc.seg` on the machine that holds the ledger. Then a session start calls `brief` and adds the answer instead of the reminder, passing Claude Code's session id as `client_session`, and `lost_context` after a compaction. The command runs without a shell and does its own sign-in; neither it nor its errors are printed. A failure, a refusal or 8 seconds with no answer gives the reminder. Helper sessions always get only the reminder. It adds at most 9,500 characters (Claude Code keeps only a preview past 10,000), safety rules, retractions and the job card first; if something does not fit, the first line says so and gives the `brief` call for all of it.
 
 Anything else, and any input it cannot read, prints nothing. The command always exits 0, so a hook can never get in the way of the work.
 
