@@ -160,7 +160,15 @@ mod tests {
         call(&core, "brief", json!({"session":session}));
         let again = capture(&core, &session, "key-rl-retry");
         assert_eq!(again["mws"]["replayed"], true, "{again}");
-        assert_eq!(again["data"]["ledger"], first["data"]["ledger"]);
+        // a replay's `ledger` block never has `head`; the receipt block is
+        // the one that comes back whole (tests/it/receipts.rs)
+        assert_eq!(again["data"]["receipt"], first["data"]["receipt"]);
+        for k in ["receipt", "first_seq", "records"] {
+            assert_eq!(
+                again["data"]["ledger"][k], first["data"]["ledger"][k],
+                "{k}"
+            );
+        }
         assert_eq!(newest(&core), was);
     }
 }
