@@ -391,6 +391,12 @@ struct Push {
 }
 
 fn push(w: &World, f: &Value) -> Push {
+    push_orders(w, f, false)
+}
+
+/// [`push`]; with `bare` the helpers' orders name only their ticket, role,
+/// model, objective and paths, and lane 1A fills what the record requires.
+fn push_orders(w: &World, f: &Value, bare: bool) -> Push {
     let lead = w.session("lead");
     let helpers = f["helpers"].as_u64().expect("helpers") as usize;
     let tickets = list(f, "tickets");
@@ -425,7 +431,8 @@ fn push(w: &World, f: &Value) -> Push {
     let made = w.apply(
         &lead,
         json!([{"op":"create","kind":"handoff","item":epic,"role":"pm",
-            "objective":"Lead this push"}]),
+            "objective":"Lead this push","receiver":"pm",
+            "remaining":["Every order of the push is returned"]}]),
     );
     let lead_order = made.sc["data"]["created_ids"][0]
         .as_str()
@@ -447,6 +454,11 @@ fn push(w: &World, f: &Value) -> Push {
             "model":MODEL,"objective":t["subject"]});
         if !list(t, "paths").is_empty() {
             op["paths"] = t["paths"].clone();
+        }
+        if !bare {
+            // the record requires both; the done-lines are the ticket's
+            op["receiver"] = json!("builder");
+            op["remaining"] = t["acceptance"].clone();
         }
         let r = w.apply(&lead, json!([op]));
         orders.push(
@@ -984,9 +996,9 @@ fn failure_10_every_stop_says_what_it_waits_for() {
 fn spawn_a_short_prompt_is_enough_to_start_a_helper() {
     let w = world();
     let f = fixture(2);
-    let p = push(&w, &f);
+    let p = push_orders(&w, &f, true);
     let order = &p.orders[0];
-    // needs lane 1A: `work_orders[].prompt`
+    // needs lane 1A: the fill, and `work_orders[].prompt`
     let prompt = text(&p.issued[0]["work_orders"][0], "prompt");
     assert!(prompt.len() < 400, "{prompt}");
     assert!(
