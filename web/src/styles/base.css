@@ -170,3 +170,8 @@ html[data-motion='reduced'] *::after {
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
 }
+
+/* An article's contents links land below the sticky top bar, not under it (FT-2010). */
+html:has(.article-page) {
+  scroll-padding-top: calc(var(--safe-t) + var(--top-h));
+}

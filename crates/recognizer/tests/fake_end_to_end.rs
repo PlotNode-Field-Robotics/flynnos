@@ -57,6 +57,11 @@ fn arcade_twin_fills_the_panel() {
     assert_eq!(j["top_processes"]["total"], 143);
     assert_eq!(j["top_processes"]["by_cpu"][0]["name"], "flynnos-mcp");
     assert_eq!(j["top_processes"]["by_mem"][0]["rss_bytes"], 180u64 << 20);
+    assert_eq!(
+        j["service_limits"]["tasks"],
+        json!({"current": 39, "max": 256, "pct": 15.2})
+    );
+    assert_eq!(j["service_limits"]["memory"]["high_bytes"], "max");
     assert_eq!(j["backup"]["date"], "2026-12-05");
     assert_eq!(j["backup"]["modified_ms"], T0 + 12_000 - 14 * 3_600_000);
     assert_eq!(j["knowledge"], json!({"built": false}));
@@ -268,4 +273,15 @@ fn readers_never_wait_on_a_stuck_source() {
     tx.send(()).unwrap();
     assert!(poller.join().unwrap().contains(&Metric::Cpu));
     assert_eq!(sys.json(false)["at_ms"], T0 + 2_000);
+}
+
+#[test]
+fn limits_that_cannot_be_read_are_named_as_not_collected() {
+    let mut source = FakeSource::arcade();
+    source.limits = None;
+    let mut c = Collector::new(Box::new(source), every_tick());
+    c.tick(T0);
+    let j = c.json(false);
+    assert_eq!(j["service_limits"], serde_json::Value::Null);
+    assert_eq!(j["not_collected"], json!(["service_limits"]));
 }
