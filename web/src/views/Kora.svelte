@@ -8,7 +8,7 @@
   import { ageWords } from '../lib/loops';
   import KoraDevices from '../lib/KoraDevices.svelte';
   import KoraMarks from '../lib/KoraMarks.svelte';
-  import { getKora, snooze, type Incident, type Kora } from '../lib/kora';
+  import { alertLabels, getKora, snooze, type Incident, type Kora } from '../lib/kora';
   import { hrefFor, linkClick, route } from '../lib/router.svelte';
 
   let data = $state<Kora | null>(null);
@@ -61,6 +61,15 @@
   const where = (i: Incident) => i.devices.map((d) => data?.names[d] ?? d).join(', ');
   const alertsOf = (id: string) => (data?.alerts ?? []).filter((a) => a.incident === id);
   const marked = $derived((data?.forYou ?? []).filter((a) => a.score?.who === 'flynn').length);
+  // the alerts drawn inside a problem's card: those not already in "For you to check"
+  const rowsOf = (i: Incident) => {
+    const shown = new Set((data?.forYou ?? []).map((a) => a.id));
+    return alertLabels(
+      alertsOf(i.id).filter((a) => !shown.has(a.id)),
+      i.devices.length > 1 ? (data?.names ?? {}) : null,
+      when,
+    );
+  };
   const since = (i: Incident) => `${ageWords(now - i.opened_ms)} ago`;
   const stopped = (i: Incident) => (i.snoozed_until ?? 0) > now;
   const when = (ms: number) =>
@@ -164,15 +173,19 @@
   {#if open.length === 0}
     <p data-testid="none">Kora has no open problem.</p>
   {:else}
-    <ul data-testid="problems">
+    <h2 id="open-title">Open problems</h2>
+    <ul data-testid="problems" aria-labelledby="open-title">
       {#each open as i (i.id)}
-        <li>
-          <a class="card" href={`/kora?id=${i.id}`}>
+        <li class="card">
+          <a class="problem" href={`/kora?id=${i.id}`}>
             <strong>{i.what ?? i.title}</strong>
             <span class="hint">{where(i)}, {since(i)}{stopped(i) ? ', snoozed' : ''}</span>
           </a>
-          {#each alertsOf(i.id) as a (a.id)}
-            <KoraMarks row={a} reload={load} />
+          {#each rowsOf(i) as r (r.key)}
+            <div class="alert-row" data-testid="problem-alert">
+              <span>{r.label}</span>
+              <KoraMarks row={r.row} reload={load} />
+            </div>
           {/each}
         </li>
       {/each}
@@ -204,10 +217,20 @@
     gap: var(--sp-2);
   }
 
-  li:not(.card) {
+  .problem {
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
+    min-height: 44px;
+    color: inherit;
+  }
+
+  .alert-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding-top: var(--sp-2);
+    border-top: 1px solid var(--line);
   }
 
   .card,

@@ -30,7 +30,7 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
 - `plan_id` of a Kora scoring plan (`pl-k3`) with `expect_rows`, the plan's `rows` (it must match): stores the marks of [kora_score](../plan-op/kora_score.md) and [kora_miss](../plan-op/kora_miss.md) as an agent's. Those ops never go inline.
 - `claim`: `{"id":"cl-3","token":"..."}`, the claim you hold. A plan already carries it. Give it here only for an inline `update`, `close` or `reopen`.
 - `release_after`: true releases that claim after the write went through. It needs `claim`, or a plan made with one; without either nothing is written. The result says `data.released`, or `data.released.failed` with the `release` call to make, and the edit stands either way. A retry with the same key replays the write and names the release that landed; if none did, `data.released.failed` says so, and a retry that sends `claim` finishes it.
-- `session`: your session handle, see [brief](../mcp-tool/brief.md). `apply` is gated by the freshness gate, except for `mark_seen` and read-only device ops.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `apply` is gated by the freshness gate, except for `mark_seen` and read-only device ops. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 

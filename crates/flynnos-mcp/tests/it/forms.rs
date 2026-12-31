@@ -673,3 +673,26 @@ fn only_words_a_decision_relayed_can_be_confirmed() {
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
     assert!(s.asked.is_empty());
 }
+
+#[test]
+fn ft1913_a_confirmed_words_record_carries_the_model() {
+    let mut s = start("model", false, json!({"elicitation": {"form": {}}}));
+    let id = s.relayed("synthetic words with a model");
+    let b = s.plain("brief", json!({"mode": "session", "model": "test-model-1"}));
+    let session = b["structuredContent"]["session"].clone();
+    let r = s.tool(
+        "apply",
+        json!({"ops": [{"op": "confirm_words", "id": id}],
+            "idempotency_key": "k-confirm-model", "session": session}),
+        json!({}),
+        &mut |_| accept("yes"),
+    );
+    let out = &r["result"]["structuredContent"];
+    assert_eq!(out["mws"]["outcome"], "applied", "{r}");
+    let rc = out["data"]["ledger"]["receipt"].clone();
+    let got = s.plain("get", json!({"ids": [rc], "session": session}));
+    assert_eq!(
+        got["structuredContent"]["items"][0]["model"], "test-model-1",
+        "{got}"
+    );
+}

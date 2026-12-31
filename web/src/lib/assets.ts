@@ -52,3 +52,19 @@ export function amountOf(text: string, currency = 'USD'): string | null {
   const whole = (m[1] ?? '0').replace(/^0+(?=\d)/, '');
   return places === 0 ? whole : `${whole}.${fraction.padEnd(places, '0')}`;
 }
+
+/** Who proposed something, where the writer's own name says little. */
+export function writerWords(name: string): string {
+  if (name === 'up') return 'the health check';
+  if (name === 'ha-import') return 'the Home Assistant import';
+  return name;
+}
+
+/** A meter as words: the health check writes `health` as `old -> new`. */
+export function meterWords(name: string, value: string | number | null | undefined): { name: string; value: string } {
+  const change = typeof value === 'string' ? /^(\S+) -> (\S+)$/.exec(value) : null;
+  return {
+    name: assetWord(name.replace(/-/g, '_')),
+    value: change ? `${assetWord(change[2]!)} (was ${assetWord(change[1]!).toLowerCase()})` : value == null ? 'Not read yet' : String(value),
+  };
+}

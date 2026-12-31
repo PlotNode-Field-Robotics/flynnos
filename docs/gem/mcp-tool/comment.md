@@ -20,7 +20,7 @@ Send `id` with `body`, or `comments`, not both.
 - `comments`: 1 to 50 objects `{"id":"FT-12","body":"..."}`. All or nothing: one bad id or body refuses all and names each problem. An item may appear more than once.
 - `reverses` (optional): the comment (`cm-7`) or receipt (`rc-7`) this note takes back, kept on the write's receipt. One call names one target. See [comment](../plan-op/comment.md).
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
-- `session`: your session handle, see [brief](../mcp-tool/brief.md). `comment` is gated by the freshness gate.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `comment` is gated by the freshness gate. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 

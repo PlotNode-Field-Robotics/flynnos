@@ -86,6 +86,9 @@ test('an asset is edited on its page; only what changed is sent', async ({ page 
   const sent = await commands(page);
   await expect(panel).toContainText('No place yet');
   await expect(panel).toContainText('12 h');
+  // codes are words, and the reading box says what it is
+  await expect(page.locator('[data-field="lifecycle"]')).toHaveText('In service');
+  await expect(panel.getByText('New reading', { exact: true })).toBeVisible();
 
   // a lower counter value asks why before it is recorded
   await panel.getByLabel('New reading of runtime').fill('5');
@@ -344,4 +347,16 @@ test('the page says whether you or an agent confirmed it', async ({ page }) => {
   asset.asset.confirmed = { you: true, agent: null };
   await page.reload();
   await expect(panel.getByTestId('asset-confirmed-by')).toHaveText('Confirmed by you.');
+});
+
+test('a health change on a meter is said in words', async ({ page }) => {
+  const { asset, panel } = await openAsset(page);
+  const sent = await commands(page);
+  (asset as unknown as { asset: { meters: unknown[] } }).asset.meters = [
+    { name: 'health', unit: 'text', kind: 'text', value: 'unknown -> up', at: '2026-01-02' },
+  ];
+  await page.reload();
+  await expect(panel.getByTestId('asset-meters')).toContainText('Up (was unknown)');
+  await expect(panel.getByTestId('asset-meters')).not.toContainText('->');
+  expect(sent).toEqual([]);
 });
