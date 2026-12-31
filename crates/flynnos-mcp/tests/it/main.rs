@@ -111,6 +111,7 @@ mod kora_list;
 mod kora_score_ops;
 mod logs;
 mod mcp_reads;
+mod memory_breakdown;
 mod mentions;
 mod notes_reads;
 mod now;

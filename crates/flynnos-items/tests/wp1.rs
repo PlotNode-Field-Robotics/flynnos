@@ -228,6 +228,23 @@ fn kind(s: &ItemWriter<MemStore>, id: &str) -> String {
 }
 
 #[test]
+fn regression_1913_an_empty_store_starts_its_numbers_at_one() {
+    // start-up folds one entry at a time; with no entry to fold, the numbers
+    // must still be the read model's own first ones, never 0
+    let s = mem();
+    let first = s.read(|v, _| {
+        [
+            v.next_claim,
+            v.next_comment,
+            v.next_jn,
+            v.next_da,
+            v.next_blob,
+        ]
+    });
+    assert_eq!(first, [1; 5]);
+}
+
+#[test]
 fn two_kinds_share_ft_numbering_with_no_gaps_and_other_prefixes_count_alone() {
     let s = mem();
     run(

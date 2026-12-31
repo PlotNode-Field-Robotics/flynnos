@@ -778,6 +778,25 @@ pub struct View {
 }
 
 impl View {
+    /// Pack the read model after a whole fold (FT-1913). Filling a map key
+    /// by key leaves its nodes about half empty, and a list that grew keeps
+    /// room to spare. Nothing it holds changes.
+    pub fn compact(&mut self) {
+        fn pack<K: Ord, V>(m: &mut BTreeMap<K, V>) {
+            *m = std::mem::take(m).into_iter().collect();
+        }
+        pack(&mut self.items);
+        pack(&mut self.comments);
+        pack(&mut self.claims);
+        pack(&mut self.journal);
+        pack(&mut self.device_actions);
+        for i in self.items.values_mut() {
+            i.history.shrink_to_fit();
+            i.links.shrink_to_fit();
+        }
+        self.comments.values_mut().for_each(Vec::shrink_to_fit);
+    }
+
     pub fn live_claim(&self, item: u64, now: i64) -> Option<&ClaimRec> {
         let c = self.claims.get(self.item_claim.get(&item)?)?;
         if c.live(now) && c.items.get(&item) == self.item_gen.get(&item) {

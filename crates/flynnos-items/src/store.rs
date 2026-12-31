@@ -1074,16 +1074,19 @@ where
             )
             .map_err(|e| format!("{e:?}"))?;
         let mut stream_ver = BTreeMap::new();
-        let mut entries = Vec::new();
+        // one entry at a time: a list of them all would be a second copy of
+        // every payload while the read model is built (FT-1913)
+        // the projection's own start, not a default: numbers begin at 1
+        let mut view = <ItemsProjection as trail::Projection>::empty();
         for r in state.records() {
             if r.header.kind == disc::SEAL_KIND {
                 continue;
             }
             stream_ver.insert(r.header.stream, r.header.sver);
-            entries.push(entry_of(r));
+            trail::fold_into::<ItemsProjection>(&registry, &mut view, &[entry_of(r)])
+                .map_err(|e| format!("ledger does not read: {e:?}"))?;
         }
-        let view = trail::rebuild::<ItemsProjection>(&registry, &entries)
-            .map_err(|e| format!("ledger does not read: {e:?}"))?;
+        view.compact();
         if !view.bad.is_empty() {
             return Err(format!(
                 "ledger has {} records this version cannot read (first at seq {})",
