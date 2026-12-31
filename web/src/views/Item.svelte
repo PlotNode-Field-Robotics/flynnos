@@ -43,6 +43,7 @@
   import { isRecord } from '../lib/record';
   import AssetPanel from '../lib/AssetPanel.svelte';
   import NotesAbout from '../lib/NotesAbout.svelte';
+  import ProposalCard from '../lib/ProposalCard.svelte';
   import {
     categoryName,
     fieldText,
@@ -1406,6 +1407,12 @@
 
       {#if handOpen && canHand}
         <div class="hand"><HandOff id={item.id} opened /></div>
+      {/if}
+
+      {#if item.proposal}
+        {#key item.id}
+          <ProposalCard proposal={item.proposal} ondone={() => reload(item.id)} />
+        {/key}
       {/if}
 
       {#if doneHere}

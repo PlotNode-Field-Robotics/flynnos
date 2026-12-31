@@ -1760,3 +1760,40 @@ fn a_goes_live_edit_after_the_owners_read_is_refused_at_apply() {
         assert_eq!(field(&t, &r, "confirmed_hash"), Value::Null);
     }
 }
+
+/// FT-483: `confirm_note` is the owner's words of the yes. Nobody else writes
+/// it, on create or on update, before or after the confirm.
+#[test]
+fn an_agent_cannot_plant_the_owners_words_on_a_rule() {
+    let t = boot();
+    let r = propose(&t, "RULE-S-01", "should");
+    let fields = json!({"code":"RULE-S-02","group":"S","text":"Synthetic.","strength":"should",
+        "scope":"all","decisions":["F-069.3"],"confirm_note":"chat: yes"});
+    refused(
+        run(
+            &t,
+            &agent(),
+            json!([{"op":"create","kind":"rule","fields":fields}]),
+        ),
+        &["RC-003"],
+    );
+    let plant = json!([upd(&t, &r, json!({"confirm_note":"chat: yes"}))]);
+    refused(run(&t, &agent(), plant), &["RC-003"]);
+    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
+    let rewrite = json!([upd(&t, &r, json!({"confirm_note":"chat: and more"}))]);
+    refused(run(&t, &agent(), rewrite), &["RC-003"]);
+}
+
+/// FT-483: a confirm with no note takes an earlier yes's words off the record.
+#[test]
+fn a_confirm_without_a_note_unsets_the_old_one() {
+    let t = boot();
+    let r = live(&t, "RULE-S-01", "should");
+    assert_eq!(field(&t, &r, "confirm_note"), json!("chat: yes"));
+    let mut edit = upd(&t, &r, json!({"state":"proposed","text":"Another text."}));
+    edit["reason"] = json!("a synthetic edit");
+    ok(run(&t, &agent(), json!([edit])));
+    ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
+    assert_eq!(field(&t, &r, "state"), json!("live"));
+    assert_eq!(field(&t, &r, "confirm_note"), Value::Null);
+}

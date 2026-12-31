@@ -2069,6 +2069,13 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (await deny()) return;
         const env = body as unknown as { mode: string; ops: Record<string, unknown>[] };
         const op = env.ops[0]!;
+        if (op.op === 'confirm' || op.op === 'void') {
+          // FT-483: proposed rules and procedures, each at the version that was shown
+          if (env.ops.some((o) => detailOf(state, o.id)?.v !== o.expected_version)) return json(route, 409, { error: 'conflict' });
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, { op: 'proposals', list: env.ops });
+          return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: env.ops.map((o) => ({ op: o.op, id: o.id })), step_up: requestOptions() });
+        }
         if (op.op === 'forget_files') {
           const id = `pl-own-${state.ownerPlans.size + 1}`;
           state.ownerPlans.set(id, op);
@@ -2143,6 +2150,18 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
         if (!op) return json(route, 404, { error: 'plan_not_found' });
         if (checkAnswer(b.assertion, 'webauthn.get')) return json(route, 401, { error: 'failed' });
         state.ownerPlans.delete(b.plan_id);
+        if (op.op === 'proposals') {
+          const list = op.list as Record<string, unknown>[];
+          const done = new Set(list.map((o) => String(o.id)));
+          for (const id of done) delete (detailOf(state, id) as { proposal?: unknown }).proposal;
+          const waiting = state.home.digest.proposals as { total: number; rules: { id: string }[] } | undefined;
+          if (waiting) {
+            const rules = waiting.rules.filter((r) => !done.has(r.id));
+            state.home.digest = { ...state.home.digest, proposals: rules.length ? { ...waiting, total: rules.length, rules } : undefined };
+          }
+          state.ownerApplied.push(...list);
+          return json(route, 200, { ok: true, applied: list.length, receipt: 'rc-own-1' });
+        }
         if (op.op === 'forget_files') {
           // what is on the list still and not in use goes; the rest is named
           const listed = new Set(state.loose?.files.map((f) => f.blob));

@@ -22,7 +22,7 @@ An instruction is proposed until the owner confirms it, the same way a rule is.
 | `state` | `proposed` (the default), `confirmed`, `live` or `retired` |
 | `goes_live` | `on_confirm` (the default) or `on_switch` |
 | `confirmed_hash` | `c-` and 8 hex digits of the `file`, `code` and `md`. Only the owner writes it. |
-| `confirm_note` | The owner's words of the yes, up to 500 characters |
+| `confirm_note` | The owner's words of the yes, up to 500 characters. Only the owner writes it. |
 | `label` | `owner`, `owner_confirmed` or `relayed` |
 | `retired_by` | The decision that retired it, up to 40 characters |
 | `import_key`, `import_hash` | Set by an importer: where it found the section, and the sha256 of the bytes |

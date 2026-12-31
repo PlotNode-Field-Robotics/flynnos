@@ -1369,6 +1369,146 @@ fn a_part_added_after_the_passkey_was_checked_is_refused_by_the_apply_itself() {
     assert_eq!(pinned(&t, &id), Value::Null);
 }
 
+/// A rule an agent proposes; its id.
+fn proposed_rule(t: &Rig, code: &str) -> String {
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let ops = json!([{"op":"create","kind":"rule","fields":{"code":code,"group":"S",
+        "text":format!("Synthetic text of {code}."),"strength":"should","scope":"all",
+        "decisions":["F-069.3"]}}]);
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, &format!("k-rule-{code}")).unwrap();
+    tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .filter(|i| i.kind == "rule")
+            .map(|i| flynnos_items::ids::display(i.id))
+            .next_back()
+            .unwrap()
+    })
+}
+
+fn rule_state(t: &Rig, id: &str) -> (String, bool, u32) {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    t.cmds.core.tron.reader().read(|v, _| {
+        let it = &v.items[&n];
+        let state = it.fields.get("state").and_then(Value::as_str);
+        (
+            state.unwrap_or("proposed").to_string(),
+            it.voided,
+            it.version,
+        )
+    })
+}
+
+fn confirms(t: &Rig, ids: &[String]) -> Value {
+    Value::Array(
+        ids.iter()
+            .map(|id| {
+                let v = format!("v:{}", rule_state(t, id).2);
+                json!({"op":"confirm","id":id,"expected_version":v})
+            })
+            .collect(),
+    )
+}
+
+/// FT-483: three proposed rules on one passkey check; a person cannot confirm
+/// them, and one that changed refuses all three.
+#[test]
+fn a_fresh_passkey_confirms_three_proposed_rules_at_the_versions_shown() {
+    let mut t = rig();
+    let ids: Vec<String> = ["RULE-Z-01", "RULE-Z-02", "RULE-Z-03"]
+        .iter()
+        .map(|c| proposed_rule(&t, c))
+        .collect();
+    let ops = confirms(&t, &ids);
+    let human = t.cmds.run_as(
+        "flynn",
+        &format!("portal:{}", t.me.session_id()),
+        t.env(ops.clone()),
+    );
+    assert_ne!(human.status, StatusCode::OK, "{}", human.body);
+
+    let mut stale = ops.clone();
+    stale[2]["expected_version"] = json!("v:9");
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(stale))
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    assert!(ids.iter().all(|id| rule_state(&t, id).0 == "proposed"));
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-own-rules-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for id in &ids {
+        assert_ne!(rule_state(&t, id).0, "proposed", "{id}");
+    }
+}
+
+/// FT-483: Reject voids a proposal, and only a proposal.
+#[test]
+fn a_fresh_passkey_rejects_a_proposed_rule_and_not_a_confirmed_one() {
+    let mut t = rig();
+    let id = proposed_rule(&t, "RULE-Z-04");
+    let reject = |t: &Rig| {
+        let v = format!("v:{}", rule_state(t, &id).2);
+        json!([{"op":"void","id":id,"expected_version":v}])
+    };
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(reject(&t)))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-own-reject-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(rule_state(&t, &id).1, "voided");
+    let again = t.cmds.owner_plan(&t.stamp(), &t.cred(), t.env(reject(&t)));
+    assert!(again.is_err(), "nothing left to reject");
+}
+
+/// FT-483: the card holds what the confirm covers: when the rule goes live,
+/// and the decisions with hidden characters written out, which blocks it.
+#[test]
+fn the_card_of_a_proposed_rule_shows_when_it_goes_live_and_what_is_hidden() {
+    use crate::portal_item::StoreItem;
+    use flynnos_portal_api::{ItemAnswer, ItemSource};
+    let t = rig();
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let ops = json!([{"op":"create","kind":"rule","fields":{"code":"RULE-Z-05","group":"S",
+        "text":"Synthetic text.","strength":"should","scope":"all",
+        "goes_live":"on_switch","decisions":["F-069.3\u{e0041}"]}}]);
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, "k-rule-card").unwrap();
+    let id = tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "rule").unwrap();
+        flynnos_items::ids::display(it.id)
+    });
+    let ItemAnswer::Found(page) = StoreItem::new(tron.reader()).item(&id) else {
+        panic!("{id} has no page");
+    };
+    let card = &page["proposal"];
+    let fields = card["fields"].as_array().unwrap();
+    for (name, value) in [
+        ("goes_live", "on_switch"),
+        ("decisions", "F-069.3<U+E0041>"),
+    ] {
+        assert!(
+            fields.contains(&json!({"name": name, "value": value})),
+            "{card}"
+        );
+    }
+    assert!(card["blocked"].is_string(), "{card}");
+}
+
 /// FT-2012: in a list of confirms, an asset that changed since it was shown is
 /// left out and named; the rest are confirmed by the one check.
 #[test]
@@ -1431,4 +1571,50 @@ fn a_vin_typed_on_the_portal_keeps_the_other_ids() {
         it.fields["external_ids"].clone()
     });
     assert_eq!(ids, json!({"ha_device":"SYNTH-HA-1","vin":"SYNTH-VIN-1"}));
+}
+
+/// FT-483 with FT-2012: an asset and a rule are each confirmed on a passkey
+/// check, the record's kind picking the check; one list never holds both, not
+/// even when leaving a changed asset out would leave rules alone.
+#[test]
+fn an_asset_and_a_rule_are_confirmed_each_and_never_in_one_list() {
+    let mut t = rig();
+    let asset = guessed(&t, "cl-a");
+    let first = proposed_rule(&t, "RULE-Z-06");
+    let second = proposed_rule(&t, "RULE-Z-07");
+    let third = proposed_rule(&t, "RULE-Z-08");
+    let rule = |t: &Rig, id: &str| confirms(t, &[id.to_owned()])[0].clone();
+    let seen = json!({"op":"confirm","id":asset,"expected_version":version(&t, &asset)});
+    let changed = json!({"op":"confirm","id":asset,"expected_version":"v:9"});
+
+    for list in [
+        json!([seen, rule(&t, &first)]),
+        json!([changed, rule(&t, &first), rule(&t, &second)]),
+        json!([{"op":"confirm","id":asset}]),
+    ] {
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(list.clone()))
+            .err()
+            .expect("refused");
+        assert!(!r.status.is_success(), "{list}: {}", r.body);
+    }
+    assert_eq!(confirm_of(&t, &asset), json!("unconfirmed"));
+
+    for (n, ops) in [json!([seen]), json!([rule(&t, &third)])]
+        .into_iter()
+        .enumerate()
+    {
+        let planned = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+            .unwrap_or_else(|r| panic!("{}", r.body));
+        let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+        let proof = t.step_up(&planned.action);
+        let r = t.apply(&proof, &plan_id, &format!("k-own-each-{n}"));
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    assert_eq!(confirm_of(&t, &asset), json!("confirmed"));
+    assert_eq!(rule_state(&t, &third).0, "live");
+    assert_eq!(rule_state(&t, &first).0, "proposed");
 }

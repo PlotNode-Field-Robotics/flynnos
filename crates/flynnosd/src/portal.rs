@@ -318,19 +318,27 @@ where
         let tron = &self.core.tron;
         let schema = tron.reader().schema().clone();
         let stale: Vec<String> = tron.reader().read(|v, _| {
+            let asset = |id: &str| {
+                flynnos_items::plan::parse_id(&*schema, id)
+                    .ok()
+                    .and_then(|n| v.items.get(&n))
+                    .filter(|it| it.kind == flynnos_assets::kinds::ASSET)
+            };
+            // only a list of assets alone ever leaves one out; anything else
+            // stays whole and is refused whole (a stale rule, a mixed list)
+            if !list
+                .iter()
+                .filter_map(named)
+                .all(|(id, _)| asset(id).is_some())
+            {
+                return Vec::new();
+            }
             list.iter()
                 .filter_map(named)
                 .filter(|(id, version)| {
-                    flynnos_items::plan::parse_id(&*schema, id)
-                        .ok()
-                        .and_then(|n| v.items.get(&n))
-                        // only an asset is ever left out; anything else
-                        // stays in and refuses the list
-                        .filter(|it| it.kind == flynnos_assets::kinds::ASSET)
-                        .is_some_and(|it| {
-                            it.voided
-                                || flynnos_items::engine::version_token(it.version) != *version
-                        })
+                    asset(id).is_some_and(|it| {
+                        it.voided || flynnos_items::engine::version_token(it.version) != *version
+                    })
                 })
                 .map(|(id, _)| id.to_owned())
                 .collect()
@@ -933,7 +941,9 @@ pub fn start(
             .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
             .with_items(Arc::new(
-                StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
+                StoreItem::new(rt.tron.reader())
+                    .with_code_folder(cfg.code_folder.clone())
+                    .with_blob_dir(rt.dirs.data.join("blobs")),
             ))
             // attached files (stage 8): only what the item page may show
             .with_blobs(Arc::new(

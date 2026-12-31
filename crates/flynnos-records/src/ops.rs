@@ -217,11 +217,19 @@ fn confirm(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     } else {
         "owner_confirmed"
     };
-    let mut set = json!({"state": to, "confirmed_hash": hash, "label": label});
+    let set = json!({"state": to, "confirmed_hash": hash, "label": label});
+    Ok(with_note(update(&o, it, set), it, note))
+}
+
+/// A confirm's `update` with the words of this yes. With none sent, an old
+/// note is taken off: it would read as the words of this confirm.
+fn with_note(mut op: Value, it: &ItemState, note: Option<String>) -> Value {
     if let Some(n) = note {
-        set["confirm_note"] = json!(n);
+        op["set"]["confirm_note"] = json!(n);
+    } else if it.fields.contains_key("confirm_note") {
+        op["unset"] = json!(["confirm_note"]);
     }
-    Ok(update(&o, it, set))
+    op
 }
 
 /// The owner's confirm of a procedure version: it is proposed, its digest is
@@ -292,11 +300,8 @@ fn confirm_procedure(
     }
     let who = format!("{}:{}", ctx.who.agent(), ctx.who.session());
     let who: String = who.chars().take(80).collect();
-    let mut set = json!({"state": "live", "confirmed_hash": digest, "confirmed_by": who});
-    if let Some(n) = note {
-        set["confirm_note"] = json!(n);
-    }
-    Ok(update(o, it, set))
+    let set = json!({"state": "live", "confirmed_hash": digest, "confirmed_by": who});
+    Ok(with_note(update(o, it, set), it, note))
 }
 
 /// The fields an agent sends to `propose`.
