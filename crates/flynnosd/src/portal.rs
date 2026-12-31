@@ -704,7 +704,10 @@ pub fn start(
             // recent changes and undo by change set (stage 5)
             .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // the status updates, newest first (FT-677)
-            .with_status_updates(Arc::new(StoreStatus::new(rt.tron.reader())))
+            .with_status_updates(Arc::new(StoreStatus::new(
+                rt.tron.reader(),
+                rt.config.time_zone.clone(),
+            )))
             // Flynn's devices, read only (FT-745)
             .with_devices(Arc::new(crate::portal_devices::StoreDevices::new(
                 Arc::clone(&rt.tron),

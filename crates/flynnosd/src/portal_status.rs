@@ -52,6 +52,8 @@ where
     S::Error: std::fmt::Debug,
 {
     reader: ItemReader<S>,
+    /// The home time zone: the drawn bodies say times in it.
+    zone: HomeZone,
     kept: Mutex<Kept>,
 }
 
@@ -67,9 +69,10 @@ impl<S: disc::Store> StoreStatus<S>
 where
     S::Error: std::fmt::Debug,
 {
-    pub fn new(reader: ItemReader<S>) -> Self {
+    pub fn new(reader: ItemReader<S>, zone: HomeZone) -> Self {
         StoreStatus {
             reader,
+            zone,
             kept: Mutex::default(),
         }
     }
@@ -100,7 +103,7 @@ where
         // the store lock is taken with `kept` free
         let (at, drawn) = self.reader.read(|v, now| {
             let it = v.items.get(&id).filter(|i| !i.voided);
-            let d = it.and_then(|it| drawn_of(v, &**schema, it, hidden, now));
+            let d = it.and_then(|it| drawn_of(v, &**schema, it, hidden, &self.zone, now));
             (v.last_seq, d)
         });
         let drawn = drawn?;
@@ -200,6 +203,7 @@ fn drawn_of(
     schema: &dyn Schema,
     it: &ItemState,
     hidden: &[String],
+    zone: &HomeZone,
     now: i64,
 ) -> Option<Value> {
     if !is_ranged(it) {
@@ -207,7 +211,6 @@ fn drawn_of(
     }
     let marker = |f: &str| it.fields.get(f).and_then(Value::as_u64);
     let (from, to) = (marker("from_m")?, marker("to_m")?);
-    let zone = HomeZone::default();
     let local = |t: i64| zone.format(t);
     // a written update's range is in the past: nothing waits "now"
     let wait = |_: u64| None;
@@ -324,7 +327,8 @@ mod tests {
         }
 
         fn page(&self, limit: usize, before: Option<u64>) -> Value {
-            StoreStatus::new(self.tron.reader()).list(&StatusQuery { limit, before })
+            StoreStatus::new(self.tron.reader(), HomeZone::default())
+                .list(&StatusQuery { limit, before })
         }
     }
 
@@ -436,7 +440,7 @@ mod tests {
         for i in 1..=7 {
             r.update(json!({"title": format!("Synthetic {i}"), "from_m": 0, "to_m": to}));
         }
-        let source = StoreStatus::new(r.tron.reader());
+        let source = StoreStatus::new(r.tron.reader(), HomeZone::default());
         let q = StatusQuery {
             limit: 10,
             before: None,
@@ -459,6 +463,22 @@ mod tests {
         source.list(&q);
         assert!(source.kept().head > head);
         assert_eq!(source.kept().drawn.len(), DRAWN_UPDATES);
+    }
+
+    #[test]
+    fn regression_review_drawn_times_are_in_the_home_zone() {
+        let mut r = rig();
+        r.write(json!([{"op": "create", "kind": "task",
+            "fields": {"subject": "Synthetic ask", "status": "waiting", "waiting_on": "owner: a colour"}}]));
+        let to = r.tron.reader().read(|v, _| v.last_seq);
+        r.update(json!({"title": "Waiting", "from_m": 0, "to_m": to}));
+        let zone = HomeZone::parse("Asia/Tokyo").expect("a zone");
+        let want = zone.format(T);
+        let p = StoreStatus::new(r.tron.reader(), zone).list(&StatusQuery {
+            limit: 10,
+            before: None,
+        });
+        assert!(p["updates"][0]["drawn"].to_string().contains(&want), "{p}");
     }
 
     #[test]
