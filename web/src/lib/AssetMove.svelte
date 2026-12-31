@@ -12,6 +12,7 @@
   let name = $state('');
   let busy = $state(false);
   let error = $state('');
+  let done = $state('');
 
   // the places come from the copy on this device
   $effect(() => {
@@ -28,17 +29,24 @@
     e.preventDefault();
     if (busy || !place || (place === 'new' && !name.trim())) return;
     busy = true;
-    error = '';
+    error = done = '';
+    const wanted = name.trim();
+    // a place of that name is that place: a second one is never made
+    const known = places.find((p) => (place === 'new' ? p.title.trim().toLowerCase() === wanted.toLowerCase() : p.id === place));
+    const to = place === 'new' ? known?.id : place;
     try {
-      if (place === 'new') {
+      if (!to) {
         await applyOnce(
           [
-            { op: 'create', kind: 'place', as: '$place', fields: { name: name.trim() } },
+            { op: 'create', kind: 'place', as: '$place', fields: { name: wanted } },
             { op: 'locate', asset: item.id, place: '$place' },
           ],
           'moved on the asset page',
         );
-      } else await saveOp({ op: 'locate', asset: item.id, place }, 'moved on the asset page');
+      } else await saveOp({ op: 'locate', asset: item.id, place: to }, 'moved on the asset page');
+      // empty the form at once: a second press must have nothing to send
+      done = `Moved to ${known?.title || wanted || to}.`;
+      place = name = '';
       void syncIndex();
       await ondone();
     } catch (err) {
@@ -62,6 +70,7 @@
     <label><span>Name of the new place</span><input type="text" maxlength="80" autocomplete="off" bind:value={name} /></label>
   {/if}
   <button class="btn btn-primary" type="submit" disabled={busy || !place || (place === 'new' && !name.trim())}>{busy ? 'Moving' : 'Move'}</button>
+  {#if done}<p class="done" role="status">{done}</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
 </form>
 
@@ -94,5 +103,9 @@
 
   p {
     color: var(--needs);
+  }
+
+  .done {
+    color: var(--text-dim);
   }
 </style>
