@@ -1,0 +1,12 @@
+# Playbook: ha_update_waiting (Home Assistant, FT-2014). Kora makes the event
+# herself from the update count in the Tentacle's supervisor sample. Report
+# only: nothing installs an update or restarts anything.
+[playbook.ha_update_waiting]
+match     = { source = "app", fields = { check = "ha_update" } }
+severity  = "normal"
+explain   = "{message}"
+remedy    = ["record:ha_update_waiting"]
+expect    = "Flynn installs the updates when it suits him"
+cooldown  = "1d"
+max_tries = 1
+mode      = "warn"

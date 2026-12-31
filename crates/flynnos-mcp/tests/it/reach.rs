@@ -248,11 +248,11 @@ fn a_command_too_long_to_keep_is_marked_cut_with_its_length_and_hash() {
         "device",
         json!({"do": "run", "device": "DV-1", "command": command, "why": "synthetic check"}),
     );
-    let args = r.core.tron.reader().read(|v, _| {
+    let args = r.core.tron.reader().read_chain(|v, l| {
         v.device_actions
             .values()
             .find(|d| d.rec.phase == "intent")
-            .and_then(|d| d.rec.args.clone())
+            .and_then(|d| d.full_rec(l).unwrap().args)
             .unwrap()
     });
     assert_eq!(

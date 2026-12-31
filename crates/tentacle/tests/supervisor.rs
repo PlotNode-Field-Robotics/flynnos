@@ -336,6 +336,55 @@ fn each_change_becomes_exactly_one_event() {
     );
 }
 
+/// The update count and whether it is stale, from one poll.
+fn update_count(s: &mut Supervisor, at: i64) -> (Option<String>, bool) {
+    let (snap, _) = s.read(&canary());
+    let mut out = Vec::new();
+    s.assess(&snap, "DV-0", at, &mut out);
+    let f = &out.last().expect("the sample").fields;
+    (
+        f.get("updates").cloned(),
+        f.get("updates_stale").map(String::as_str) == Some("true"),
+    )
+}
+
+/// A source that cannot be read keeps its last known updates, and a read that
+/// failed is never a count of none (FT-2014).
+#[test]
+fn a_partial_or_failed_read_keeps_the_last_update_count_as_stale() {
+    let fake = Fake::start();
+    let mut s = supervisor(fake.port);
+    let three = Some("3".to_string());
+    // nothing known yet and nothing readable: no count at all
+    for path in ["/os/info", "/core/info", "/supervisor/info"] {
+        fake.set(path, 500, "");
+    }
+    assert_eq!(update_count(&mut s, now()), (None, true));
+    for (path, file) in [
+        ("/os/info", "os-info.json"),
+        ("/core/info", "core-info.json"),
+        ("/supervisor/info", "supervisor-info.json"),
+    ] {
+        fake.set(path, 200, &fixture(file));
+    }
+    assert_eq!(update_count(&mut s, now()), (three.clone(), false));
+    // partial: the OS (one of the three updates) is not read
+    fake.set("/os/info", 500, "");
+    assert_eq!(update_count(&mut s, now()), (three.clone(), true));
+    // failed: none of them is
+    fake.set("/core/info", 500, "");
+    fake.set("/supervisor/info", 500, "");
+    assert_eq!(update_count(&mut s, now()), (three, true));
+    // a real drop to none
+    let none = |file: &str| {
+        fixture(file).replace("\"update_available\":true", "\"update_available\":false")
+    };
+    fake.set("/os/info", 200, &none("os-info.json"));
+    fake.set("/core/info", 200, &none("core-info.json"));
+    fake.set("/supervisor/info", 200, &none("supervisor-info.json"));
+    assert_eq!(update_count(&mut s, now()), (Some("0".to_string()), false));
+}
+
 #[test]
 fn the_open_lists_leave_the_pipeline_as_they_are() {
     let fake = Fake::start();

@@ -327,6 +327,7 @@ impl Service {
                 ("card", if key.is_some() { "signed" } else { "unsigned" }),
             ],
         );
+        warn_upkeep(&sextant);
         let key = key.map(Arc::new);
         let file = brief_file(&config.sextant, &config.records, prev_keys(&d));
         let brief = flynnos_mcp::brief_cfg::build(&file, key.clone());
@@ -454,6 +455,7 @@ impl Service {
                 *last = day;
                 let n = self.sextant.maintain();
                 logging::info("sextant day roll", &[("pruned_files", &n.to_string())]);
+                warn_upkeep(&self.sextant);
             }
         }
         let due = {
@@ -470,6 +472,13 @@ impl Service {
             .map_err(|e| format!("cannot write {}: {e}", self.dir.join(CARD_FILE).display()))?;
         *self.last_card.lock().unwrap_or_else(|e| e.into_inner()) = Some((now_ms, head_seq));
         Ok(true)
+    }
+}
+
+/// Say why old day files were not moved or deleted, if they were not.
+fn warn_upkeep(sextant: &Sextant) {
+    if let Some(e) = sextant.upkeep_error() {
+        logging::warn("sextant old day files not expired", &[("error", &e)]);
     }
 }
 

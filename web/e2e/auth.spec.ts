@@ -42,6 +42,8 @@ test('the Security page lists passkeys, sessions and tokens, and ends another se
   await expect(page.getByRole('heading', { name: 'Security' })).toBeVisible();
   await expect(page.getByText('Synthetic phone').first()).toBeVisible();
   await expect(page.getByText('Synthetic laptop').first()).toBeVisible();
+  // regression_2010: the passkey's name is said to be a passkey's, not the device's
+  await expect(page.getByText('This device · signed in with the passkey “Synthetic phone”')).toBeVisible();
   await expect(page.getByText('Synthetic agent')).toBeVisible();
   // this device cannot be "ended" here (that is Sign out)
   await expect(page.getByRole('button', { name: /End the session/ })).toHaveCount(1);

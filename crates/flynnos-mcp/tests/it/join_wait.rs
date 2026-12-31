@@ -421,3 +421,40 @@ fn a_refusal_is_not_waited_out() {
     assert_eq!(*asked.lock().unwrap(), 1);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// FT-1394: a service that takes a door's allow list but not its limits
+/// answers `allow: true` alone. The limited door must not open on it.
+#[test]
+fn regression_1394_a_limited_door_refuses_a_service_that_drops_its_limits() {
+    let d = dir("jwlim");
+    let ledger = d.join("l.seg");
+    let listener = listen(&ledger);
+    std::thread::spawn(move || {
+        for c in listener.incoming().map_while(Result::ok) {
+            let _ = BufReader::new(&c).read_line(&mut String::new());
+            let _ = writeln!(&c, r#"{{"ok":true,"pid":1,"allow":true}}"#);
+        }
+    });
+    let c = spawn_alone(
+        Command::new(BIN)
+            .arg("--data")
+            .arg(&ledger)
+            .args(["--agent", "job", "--join", "--join-wait", "5"])
+            .args(["--allow-tools", "get,plan,apply", "--allow-ops", "update"])
+            .args(["--limit", "update:fields=status"])
+            .env_remove("FLYNNOS_AGENT")
+            .env_remove("FLYNNOS_SESSION")
+            .env_remove("FLYNNOS_READ_ONLY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    // an open input: only a refusal ends the client
+    let (code, _, err) = ended(c);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("does not enforce this door's --limit"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

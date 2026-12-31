@@ -1323,6 +1323,114 @@ fn supervisor_rows(kora: &Kora) -> Vec<String> {
     })
 }
 
+#[test]
+fn home_assistant_updates_waiting_are_one_line_until_there_are_none() {
+    let dir = Tmp::new("haupdates");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let say = |n: i64, updates: &str, healthy: bool| {
+        let mut e = supervisor_sample(T0 + n * HOUR, "", "").with_field("updates", updates);
+        if healthy {
+            e = e.with_field("healthy", "true");
+        }
+        send(&kora, &k, "DV-6", vec![e], T0 + n * HOUR);
+    };
+    let titles = || {
+        kora.with_real(|e| {
+            e.incidents()
+                .filter(|r| r.is_open())
+                .map(|r| r.title.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    say(0, "0", true);
+    assert!(titles().is_empty());
+    say(1, "2", true);
+    say(2, "2", true);
+    assert_eq!(titles(), ["DV-6: 2 Home Assistant updates waiting"]);
+    say(3, "1", true);
+    assert_eq!(titles(), ["DV-6: 1 Home Assistant update waiting"]);
+    // nothing read: the count of none proves nothing
+    say(4, "0", false);
+    assert_eq!(titles().len(), 1);
+    say(5, "0", true);
+    assert!(titles().is_empty());
+}
+
+#[test]
+fn a_stale_update_count_keeps_the_line_and_says_so() {
+    let dir = Tmp::new("haupstale");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let say = |n: i64, updates: Option<&str>, stale: bool| {
+        let mut e = supervisor_sample(T0 + n * HOUR, "", "").with_field("healthy", "true");
+        if let Some(u) = updates {
+            e = e.with_field("updates", u);
+        }
+        if stale {
+            e = e.with_field("updates_stale", "true");
+        }
+        send(&kora, &k, "DV-6", vec![e], T0 + n * HOUR);
+    };
+    let titles = || {
+        kora.with_real(|e| {
+            e.incidents()
+                .filter(|r| r.is_open())
+                .map(|r| r.title.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let marked = "DV-6: 2 Home Assistant updates waiting (last known; not read this time)";
+    say(1, Some("2"), false);
+    // a partial read sends the last known count, marked
+    say(2, Some("2"), true);
+    assert_eq!(titles(), [marked]);
+    say(3, Some("2"), false);
+    assert_eq!(titles(), ["DV-6: 2 Home Assistant updates waiting"]);
+    // no count at all, or a stale none: the line stays, marked once
+    say(4, None, true);
+    say(5, Some("0"), true);
+    assert_eq!(titles(), [marked]);
+    // a real drop to none
+    say(6, Some("0"), false);
+    assert!(titles().is_empty());
+}
+
+/// A read that keeps failing is still a report: the line is not closed as
+/// "no longer reported" after a day and a half of the device's heartbeats.
+#[test]
+fn regression_2014_an_unread_update_count_never_closes_the_line() {
+    let dir = Tmp::new("haupunread");
+    let kora = open(dir.path(), |_| {}, T0);
+    let k = enrol(&kora, "DV-6", T0);
+    let say = |at: i64, updates: Option<&str>, stale: bool| {
+        let mut e = supervisor_sample(at, "", "");
+        if let Some(u) = updates {
+            e = e.with_field("updates", u);
+        }
+        if stale {
+            e = e.with_field("updates_stale", "true");
+        }
+        send(&kora, &k, "DV-6", vec![e], at);
+    };
+    say(T0, Some("2"), false);
+    // 40 hours of heartbeats, every ten minutes; no count is ever read again:
+    // first no count at all, then an older Tentacle's 0 without "healthy"
+    for i in 1..=240 {
+        let at = T0 + i * HOUR / 6;
+        beat(&kora, &k, "DV-6", at);
+        if i % 6 == 0 {
+            if i <= 120 {
+                say(at + 1, None, true);
+            } else {
+                say(at + 1, Some("0"), false);
+            }
+        }
+    }
+    let open = kora.with_real(|e| e.incidents().filter(|r| r.is_open()).count());
+    assert_eq!(open, 1);
+}
+
 const SUPERVISOR_PREFIX: &str = "cond:DV-6:ha_supervisor:";
 const RPI: &str = "rpi_firmware_update_blocked";
 
@@ -1669,6 +1777,45 @@ fn a_reopened_incident_stands_on_its_own_again() {
             .collect()
     });
     assert_eq!(again, [(1, None)]);
+}
+
+#[test]
+fn notices_cannot_be_stopped_while_the_phone_is_off() {
+    let t = Tmp::new("snoozeoff");
+    let kora = open(t.path(), |_| {}, MIDNIGHT);
+    disk_trouble(&kora, MIDNIGHT);
+    let id = kora.with_real(|e| e.incidents().next().unwrap().id.clone());
+    assert!(kora.phone_snooze(&id, None, MIDNIGHT).is_err());
+}
+
+#[test]
+fn a_stop_has_an_end_and_getting_worse_ends_it() {
+    let t = Tmp::new("snooze");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let id = kora.with_real(|e| e.incidents().next().unwrap().id.clone());
+    assert!(kora.phone_snooze("sinc-none", Some(1), noon).is_err());
+    let cap = noon + 30 * DAY;
+    assert_eq!(kora.phone_snooze(&id, None, noon), Ok(cap));
+    assert_eq!(kora.phone_snooze(&id, Some(10_000), noon), Ok(cap));
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    assert_eq!(phone.calls(), 0);
+    // tell me again, then stop for an hour: it goes after the hour
+    kora.phone_snooze(&id, Some(0), noon).unwrap();
+    kora.phone_snooze(&id, Some(1), noon).unwrap();
+    kora.phone_tick(noon + 30 * MIN, &phone);
+    assert_eq!(phone.calls(), 0);
+    kora.phone_tick(noon + HOUR, &phone);
+    assert_eq!(phone.calls(), 1);
+    // stopped again, then it gets worse
+    kora.phone_snooze(&id, None, noon + HOUR).unwrap();
+    kora.with_real_mut(|e| {
+        e.incident_mut(&id).unwrap().urgency = kora_core::wire::Urgency::Urgent;
+    });
+    kora.phone_tick(noon + HOUR + MIN, &phone);
+    assert_eq!(phone.calls(), 2, "{:?}", phone.titles());
 }
 
 #[test]

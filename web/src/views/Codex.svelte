@@ -19,6 +19,7 @@
   import Icon from '../lib/Icon.svelte';
   import LooseFiles from '../lib/LooseFiles.svelte';
   import Picture from '../lib/Picture.svelte';
+  import { plainPreview } from '../lib/plain';
   import { MARK } from '../lib/item';
   import { itemHref, openItem } from '../lib/router.svelte';
   import {
@@ -38,6 +39,13 @@
     type Has,
     type Landing,
   } from '../lib/codexLanding';
+
+  // and it stays over a reload (FT-2010): the history entry holds a copy
+  const kept = (history.state as { codex?: typeof keep } | null)?.codex;
+  if (kept) Object.assign(keep, kept);
+  $effect(() => {
+    history.replaceState({ ...(history.state as object | null), codex: $state.snapshot(keep) }, '');
+  });
 
   let data = $state<Landing | null>(null);
   let failed = $state(false);
@@ -203,7 +211,7 @@
       <span class="cbody">
         <span class="cid">{c.id} · {areaWords(c.area)}</span>
         <span class="ctitle">{c.title ?? c.id}</span>
-        {#if snip}<span class="snip">{snip}</span>{/if}
+        {#if snip}<span class="snip">{plainPreview(snip)}</span>{/if}
         <span class="cmeta">
           {#if c.pinned}<span class="pinned" data-testid="codex-pinned">Pinned</span>{/if}
           {#if c.changed_since_pin}<span data-testid="codex-changed-since-pin">changed since you pinned it, by {c.changed_since_pin}</span>{/if}

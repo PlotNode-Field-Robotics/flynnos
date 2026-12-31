@@ -52,6 +52,20 @@ sudo flynnosd owner apply ops.json
 
 On success it prints `applied 2 op(s) as the owner (proof local-root); created: ...`.
 
+### flynnosd owner backfill-status-links
+<!-- gem: cli/flynnosd owner backfill-status-links | 21046eb62badafd5 -->
+
+Use: `flynnosd owner backfill-status-links [apply]`
+
+Links the status updates saved before FT-2023 to what their text names, the way saving one does now. One update links at most 40 items: the command names each update whose text names more, and how many. A text link somebody removed with `unlink` is not counted and not made again.
+
+Changes: without `apply`, nothing; it prints how many links are missing. With `apply` it adds them, 100 at a time, with a line for each batch and a final count. The text of an update is never changed and a link that is there already is skipped, so if it stops part way, run it again.
+
+```
+sudo flynnosd owner backfill-status-links
+sudo flynnosd owner backfill-status-links apply
+```
+
 ### flynnosd owner show
 <!-- gem: cli/flynnosd owner show | fab151450ae416a9 -->
 

@@ -227,14 +227,14 @@ impl OpStore for FileStore {
             return Ok(0);
         }
         let to = self.dir.join(ARCHIVE_DIR);
-        fs::create_dir_all(&to)?;
+        fs::create_dir_all(&to).map_err(|e| at(&to, e))?;
         let mut n = 0;
         // one file that will not move must not hold back the others
         let mut failed = None;
         for (day, path) in old {
-            match free_name(&to, day).and_then(|dest| fs::rename(path, dest)) {
+            match free_name(&to, day).and_then(|dest| fs::rename(&path, dest)) {
                 Ok(()) => n += 1,
-                Err(e) => failed = Some(e),
+                Err(e) => failed = Some(at(&path, e)),
             }
         }
         failed.map_or(Ok(n), Err)
@@ -272,6 +272,11 @@ fn free_name(dir: &Path, day: i64) -> io::Result<PathBuf> {
         path = dir.join(format!("{stem}.{n}.jsonl"));
     }
     Ok(path)
+}
+
+/// `e`, saying which path it was about.
+fn at(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------- MemOpStore
