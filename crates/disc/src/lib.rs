@@ -55,5 +55,6 @@ pub use state::{
     replay, replay_owned, step_checks, verify_chain,
 };
 pub use store::{
-    PayloadSource, Store, StoreFault, load, persist, persist_new, persist_new_deferred,
+    PayloadSource, Store, StoreFault, load, load_released, persist, persist_new,
+    persist_new_deferred,
 };

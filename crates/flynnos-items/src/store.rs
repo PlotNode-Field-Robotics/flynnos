@@ -465,7 +465,7 @@ pub struct Loaded<S> {
 impl<S: Store> Loaded<S> {
     /// Replay and verify the whole chain of `store`, and keep the result.
     pub fn verify(store: S) -> Result<Self, disc::StoreFault<S::Error>> {
-        let state = disc::load(&store, &Sha256Digest)?;
+        let state = disc::load_released(&store, &Sha256Digest)?;
         Ok(Loaded {
             store,
             state: Some(state),
@@ -1049,7 +1049,7 @@ where
                 }
                 state
             }
-            None => disc::load(&store, &Sha256Digest)
+            None => disc::load_released(&store, &Sha256Digest)
                 .map_err(|e| format!("ledger does not load: {e:?}"))?,
         };
         let mut registry = Registry::new();
@@ -1083,7 +1083,11 @@ where
                 continue;
             }
             stream_ver.insert(r.header.stream, r.header.sver);
-            trail::fold_into::<ItemsProjection>(&registry, &mut view, &[entry_of(r)])
+            let payload = state
+                .payload(r.header.seq, &Sha256Digest)
+                .map_err(|e| format!("ledger does not load: {e}"))?;
+            let entry = entry_with(r, payload.into_owned());
+            trail::fold_into::<ItemsProjection>(&registry, &mut view, &[entry])
                 .map_err(|e| format!("ledger does not read: {e:?}"))?;
         }
         view.compact();
@@ -2385,13 +2389,18 @@ where
     }
 }
 
+/// The entry of a record that still holds its payload.
 fn entry_of(r: &disc::Record) -> Entry {
+    entry_with(r, r.payload.clone())
+}
+
+fn entry_with(r: &disc::Record, payload: Vec<u8>) -> Entry {
     Entry {
         seq: r.header.seq,
         kind: r.header.kind,
         sv: r.header.sv,
         stream: r.header.stream,
-        payload: r.payload.clone(),
+        payload,
     }
 }
 

@@ -9,8 +9,9 @@
 //! lookup (`Store::blob`, for approval envelopes).
 
 use crate::digest::Digest;
-use crate::header::FormatError;
-use crate::state::{State, VerifyError, replay_owned};
+use crate::header::{FormatError, Record};
+use crate::state::{State, VerifyError, replay_cows, replay_owned};
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -182,15 +183,43 @@ pub fn load<S: Store, D: Digest>(store: &S, d: &D) -> Result<State, StoreFault<S
     let n = store.len().map_err(StoreFault::Store)?;
     let mut records = Vec::with_capacity(usize::try_from(n).unwrap_or(0).min(1 << 20));
     for seq in 0..n {
-        let bytes = store.read(seq).map_err(StoreFault::Store)?;
-        let bytes = bytes.ok_or(StoreFault::OutOfStep)?;
-        let (r, used) = crate::header::Record::decode(&bytes).map_err(StoreFault::Format)?;
-        if used != bytes.len() {
-            return Err(StoreFault::Format(FormatError::Short));
-        }
-        records.push(r);
+        records.push(read_record(store, seq)?);
     }
     replay_owned(records, d).map_err(StoreFault::Verify)
+}
+
+fn read_record<S: Store>(store: &S, seq: u64) -> Result<Record, StoreFault<S::Error>> {
+    let bytes = store.read(seq).map_err(StoreFault::Store)?;
+    let bytes = bytes.ok_or(StoreFault::OutOfStep)?;
+    let (r, used) = Record::decode(&bytes).map_err(StoreFault::Format)?;
+    if used != bytes.len() {
+        return Err(StoreFault::Format(FormatError::Short));
+    }
+    Ok(r)
+}
+
+/// [`load`] for a store with a [`PayloadSource`]: each record is read, checked
+/// and its payload released before the next, so the payloads are never in
+/// memory together. Without a source it is `load`.
+pub fn load_released<S: Store, D: Digest>(store: &S, d: &D) -> Result<State, StoreFault<S::Error>> {
+    let Some(source) = store.payload_source() else {
+        return load(store, d);
+    };
+    let n = store.len().map_err(StoreFault::Store)?;
+    let mut bad = None;
+    let records = (0..n).map_while(|seq| match read_record(store, seq) {
+        Ok(r) => Some(Cow::Owned(r)),
+        Err(e) => {
+            bad = Some(e);
+            None
+        }
+    });
+    let room = usize::try_from(n).unwrap_or(0).min(1 << 20);
+    let state = replay_cows(records, room, d, Some(source));
+    match bad {
+        Some(e) => Err(e),
+        None => state.map_err(StoreFault::Verify),
+    }
 }
 
 #[cfg(test)]

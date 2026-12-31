@@ -505,19 +505,22 @@ pub fn step_checks(
 /// Fold `records` into a state, checking every rule. Fails at the first bad
 /// record.
 pub fn replay<D: Digest>(records: &[Record], d: &D) -> Result<State, VerifyError> {
-    replay_cows(records.iter().map(Cow::Borrowed), records.len(), d)
+    replay_cows(records.iter().map(Cow::Borrowed), records.len(), d, None)
 }
 
 /// Like [`replay`], but takes the records by value, so none is copied.
 pub fn replay_owned<D: Digest>(records: Vec<Record>, d: &D) -> Result<State, VerifyError> {
     let n = records.len();
-    replay_cows(records.into_iter().map(Cow::Owned), n, d)
+    replay_cows(records.into_iter().map(Cow::Owned), n, d, None)
 }
 
-fn replay_cows<'a, D: Digest>(
+/// `n` is how many records to expect (room is made for them). With a
+/// `source`, each payload it has synced is released as soon as it was checked.
+pub(crate) fn replay_cows<'a, D: Digest>(
     records: impl Iterator<Item = Cow<'a, Record>>,
     n: usize,
     d: &D,
+    source: Option<Arc<dyn PayloadSource>>,
 ) -> Result<State, VerifyError> {
     let mut st = State::new();
     st.reserve(n);
@@ -577,10 +580,13 @@ fn replay_cows<'a, D: Digest>(
             st.commit(first);
             first = i + 1;
         }
+        if let Some(s) = &source {
+            st.release_payloads(s.clone());
+        }
     }
-    if first != n {
+    if first != st.len() {
         return Err(VerifyError {
-            seq: n as u64,
+            seq: st.len() as u64,
             kind: VerifyKind::Incomplete,
         });
     }

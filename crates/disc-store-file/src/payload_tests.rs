@@ -2,8 +2,8 @@
 
 use super::*;
 use disc::{
-    Ctx, Draft, PayloadFault, State, append_in_place, load, persist_new, persist_new_deferred,
-    replay,
+    Ctx, Draft, PayloadFault, State, append_in_place, load, load_released, persist_new,
+    persist_new_deferred, replay,
 };
 use disc_sha256::Sha256Digest as D;
 use std::fs;
@@ -102,6 +102,10 @@ fn regression_ft_1913_every_payload_reads_back_equal() {
     drop(s);
     let s = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
     assert_eq!(load(&s, &D).unwrap(), whole);
+    let lean = load_released(&s, &D).unwrap();
+    assert_eq!(held(&lean), held(&st));
+    assert_eq!(lean.head(), whole.head());
+    assert_reads_back(&lean, &whole);
     assert_reads_back(&released(&s, &whole), &whole);
 }
 
