@@ -91,6 +91,16 @@ where
     });
     let mut out = Vec::new();
     for (ticket, actor) in accepted {
+        // the accept just committed carried the session's card: the claim that
+        // follows it is not a second first write
+        let carded = core.store.read(|v, _| {
+            v.journal
+                .get(&rc)
+                .is_some_and(|j| j.blob["card"].is_object())
+        });
+        if carded && let Some(sx) = core.sextant.as_ref() {
+            sx.mark_carded(&actor.session);
+        }
         let who = core.principal(&actor);
         let key = format!("takeover-{rc}-{ticket}");
         // needs lane 2H: the order's paths and devices go on the claim
