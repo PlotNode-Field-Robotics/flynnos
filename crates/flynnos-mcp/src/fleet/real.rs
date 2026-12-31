@@ -494,25 +494,34 @@ fn problem_of(key: &str) -> String {
 
 impl McpFlynn {
     /// The newest open ticket of the updater with the line `problem`, and
-    /// its body. `None` also when it cannot be searched.
-    fn open_ticket(&mut self, problem: &str) -> Option<(String, String)> {
+    /// its body. Failing that, the newest one from before there were such
+    /// lines whose subject is exactly `subject`. `None` also when it cannot
+    /// be searched.
+    fn open_ticket(&mut self, problem: &str, subject: &str) -> Option<(String, String)> {
         let mut query = json!({"kinds": ["task"], "state": "open",
-            "filter": {"tags": TICKET_TAGS}, "text": problem,
-            "fields": ["body"], "order": "-id", "limit": 50});
+            "filter": {"tags": TICKET_TAGS},
+            "fields": ["subject", "body"], "order": "-id", "limit": 50});
+        let mut unmarked = None;
         loop {
             let args = json!({"queries": [query.clone()], "max_bytes": 200_000});
             let r = self.tool("find", args, 60).ok()?;
             let page = &r["results"][0];
-            let hit = page["rows"].as_array()?.iter().find_map(|row| {
-                let id = row["id"].as_str()?;
-                let body = row["body"].as_str()?;
-                let same = body.lines().any(|l| l.trim_end() == problem);
-                same.then(|| (id.to_owned(), body.to_owned()))
-            });
-            if hit.is_some() {
-                return hit;
+            for row in page["rows"].as_array()? {
+                let (Some(id), Some(body)) = (row["id"].as_str(), row["body"].as_str()) else {
+                    continue;
+                };
+                if body.lines().any(|l| l.trim_end() == problem) {
+                    return Some((id.to_owned(), body.to_owned()));
+                }
+                let old = !body.lines().any(|l| l.starts_with(PROBLEM_LINE));
+                if unmarked.is_none() && old && row["subject"] == subject {
+                    unmarked = Some((id.to_owned(), body.to_owned()));
+                }
             }
-            query["cursor"] = json!(page["next_cursor"].as_str()?);
+            match page["next_cursor"].as_str() {
+                Some(c) => query["cursor"] = json!(c),
+                None => return unmarked,
+            }
         }
     }
 
@@ -786,7 +795,7 @@ impl Flynn for McpFlynn {
     /// looked at: what recurs after it is filed anew.
     fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
         let problem = format!("{PROBLEM_LINE}{}", problem_of(key));
-        if let Some((id, first)) = self.open_ticket(&problem)
+        if let Some((id, first)) = self.open_ticket(&problem, subject)
             && self.seen_again(&id, &first, key, subject, body).is_ok()
         {
             return Ok(());

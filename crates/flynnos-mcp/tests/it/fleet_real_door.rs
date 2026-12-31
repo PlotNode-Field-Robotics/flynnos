@@ -240,3 +240,27 @@ fn a_problem_that_returns_after_its_ticket_closed_is_filed_anew() {
     assert_eq!(tickets(&mut f).len(), 2);
     assert!(comments(&mut f, &first).is_empty());
 }
+
+/// A ticket from before the problem line is found by its exact subject.
+#[test]
+fn an_older_ticket_with_the_same_subject_is_not_filed_once_more() {
+    let d = scratch("unmarked");
+    let _hubs = crate::hub::Hubs(d.join("disc.seg"));
+    let mut f = open(&d.join("disc.seg"), "tentacle-fleet");
+    let key = "tentacle-update-fail-0.1.8-DV-1";
+    write(
+        &mut f,
+        "k-door-old-1",
+        json!([{"op":"create","kind":"task","fields":{
+            "subject": format!("synthetic {key}"), "body": "as filed before",
+            "category": "flynnos.devices", "tags": ["tentacle","auto-update"],
+            "priority": "high"}}]),
+    );
+    report(&mut f, key);
+    let all = tickets(&mut f);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(comments(&mut f, &all[0].0).len(), 1);
+    // another subject is another ticket
+    report(&mut f, "tentacle-update-ro-0.1.8-DV-1");
+    assert_eq!(tickets(&mut f).len(), 2);
+}
