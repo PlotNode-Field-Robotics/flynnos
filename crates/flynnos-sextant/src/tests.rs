@@ -1531,3 +1531,157 @@ fn ft1913_a_model_outlives_the_mint_day_and_an_older_line_has_none() {
         Some("test-model")
     );
 }
+
+// ------------------------------------------------------------ binding and card
+
+#[test]
+fn ft1913_bind_and_card_lines_round_trip_and_are_new_kinds() {
+    let lines = [
+        Line::Bind {
+            s: "s-1-abcd".into(),
+            w: Some(12),
+            p: Some("s-2-efgh".into()),
+            cl: Some("client-1".into()),
+            rv: Some("r-1a2b".into()),
+            bh: Some("0123456789abcdef".into()),
+        },
+        Line::Bind {
+            s: "s-1-abcd".into(),
+            w: None,
+            p: None,
+            cl: None,
+            rv: None,
+            bh: None,
+        },
+        Line::Card {
+            s: "s-1-abcd".into(),
+        },
+    ];
+    for line in lines {
+        let text = line.encode();
+        assert_eq!(Line::decode(&text), Some(line), "{text}");
+        // a reader from before these lines knows none of their kinds, so it
+        // takes the unknown-kind path and skips them
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let k = v["k"].as_str().unwrap();
+        assert!(
+            !["s", "b", "r", "m", "x", "c", "n", "f", "g", "h"].contains(&k),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn ft1913_an_unknown_line_kind_is_skipped_and_the_rest_still_loads() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.mem.push_raw(
+        day_of(t0()),
+        &format!(r#"{{"k":"zz","s":"{}","w":1}}"#, s.id),
+    );
+    r.sx.record_brief(&s.id, 7, None, None);
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.replay_stats().skipped, 1);
+    assert_eq!(again.session(&s.id).unwrap().cursor, Some(7));
+}
+
+#[test]
+fn ft1913_an_older_day_file_loads_with_nothing_bound() {
+    let clock = Arc::new(ManualClock::new(t0()));
+    let mem = MemOpStore::new(clock.clone());
+    for line in [
+        r#"{"k":"s","s":"s-1-0123","a":"desk-a","d":"ssh","c":"stdio","t":5}"#,
+        r#"{"k":"b","s":"s-1-0123","m":9,"t":6}"#,
+    ] {
+        mem.push_raw(day_of(t0()), line);
+    }
+    let sx = open_over(&clock, &mem);
+    assert_eq!(sx.replay_stats().skipped, 0);
+    let s = sx.session("s-1-0123").unwrap();
+    assert_eq!(
+        (
+            s.work,
+            s.parent,
+            s.client,
+            s.rules_v,
+            s.brief_hash,
+            s.carded
+        ),
+        (None, None, None, None, None, false)
+    );
+}
+
+#[test]
+fn ft1913_bind_served_and_card_survive_a_replay() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    assert!(r.sx.bind(&s.id, Some(12), Some("s-9-aaaa"), Some("client-1")));
+    assert!(r.sx.set_served(&s.id, Some("r-1"), Some("hash-1")));
+    assert!(r.sx.mark_carded(&s.id));
+    // the same again writes nothing, and a `None` keeps what is there
+    assert!(r.sx.bind(&s.id, Some(12), None, None));
+    assert!(r.sx.set_served(&s.id, None, Some("hash-1")));
+    assert!(r.sx.mark_carded(&s.id));
+    assert_eq!((kinds(&r.mem, "w"), kinds(&r.mem, "d")), (2, 1));
+    let want = r.sx.session(&s.id).unwrap();
+    assert_eq!(want.work, Some(12));
+    assert_eq!(want.parent.as_deref(), Some("s-9-aaaa"));
+    assert_eq!(want.client.as_deref(), Some("client-1"));
+    assert_eq!(want.rules_v.as_deref(), Some("r-1"));
+    assert_eq!(want.brief_hash.as_deref(), Some("hash-1"));
+    assert!(want.carded);
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(again.session(&s.id).unwrap(), want);
+
+    // another order: the old parent goes and the card is to be written again
+    assert!(again.bind(&s.id, Some(13), None, None));
+    let now = again.session(&s.id).unwrap();
+    assert_eq!((now.work, now.parent, now.carded), (Some(13), None, false));
+    assert_eq!(now.client.as_deref(), Some("client-1"));
+
+    assert!(!again.bind("s-9-zzzz", Some(1), None, None));
+    assert!(!again.set_served("s-9-zzzz", Some("r"), None));
+    assert!(!again.mark_carded("s-9-zzzz"));
+}
+
+#[test]
+fn ft1913_bind_and_card_outlive_the_mint_day() {
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    r.sx.record_brief(&s.id, 1, None, None);
+    assert!(r.sx.bind(&s.id, Some(12), Some("s-9-aaaa"), Some("client-1")));
+    assert!(r.sx.set_served(&s.id, Some("r-1"), Some("hash-1")));
+    assert!(r.sx.mark_carded(&s.id));
+    // in use every 12 hours for 92 days, so its first day file is gone
+    for _ in 0..184 {
+        r.clock.advance(12 * H);
+        assert!(r.sx.touch(&s.id, false));
+    }
+    let again = open_over(&r.clock, &r.mem);
+    let got = again.session(&s.id).unwrap();
+    assert_eq!(got.work, Some(12));
+    assert_eq!(got.parent.as_deref(), Some("s-9-aaaa"));
+    assert_eq!(got.client.as_deref(), Some("client-1"));
+    assert_eq!(got.rules_v.as_deref(), Some("r-1"));
+    assert_eq!(got.brief_hash.as_deref(), Some("hash-1"));
+    assert!(got.carded);
+}
+
+#[test]
+fn ft1913_by_client_is_the_agents_own_and_the_latest_to_call() {
+    let r = rig();
+    let a = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let b = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    let other = r.sx.mint("desk-b", Door::Ssh, "stdio");
+    for s in [&a, &b, &other] {
+        assert!(r.sx.bind(&s.id, None, None, Some("client-1")));
+    }
+    let found = |agent: &str, client: &str| r.sx.by_client(agent, client).map(|s| s.id);
+    // equal times: the newer handle
+    assert_eq!(found("desk-a", "client-1"), Some(b.id.clone()));
+    r.clock.advance(MIN);
+    assert!(r.sx.touch(&a.id, false));
+    assert_eq!(found("desk-a", "client-1"), Some(a.id));
+    assert_eq!(found("desk-b", "client-1"), Some(other.id));
+    assert_eq!(found("desk-a", "client-2"), None);
+}

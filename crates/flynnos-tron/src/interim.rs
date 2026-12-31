@@ -422,12 +422,12 @@ impl Interim {
 }
 
 /// The request hash of an upload: the blobs it names, in order.
-fn upload_hash(blobs: &[BlobIn]) -> String {
+fn upload_hash(blobs: &[BlobIn], who: &Principal) -> String {
     let list: Vec<Value> = blobs
         .iter()
         .map(|b| json!([b.hash, b.size, b.mime]))
         .collect();
-    hash_value(&json!({"op": "upload", "blobs": list}))
+    crate::step_up::request_hash(json!({"op": "upload", "blobs": list}), who)
 }
 
 /// The idempotency gate, through the kernel's one decision function: `None`
@@ -552,7 +552,8 @@ where
     ) -> Result<Done<Committed>, Failure> {
         self.refuse_marks(who, &[item])?;
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "comment", "id": item, "body": body}));
+        let hash =
+            crate::step_up::request_hash(json!({"op": "comment", "id": item, "body": body}), who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -593,8 +594,8 @@ where
         self.refuse_marks(who, &ids)?;
         let actor = who.actor();
         let hash = match hash_of {
-            Some(o) => hash_value(&json!({"op": "apply", "ops": o})),
-            None => hash_value(&json!({"op": "comment", "comments": list})),
+            Some(o) => crate::step_up::request_hash(json!({"op": "apply", "ops": o}), who),
+            None => crate::step_up::request_hash(json!({"op": "comment", "comments": list}), who),
         };
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
@@ -620,7 +621,10 @@ where
         key: &str,
     ) -> Option<Done<(Vec<bool>, Committed)>> {
         let im = self.im();
-        gate(&im, im.check(&who.actor().agent, key, &upload_hash(blobs)))
+        gate(
+            &im,
+            im.check(&who.actor().agent, key, &upload_hash(blobs, who)),
+        )
     }
 
     /// Record uploaded blobs (tickets-spec §6, the `upload` tool): the bytes
@@ -655,7 +659,7 @@ where
             });
         }
         let actor = who.actor();
-        let hash = upload_hash(blobs);
+        let hash = upload_hash(blobs, who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -694,8 +698,9 @@ where
         let actor = who.actor();
         // the token is a secret: it is not part of the request hash; the note
         // is hashed as sent and stored only when it is a string
-        let hash = hash_value(
-            &json!({"op": "claim", "ids": ids, "renew": Value::Null, "ttl_ms": ttl_ms, "note": note}),
+        let hash = crate::step_up::request_hash(
+            json!({"op": "claim", "ids": ids, "renew": Value::Null, "ttl_ms": ttl_ms, "note": note}),
+            who,
         );
         let note = note.and_then(Value::as_str).map(str::to_owned);
         let mut im = self.im();
@@ -734,8 +739,9 @@ where
         key: &str,
     ) -> Result<Done<(i64, Committed)>, Failure> {
         let actor = who.actor();
-        let hash = hash_value(
-            &json!({"op": "claim", "ids": Vec::<u64>::new(), "renew": claim, "ttl_ms": ttl_ms, "note": note}),
+        let hash = crate::step_up::request_hash(
+            json!({"op": "claim", "ids": Vec::<u64>::new(), "renew": claim, "ttl_ms": ttl_ms, "note": note}),
+            who,
         );
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
@@ -773,7 +779,7 @@ where
             // only when given, so the hash of a request without one is as before
             req["reason"] = json!(r);
         }
-        let hash = hash_value(&req);
+        let hash = crate::step_up::request_hash(req, who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -805,7 +811,7 @@ where
         if let Some(r) = &reason {
             req["reason"] = json!(r);
         }
-        let hash = hash_value(&req);
+        let hash = crate::step_up::request_hash(req, who);
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -1277,7 +1283,10 @@ where
         let mut im = self.im();
         // The request is the plan and what it was made from: its digest covers
         // the ops and the versions it read.
-        let hash = hash_value(&json!({"op": "apply", "plan_id": n, "digest": im.digest_of(n)}));
+        let hash = crate::step_up::request_hash(
+            json!({"op": "apply", "plan_id": n, "digest": im.digest_of(n)}),
+            who,
+        );
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
@@ -1672,7 +1681,10 @@ where
         }
         let schema = &**self.plugins.schema();
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "apply", "ops": hash_of.unwrap_or(ops)}));
+        let hash = crate::step_up::request_hash(
+            json!({"op": "apply", "ops": hash_of.unwrap_or(ops)}),
+            who,
+        );
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);

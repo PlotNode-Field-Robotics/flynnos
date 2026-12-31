@@ -81,6 +81,18 @@ pub struct Session {
     /// The model the session's agent says it is (RL-77). Self-reported: a
     /// claim, never checked.
     pub model: Option<String>,
+    /// The work order it is bound to (`CP-<n>`, the number).
+    pub work: Option<u64>,
+    /// The session that issued that order.
+    pub parent: Option<String>,
+    /// The harness's own id for this session, so it can be found again.
+    pub client: Option<String>,
+    /// The rules version it was last served.
+    pub rules_v: Option<String>,
+    /// The hash of the brief it was last served (short hex).
+    pub brief_hash: Option<String>,
+    /// Its session card is on a receipt.
+    pub carded: bool,
     pub briefs: u32,
     pub calls: u32,
     pub writes: u32,

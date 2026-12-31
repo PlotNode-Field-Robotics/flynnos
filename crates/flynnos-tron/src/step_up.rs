@@ -567,12 +567,29 @@ pub(crate) fn marks(blob: &mut Value, who: &Principal) {
 }
 
 /// The model the caller claims (RL-77), in the journal record beside the
-/// role. `blob` is free-form: the store never reads it, and no record's
-/// encoding changes.
+/// role, and the caller's extra receipt keys
+/// ([`Principal::with_server`], [`Principal::with_asked`]). `blob` is
+/// free-form: the store never reads these, and no record's encoding changes.
+/// An extra never replaces a key the blob already has.
 pub(crate) fn model_mark(blob: &mut Value, who: &Principal) {
     if let Some(m) = who.model() {
         blob["model"] = json!(m);
     }
+    if let Value::Object(o) = blob {
+        for (k, v) in who.extras() {
+            o.entry(k).or_insert_with(|| v.clone());
+        }
+    }
+}
+
+/// The request hash of a write by `who`: `request`, plus what the caller asked
+/// to have on the receipt ([`Principal::with_asked`]) when there is any.
+/// Without it the hash is that of `request` alone.
+pub(crate) fn request_hash(mut request: Value, who: &Principal) -> String {
+    if !who.asked().is_empty() {
+        request["asked"] = json!(who.asked());
+    }
+    hash_value(&request)
 }
 
 #[cfg(test)]
