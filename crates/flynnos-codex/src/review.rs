@@ -106,11 +106,11 @@ impl Review {
         if self.checked {
             match self.read {
                 Some(r) if self.now > r + 1 => format!(
-                    "checked: flynn read v:{r}; only his own changes since (now v:{})",
+                    "checked: flynn read v:{r}; no one else changed the text since (now v:{})",
                     self.now
                 ),
                 Some(r) => format!("checked: flynn read v:{r}"),
-                None => "checked: flynn wrote every version".into(),
+                None => "checked: flynn wrote all the text".into(),
             }
         } else {
             let since = self.since.unwrap_or(1);
