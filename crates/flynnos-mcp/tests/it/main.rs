@@ -140,6 +140,7 @@ mod sextant_golden;
 mod shortcut;
 mod show;
 mod skills;
+mod standing_yes;
 mod status_draw;
 mod system;
 mod takeover;

@@ -62,6 +62,7 @@ pub mod sessions;
 pub mod shortcut;
 pub mod show;
 pub mod skills;
+pub mod standing_yes;
 pub mod status_draw;
 mod takeover;
 pub mod tools;
