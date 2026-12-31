@@ -164,6 +164,12 @@ fn article() -> KindSpec {
                 "what is claimed, each marked and with what it applies to",
             ),
             FieldSpec::new(
+                "cover",
+                text(200),
+                false,
+                "the attached picture shown as the cover, by file name; without it, the first attached",
+            ),
+            FieldSpec::new(
                 "pinned",
                 FieldType::Bool,
                 false,

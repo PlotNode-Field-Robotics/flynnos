@@ -75,7 +75,7 @@ pub trait OwnerVerifier: Send + Sync {
 
 /// The caller of a TRON call. Fields are read-only: the role comes from the
 /// constructor's channel, never from the caller.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct Principal {
     agent: String,
     session: String,
@@ -84,9 +84,51 @@ pub struct Principal {
     /// The passkey's short id (the Portal's `Passkey.id`) of a step-up owner
     /// ([`Principal::web_owner`]); `None` for every other principal.
     passkey: Option<String>,
+    /// The model the caller's session says it is (RL-77): a claim, copied into
+    /// the journal record of what it writes. Not part of who the caller is, so
+    /// left out of equality and hashing (a plan stays its maker's when the
+    /// model is first named between `plan` and `apply`).
+    model: Option<String>,
+}
+
+impl PartialEq for Principal {
+    fn eq(&self, o: &Self) -> bool {
+        (
+            &self.agent,
+            &self.session,
+            self.role,
+            self.channel,
+            &self.passkey,
+        ) == (&o.agent, &o.session, o.role, o.channel, &o.passkey)
+    }
+}
+
+impl Eq for Principal {}
+
+impl std::hash::Hash for Principal {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (
+            &self.agent,
+            &self.session,
+            self.role,
+            self.channel,
+            &self.passkey,
+        )
+            .hash(h);
+    }
 }
 
 impl Principal {
+    /// The same caller, naming the model its session claims.
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        self.model = model;
+        self
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
     /// A caller on the MCP server: always an agent.
     pub fn mcp(agent: impl Into<String>, session: impl Into<String>) -> Self {
         Self::make(agent, session, Role::Agent, Channel::Mcp)
@@ -186,6 +228,7 @@ impl Principal {
             role,
             channel: ch,
             passkey: None,
+            model: None,
         }
     }
 

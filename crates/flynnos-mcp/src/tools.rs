@@ -88,17 +88,18 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. A brief without session mints a new one; send it with every call (or writes are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: the full rules you still hold; if current, only safety rules come. budget aims tokens, rules too. Read-only.".into(),
+            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. Pass model (your model id). A brief without session mints one; send it with every call (or writes are warned). Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: full rules you hold; if current, only safety rules come. budget aims tokens, rules too. Read-only.".into(),
             schema: obj(json!({
                 "since":{"type":"string","description":"A marker like \"m:120\" from a brief; omit for changes since your last."},
                 "focus":{"type":"string"},
+                "model":{"type":"string"},
                 "mode":{"enum":["session"]},
                 "budget":{"type":"integer","minimum":500,"maximum":50000},
                 "rules_v":{"type":"string"},
                 "reconcile":{"type":"object","additionalProperties":false,"properties":{
                     "ack":{"type":"array","items":{"type":"string"}},
-                    "check":{"type":"array","items":{"type":"string","description":"Id at the version read, like \"FT-12@v:3\"."},"description":"Compare with what you read: stale, current, unknown (no such id) or invalid (wrong shape)."},
-                    "wake":{"type":"string","description":"The wake-contract version you hold, like \"wake-1\"."}}}
+                    "check":{"type":"array","items":{"type":"string","description":"Id at the version read, like \"FT-12@v:3\"."},"description":"Compare with what you read: stale, current, unknown or invalid."},
+                    "wake":{"type":"string","description":"Wake version you hold, like \"wake-1\"."}}}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },
@@ -188,7 +189,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "apply",
             title: "Apply a plan (all or nothing)",
-            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, under one idempotency_key. If anything the plan read changed, nothing is written and you get a conflict. Same key retries safely. Example without a plan: ops (merge-safe: capture, a reading, a status_update create, tag/untag/link by id, comments, or only mark_seen; read-only device ops) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-<new key>\"}. One guarded inline update, close or reopen (comments may ride along): id, expected_version (set for update). Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes.".into(),
+            description: "Commits a plan_id from plan, every op in it (up to 200) all or nothing, under one idempotency_key. If anything the plan read changed, nothing is written and you get a conflict. Same key retries safely. Example without a plan: ops (merge-safe: capture, a reading, a status_update create, tag/untag/link by id, comments, or only mark_seen; read-only device ops) instead of plan_id: {\"ops\":[{\"op\":\"capture\",\"subject\":\"Shed light\"}],\"idempotency_key\":\"k-<new key>\"}. One guarded update, close or reopen goes in ops too: {op,id,expected_version,set (update)}; comments may ride. Relayed words: ops [{\"op\":\"confirm_words\",\"id\":\"F-58\"}] alone in its call asks your client a yes/no form; yes labels them relayed_form_yes.".into(),
             schema: obj(json!({"plan_id":{"type":"string"},"ops":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":200},"claim":{"type":"object"},"release_after":{"type":"boolean"},"expect_rows":{"type":"integer"},"idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: true, idempotent: true, write: true, always_load: true,
         },
