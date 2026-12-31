@@ -10,6 +10,7 @@ import type { Category } from './categories.svelte';
 import type { CommandEnvelope } from './types';
 import type { IndexItem } from './localIndex.svelte';
 import { BLOCKED_BY, linkOp } from './links';
+import { day } from './find';
 import { idCompare } from './registry';
 
 /**
@@ -280,15 +281,31 @@ export function waitingOf(i: IndexItem): string | null {
 }
 
 /**
+ * Is what the ticket asks of him put off past `today`? A `start` still ahead,
+ * or (not for an asked question) a `due` more than three days out. The row's
+ * lane is worked out without a clock and kept on this device, so the dates are
+ * read here (crates/flynnos-tickets/src/computed.rs, `lane_on`).
+ */
+export function putOff(i: IndexItem, today: string, now = Date.now()): boolean {
+  const start = i.start;
+  if (start) {
+    // a time may carry a zone name in brackets, which Date cannot read
+    if (start.length > 10 ? Date.parse(start.split('[')[0]!) > now : start > today) return true;
+  }
+  const due = dueOf(i);
+  return due !== null && !(i.kind === 'question' && i.status === 'asked') && !dueSoon(due, today);
+}
+
+/**
  * Does the ticket need Flynn? Only from what the server says: it says
  * `needs_you` (waiting on the owner), or its lane is `needs_flynn` (an asked
- * question too). Null when the server sent neither (an older server):
- * nothing is guessed.
+ * question too), and it is not put off. Null when the server sent neither (an
+ * older server): nothing is guessed.
  */
-export function needsYou(i: IndexItem): boolean | null {
+export function needsYou(i: IndexItem, today = day(Date.now()) ?? ''): boolean | null {
   const n = (i as unknown as Record<string, unknown>).needsYou;
   const lane = laneField(i);
-  if (n === true || lane === 'needs_flynn') return true;
+  if (n === true || lane === 'needs_flynn') return !putOff(i, today);
   if (typeof n === 'boolean' || lane !== null) return false;
   return null;
 }
@@ -319,8 +336,9 @@ export function isLane(v: string): v is LaneId {
 export function laneOf(i: IndexItem): LaneId | null {
   if (needsYou(i) === true) return 'needs';
   switch (laneField(i)) {
+    // put off (needsYou said no): it counts under its status group below
     case 'needs_flynn':
-      return 'needs';
+      break;
     case 'blocked_waiting':
       return 'waiting';
     case 'in_progress':

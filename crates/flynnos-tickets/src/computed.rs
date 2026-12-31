@@ -246,9 +246,22 @@ pub fn names_owner(w: &str) -> bool {
     (word.eq_ignore_ascii_case("owner") || word.eq_ignore_ascii_case("flynn")) && !joined
 }
 
-/// Is this an idea that was put off for now?
-fn is_parked_idea(it: &ItemState) -> bool {
-    it.kind == kinds::IDEA && status_of(it) == Some("parked")
+/// Is the ticket set aside by its status (`backlog`, or a `parked` idea)? Its
+/// `waiting_on` then says what would bring it back, not that there is
+/// something for the owner to do now.
+fn is_set_aside(it: &ItemState) -> bool {
+    matches!(status_of(it), Some("backlog" | "parked"))
+}
+
+/// A `due` further ahead than this many days puts a wait on the owner off; it
+/// is back once the date is this close, so a deadline is never hidden.
+const DUE_BACK_DAYS: f64 = 3.0;
+
+/// Is the ticket's `due` still far ahead?
+fn due_later(it: &ItemState, today: i64, now: i64) -> bool {
+    text(it, "due")
+        .and_then(parse_when)
+        .is_some_and(|d| days_until(d, today, now) > DUE_BACK_DAYS)
 }
 
 /// Is the ticket put off to a later day or time (`start` not yet reached)?
@@ -272,19 +285,21 @@ fn waits_on_his_question(view: &View, it: &ItemState) -> bool {
 }
 
 /// The lane of a ticket (§11.1), `None` for a voided ticket or a non-ticket.
-/// It reads no clock, so it cannot see that a ticket was put off; where the
+/// It reads no clock, so it cannot see that a date put a ticket off; where the
 /// time is known use [`lane_on`].
 pub fn lane_of(view: &View, it: &ItemState) -> Option<&'static str> {
-    lane(view, it, false)
+    lane(view, it, None)
 }
 
 /// The lane at a time: a ticket put off with a future `start` does not wait
-/// on the owner until then (FT-2022, the bell's "Not now").
+/// on the owner until then (FT-2022, the bell's "Not now"), and a `waiting_on`
+/// that names him is not yet his while `due` is far ahead. An asked question
+/// is only put off by its `start`: its `due` is when the answer is needed.
 pub fn lane_on(view: &View, it: &ItemState, today: i64, now: i64) -> Option<&'static str> {
-    lane(view, it, starts_later(it, today, now))
+    lane(view, it, Some((today, now)))
 }
 
-fn lane(view: &View, it: &ItemState, put_off: bool) -> Option<&'static str> {
+fn lane(view: &View, it: &ItemState, clock: Option<(i64, i64)>) -> Option<&'static str> {
     if it.voided {
         return None;
     }
@@ -292,11 +307,14 @@ fn lane(view: &View, it: &ItemState, put_off: bool) -> Option<&'static str> {
     if it.closed.is_some() || g.finished() {
         return Some("done");
     }
-    // a parked idea is put off (RL-23): its `waiting_on` says what would
-    // bring it back, not that he has something to do now (FT-2022)
-    let his = (waits_on_owner(it) && !is_parked_idea(it) && !waits_on_his_question(view, it))
-        || (it.kind == "question" && status_of(it) == Some("asked"));
-    if his && !put_off {
+    // what is set aside is put off (RL-23, FT-2022)
+    let asked = it.kind == "question" && status_of(it) == Some("asked");
+    let waits = waits_on_owner(it)
+        && !is_set_aside(it)
+        && !waits_on_his_question(view, it)
+        && !(it.kind != "question" && clock.is_some_and(|(today, now)| due_later(it, today, now)));
+    let not_yet = clock.is_some_and(|(today, now)| starts_later(it, today, now));
+    if (asked || waits) && !not_yet {
         return Some("needs_flynn");
     }
     if !view.open_blockers(it.id).is_empty() || g == Group::Waiting {

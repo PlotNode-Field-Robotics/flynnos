@@ -68,7 +68,7 @@ The work is done and someone is checking it, as on a build or a bug. It counts a
 ### waiting
 <!-- gem: status/task.waiting | 494cda467e55b005 -->
 
-The task cannot move until something outside happens, such as a part arriving, the weather clearing or Flynn deciding. Name it in `waiting_on`. FlynnOS refuses a `waiting` task with an empty `waiting_on` (rule `TK-002`). One value is special: `owner` puts the task in the lane that needs Flynn, unless its `start` is still ahead (he put it off until then), or it only waits on an asked question, which is then the thing listed. Anything else is plain text, such as `part`, `weather` or `agent:<name>`.
+The task cannot move until something outside happens, such as a part arriving, the weather clearing or Flynn deciding. Name it in `waiting_on`. FlynnOS refuses a `waiting` task with an empty `waiting_on` (rule `TK-002`). One value is special: `owner` puts the task in the lane that needs Flynn, unless its `start` is still ahead (he put it off until then), its `due` is more than three days out, its status is `backlog`, or it only waits on an asked question, which is then the thing listed. Anything else is plain text, such as `part`, `weather` or `agent:<name>`.
 
 ```
 {"op":"update","id":"FT-12","expected_version":"v:3","set":{"status":"waiting","waiting_on":"weather"}}

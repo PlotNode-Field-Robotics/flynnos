@@ -576,6 +576,53 @@ fn an_ask_counts_once() {
     assert_eq!(lane(&task), json!("needs_flynn"));
 }
 
+/// A ticket set aside by its status, or due far ahead, is not on the owner;
+/// once its wait ends it is again.
+#[test]
+fn set_aside_and_far_off_tickets_do_not_wait_on_the_owner() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let total = || {
+        let schema = t.tron.reader().schema().clone();
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))["needs_flynn_total"]
+            .clone()
+    };
+    let backlog = t.create(
+        &a,
+        "task",
+        json!({"subject":"some day","status":"backlog","waiting_on":"owner: his time"}),
+    );
+    let far = t.create(
+        &a,
+        "task",
+        json!({"subject":"renew it","status":"waiting","waiting_on":"owner","due":"2999-01-01"}),
+    );
+    let ended = t.create(
+        &a,
+        "task",
+        json!({"subject":"renewed","status":"waiting","waiting_on":"owner","due":"2000-01-01"}),
+    );
+    assert_eq!(lane(&backlog), json!("ideas"));
+    assert_eq!(lane(&far), json!("blocked_waiting"));
+    assert_eq!(lane(&ended), json!("needs_flynn"));
+    assert_eq!(total(), json!(1));
+    // taken up again, or its date brought near, it waits on him
+    t.run(
+        &a,
+        json!([{"op":"update","id":backlog,"expected_version":t.v(&backlog),"set":{"status":"doing","waiting_on":"owner: his time"}}]),
+    );
+    t.run(
+        &a,
+        json!([{"op":"update","id":far,"expected_version":t.v(&far),"set":{"due":"2000-01-01"}}]),
+    );
+    assert_eq!(lane(&backlog), json!("needs_flynn"));
+    assert_eq!(lane(&far), json!("needs_flynn"));
+    assert_eq!(total(), json!(3));
+}
+
 /// FT-2022: "Not now". A future `start` puts a ticket off: it does not wait
 /// on the owner until that day, then it does again.
 #[test]
