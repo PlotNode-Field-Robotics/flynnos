@@ -22,6 +22,30 @@ Worked out on every read and never stored: `stages` (`{total, done}`, a stage co
 
 A stage sits in a live project. A project that still has live stages cannot be voided: void its stages, and their steps, in the same plan (rule `PJ-001`).
 
+## Statuses
+
+You set the status by hand. Progress never changes it.
+
+### active
+<!-- gem: status/project.active | b8bb13915e437e72 -->
+
+Where every project starts: it is being worked on. Once you have confirmed it, `brief` lists it with your projects.
+
+### paused
+<!-- gem: status/project.paused | a39c4a4f76a92b5b -->
+
+Set aside for now. You record it by hand and nothing else changes: the project still counts as open, and `brief` lists it like an active one.
+
+### done
+<!-- gem: status/project.done | d2667c1e1cda4b88 -->
+
+You say the project is finished. It reads as closed and `brief` no longer lists it. Its stages and steps keep what they hold.
+
+### dropped
+<!-- gem: status/project.dropped | 478a7070d2e85bc0 -->
+
+You gave the project up without finishing it. It reads as closed and leaves the list in `brief`, but nothing is deleted.
+
 ## Example
 
 A whole roadmap goes in one plan, with a `$handle` to name what you just made:

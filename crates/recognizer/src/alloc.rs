@@ -22,19 +22,30 @@
 //!
 //! Done in the program, not in the service file, so an update brings it to a
 //! machine that was installed before.
+//!
+//! The trim can be switched off and its interval set (`[memory]` in
+//! `flynnosd.toml`); the arena cap stays. Each trim is measured: the figures
+//! of the last one are kept ([`last_trim`], shown by `get @system`), and the
+//! caller is told about the first and about later ones only when resident
+//! memory has moved by [`NOTABLE`] since the last it was told about.
 
-use std::time::Duration;
+use serde_json::{Value, json};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The most arenas the allocator may make.
 pub const ARENAS: i32 = 2;
 /// The first trim, after start-up's passing copies are freed.
 pub const FIRST_TRIM: Duration = Duration::from_secs(60);
-/// The time between later trims.
-pub const TRIM_EVERY: Duration = Duration::from_secs(5 * 60);
+/// A change of resident memory worth another log line. Above the few MiB a
+/// quiet service wobbles by, and small beside the hundreds it holds, so a
+/// steady service says nothing and a real gain or loss is seen.
+pub const NOTABLE: u64 = 16 * 1024 * 1024;
 
-/// Environment variables by which someone has already chosen the arenas. Then
+/// The environment variables by which someone may have chosen the arenas. Then
 /// they are left as chosen.
-const OPERATOR: [&str; 2] = ["MALLOC_ARENA_MAX", "GLIBC_TUNABLES"];
+const ARENA_MAX: &str = "MALLOC_ARENA_MAX";
+const TUNABLES: &str = "GLIBC_TUNABLES";
 
 /// What [`keep_memory_small`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,17 +60,35 @@ pub enum Outcome {
     Unsupported,
 }
 
-fn set_by_operator(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    OPERATOR.into_iter().find(|v| has(v))
+/// Whether a `GLIBC_TUNABLES` value (`name=value:name=value`) sets the number
+/// of arenas. Any other tunable says nothing about them.
+fn tunables_set_arenas(value: &str) -> bool {
+    value.split(':').any(|t| {
+        t.split_once('=').is_some_and(|(name, v)| {
+            name == "glibc.malloc.arena_max"
+                && v != "0"
+                && v.starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
+}
+
+fn set_by_operator(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    if var(ARENA_MAX).is_some() {
+        return Some(ARENA_MAX);
+    }
+    var(TUNABLES)
+        .is_some_and(|v| tunables_set_arenas(&v))
+        .then_some(TUNABLES)
 }
 
 /// Cap the arenas. Call it first in `main`, before any thread exists. Anything
 /// but success is said on stderr.
 pub fn keep_memory_small() -> Outcome {
-    let out = match set_by_operator(|v| std::env::var_os(v).is_some()) {
-        Some(var) => Outcome::Environment(var),
-        None => cap_arenas(),
-    };
+    let out =
+        match set_by_operator(|v| std::env::var_os(v).map(|x| x.to_string_lossy().into_owned())) {
+            Some(var) => Outcome::Environment(var),
+            None => cap_arenas(),
+        };
     match out {
         Outcome::Environment(var) => {
             eprintln!("allocator: arenas not capped, {var} is set in the environment");
@@ -102,22 +131,128 @@ pub fn give_back() -> bool {
     false
 }
 
-/// Call [`give_back`] on a thread of its own, after [`FIRST_TRIM`] and then
-/// every [`TRIM_EVERY`], for as long as the process lives. For a service. A
-/// thread that cannot be started is said on stderr.
-pub fn trim_periodically() {
-    let started = std::thread::Builder::new()
-        .name("mem-trim".into())
-        .spawn(|| {
-            std::thread::sleep(FIRST_TRIM);
-            loop {
-                give_back();
-                std::thread::sleep(TRIM_EVERY);
-            }
-        });
-    if let Err(e) = started {
-        eprintln!("allocator: ERROR: no trim thread, freed memory stays resident: {e}");
+/// The process's resident memory, from `/proc/self/status`, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resident {
+    /// `VmRSS`: everything resident.
+    pub total: u64,
+    /// `RssAnon`: the part that is not backed by a file, which holds the heap.
+    pub anon: Option<u64>,
+}
+
+impl Resident {
+    fn parse(status: &str) -> Option<Resident> {
+        let bytes = |name: &str| {
+            let rest = status.lines().find_map(|l| l.strip_prefix(name))?;
+            let kib: u64 = rest.trim().strip_suffix("kB")?.trim().parse().ok()?;
+            kib.checked_mul(1024)
+        };
+        Some(Resident {
+            total: bytes("VmRSS:")?,
+            anon: bytes("RssAnon:"),
+        })
     }
+
+    fn read() -> Option<Resident> {
+        Resident::parse(&std::fs::read_to_string("/proc/self/status").ok()?)
+    }
+}
+
+/// One trim as measured. A figure that was not read is `None`, never zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trim {
+    /// When it ended, epoch milliseconds.
+    pub at_ms: u64,
+    pub before: Option<Resident>,
+    pub after: Option<Resident>,
+    /// How long [`give_back`] took, in milliseconds.
+    pub ms: u64,
+}
+
+impl Trim {
+    /// [`give_back`], with what was resident before and after.
+    fn measure() -> Trim {
+        let before = Resident::read();
+        let start = Instant::now();
+        give_back();
+        let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let after = Resident::read();
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        Trim {
+            at_ms,
+            before,
+            after,
+            ms,
+        }
+    }
+
+    /// The `last_trim` block of `@system`.
+    pub(crate) fn json(&self) -> Value {
+        json!({
+            "at_ms": self.at_ms,
+            "before_bytes": self.before.map(|r| r.total),
+            "after_bytes": self.after.map(|r| r.total),
+            "anon_before_bytes": self.before.and_then(|r| r.anon),
+            "anon_after_bytes": self.after.and_then(|r| r.anon),
+            "ms": self.ms,
+        })
+    }
+}
+
+static LAST: Mutex<Option<Trim>> = Mutex::new(None);
+
+/// The last periodic trim of this process. `None` before the first one, and
+/// where none are made.
+pub fn last_trim() -> Option<Trim> {
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a trim is worth telling: the first one (`told` is `None`), and then
+/// one that left resident memory [`NOTABLE`] away from what was last told.
+/// Measured against the last told, not the last trim, so slow growth is seen
+/// and the same rise and fall every few minutes is not.
+fn notable(told: Option<Option<u64>>, now: Option<u64>) -> bool {
+    match (told, now) {
+        (None, _) => true,
+        (Some(Some(then)), Some(now)) => then.abs_diff(now) >= NOTABLE,
+        (Some(then), now) => then.is_none() && now.is_some(),
+    }
+}
+
+/// Call [`give_back`] on a thread of its own, after [`FIRST_TRIM`] and then
+/// every `every`, for as long as the process lives. For a service. `tell` gets
+/// the first trim and then each one that changed something ([`notable`]).
+/// Nothing is started under another C library, where a trim does nothing.
+///
+/// # Errors
+///
+/// The thread cannot be started.
+pub fn trim_periodically(
+    every: Duration,
+    tell: impl Fn(&Trim) + Send + 'static,
+) -> std::io::Result<()> {
+    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+        return Ok(());
+    }
+    std::thread::Builder::new()
+        .name("mem-trim".into())
+        .spawn(move || {
+            std::thread::sleep(FIRST_TRIM);
+            let mut told = None;
+            loop {
+                let trim = Trim::measure();
+                *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(trim);
+                let now = trim.after.map(|r| r.total);
+                if notable(told, now) {
+                    tell(&trim);
+                    told = Some(now);
+                }
+                std::thread::sleep(every);
+            }
+        })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -126,17 +261,85 @@ mod tests {
 
     #[test]
     fn regression_ft_1913_the_arena_cap_is_taken_by_glibc() {
-        assert_eq!(set_by_operator(|_| false), None);
+        let env = |name: &'static str, value: &'static str| {
+            set_by_operator(move |v| (v == name).then(|| value.to_string()))
+        };
+        assert_eq!(set_by_operator(|_| None), None);
         // the thresholds someone may have set do not stop the arena cap
-        assert_eq!(set_by_operator(|v| v == "MALLOC_TRIM_THRESHOLD_"), None);
-        for var in OPERATOR {
-            assert_eq!(set_by_operator(|v| v == var), Some(var));
-        }
+        assert_eq!(env("MALLOC_TRIM_THRESHOLD_", "1"), None);
+        assert_eq!(env(ARENA_MAX, "8"), Some(ARENA_MAX));
+        assert_eq!(env(TUNABLES, "glibc.malloc.arena_max=4"), Some(TUNABLES));
         let want = if cfg!(all(target_os = "linux", target_env = "gnu")) {
             Outcome::Set
         } else {
             Outcome::Unsupported
         };
         assert_eq!(cap_arenas(), want);
+    }
+
+    #[test]
+    fn regression_ft_1913_only_an_arena_tunable_stops_the_cap() {
+        assert!(tunables_set_arenas("glibc.malloc.arena_max=1"));
+        assert!(tunables_set_arenas(
+            "glibc.pthread.rseq=0:glibc.malloc.arena_max=4"
+        ));
+        for other in [
+            "",
+            "glibc.pthread.rseq=0",
+            "glibc.malloc.arena_test=2",
+            "glibc.malloc.trim_threshold=131072:glibc.malloc.tcache_count=0",
+            "glibc.malloc.arena_max",
+            "glibc.malloc.arena_max=",
+            "glibc.malloc.arena_max=0",
+            "glibc.malloc.arena_max=many",
+        ] {
+            assert!(!tunables_set_arenas(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn regression_ft_1913_a_trim_runs_and_is_measured() {
+        // glibc says whether pages went back; off glibc there is nothing to do
+        let released = give_back();
+        if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+            assert!(!released);
+        }
+        let t = Trim::measure();
+        assert!(t.at_ms > 0);
+        if cfg!(target_os = "linux") {
+            assert!(t.before.is_some_and(|r| r.total > 0));
+            assert!(t.after.is_some_and(|r| r.total > 0));
+        }
+        assert_eq!(t.json()["ms"], t.ms);
+    }
+
+    #[test]
+    fn resident_memory_is_read_from_the_status_file() {
+        let text = "Name:\tx\nVmRSS:\t    2048 kB\nRssAnon:\t    1024 kB\n";
+        assert_eq!(
+            Resident::parse(text),
+            Some(Resident {
+                total: 2 << 20,
+                anon: Some(1 << 20),
+            })
+        );
+        assert_eq!(
+            Resident::parse("VmRSS:\t4 kB\n").map(|r| r.anon),
+            Some(None)
+        );
+        assert_eq!(Resident::parse("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn a_trim_is_told_first_and_then_only_on_a_real_change() {
+        let mib = |n: u64| Some(n << 20);
+        assert!(notable(None, mib(200)));
+        assert!(notable(None, None));
+        assert!(!notable(Some(mib(200)), mib(215)));
+        assert!(notable(Some(mib(200)), mib(216)));
+        assert!(notable(Some(mib(200)), mib(184)));
+        assert!(!notable(Some(mib(200)), None));
+        assert!(!notable(Some(None), None));
+        assert!(notable(Some(None), mib(200)));
     }
 }

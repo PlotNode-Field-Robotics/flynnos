@@ -377,25 +377,33 @@ fn clients_reconnect_when_the_owner_dies_and_a_dead_socket_is_replaced() {
 /// hub's death shows up as a failed write or a closed stdout.
 #[test]
 fn a_client_survives_its_owner_dying_repeatedly() {
-    for round in 0..20 {
-        let d = dir(&format!("rep{round}"));
-        let ledger = d.join("l.seg");
-        let _hubs = Hubs(ledger.clone());
-        let mut a = Client::start(&ledger, "alpha", 30);
-        a.create("before", "key-alpha-0001");
-        let first = hub_pids(&ledger);
-        assert_eq!(first.len(), 1);
-        // SAFETY: kill(2) on a pid this test's clients started.
-        assert_eq!(unsafe { libc::kill(first[0], libc::SIGKILL) }, 0);
-        // write at once, while the client may be mid-connect to the dead hub
-        a.settle();
-        assert_eq!(a.total(), 1);
-        assert!(
-            a.child.try_wait().unwrap().is_none(),
-            "client exited in round {round}"
-        );
-        a.close();
-    }
+    // 20 rounds, each with its own ledger, four at a time: a round spends its
+    // time waiting for the next service to start.
+    std::thread::scope(|s| {
+        for first in 0..4 {
+            s.spawn(move || (first..20).step_by(4).for_each(survives_one_death));
+        }
+    });
+}
+
+fn survives_one_death(round: usize) {
+    let d = dir(&format!("rep{round}"));
+    let ledger = d.join("l.seg");
+    let _hubs = Hubs(ledger.clone());
+    let mut a = Client::start(&ledger, "alpha", 30);
+    a.create("before", "key-alpha-0001");
+    let first = hub_pids(&ledger);
+    assert_eq!(first.len(), 1);
+    // SAFETY: kill(2) on a pid this test's clients started.
+    assert_eq!(unsafe { libc::kill(first[0], libc::SIGKILL) }, 0);
+    // write at once, while the client may be mid-connect to the dead hub
+    a.settle();
+    assert_eq!(a.total(), 1);
+    assert!(
+        a.child.try_wait().unwrap().is_none(),
+        "client exited in round {round}"
+    );
+    a.close();
 }
 
 #[test]
@@ -445,6 +453,7 @@ fn a_ledger_held_by_a_non_sharing_process_is_a_clear_error() {
     let start = Instant::now();
     let out = Command::new(BIN)
         .args(["--data", ledger.to_str().unwrap(), "--agent", "a"])
+        .env("FLYNNOS_TEST_BUSY_PATIENCE_MS", "1000")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

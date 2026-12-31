@@ -155,10 +155,10 @@ impl Rig {
     }
     /// What the ledger holds about screens, as text.
     fn records(&self) -> Vec<Value> {
-        self.core.store.read(|v, _| {
+        self.core.store.read_chain(|v, l| {
             v.device_actions
                 .values()
-                .map(|d| serde_json::to_value(&d.rec).unwrap())
+                .map(|d| serde_json::to_value(d.full_rec(l).unwrap()).unwrap())
                 .collect()
         })
     }

@@ -2,7 +2,7 @@
 id: comment
 kind: plan-op
 summary: Add a note to an item; it is never locked and changes nothing else
-spec_hash: 057fa477d5ebcc7c
+spec_hash: 2ecea0ba7597cb76
 ---
 
 # comment
@@ -23,6 +23,8 @@ Send it one of three ways:
 A comment goes on an item that already exists, not on a `$handle`. It takes no `reason`: the body says it. A `close` or `update` of one item may carry `note` instead, a comment on that item in the same batch.
 
 A batch is all or nothing under one key.
+
+A comment an agent starts with `Flynn YYYY-MM-DD HH:MM: "` (a real date and time on his home clock, then his words in straight or curly quotes) is also read as his words, labelled `relayed`: the receipt marks the time and where the quote is, and they are listed by [@said](../registry/said.md). The body is stored exactly as sent. The quote runs to its closing mark, words quoted inside it included. When that is not certain (no closing quote in the paragraph, or another quote after it, as in two quotes in a row) nothing is read, so that no fragment passes for what he said. A prefix that is not quite that shape is an ordinary comment. To keep the question and your recommendation too, use [relay_answer](../plan-op/relay_answer.md).
 
 ## What comes back
 
