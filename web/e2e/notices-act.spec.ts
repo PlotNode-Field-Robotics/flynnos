@@ -181,11 +181,13 @@ for (const [status, error] of [
     await expect(list(page).getByRole('alert')).toContainText('was not undone');
     await expect(undo).toBeVisible();
     expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
-    const changed = state.items.find((i) => i.id === 'FT-950')!.v;
+    // Done is still in force: the first Undo never got through
+    const status = () => (state.items.find((i) => i.id === 'FT-950') as unknown as Obj).status;
+    expect(status()).toBe('todo');
     state.planRefuse = null;
     await undo.click();
     await expect(undo).toHaveCount(0);
-    await expect.poll(() => state.items.find((i) => i.id === 'FT-950')!.v).not.toBe(changed);
+    await expect.poll(status).not.toBe('todo');
     expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
   });
 }
