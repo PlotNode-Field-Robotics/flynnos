@@ -9,6 +9,7 @@
 //! therefore built from the ledger head it read; `coverage` says so. One
 //! cache is shared by every client of a service.
 
+mod hidden;
 pub mod index;
 pub mod matching;
 mod portal;
@@ -24,6 +25,35 @@ use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Watch `cache` from its own thread and drop the index once it has been idle
+/// for `idle`. The thread ends with that, or with the core.
+fn free_when_idle(cache: &Cache, look: Duration, idle: Duration) {
+    let cache = Arc::downgrade(cache);
+    // no thread: the index stays, as it always did
+    let _ = std::thread::Builder::new()
+        .name("search-idle".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(look);
+                let Some(cache) = cache.upgrade() else { break };
+                let mut ix = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ix.as_ref().is_none_or(|i| i.used.elapsed() >= idle) {
+                    *ix = None;
+                    break;
+                }
+            }
+        });
+}
+
+/// `text` with the ids of people records and marks read as `[hidden]`, for
+/// every screen that shows a title.
+pub fn mask_hidden_ids(text: &str) -> std::borrow::Cow<'_, str> {
+    hidden::mask(text)
+}
 
 /// The shared index, built on first use and then kept up to date.
 pub type Cache = Arc<Mutex<Option<Index>>>;
@@ -39,6 +69,14 @@ const RELATED_MAX: usize = 5;
 /// How many times an answer is ranked again because a shown item was written
 /// while it was made, before the last try holds the ledger.
 const RETRIES: usize = 2;
+/// The most words of a question that are looked for: each one costs a pass
+/// over the word list and every passage.
+const MOST_WORDS: usize = 32;
+const MOST_PORTAL_WORDS: usize = 8;
+/// An index nobody has searched for this long is let go (FT-1913), and built
+/// again by the next search.
+const IDLE: Duration = Duration::from_secs(30 * 60);
+const IDLE_LOOK: Duration = Duration::from_secs(60);
 /// Intents that are part of the design but not built yet.
 const LATER_INTENTS: [&str; 4] = ["decision", "timeline", "precedent", "current"];
 /// Words that ask for a way of doing something.
@@ -231,6 +269,7 @@ fn ask(
     query: &str,
     named: &[String],
     view_has: &dyn Fn(u64) -> Option<&'static str>,
+    portal: bool,
 ) -> Asked {
     let mut resolved = Vec::new();
     let mut targets: Vec<Target> = Vec::new();
@@ -243,6 +282,12 @@ fn ask(
         // `FT-12` anywhere, `ft-12` too; `ft 12` only as the whole question
         let dashed = a + w.len() + 1 == b && query.as_bytes().get(a + w.len()) == Some(&b'-');
         if !(dashed || words.len() == 2) || taken.contains(&i) {
+            continue;
+        }
+        // the Portal neither looks for a hidden record's id nor says whether
+        // there is one: its words are left out, the same either way
+        if portal && hidden::is_prefix(w) && n.bytes().all(|b| b.is_ascii_digit()) {
+            taken.extend([i, i + 1]);
             continue;
         }
         let Some(id) = index::parse_ref(&format!("{}-{n}", w.to_ascii_uppercase())) else {
@@ -349,7 +394,7 @@ fn ask(
     }
     // names given in `entities` count like names in the question
     for name in named {
-        let sub = ask(ix, name, &[], view_has);
+        let sub = ask(ix, name, &[], view_has, portal);
         if sub.targets.is_empty() {
             resolved.push(Resolved {
                 name: name.clone(),
@@ -376,6 +421,13 @@ fn ask(
             shown_words.push((*w).to_owned());
         }
     }
+    let most = if portal {
+        MOST_PORTAL_WORDS
+    } else {
+        MOST_WORDS
+    };
+    terms.truncate(most);
+    shown_words.truncate(most);
     Asked {
         terms,
         words: shown_words,
@@ -422,6 +474,7 @@ fn rank(
     until: Option<&str>,
     date_of: &dyn Fn(i64) -> String,
 ) -> Ranked {
+    let portal = kinds.portal;
     // each target's idf: how rare a relation to it is
     let target_idf: Vec<f64> = asked
         .targets
@@ -430,12 +483,12 @@ fn rank(
             let n = ix
                 .passages
                 .iter()
-                .filter(|p| ix.relation(p, t).is_some())
+                .filter(|p| (portal || !p.class.portal_only()) && ix.relation(p, t).is_some())
                 .count();
-            ix.idf_of_count(n)
+            ix.idf_of_count(n, portal)
         })
         .collect();
-    let wanted = ix.wanted(&asked.terms);
+    let wanted = ix.wanted(&asked.terms, portal);
     let mut titles: BTreeMap<u64, (f64, Vec<usize>)> = BTreeMap::new();
     let mut best: BTreeMap<u64, Scored> = BTreeMap::new();
     let mut status: BTreeSet<u64> = BTreeSet::new();
@@ -449,15 +502,15 @@ fn rank(
                 continue;
             }
         }
-        let (mut bm, mut matched) = ix.bm25(p, &wanted);
+        let (mut bm, mut matched) = ix.bm25(p, &wanted, portal);
         let title = || ix.items.get(&p.item).map_or("", |i| i.title.as_str());
         // a section's heading is its title too: a typed word there counts as
         // one in the item's title, once
         let (in_title, title_words) = match p.heading.as_deref() {
-            Some(h) => ix.title_score(&format!("{}\n{h}", title()), &wanted),
+            Some(h) => ix.title_score(&format!("{}\n{h}", title()), &wanted, portal),
             None => titles
                 .entry(p.item)
-                .or_insert_with(|| ix.title_score(title(), &wanted))
+                .or_insert_with(|| ix.title_score(title(), &wanted, portal))
                 .clone(),
         };
         bm += in_title;
@@ -690,7 +743,7 @@ where
         let zone = self.cfg.time_zone.clone();
         let select = |ix: &Index| {
             let has = |id: u64| ix.live.get(&id).copied();
-            let asked = ask(ix, &query, &named, &has);
+            let asked = ask(ix, &query, &named, &has, false);
             let date_of = |ms: i64| zone.date(ms);
             let ranked = rank(
                 ix,
@@ -712,7 +765,7 @@ where
                 .iter()
                 .skip(offset)
                 .take(limit)
-                .map(|s| index::text_of(v, ix.seq, &ix.passages[s.p]))
+                .map(|s| index::text_of(v, &*ix.schema, ix.seq, &ix.passages[s.p]))
                 .collect()
         };
         let render = |ix: &Index, asked: Asked, ranked: Ranked, texts: Vec<String>| {
@@ -851,7 +904,9 @@ where
 
     /// Copy what a whole build of the index reads out of `v`.
     fn recall_source(&self, v: &View) -> Source {
-        Source::gather(v, &|m: &flynnos_items::model::Meta| self.is_outside(v, m))
+        Source::gather(v, self.store.schema(), &|m: &flynnos_items::model::Meta| {
+            self.is_outside(v, m)
+        })
     }
 
     /// Bring the cached index to the ledger head and run `f` on both while
@@ -862,8 +917,9 @@ where
             .recall
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.store.read(|v, _| {
-            let ix = match cache.take() {
+        let new = cache.is_none();
+        let out = self.store.read(|v, _| {
+            let mut ix = match cache.take() {
                 Some(mut ix) => {
                     if ix.seq != v.last_seq {
                         let outside = |m: &flynnos_items::model::Meta| self.is_outside(v, m);
@@ -873,8 +929,13 @@ where
                 }
                 None => Index::from_source(self.recall_source(v)),
             };
+            ix.used = Instant::now();
             f(v, cache.insert(ix))
-        })
+        });
+        if new {
+            free_when_idle(&self.recall, IDLE_LOOK, IDLE);
+        }
+        out
     }
 
     /// The index's size for `@system`: null before the first search, and
@@ -905,9 +966,10 @@ where
             match cache.as_ref() {
                 Some(ix) if ix.seq == v.last_seq => None,
                 Some(ix) => Some(Source::gather_since(v, &outside, ix)),
-                None => Some(Source::gather(v, &outside)),
+                None => Some(Source::gather(v, self.store.schema(), &outside)),
             }
         });
+        let new = cache.is_none();
         if let Some(source) = source {
             before_build();
             // taken out while it changes: a panic leaves no half of an index
@@ -921,9 +983,14 @@ where
             });
         }
         // there is always one here; the build is only for the type
-        f(cache.get_or_insert_with(|| {
+        let ix = cache.get_or_insert_with(|| {
             Index::from_source(self.store.read(|v, _| self.recall_source(v)))
-        }))
+        });
+        ix.used = Instant::now();
+        if new {
+            free_when_idle(&self.recall, IDLE_LOOK, IDLE);
+        }
+        f(ix)
     }
 }
 
@@ -1166,8 +1233,12 @@ mod tests {
         let check = |what: &str| {
             let updated = core.with_index(|| {}, |ix| core.store.read(|v, _| ix.dump(v)));
             let whole = core.store.read(|v, _| {
-                Index::from_source(Source::gather(v, &|_: &flynnos_items::model::Meta| false))
-                    .dump(v)
+                Index::from_source(Source::gather(
+                    v,
+                    core.store.schema(),
+                    &|_: &flynnos_items::model::Meta| false,
+                ))
+                .dump(v)
             });
             assert_eq!(updated, whole, "after {what}");
         };

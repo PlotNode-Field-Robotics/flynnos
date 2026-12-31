@@ -3,10 +3,12 @@
 //! and where in it the typed words are.
 
 use super::index::{self, Class, Index, Passage};
-use super::{Asked, Cache, Kinds, RETRIES, Ranked, ask, rank, text};
+use super::{Asked, Cache, Kinds, RETRIES, Ranked, ask, hidden, rank, text};
 use crate::core::Core;
 use flynnos_items::ids::display;
 use flynnos_items::model::{HIDDEN_KINDS, ItemState, View};
+use flynnos_items::schema::Schema;
+use flynnos_links::Ref;
 use serde_json::{Value, json};
 
 /// Hits shown per group, and when one group alone is asked for.
@@ -82,22 +84,35 @@ fn snippet(passage: &str, title: &str, found: &dyn Fn(&str) -> bool) -> (String,
     (format!("{lead}{cut}{tail}"), marks)
 }
 
+/// May `it` be a result at all? Not a voided item, a hidden kind, or an asset
+/// Flynn said to ignore.
+fn listed(it: &ItemState) -> bool {
+    !it.voided
+        && !HIDDEN_KINDS.contains(&it.kind.as_str())
+        && !(it.kind == "asset" && field(it, "confirm") == Some("ignored"))
+}
+
+/// Is the file of attachment `no` on item `id` still one that may be searched?
+fn file_listed(v: &View, id: u64, no: u64) -> bool {
+    v.attachments_of(id)
+        .into_iter()
+        .any(|l| l.no == no && matches!(&l.to, Ref::Blob(h) if !hidden::blob(v, h)))
+}
+
 /// The item the text names by its id, if it may be shown.
-fn jump(v: &View, asked: &Asked) -> Option<Value> {
+fn jump(v: &View, schema: &dyn Schema, asked: &Asked) -> Option<Value> {
     let id = asked
         .resolved
         .iter()
         .filter(|r| r.method == "id")
         .find_map(|r| r.id.as_deref().and_then(index::parse_ref))?;
-    let it = v
-        .items
-        .get(&id)
-        .filter(|it| !it.voided && !HIDDEN_KINDS.contains(&it.kind.as_str()))?;
+    let it = v.items.get(&id).filter(|it| listed(it))?;
+    let it = index::plain(schema, it);
     Some(json!({
         "id": display(id),
         "kind": it.kind,
-        "title": index::title_of(it),
-        "status": field(it, "status"),
+        "title": hidden::mask(&index::title_of(&it)),
+        "status": field(&it, "status").map(hidden::mask),
     }))
 }
 
@@ -109,7 +124,7 @@ struct Group {
 }
 
 /// The answer from what was ranked. None when a shown item was written after
-/// the index was made.
+/// the index was made; with `skip`, such a hit is left out instead.
 fn answer(
     v: &View,
     ix: &Index,
@@ -117,6 +132,7 @@ fn answer(
     ranked: &Ranked,
     types: &[String],
     open: Option<bool>,
+    skip: bool,
 ) -> Option<Value> {
     let room = if types.len() == 1 {
         ONE_GROUP
@@ -127,9 +143,14 @@ fn answer(
     let mut groups: Vec<Group> = Vec::new();
     for s in &ranked.hits {
         let p: &Passage = &ix.passages[s.p];
-        let Some(it) = v.items.get(&p.item).filter(|it| !it.voided) else {
+        let Some(it) = v.items.get(&p.item).filter(|it| listed(it)) else {
             continue;
         };
+        // whatever the index holds, the view as it is now says what is shown
+        if p.class == Class::File && !p.title_only && !file_listed(v, p.item, p.part) {
+            continue;
+        }
+        let it = index::plain(&*ix.schema, it);
         let is_open = !matches!(p.state, "closed" | "archived");
         let name = group_of(&it.kind);
         if open.is_some_and(|o| o != is_open)
@@ -137,6 +158,18 @@ fn answer(
         {
             continue;
         }
+        let full = groups
+            .iter()
+            .any(|g| g.name == name && g.hits.len() >= room);
+        let passage = if full {
+            None
+        } else {
+            match index::text_of(v, &*ix.schema, ix.seq, p) {
+                Some(text) => Some(text),
+                None if skip => continue,
+                None => return None,
+            }
+        };
         let at = match groups.iter().position(|g| g.name == name) {
             Some(at) => at,
             None => {
@@ -150,37 +183,39 @@ fn answer(
         };
         let group = &mut groups[at];
         group.count += 1;
-        if group.hits.len() >= room {
+        let Some(passage) = passage else {
             continue;
-        }
-        let title = ix.items.get(&p.item).map_or("", |i| i.title.as_str());
-        let passage = index::text_of(v, ix.seq, p)?;
-        let (snippet, marks) = snippet(&passage, title, &found);
+        };
+        let title = hidden::mask(ix.items.get(&p.item).map_or("", |i| i.title.as_str()));
+        let (snippet, marks) = snippet(&hidden::mask(&passage), &title, &found);
         let place = match p.class {
             Class::Comment => Some("comment"),
             Class::File => Some("file"),
             _ => p.heading.as_deref(),
         };
+        let place = place.map(hidden::mask);
+        // the page's anchor for a masked heading is made from the masked text
+        let anchor = hidden::replace(&p.anchor, "hidden");
         // an asset nobody has confirmed yet says so (F-008)
         let unconfirmed =
-            it.kind == "asset" && field(it, "confirm").unwrap_or("unconfirmed") == "unconfirmed";
+            it.kind == "asset" && field(&it, "confirm").unwrap_or("unconfirmed") == "unconfirmed";
         group.hits.push(json!({
             "unconfirmed": unconfirmed,
             "id": display(p.item),
             "kind": it.kind,
             "title": title,
-            "status": field(it, "status"),
+            "status": field(&it, "status").map(hidden::mask),
             "open": is_open,
             "updated": it.updated.t,
             "where": place,
-            "anchor": p.anchor,
+            "anchor": anchor,
             "snippet": snippet,
             "marks": marks,
         }));
     }
     Some(json!({
         "titles_only": ix.titles_only,
-        "jump": jump(v, asked),
+        "jump": jump(v, &*ix.schema, asked),
         "groups": groups
             .into_iter()
             .map(|g| json!({"type": g.name, "count": g.count, "hits": g.hits}))
@@ -239,7 +274,7 @@ fn add_help(answer: &mut Value, query: &str, types: &[String], open: Option<bool
 /// The question worked out and ranked over `ix`.
 fn find(ix: &Index, query: &str) -> (Asked, Ranked) {
     let has = |id: u64| ix.live.get(&id).copied();
-    let asked = ask(ix, query, &[], &has);
+    let asked = ask(ix, query, &[], &has, true);
     let ranked = rank(
         ix,
         &asked,
@@ -270,10 +305,10 @@ where
     /// The Portal's search for a signed-in person: `{jump, groups: [{type,
     /// count, hits}]}`. `types` keeps only those groups (empty: all); `open`
     /// keeps only open or only closed items. People records and Flynn's marks
-    /// are never in the index.
+    /// are never in the index, and their ids are neither shown nor found.
     pub fn portal_search(&self, query: &str, types: &[String], open: Option<bool>) -> Value {
         let mut out = self.portal_records(query, types, open);
-        add_help(&mut out, query, types, open);
+        add_help(&mut out, &hidden::strip(query), types, open);
         out
     }
 
@@ -285,19 +320,24 @@ where
                 |ix: &Index| -> Option<Value> {
                     let (asked, ranked) = find(ix, query);
                     self.store
-                        .read(|v, _| answer(v, ix, &asked, &ranked, types, open))
+                        .read(|v, _| answer(v, ix, &asked, &ranked, types, open, false))
                 },
             );
             if let Some(out) = out {
                 return out;
             }
         }
-        // writes keep changing what is shown: hold the ledger throughout
-        self.with_index_held(|v, ix| {
-            let (asked, ranked) = find(ix, query);
-            answer(v, ix, &asked, &ranked, types, open)
-                .unwrap_or_else(|| json!({"jump": null, "groups": []}))
-        })
+        // writes keep changing what is shown: leave out what changed. Ranking
+        // stays outside the ledger lock, so no write waits for it
+        self.with_index(
+            || {},
+            |ix: &Index| {
+                let (asked, ranked) = find(ix, query);
+                self.store
+                    .read(|v, _| answer(v, ix, &asked, &ranked, types, open, true))
+                    .unwrap_or_else(|| json!({"jump": null, "groups": []}))
+            },
+        )
     }
 }
 
@@ -509,5 +549,268 @@ mod tests {
         let out = core.portal_search("passkey", &["gem".into()], None);
         assert_eq!(out["groups"][0]["type"], "gem", "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A core with uploads, and a way to call it.
+    struct Rig {
+        core: Core<MemStore>,
+        dir: std::path::PathBuf,
+        n: std::cell::Cell<u32>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Rig {
+            let zone = HomeZone::default();
+            let tron = Tron::boot(
+                MemStore::new(),
+                crate::default_plugins(&zone).expect("the plugins load"),
+                TronConfig::default(),
+                Arc::new(ManualClock::new(1_796_472_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap();
+            let dir = std::env::temp_dir().join(format!("fmp-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("root")).unwrap();
+            let uploads = crate::blobs::Uploads::new(
+                dir.join("blobs"),
+                &[dir.join("root")],
+                None,
+                crate::blobs::DEFAULT_QUOTA,
+            )
+            .unwrap();
+            let core = Core::new(
+                Arc::new(tron),
+                Config {
+                    read_only: false,
+                    human: true,
+                    default_actor: None,
+                    time_zone: zone,
+                },
+            )
+            .with_uploads(uploads);
+            Rig {
+                core,
+                dir,
+                n: std::cell::Cell::new(0),
+            }
+        }
+
+        fn call(&self, name: &str, args: Value) -> Value {
+            let who = Ident {
+                actor: Some(Actor {
+                    agent: "desk".into(),
+                    session: "desk-conn".into(),
+                }),
+                door: Door::Local,
+                scopes: None,
+            };
+            let r = self.core.call(name, args.as_object().cloned(), &who);
+            let v = r.structured_content.unwrap_or_default();
+            assert!(!r.is_error.unwrap_or(false), "{name}: {v}");
+            v
+        }
+
+        /// Plan and apply one op.
+        fn write(&self, op: Value) {
+            self.n.set(self.n.get() + 1);
+            let p = self.call("plan", json!({"ops": [op]}));
+            self.call(
+                "apply",
+                json!({"plan_id": p["plan_id"], "idempotency_key": format!("k-hide-{:05}", self.n.get())}),
+            );
+        }
+
+        /// The id and version of the newest item of `kind`.
+        fn last(&self, kind: &str) -> (String, String) {
+            self.core.store.read(|v, _| {
+                let it = v.items.values().rfind(|i| i.kind == kind);
+                let it = it.expect("one was made");
+                (
+                    display(it.id),
+                    flynnos_items::engine::version_token(it.version),
+                )
+            })
+        }
+
+        fn create(&self, kind: &str, fields: Value) -> String {
+            self.write(
+                json!({"op": "create", "kind": kind, "fields": fields, "reason": "synthetic tag"}),
+            );
+            self.last(kind).0
+        }
+
+        fn task(&self, subject: &str, body: &str) -> String {
+            self.create(
+                "task",
+                json!({"subject": subject, "body": body, "category": "unsorted",
+                    "tags": ["synthetic", "test"], "priority": "low"}),
+            )
+        }
+
+        fn search(&self, q: &str) -> Value {
+            self.core.portal_search(q, &[], None)
+        }
+
+        /// Drop the index, so the next search builds all of it.
+        fn forget(&self) {
+            *self.core.recall.lock().unwrap() = None;
+        }
+    }
+
+    /// The item page lists no file that a person record has too.
+    #[test]
+    fn a_file_also_on_a_person_is_never_searched() {
+        let r = Rig::new("shared-file");
+        let asset = r.create(
+            "asset",
+            json!({"name": "Zebrawood skiff", "type": "generator"}),
+        );
+        let person = r.create("person", json!({"full_name": "Ottoline Synthetic"}));
+        let up = r.call(
+            "upload",
+            json!({"files": [{"text": "synthetic", "filename": "a.txt"}],
+                "idempotency_key": "k-shared-upload"}),
+        );
+        let blob = up["data"]["blobs"][0]["blob"].clone();
+        r.write(json!({"op": "attach", "id": asset, "blob": blob,
+            "filename": "theodolite-notes.txt", "caption": "synthetic astrolabe"}));
+        assert_eq!(r.search("theodolite")["groups"][0]["count"], 1);
+        // the index is built: the update must take the file away at once
+        r.write(json!({"op": "attach", "id": person, "blob": blob, "filename": "b.txt"}));
+        for rebuilt in [false, true] {
+            if rebuilt {
+                r.forget();
+            }
+            for q in ["theodolite", "astrolabe"] {
+                let out = r.search(q);
+                assert_eq!(out["groups"], json!([]), "{q} {rebuilt}: {out}");
+            }
+            // the item itself is still found, by its own words
+            let out = r.search("zebrawood");
+            assert_eq!(out["groups"][0]["count"], 1, "{out}");
+        }
+    }
+
+    #[test]
+    fn hidden_ids_are_neither_shown_nor_found() {
+        let r = Rig::new("hidden-ids");
+        let person = r.create("person", json!({"full_name": "Ottoline Synthetic"}));
+        r.task(
+            &format!("call {person} about the pump"),
+            &format!("## Ask {person}\nThe gasket, says {person}."),
+        );
+        let clean = |out: &Value| {
+            let all = out.to_string().to_uppercase();
+            assert!(!all.contains(&person), "{out}");
+        };
+        let out = r.search("gasket");
+        clean(&out);
+        let hit = &out["groups"][0]["hits"][0];
+        assert_eq!(hit["title"], "call [hidden] about the pump", "{out}");
+        assert_eq!(hit["where"], "Ask [hidden]", "{out}");
+        assert_eq!(hit["anchor"], "ask-hidden", "{out}");
+        // an id search says nothing, the same for a record that is not there
+        let spaced = person.to_lowercase().replace('-', " ");
+        let none = r.search("PE-999");
+        assert_eq!(none["groups"], json!([]), "{none}");
+        assert_eq!(none["jump"], Value::Null, "{none}");
+        for q in [person.as_str(), spaced.as_str()] {
+            assert_eq!(r.search(q), none, "{q}");
+        }
+        // written after the index was made
+        let (task, _) = r.last("task");
+        r.call(
+            "comment",
+            json!({"id": task, "body": format!("flange from {person}"), "idempotency_key": "k-hide-comment"}),
+        );
+        let out = r.search("flange");
+        assert_eq!(out["groups"][0]["count"], 1, "{out}");
+        clean(&out);
+        assert_eq!(r.search(&person), none);
+    }
+
+    #[test]
+    fn an_ignored_asset_leaves_the_results_at_once() {
+        let r = Rig::new("ignored");
+        r.create("asset", json!({"name": "Marmalade lathe", "type": "tool"}));
+        assert_eq!(r.search("marmalade")["groups"][0]["count"], 1);
+        let (id, v) = r.last("asset");
+        r.write(json!({"op": "update", "id": id, "expected_version": v,
+            "set": {"confirm": "ignored"}, "reason": "synthetic check"}));
+        let out = r.search("marmalade");
+        assert_eq!(out["groups"], json!([]), "{out}");
+        let out = r.search(&id);
+        assert_eq!((&out["groups"], &out["jump"]), (&json!([]), &Value::Null));
+    }
+
+    #[test]
+    fn a_sensitive_field_is_not_read() {
+        let r = Rig::new("sensitive");
+        r.create(
+            "asset",
+            json!({"name": "Halibut skiff", "type": "generator", "serial": "SERIALXQ7"}),
+        );
+        let schema = r.core.store.schema().clone();
+        r.core.store.read(|v, _| {
+            let it = v.items.values().find(|i| i.kind == "asset").unwrap();
+            assert!(it.fields.contains_key("serial"));
+            let seen = index::plain(&*schema, it);
+            assert!(!seen.fields.contains_key("serial"));
+            assert!(seen.fields.contains_key("name"));
+        });
+    }
+
+    /// `recall` weighs a word by how many of the passages it reads hold it.
+    #[test]
+    fn what_only_the_portal_reads_does_not_move_recall() {
+        let r = Rig::new("stats");
+        r.task("synthetic pump", "The gasket leaks.");
+        let score = || {
+            r.core.with_index(
+                || {},
+                |ix| {
+                    let w = ix.wanted(&["gasket".to_owned()], false);
+                    let p = ix.passages.iter().find(|p| !p.class.portal_only());
+                    (w[0].len(), ix.bm25(p.unwrap(), &w, false).0)
+                },
+            )
+        };
+        let before = score();
+        for name in ["gasket one", "gasket two", "gasketry three"] {
+            r.create(
+                "asset",
+                json!({"name": name, "type": "tool", "notes": "gasket gasket"}),
+            );
+        }
+        assert_eq!(score(), before);
+    }
+
+    #[test]
+    fn an_idle_index_is_let_go() {
+        use std::time::Duration;
+        let r = Rig::new("idle");
+        r.task("synthetic pump", "The gasket leaks.");
+        r.search("gasket");
+        crate::recall::free_when_idle(
+            &r.core.recall,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        );
+        for _ in 0..400 {
+            if r.core.recall.lock().unwrap().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(r.core.recall.lock().unwrap().is_none());
+        // and built again when asked
+        assert_eq!(r.search("gasket")["groups"][0]["count"], 1);
     }
 }
