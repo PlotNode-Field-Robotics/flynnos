@@ -16,9 +16,10 @@
   import { clearCategories } from './lib/categories.svelte';
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
-  import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
+  import { light, lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
   import { clearIndex, syncIndex } from './lib/localIndex.svelte';
-  import { noticeCount } from './lib/notifications.svelte';
+  import { prune } from './lib/noticeClear.svelte';
+  import { noticeCount, notices } from './lib/notifications.svelte';
   import { clearKept } from './lib/offlineArticles';
   import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
@@ -169,6 +170,11 @@
   $effect(() => {
     if (!signedIn) return;
     return paintChrome(lightNow(), place, noticeCount());
+  });
+  // a cleared row whose trouble is gone is forgotten on every new answer, with
+  // the list open or not, so the same trouble next time is listed again
+  $effect(() => {
+    if (signedIn && light.health && light.digest && !light.failed) prune(notices());
   });
   $effect(() => {
     const seq = status.lastSeq;

@@ -20,14 +20,16 @@ interface Kept {
   local: Record<string, string>;
   /** Items cleared and not yet written: id -> version. */
   pending: Record<string, string>;
+  /** The newest comment seen on each of those: id -> number. */
+  talk: Record<string, number>;
 }
 
 function load(): Kept {
   try {
     const o = JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Kept>;
-    return { local: o.local ?? {}, pending: o.pending ?? {} };
+    return { local: o.local ?? {}, pending: o.pending ?? {}, talk: o.talk ?? {} };
   } catch {
-    return { local: {}, pending: {} };
+    return { local: {}, pending: {}, talk: {} };
   }
 }
 
@@ -39,7 +41,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 function save() {
   try {
-    localStorage.setItem(KEY, JSON.stringify({ local: cleared.local, pending: cleared.pending }));
+    localStorage.setItem(KEY, JSON.stringify({ local: cleared.local, pending: cleared.pending, talk: cleared.talk }));
   } catch {
     // no storage: the clear lasts as long as the page
   }
@@ -54,15 +56,17 @@ function mark(n: Notice): string {
 
 export function isCleared(n: Notice): boolean {
   const i = n.item;
-  if (i?.v) return i.cleared === true || cleared.pending[i.id] === i.v;
+  if (i?.v) return i.cleared === true || (cleared.pending[i.id] === i.v && cleared.talk[i.id] === i.comment_no);
   return cleared.local[n.key] === mark(n);
 }
 
 export function clear(rows: Notice[]) {
   cleared.failed = '';
   for (const n of rows) {
-    if (n.item?.v) cleared.pending[n.item.id] = n.item.v;
-    else cleared.local[n.key] = mark(n);
+    if (n.item?.v) {
+      cleared.pending[n.item.id] = n.item.v;
+      if (n.item.comment_no) cleared.talk[n.item.id] = n.item.comment_no;
+    } else cleared.local[n.key] = mark(n);
     batch.push(n.key);
   }
   cleared.undo = batch.length;
@@ -76,6 +80,7 @@ export function undoClear() {
   for (const key of batch) {
     delete cleared.local[key];
     delete cleared.pending[key.slice('item:'.length)];
+    delete cleared.talk[key.slice('item:'.length)];
   }
   batch = [];
   cleared.undo = 0;
@@ -89,15 +94,21 @@ export async function commit() {
   cleared.undo = 0;
   const items = { ...cleared.pending };
   if (Object.keys(items).length === 0) return;
-  const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [{ op: 'mark_seen', items }], idempotency_key: `bell-clear-${crypto.randomUUID()}` };
+  const comments = Object.fromEntries(Object.entries(cleared.talk).filter(([id]) => id in items));
+  const op = { op: 'mark_seen', items, ...(Object.keys(comments).length > 0 ? { comments } : {}) };
+  const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [op], idempotency_key: `bell-clear-${crypto.randomUUID()}` };
   try {
     await confirmed(postJson<unknown>('/command', env));
-    for (const r of light.digest?.needs_flynn.rows ?? []) if (items[r.id] === r.v) r.cleared = true;
+    for (const r of light.digest?.needs_flynn.rows ?? []) if (items[r.id] === r.v && comments[r.id] === r.comment_no) r.cleared = true;
   } catch (e) {
     cleared.failed = `Not cleared. ${failText(e)}`;
     void reloadLight();
   }
-  for (const [id, v] of Object.entries(items)) if (cleared.pending[id] === v) delete cleared.pending[id];
+  for (const [id, v] of Object.entries(items)) {
+    if (cleared.pending[id] !== v) continue;
+    delete cleared.pending[id];
+    delete cleared.talk[id];
+  }
   save();
 }
 

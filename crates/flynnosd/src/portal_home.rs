@@ -407,11 +407,17 @@ fn status_back(it: &ItemState) -> Option<String> {
     )
 }
 
+/// The owner's seen markers: how far he has seen each item.
+struct Seen {
+    versions: BTreeMap<u64, u32>,
+    comments: BTreeMap<u64, u64>,
+}
+
 /// What a row of the Portal's waiting list needs beyond its title (FT-2022):
 /// the version to write against, what he has to do, since when, the status to
 /// hand it back in, and an asked question's choices. A field the kind marks
 /// sensitive is never read.
-fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &BTreeMap<u64, u32>, row: &mut Value) {
+fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &Seen, row: &mut Value) {
     let Some((n, it)) = row
         .get("id")
         .and_then(Value::as_str)
@@ -420,8 +426,19 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &BTreeMap<u64, u32>, 
     else {
         return;
     };
-    // he cleared its notice at this version; a later change shows it again
-    if seen.get(&n).is_some_and(|m| *m >= it.version) {
+    // he cleared its notice at this version and comment; a later change or
+    // comment shows it again
+    let talk = v
+        .comments
+        .get(&n)
+        .and_then(|c| c.last())
+        .map_or(0, |c| c.no);
+    if talk > 0 {
+        row["comment_no"] = json!(talk);
+    }
+    if seen.versions.get(&n).is_some_and(|m| *m >= it.version)
+        && seen.comments.get(&n).copied().unwrap_or(0) >= talk
+    {
         row["cleared"] = json!(true);
     }
     let spec = schema.kind(&it.kind);
@@ -450,12 +467,7 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &BTreeMap<u64, u32>, 
 
 /// What needs the owner (from the tickets plugin's own computation, through
 /// the schema's public `brief`) and the open loops.
-fn needs_and_loops(
-    v: &View,
-    schema: &dyn Schema,
-    seen: &BTreeMap<u64, u32>,
-    now: i64,
-) -> (Value, Value) {
+fn needs_and_loops(v: &View, schema: &dyn Schema, seen: &Seen, now: i64) -> (Value, Value) {
     let sections = schema.brief(v, now, MAX_ROWS, None);
     let total = sections
         .get("needs_flynn_total")
@@ -580,7 +592,10 @@ where
         let schema = reader.schema().clone();
         let mark = self.tron.portal_seen(OWNER);
         // read before the read model: marking takes these two the other way round
-        let seen = self.tron.seen(OWNER);
+        let seen = Seen {
+            versions: self.tron.seen(OWNER),
+            comments: self.tron.seen_comments(OWNER),
+        };
         reader.read(|v, now| {
             let head = head_of(v);
             // which window: a look-back asked for, else the one mark, else none
@@ -1480,5 +1495,22 @@ mod tests {
         );
         let rows = home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"].clone();
         assert!(rows[0].get("cleared").is_none());
+
+        // regression_2022_comment_brings_back_cleared: a comment changes no
+        // version, and still shows a cleared notice again
+        t.mark_seen(&flynn, &[(1, Some(4))]).unwrap();
+        t.apply_inline(
+            &who,
+            &json!([{"op":"comment","id":"FT-1","body":"still need you, synthetic"}]),
+            "key-wait-0005",
+        )
+        .unwrap();
+        let cleared = || {
+            home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"][0]["cleared"].clone()
+        };
+        assert_ne!(cleared(), json!(true));
+        // and clearing it again, at the same version, holds
+        t.mark_seen(&flynn, &[(1, Some(4))]).unwrap();
+        assert_eq!(cleared(), json!(true));
     }
 }
