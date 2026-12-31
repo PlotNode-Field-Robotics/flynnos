@@ -66,6 +66,25 @@ export function splitRecord(fields: readonly ItemField[]): { facts: ItemField[];
 
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 
+/** Where a rule or procedure stands, and when it goes live, in plain words. */
+export function ruleWords(kind: string | undefined, name: string, v: unknown): string | null {
+  if (kind !== 'rule' && kind !== 'procedure') return null;
+  if (name === 'state' && v === 'proposed') return 'Waits for your yes';
+  if (name === 'goes_live' && v === 'on_confirm') return 'Live as soon as you confirm';
+  if (name === 'goes_live' && v === 'on_switch') return 'At the switch-over';
+  return null;
+}
+
+/** A rule has no title: its number and the start of its text. */
+export function ruleHeading(item: { id: string; fields: ItemField[] }): string {
+  const text = item.fields.find((f) => f.name === 'text')?.value;
+  if (typeof text !== 'string' || !text.trim()) return item.id;
+  const words = text.trim().replace(/\s+/g, ' ');
+  if (words.length <= 60) return `${item.id} ${words}`;
+  const cut = words.slice(0, 60);
+  return `${item.id} ${cut.slice(0, cut.lastIndexOf(' ') > 30 ? cut.lastIndexOf(' ') : 60)}…`;
+}
+
 /** One stored value in plain words. */
 export function plainWord(f: ItemField, v: unknown): string {
   if (typeof v === 'boolean') return v ? 'Yes' : 'No';

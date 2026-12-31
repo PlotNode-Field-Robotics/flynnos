@@ -6,7 +6,11 @@
   // age (RL-16). It only reads. Text only: nothing is rendered as markup.
   import { onMount, type Component } from 'svelte';
   import { ago } from '../lib/greeting';
+  import { light } from '../lib/light.svelte';
   import { getNow, tickets, waitWords, type NowResponse, type NowRow } from '../lib/now';
+  import { proposalWords, RULES_HASH } from '../lib/proposal';
+  import { hrefFor } from '../lib/router.svelte';
+  import { showRules } from '../lib/showRules.svelte';
   import { status } from '../lib/status.svelte';
 
   // lane 6B mount: "Said today" under the board. Asked for by pattern, so the
@@ -61,6 +65,10 @@
     return () => clearTimeout(t);
   });
 
+  // the rules and procedures that wait for his yes are one more row
+  const proposals = $derived(light.digest?.proposals);
+  const onYou = $derived((board?.waiting_on_you.count ?? 0) + (proposals ? 1 : 0));
+
   const age = (ms: number) => ago((now - ms) / 1000);
   const href = (id: string) => `/i/${encodeURIComponent(id)}`;
 
@@ -72,7 +80,8 @@
 
   function meta(r: NowRow): string {
     const bits = [who(r)];
-    if (r.state) bits.push(r.state);
+    // on a stuck row that waits on nothing, the line above says what is known
+    if (r.state && !(r.red && !r.wait)) bits.push(r.state);
     if (r.last_write_ms) bits.push(`last change ${age(r.last_write_ms)}`);
     if (r.holds?.length) bits.push(`holds ${r.holds.join(', ')}`);
     if (r.session) bits.push(r.session);
@@ -84,7 +93,7 @@
   <span class="line">
     {#if r.item}<span class="mono">{r.item}</span> {r.title}{:else}No ticket{/if}
   </span>
-  <span class="wait">{waitWords(r)}{r.wait?.since_ms ? `, since ${age(r.wait.since_ms)}` : ''}</span>
+  <span class="wait">{waitWords(r, now)}{r.wait?.since_ms ? `, since ${age(r.wait.since_ms)}` : ''}</span>
   {#if r.wait?.then}<span class="meta">Then: {r.wait.then}</span>{/if}
   <span class="meta">{meta(r)}</span>
 {/snippet}
@@ -105,14 +114,19 @@
     </p>
 
     <section aria-labelledby="n-you" class="block">
-      <h2 id="n-you">Waiting on you: {board.waiting_on_you.count}</h2>
-      {#if board.waiting_on_you.count === 0}
+      <h2 id="n-you">Waiting on you: {onYou}</h2>
+      {#if onYou === 0}
         <p class="quiet">Nothing is waiting on you.</p>
       {:else}
         {#if board.waiting_on_you.frees > 0}
           <p class="hint">Your answers free {tickets(board.waiting_on_you.frees)}.</p>
         {/if}
         <ul class="rows">
+          {#if proposals}
+            <li data-ask="proposals">
+              <a class="row" href={hrefFor('home') + RULES_HASH} onclick={showRules}><span class="line">{proposalWords(proposals)}</span></a>
+            </li>
+          {/if}
           {#each board.waiting_on_you.rows as a, i (i)}
             <li data-ask={a.item}>
               <a class="row" href={href(a.item)}>

@@ -4,7 +4,9 @@
   // and what is blocked or waiting. The server works out each group from the
   // ticket lanes; nothing is decided here. The full list is one tap away. The
   // ticket list has no filter for "made by me", so that group has no link.
-  import { itemHref, openItem } from './router.svelte';
+  import { proposalWords, RULES_HASH } from './proposal';
+  import { hrefFor, itemHref, openItem } from './router.svelte';
+  import { showRules } from './showRules.svelte';
   import type { DigestResponse } from './types';
 
   let { digest }: { digest: DigestResponse } = $props();
@@ -29,11 +31,14 @@
     <h2 id="h-focus">Focus</h2>
     {#each groups as g (g.key)}
       <div class="group" data-focus={g.key}>
-        <h3>{g.label} <span class="n">{g.group.total}</span></h3>
-        {#if g.group.total === 0}
+        <h3>{g.label} <span class="n">{g.group.total + (g.key === 'needs' && digest.proposals ? 1 : 0)}</span></h3>
+        {#if g.group.total === 0 && !(g.key === 'needs' && digest.proposals)}
           <p class="hint">Nothing here.</p>
         {:else}
           <ul>
+            {#if g.key === 'needs' && digest.proposals}
+              <li><a href={hrefFor('home') + RULES_HASH} onclick={showRules}>{proposalWords(digest.proposals)}</a></li>
+            {/if}
             {#each g.group.rows.slice(0, SHOWN) as r (r.id)}
               <li>
                 <a href={itemHref(r.id)} onclick={(e) => openItem(e, r.id)}><span class="mono">{r.id}</span> {r.title ?? ''}</a>
@@ -90,6 +95,12 @@
     gap: var(--sp-2);
     min-height: 44px;
     overflow-wrap: anywhere;
+  }
+
+  /* an id is one word: never "FT-" on one line and the number on the next */
+  .mono {
+    flex: none;
+    white-space: nowrap;
   }
 
   .hint {

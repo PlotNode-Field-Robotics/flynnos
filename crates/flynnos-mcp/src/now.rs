@@ -11,8 +11,8 @@
 //!  "at_ms"}
 //! ```
 //!
-//! A row of `waiting_on_you` is one thing Flynn can answer: an open question,
-//! or a ticket that waits on him with no question. Its `frees` counts the open
+//! A row of `waiting_on_you` is one item of [`crate::waiting::on_flynn`], the
+//! list Home, the bell, Work and the brief show. Its `frees` counts the open
 //! tickets the answer lets move; `count` is the number of rows and the top
 //! `frees` counts each ticket once. `met` is `null` when nobody can tell.
 //!
@@ -31,6 +31,7 @@
 use crate::core::{Core, Ident};
 use crate::overview::live_claims;
 use crate::wait::{On, WaitCx, WaitState, Wake, item_id, wait_of};
+use crate::waiting::on_flynn;
 use flynnos_items::ids::{display, make_id, scrub_person_ids};
 use flynnos_items::model::{HIDDEN_KINDS, ItemState, View, id_of_ref};
 use flynnos_items::schema::is_sensitive;
@@ -336,31 +337,22 @@ where
             .collect()
     }
 
+    /// One row per item of [`on_flynn`], the list Home and the bell show.
     fn waiting_on_you(&self) -> Value {
-        let question = |i: u64| {
-            self.v
-                .items
-                .get(&i)
-                .is_some_and(|q| q.kind == "question" && q.closed.is_none() && !q.voided)
-        };
+        let on = on_flynn(self.v, &**self.core.store.schema(), self.now);
         // what to answer -> the tickets it frees
         let mut asks: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        for id in self.v.items.keys().copied().filter(|i| question(*i)) {
-            asks.entry(id).or_default().extend(self.blocked_by(id));
-        }
-        for (&id, (w, state, _)) in &self.waits {
-            if w.on != On::Flynn || *state == WaitState::Met || question(id) {
-                continue;
-            }
-            match item_id(&w.reff).filter(|q| question(*q)) {
-                Some(q) => {
-                    asks.entry(q).or_default().insert(id);
-                }
-                None => {
-                    let freed = asks.entry(id).or_default();
-                    freed.extend(self.blocked_by(id));
-                    freed.insert(id);
-                }
+        for id in on {
+            let question = self.v.items.get(&id).is_some_and(|q| q.kind == "question");
+            let freed = asks.entry(id).or_default();
+            freed.extend(self.blocked_by(id));
+            if question {
+                freed.extend(self.waits.iter().filter_map(|(&t, (w, state, _))| {
+                    (w.on == On::Flynn && *state != WaitState::Met && item_id(&w.reff) == Some(id))
+                        .then_some(t)
+                }));
+            } else {
+                freed.insert(id);
             }
         }
         let mut rows: Vec<(u64, String, BTreeSet<u64>)> = asks

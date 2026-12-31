@@ -158,9 +158,9 @@ pub fn of(view: &View, it: &ItemState) -> Review {
         }
         if h.version > r && !by_flynn(view, h) {
             since.get_or_insert(h.version);
-            if !agents.contains(&h.meta.agent) {
-                agents.push(h.meta.agent.clone());
-            }
+            // the one who wrote last is last
+            agents.retain(|a| *a != h.meta.agent);
+            agents.push(h.meta.agent.clone());
         }
     }
     Review {

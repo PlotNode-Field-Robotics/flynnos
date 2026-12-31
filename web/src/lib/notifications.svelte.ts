@@ -10,6 +10,7 @@ import { approvalHref } from './approvals';
 import { light } from './light.svelte';
 import { needs } from './needs.svelte';
 import { isCleared } from './noticeClear.svelte';
+import { proposalWords, RULES_HASH } from './proposal';
 import { hrefFor, itemHref } from './router.svelte';
 import type { NeedsRow } from './types';
 
@@ -28,6 +29,8 @@ export interface Notice {
   open: { item: string } | { view: string } | 'page';
   /** The waiting item itself, for the rows he can act on (FT-2022). */
   item?: NeedsRow;
+  /** A row that cannot be cleared: it goes when what it names is decided. */
+  fixed?: boolean;
 }
 
 /** Every waiting thing, one row each: approvals first, then items waiting on Flynn, then machines. */
@@ -41,6 +44,10 @@ export function notices(): Notice[] {
       href: approvalHref(a.id),
       open: 'page',
     });
+  }
+  const proposals = light.digest?.proposals;
+  if (proposals) {
+    rows.push({ key: 'proposals', title: proposalWords(proposals), detail: '', href: hrefFor('home') + RULES_HASH, open: { view: 'home' }, fixed: true });
   }
   const waiting = light.digest?.needs_flynn;
   for (const r of waiting?.rows ?? []) {

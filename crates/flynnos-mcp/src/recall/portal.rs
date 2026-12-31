@@ -58,17 +58,23 @@ fn plain(src: &str) -> String {
             l = rest.trim_start();
         }
         let cells = if l.starts_with('|') {
-            l.trim_matches('|')
+            // a row ends with a mark, or it runs into the next one
+            let row = l
+                .trim_matches('|')
                 .split('|')
                 .map(str::trim)
                 .collect::<Vec<_>>()
-                .join(" \u{b7} ")
+                .join(" \u{b7} ");
+            row + ";"
         } else {
             l.replace(" | ", " \u{b7} ")
         };
-        out.push(unlinked(
-            &cells.replace("**", "").replace("__", "").replace('`', ""),
-        ));
+        let mut words = unlinked(&cells.replace("**", "").replace("__", "").replace('`', ""));
+        // "Caveats::" is one colon too many; `a::b` is a name and stays
+        if words.ends_with("::") {
+            words.pop();
+        }
+        out.push(words.replace(":: ", ": "));
     }
     out.join("\n")
 }
@@ -441,11 +447,21 @@ mod tests {
         let (s, marks) = snippet(md, "title", &found);
         assert_eq!(
             s,
-            "Pump Part \u{b7} Size gasket \u{b7} 10 mm the maker says so"
+            "Pump Part \u{b7} Size; gasket \u{b7} 10 mm; the maker says so"
         );
         let units: Vec<u16> = s.encode_utf16().collect();
         let [from, to] = marks[0];
         assert_eq!(String::from_utf16_lossy(&units[from..to]), "gasket");
+    }
+
+    #[test]
+    fn regression_2022_cells_and_colons_do_not_run_together() {
+        let none = |_: &str| false;
+        let md = "Caveats::\n| Tab | Path |\n| Now | /now |\nstd::fs stays";
+        assert_eq!(
+            snippet(md, "title", &none).0,
+            "Caveats: Tab \u{b7} Path; Now \u{b7} /now; std::fs stays"
+        );
     }
 
     #[test]

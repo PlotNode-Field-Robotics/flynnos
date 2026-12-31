@@ -3,6 +3,7 @@
 // is the server's word, never worked out here.
 
 import { getJson } from './api';
+import { ago } from './greeting';
 
 /** What a piece of work is waiting for. `met` is null when nobody can tell. */
 export interface NowWait {
@@ -60,12 +61,21 @@ const WAITS: Record<string, string> = {
 };
 
 /** The one line a row says about why it is or is not moving. */
-export function waitWords(r: NowRow): string {
+export function waitWords(r: NowRow, now: number): string {
   const w = r.wait;
-  if (!w) return r.red ? 'Waiting on nothing' : 'Not waiting';
+  if (!w) return r.red ? stuckWords(r, now) : 'Not waiting';
   const what = WAITS[w.on] ?? 'Waiting';
   const named = w.ref ? `${what} (${w.ref})` : what;
   return w.met === true ? `${named}: that is done, ready to go on` : named;
+}
+
+/** A stuck row that waits on nothing: only what the server knows of it. */
+function stuckWords(r: NowRow, now: number): string {
+  if (r.last_write_ms) {
+    const long = ago((now - r.last_write_ms) / 1000).replace(/ ago$/, '');
+    if (long !== 'just now') return `No news for ${long}`;
+  }
+  return r.session ? 'Nothing says what it is waiting for' : 'Marked in progress, and no session holds it';
 }
 
 export const tickets = (n: number) => `${n} ticket${n === 1 ? '' : 's'}`;

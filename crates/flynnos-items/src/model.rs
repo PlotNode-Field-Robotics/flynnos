@@ -885,6 +885,16 @@ impl View {
     }
 
     /// Open items that still block `id` (a `blocks` link from them to it).
+    /// The newest claim of `item`, when it was released with a typed wait on
+    /// Flynn. Claim numbers only grow, so a later ask has a larger one.
+    pub fn released_for_flynn(&self, item: u64) -> Option<u64> {
+        let no = *self.item_claim.get(&item)?;
+        let claim = self.claims.get(&no).filter(|c| c.released)?;
+        let rc = claim.ended.as_ref()?.meta.rc;
+        let on = self.journal.get(&rc)?.blob.get("wake")?.get("on")?;
+        (on.as_str() == Some("flynn")).then_some(no)
+    }
+
     pub fn open_blockers(&self, id: u64) -> Vec<u64> {
         self.inbound
             .get(&id)

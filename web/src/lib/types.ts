@@ -247,6 +247,10 @@ export interface NeedsRow {
   choices?: string[];
   /** The newest comment's number; a later one shows a cleared notice again. */
   comment_no?: number;
+  /** The release that hands it to him, by claim number: a later one is a new ask. */
+  wait_no?: number;
+  /** Fewer buttons: 'later' has no Done (only a release hands it to him), 'open' only opens. */
+  acts?: 'later' | 'open';
   /** He cleared its notice at this version: still waiting, just not listed. */
   cleared?: boolean;
 }

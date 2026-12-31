@@ -66,7 +66,10 @@ test('what waits on you comes first, and a stuck row is red and on top', async (
   const rows = main.locator('[data-row]');
   await expect(rows).toHaveCount(2);
   await expect(rows.first()).toHaveAttribute('data-red', 'true');
-  await expect(rows.first()).toContainText('Waiting on nothing');
+  // regression_2022_stuck_says_what_is_known
+  await expect(rows.first()).toContainText('No news for 3 hours');
+  await expect(rows.first()).not.toContainText('Waiting on nothing');
+  await expect(rows.first()).not.toContainText('idle');
   await expect(rows.nth(1)).toHaveAttribute('data-red', 'false');
   await expect(rows.nth(1)).toContainText('Waiting on tests (PR 7), since 2 hours ago');
   await expect(rows.nth(1)).toContainText('Then: merge it');

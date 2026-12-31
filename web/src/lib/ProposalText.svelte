@@ -8,7 +8,7 @@
 
   // a field with no name here is still shown, under its own name
   const LABELS: Record<string, string> = { code: 'Code', strength: 'Strength', scope: 'Scope', decisions: 'From', goes_live: 'Goes live' };
-  const PLAIN: Record<string, string> = { on_confirm: 'on your yes', on_switch: 'at the switch, not on your yes' };
+  const PLAIN: Record<string, string> = { on_confirm: 'live as soon as you confirm', on_switch: 'at the switch, not on your yes' };
   const stays = (state: string) => state === 'live' || state === 'confirmed';
 </script>
 

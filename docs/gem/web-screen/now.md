@@ -9,14 +9,14 @@ spec_hash: a518b395915a8140
 
 Address: `/now`
 
-Now answers "what is happening, and what is stuck" in one look, without asking anyone. The board only reads: nothing on it changes a ticket. Open it from All screens. The Portal does not open on it unless you pick it as your start page.
+Now answers "what is happening, and what is stuck" in one look, without asking anyone. The board only reads: nothing on it changes a ticket. Open it from Now under More in the side menu. The Portal does not open on it unless you pick it as your start page.
 
 ## What you can do
 
-- **See what needs you.** "Waiting on you" counts what waits for your answer, says how many tickets your answers free, and lists each one.
+- **See what needs you.** "Waiting on you" counts what waits for you, the same list Home and Work show, says how many tickets your answers free, and lists each one. Proposed rules and procedures add one row, such as "3 rules wait for your yes", which opens them on Home. A question you parked or put off is not counted. Clearing a notice does not change this count.
 - **See who is working.** Working has one row for each session: the ticket it is on, its role and model, when it last changed something and what it holds.
 - **See why something is not moving.** Each row says what it waits for, since when, and what happens next: you, another ticket, tests, a review, a merge, going live, a device job, a helper, or a set time.
-- **Spot what is stuck.** A red row waits on nothing, or waits on something that is already done. Red rows are listed first.
+- **Spot what is stuck.** A red row waits on nothing, or waits on something that is already done. A row that waits on nothing says what is known, such as "No news for 3 hours". Red rows are listed first.
 - **Open a ticket.** Pressing a row opens its ticket.
 
 ## Said today
@@ -35,7 +35,7 @@ What agents recorded you as saying, newest first: the time, the ticket, the ques
 
 ## Example
 
-You open Now and see "Waiting on you: 1", which frees 3 tickets. Below it, one builder has waited on tests since 2 hours ago. A red row says "Waiting on nothing": that session stopped with no reason, so you ask about it.
+You open Now and see "Waiting on you: 1", which frees 3 tickets. Below it, one builder has waited on tests since 2 hours ago. A red row says "No news for 3 hours": that session stopped with no reason, so you ask about it.
 
 ## When something goes wrong
 
