@@ -1017,7 +1017,8 @@ where
         let mut stream_ver = BTreeMap::new();
         // one entry at a time: a list of them all would be a second copy of
         // every payload while the read model is built (FT-1913)
-        let mut view = View::default();
+        // the projection's own start, not a default: numbers begin at 1
+        let mut view = ItemsProjection::empty();
         for r in state.records() {
             if r.header.kind == disc::SEAL_KIND {
                 continue;

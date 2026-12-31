@@ -27,6 +27,10 @@ use std::sync::Arc;
 const LEDGER_RECORDS_BYTES: u64 = 53_550_715;
 const JOURNAL_ENTRIES_BYTES: u64 = 6_347_380;
 const DEVICE_ACTIONS_BYTES: u64 = 4_672_008;
+/// At a tenth of the size: the newest rows keep their long texts, and that
+/// number does not shrink with the ledger, so a tenth of the figure above is
+/// too little. Measured, plus 10%.
+const DEVICE_ACTIONS_TENTH_BYTES: u64 = 1_437_293;
 const ITEMS_BYTES: u64 = 4_089_063;
 const COMMENTS_BYTES: u64 = 2_244_000;
 const ARTICLES_BYTES: u64 = 389_873;
@@ -170,7 +174,10 @@ fn regression_ft_1913_holders_stay_within_budget() {
         ("articles", ARTICLES_BYTES),
     ] {
         let bytes = held[name]["bytes"].as_u64().unwrap();
-        let budget = budget / scale as u64;
+        let budget = match name {
+            "device_actions" if !full => DEVICE_ACTIONS_TENTH_BYTES,
+            _ => budget / scale as u64,
+        };
         assert!(bytes > 0, "{name}: nothing counted");
         assert!(bytes <= budget, "{name}: {bytes} bytes, budget {budget}");
     }
