@@ -11,6 +11,12 @@
 //! same one `get @status/SU-n/body` gives an agent. One with a typed body is
 //! sent as it always was.
 //!
+//! Drawing walks the ledger under the store's lock, so it is kept small: only
+//! the newest [`DRAWN_UPDATES`] of a reply are drawn (the rest say
+//! `drawn_left_out`), each up to [`DRAWN_BYTES`] (`cut` says rows were left
+//! out), one lock for each, and what was drawn is kept until the ledger
+//! moves.
+//!
 //! The same limits as the item page: a field the kind marks sensitive is not
 //! sent, every text is scrubbed of person ids, and a record it names is linked
 //! only when the Portal may show it (it exists, is not voided and is not a
@@ -23,10 +29,19 @@ use flynnos_items::model::{ItemState, View};
 use flynnos_items::plan::parse_id;
 use flynnos_items::schema::{Schema, is_sensitive};
 use flynnos_items::store::ItemReader;
-use flynnos_mcp::status_draw::{DrawCx, draw};
+use flynnos_mcp::status_draw::{DrawCx, draw, fit};
 use flynnos_platform::HomeZone;
 use flynnos_portal_api::{StatusQuery, StatusSource};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// The most updates of one reply that are drawn.
+const DRAWN_UPDATES: usize = 5;
+/// The most bytes of one drawn body.
+const DRAWN_BYTES: usize = 12 * 1024;
+/// The most drawn bodies kept (pages further back draw others).
+const KEPT: usize = 2 * DRAWN_UPDATES;
 
 const MAX_TITLE: usize = 200;
 const MAX_NAME: usize = 80;
@@ -37,6 +52,15 @@ where
     S::Error: std::fmt::Debug,
 {
     reader: ItemReader<S>,
+    kept: Mutex<Kept>,
+}
+
+/// Drawn bodies, by update, all as of the ledger position `head`. Only what
+/// is sent is held: no records.
+#[derive(Default)]
+struct Kept {
+    head: u64,
+    drawn: BTreeMap<u64, Value>,
 }
 
 impl<S: disc::Store> StoreStatus<S>
@@ -44,7 +68,50 @@ where
     S::Error: std::fmt::Debug,
 {
     pub fn new(reader: ItemReader<S>) -> Self {
-        StoreStatus { reader }
+        StoreStatus {
+            reader,
+            kept: Mutex::default(),
+        }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The drawn body of update `id`, from what is kept or drawn now under a
+    /// lock of its own. `head` is where the ledger stood for this reply.
+    fn drawn(
+        &self,
+        schema: &Arc<dyn Schema>,
+        hidden: &[String],
+        head: u64,
+        id: u64,
+    ) -> Option<Value> {
+        {
+            let mut kept = self.kept();
+            if kept.head != head {
+                kept.head = head;
+                kept.drawn.clear();
+            }
+            if let Some(d) = kept.drawn.get(&id) {
+                return Some(d.clone());
+            }
+        }
+        // the store lock is taken with `kept` free
+        let (at, drawn) = self.reader.read(|v, now| {
+            let it = v.items.get(&id).filter(|i| !i.voided);
+            let d = it.and_then(|it| drawn_of(v, &**schema, it, hidden, now));
+            (v.last_seq, d)
+        });
+        let drawn = drawn?;
+        let mut kept = self.kept();
+        if kept.head == at {
+            if kept.drawn.len() >= KEPT {
+                kept.drawn.clear();
+            }
+            kept.drawn.insert(id, drawn.clone());
+        }
+        Some(drawn)
     }
 }
 
@@ -54,7 +121,18 @@ where
 {
     fn list(&self, q: &StatusQuery) -> Value {
         let schema = self.reader.schema().clone();
-        self.reader.read(|v, now| page_from(v, &*schema, now, q))
+        let hidden = hidden_prefixes(&*schema);
+        let (mut page, ranged, head) = self
+            .reader
+            .read(|v, now| (page_from(v, &*schema, now, q), to_draw(v, q), v.last_seq));
+        for (n, (row, id)) in ranged.into_iter().enumerate() {
+            if n >= DRAWN_UPDATES {
+                page["updates"][row]["drawn_left_out"] = json!(true);
+            } else if let Some(d) = self.drawn(&schema, &hidden, head, id) {
+                page["updates"][row]["drawn"] = d;
+            }
+        }
+        page
     }
 }
 
@@ -97,9 +175,34 @@ fn scrub_all(v: &mut Value, hidden: &[String]) {
     }
 }
 
+/// Whether an update was written with a range and no body, so it is drawn.
+fn is_ranged(it: &ItemState) -> bool {
+    !it.fields.contains_key("body")
+        && ["from_m", "to_m"]
+            .iter()
+            .all(|f| it.fields.get(*f).is_some_and(Value::is_u64))
+}
+
+/// The rows of the page `q` asks for that are to be drawn, newest first: the
+/// place in the page and the update.
+fn to_draw(v: &View, q: &StatusQuery) -> Vec<(usize, u64)> {
+    flynnos_records::status_updates(v, q.before)
+        .take(q.limit)
+        .enumerate()
+        .filter(|(_, it)| is_ranged(it))
+        .map(|(row, it)| (row, it.id))
+        .collect()
+}
+
 /// The body drawn for an update that was written with a range and no body.
-fn drawn_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) -> Option<Value> {
-    if it.fields.contains_key("body") {
+fn drawn_of(
+    v: &View,
+    schema: &dyn Schema,
+    it: &ItemState,
+    hidden: &[String],
+    now: i64,
+) -> Option<Value> {
+    if !is_ranged(it) {
         return None;
     }
     let marker = |f: &str| it.fields.get(f).and_then(Value::as_u64);
@@ -109,11 +212,13 @@ fn drawn_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) ->
     // a written update's range is in the past: nothing waits "now"
     let wait = |_: u64| None;
     let cx = DrawCx {
+        now,
         local: &local,
         wait: &wait,
     };
     let mut out = draw(v, schema, from, to.min(v.last_seq), &cx);
     scrub_all(&mut out, hidden);
+    fit(&mut out, DRAWN_BYTES);
     Some(out)
 }
 
@@ -145,13 +250,11 @@ fn row_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) -> V
     if let Some(j) = text("judgement") {
         row["judgement"] = json!(j);
     }
-    if let Some(d) = drawn_of(v, schema, it, hidden) {
-        row["drawn"] = d;
-    }
     row
 }
 
-/// One page, newest first. `next` is the `before` of the next page, or null.
+/// One page, newest first, nothing drawn yet. `next` is the `before` of the
+/// next page, or null.
 pub fn page_from(v: &View, schema: &dyn Schema, now: i64, q: &StatusQuery) -> Value {
     let hidden = hidden_prefixes(schema);
     let mut live = flynnos_records::status_updates(v, q.before);
@@ -322,6 +425,66 @@ mod tests {
         assert_eq!(done["key"], "done", "{drawn}");
         assert_eq!(done["rows"][0]["id"], "FT-1");
         assert_eq!(done["rows"][0]["title"], "Synthetic lamp, ask [hidden]");
+    }
+
+    #[test]
+    fn regression_review_only_the_newest_are_drawn_and_kept_until_the_ledger_moves() {
+        let mut r = rig();
+        r.write(json!([{"op": "create", "kind": "task", "fields": {"subject": "Synthetic lamp"}}]));
+        r.write(json!([{"op": "close", "id": "FT-1", "expected_version": "v:1"}]));
+        let to = r.tron.reader().read(|v, _| v.last_seq);
+        for i in 1..=7 {
+            r.update(json!({"title": format!("Synthetic {i}"), "from_m": 0, "to_m": to}));
+        }
+        let source = StoreStatus::new(r.tron.reader());
+        let q = StatusQuery {
+            limit: 10,
+            before: None,
+        };
+        let p = source.list(&q);
+        for (n, row) in p["updates"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(row.get("drawn").is_some(), n < DRAWN_UPDATES, "{row}");
+            assert_eq!(
+                row.get("drawn_left_out").is_some(),
+                n >= DRAWN_UPDATES,
+                "{row}"
+            );
+        }
+        assert_eq!(source.kept().drawn.len(), DRAWN_UPDATES);
+        let head = source.kept().head;
+        assert_eq!(source.list(&q)["updates"], p["updates"]);
+        assert_eq!(source.kept().head, head);
+        // a write moves the ledger: what was kept is drawn again
+        r.write(json!([{"op": "create", "kind": "task", "fields": {"subject": "Synthetic more"}}]));
+        source.list(&q);
+        assert!(source.kept().head > head);
+        assert_eq!(source.kept().drawn.len(), DRAWN_UPDATES);
+    }
+
+    #[test]
+    fn regression_review_a_drawn_body_is_capped_and_says_so() {
+        let mut r = rig();
+        let line = "synthetic checklist line ".repeat(6);
+        let lines: Vec<Value> = (0..6)
+            .map(|_| json!({"text": line, "done": false}))
+            .collect();
+        let creates: Vec<Value> = (1..=25)
+            .map(|i| {
+                json!({"op": "create", "kind": "build",
+                    "fields": {"subject": format!("Synthetic build {i}"), "acceptance": lines}})
+            })
+            .collect();
+        r.write(Value::Array(creates));
+        let closes: Vec<Value> = (1..=25)
+            .map(|i| json!({"op": "close", "id": format!("FT-{i}"), "expected_version": "v:1"}))
+            .collect();
+        r.write(Value::Array(closes));
+        let to = r.tron.reader().read(|v, _| v.last_seq);
+        r.update(json!({"title": "Big", "from_m": 0, "to_m": to}));
+        let drawn = r.page(10, None)["updates"][0]["drawn"].clone();
+        assert!(drawn.to_string().len() <= DRAWN_BYTES, "{drawn}");
+        assert!(drawn["cut"].is_string(), "{drawn}");
+        assert_eq!(drawn["counts"]["scope_cuts"], 25, "{drawn}");
     }
 
     /// The index the browser keeps holds every record; the Tickets list shows

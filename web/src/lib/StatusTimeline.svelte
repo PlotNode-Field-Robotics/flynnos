@@ -25,6 +25,9 @@
       <h3><Linked text={u.title ?? u.id} /></h3>
       {#if u.judgement}<p class="judgement"><Linked text={u.judgement} /></p>{/if}
       {#if u.body}<Markdown source={u.body} ids />{/if}
+      {#if u.drawn_left_out}
+        <p class="ref">Its body is drawn from the ledger; only the newest updates are drawn here.</p>
+      {/if}
       {#if u.drawn}
         <div class="drawn" data-testid="status-drawn">
           {#each u.drawn.sections as s (s.key)}
@@ -52,8 +55,9 @@
               {#if s.more}<p class="ref">and {s.more} more</p>{/if}
             </section>
           {:else}
-            <p class="ref">Nothing was recorded in this range.</p>
+            {#if !u.drawn.cut}<p class="ref">Nothing was recorded in this range.</p>{/if}
           {/each}
+          {#if u.drawn.cut}<p class="ref">Some rows are left out here to keep the page small.</p>{/if}
         </div>
       {/if}
       {#if u.items.length}
@@ -155,6 +159,7 @@
 
   .judgement,
   .drawn p,
+  .update > p.ref,
   h4 {
     margin: 0;
     overflow-wrap: anywhere;

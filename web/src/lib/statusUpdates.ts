@@ -32,6 +32,8 @@ export interface DrawnSection {
 /** A body worked out from the ledger (FT-1913). */
 export interface Drawn {
   sections: DrawnSection[];
+  /** Present when rows were left out to keep the reply small. */
+  cut?: string;
 }
 
 export interface StatusUpdate {
@@ -49,6 +51,8 @@ export interface StatusUpdate {
   judgement?: string;
   /** Only on an update written with a range and no body. */
   drawn?: Drawn;
+  /** Such an update, older than the newest few, which alone are drawn. */
+  drawn_left_out?: boolean;
 }
 
 export interface StatusPage {
