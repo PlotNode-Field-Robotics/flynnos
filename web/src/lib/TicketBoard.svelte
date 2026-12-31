@@ -14,8 +14,9 @@
   import KindIcon from './KindIcon.svelte';
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
+  import { codeWord } from './ticketEdit';
   import { statusFor } from './ticketLayouts';
-  import { STATUS_GROUP_WORDS, isBlocked, statusGroup, statusWord, type StatusGroup } from './tickets';
+  import { STATUS_GROUP_WORDS, isBlocked, statusGroup, type StatusGroup } from './tickets';
 
   interface Props {
     columns: StatusGroup[];
@@ -97,7 +98,7 @@
                 if (v && v !== g) void onmove(i, v);
               }}
             >
-              {#if !g}<option value="">{i.status ? statusWord(i.status) : 'No status'}</option>{/if}
+              {#if !g}<option value="">{i.status ? codeWord(i.status) : 'No status'}</option>{/if}
               {#each STATUS_GROUP_WORDS as [v, text] (v)}
                 <option value={v} disabled={v !== g && statusFor(i.kind, v) === null}>{text}</option>
               {/each}

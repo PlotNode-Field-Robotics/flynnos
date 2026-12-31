@@ -106,6 +106,7 @@
     areaLabels,
     blockedText,
     areaOf,
+    makerOf,
     clockText,
     dueOf,
     dueSoon,
@@ -185,7 +186,10 @@
     sort: { column: 'updated', dir: 'desc' },
     filters: [],
   };
-  const start = new URLSearchParams(location.search);
+  // a ticket open beside the list has its own address, so that history step
+  // keeps the list's query for a reload (FT-2010)
+  const keptList: unknown = route.view === 'item' ? (history.state as { list?: unknown } | null)?.list : undefined;
+  const start = new URLSearchParams(typeof keptList === 'string' ? keptList : location.search);
 
   // The registry the server sent, or (when it did not answer) the last good
   // one kept on this device, or plain views over the index's own columns.
@@ -782,6 +786,11 @@
     if (phase !== 'ready' || query === '' || route.view !== 'views') return;
     // keep the history step's state: it names the menu entry that opened it
     history.replaceState(history.state, '', `${location.pathname}?${query}`);
+  });
+
+  $effect(() => {
+    if (phase !== 'ready' || query === '' || route.view !== 'item' || !route.id) return;
+    history.replaceState({ ...history.state, list: query }, '', location.href);
   });
 
   /** Put a saved view's choices back. */
@@ -1495,6 +1504,7 @@
       <KindIcon kind={i.kind} />
       {#if areaOf(i)}<span class="km">{areaOf(i)}</span>{/if}
       {#if waits && waits.trim() !== 'owner'}<span class="on">on: {waitingText(waits)}</span>{/if}
+      {#if i.createdBy}<span class="by" data-by={i.createdBy}>by {makerOf(i)}</span>{/if}
     </span>
     <span class="end">
       {#if i.priority && i.priority !== 'none'}<span class="pr p-{i.priority}">{i.priority}</span>{/if}
@@ -2280,12 +2290,14 @@
   }
 
   .km,
-  .on {
+  .on,
+  .by {
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .on {
+  .on,
+  .by {
     color: var(--text-faint);
   }
 

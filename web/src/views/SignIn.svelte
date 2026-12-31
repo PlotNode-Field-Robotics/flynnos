@@ -1,7 +1,11 @@
 <script lang="ts">
-  // The sign-in page. The passkey button is on screen from the first paint.
+  // The sign-in page. The passkey button shows as soon as the session check has
+  // answered: during a slow check a signed-in person is not asked to sign in
+  // (FT-2010). A check with no answer after CHECK_WAIT shows the button anyway,
+  // so a hung server never leaves the page with no way on.
   // Sign-in is discoverable: nobody types a name; the phone offers the passkey
   // it holds for this site and asks for Face ID.
+  import { onMount } from 'svelte';
   import AuthFrame from '../lib/AuthFrame.svelte';
   import OfflineShelf from '../lib/OfflineShelf.svelte';
   import { sayError, signIn } from '../lib/auth';
@@ -11,6 +15,13 @@
   let busy = $state(false);
   let problem = $state('');
   const supported = passkeysSupported();
+
+  const CHECK_WAIT = 6000;
+  let waited = $state(false);
+  onMount(() => {
+    const t = setTimeout(() => (waited = true), CHECK_WAIT);
+    return () => clearTimeout(t);
+  });
 
   const line = $derived(
     status.auth === 'checking'
@@ -42,9 +53,11 @@
     <span class="pulse" aria-hidden="true"></span>{line}
   </p>
   <div class="actions">
-    <button class="btn btn-primary" type="button" disabled={busy} onclick={go}>
-      {busy ? 'Waiting for your passkey' : 'Sign in with a passkey'}
-    </button>
+    {#if status.auth !== 'checking' || waited}
+      <button class="btn btn-primary" type="button" disabled={busy} onclick={go}>
+        {busy ? 'Waiting for your passkey' : 'Sign in with a passkey'}
+      </button>
+    {/if}
     {#if status.auth === 'unreachable'}
       <button class="btn" type="button" onclick={() => void checkSession()}>Try again</button>
     {/if}
