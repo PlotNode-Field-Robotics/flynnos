@@ -820,7 +820,7 @@ where
     }
 
     /// Whether a write came from an outside source (RL-52).
-    fn from_outside(&self, v: &View, m: &flynnos_items::model::Meta) -> bool {
+    fn is_outside(&self, v: &View, m: &flynnos_items::model::Meta) -> bool {
         let role = v
             .journal
             .get(&m.rc)
@@ -831,7 +831,7 @@ where
 
     /// Copy what a whole build of the index reads out of `v`.
     fn recall_source(&self, v: &View) -> Source {
-        Source::gather(v, &|m: &flynnos_items::model::Meta| self.from_outside(v, m))
+        Source::gather(v, &|m: &flynnos_items::model::Meta| self.is_outside(v, m))
     }
 
     /// Run `f` on the index at the ledger head. The cached one serves as it
@@ -846,7 +846,7 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = self.store.read(|v, _| {
-            let outside = |m: &flynnos_items::model::Meta| self.from_outside(v, m);
+            let outside = |m: &flynnos_items::model::Meta| self.is_outside(v, m);
             match cache.as_ref() {
                 Some(ix) if ix.seq == v.last_seq => None,
                 Some(ix) => Some(Source::gather_since(v, &outside, ix)),
