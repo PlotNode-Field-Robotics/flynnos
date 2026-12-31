@@ -370,6 +370,25 @@ test('a refused save says so plainly and writes nothing', async ({ page }) => {
   await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator', 'maintenance']);
 });
 
+test('regression_2010_the header shows no version, and waiting_on naming the owner reads "you"', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-25');
+  const fields = (state.detail['FT-25'] as { fields: { name: string; value: unknown }[] }).fields;
+  fields.find((f) => f.name === 'waiting_on')!.value = 'flynn';
+  await page.reload();
+  await expect(page.getByTestId('fields').locator('[data-field="waiting_on"]')).toHaveText('you');
+  await expect(page.getByTestId('item-version')).toBeHidden();
+});
+
+test('regression_2010_a refused status closes its list and the line carries no ticket id', async ({ page }) => {
+  await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument', problems: ['FT-1: a synthetic rule says no.'] } });
+  const main = itemArea(page);
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  await main.getByRole('combobox', { name: 'Status' }).selectOption('doing');
+  await expect(page.getByTestId('save-note')).toHaveText('The server refused it: a synthetic rule says no. Nothing was saved.');
+  await expect(main.getByRole('combobox', { name: 'Status' })).toHaveCount(0);
+  await expect(main.locator('[data-field="status"]')).toHaveText('Open');
+});
+
 test('a comment is added through the command route and shown under the ticket', async ({ page }) => {
   const state = await openShell(page, '/i/FT-1');
   const main = itemArea(page);

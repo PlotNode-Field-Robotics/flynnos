@@ -57,6 +57,8 @@ use tokio_stream::wrappers::ReceiverStream;
 pub const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// At most this many downloads stream at once, in all.
 pub const MAX_BLOB_STREAMS: usize = 8;
+/// At most this many requests wait for a slot; a waiter holds a connection.
+pub(crate) const MAX_BLOB_WAITERS: usize = 16;
 /// How long a request waits for a slot before it is told the server is busy.
 const SLOT_WAIT: Duration = Duration::from_secs(2);
 /// A download whose client takes nothing for this long is cut off.
@@ -308,10 +310,22 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
             &access,
         );
     };
-    // a slot for the whole download, taken before anything is opened
-    // A page asks for more pictures at once than there are slots: wait a moment for one.
-    let wait = tokio::time::timeout(SLOT_WAIT, s.blob_slots.clone().acquire_owned());
-    let Ok(Ok(permit)) = wait.await else {
+    // A slot for the whole download, taken before anything is opened. A page asks
+    // for more pictures at once than there are slots, so a few requests wait a
+    // moment for one. The gate has answered and nothing is opened yet: a waiter
+    // holds no lock and no thread.
+    let permit = match s.blob_slots.clone().try_acquire_owned() {
+        Ok(p) => Some(p),
+        Err(_) => match s.blob_waiters.try_acquire() {
+            Ok(_waiting) => {
+                let free = s.blob_slots.clone().acquire_owned();
+                let got = tokio::time::timeout(SLOT_WAIT, free).await;
+                got.ok().and_then(Result::ok)
+            }
+            Err(_) => None,
+        },
+    };
+    let Some(permit) = permit else {
         let mut r = reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "busy", "message": "too many downloads at once; try again"}),

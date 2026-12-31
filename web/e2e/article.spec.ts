@@ -1,4 +1,4 @@
-import { expect, openShell, test } from './fixtures';
+import { expect, openMenu, openShell, test } from './fixtures';
 import { mockApi, newState, type MockState } from './mockapi';
 
 // Portal stage 8: the Codex article reader at /i/CDX-1 (read only). The API is
@@ -158,6 +158,24 @@ test('the files list the documents, with versions for a repeated name; pictures 
   await expect(pdf).toContainText('1.0 MB');
   await expect(pdf.getByRole('link', { name: 'manual.pdf' })).toHaveAttribute('href', `/api/v1/blob/${HASH_B}`);
   await expect(strip).toContainText('Plus 1 picture');
+});
+
+test('regression_2010_no doubled chip, caption or Files heading, and Codex stays lit', async ({ page }) => {
+  await open(page, {
+    ...article,
+    article: {
+      ...article.article,
+      tags: ['solar.synthetic', 'synthetic'],
+      body: ['## Files', '', 'Synthetic list.', '', '![wiring.png](file:wiring.png)'].join('\n'),
+    },
+  });
+  await expect(page.getByTestId('article').locator('.chip', { hasText: 'solar.synthetic' })).toHaveCount(1);
+  await expect(page.getByTestId('article-body').locator('figure')).toHaveCount(1);
+  await expect(page.getByTestId('article-body').locator('figcaption')).toHaveCount(0);
+  await expect(page.getByTestId('article').getByRole('heading', { name: 'Files', exact: true })).toHaveCount(1);
+  await expect(page.getByTestId('attachments').getByRole('heading', { name: 'Attachments' })).toBeVisible();
+  const nav = await openMenu(page);
+  await expect(nav.locator('a[aria-current="page"]')).toHaveAttribute('data-menu', 'codex');
 });
 
 test('the versions list marks the current one and who wrote each', async ({ page }) => {

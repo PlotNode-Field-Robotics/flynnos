@@ -13,7 +13,7 @@ The item page shows one record at an address that never changes, so you can keep
 
 ## What you can do
 
-- **See where it stands.** The strip at the top has the id, the kind, `closed` if it is, who made it ("Flynn", or "Agent" or "Outside" with the name), a hold chip if an agent has claimed it, and the version. At the right, a word says Saved, Editing, Saving, Not saved or Not confirmed.
+- **See where it stands.** The strip at the top has the id, the kind, `closed` if it is, who made it ("Flynn", or "Agent" or "Outside" with the name), and a hold chip if an agent has claimed it. At the right, a word says Saved, Editing, Saving, Not saved or Not confirmed.
 - **Change the title.** Click it and type. The title is at most 80 characters and cannot be empty.
 - **Change a field.** Click the value. The fields you can change are status, priority, category, tags, due, start, planned, waiting on and the description. Kind is changeable too, among the ticket kinds. Other fields of a kind, such as a bug's repro, are shown but not editable here. Add field lists those that are not set yet. A list value saves as soon as you pick it.
 - **Close or reopen.** Close ticket finishes the ticket in the kind's own done status. Reopen brings it back to an open status.
