@@ -88,11 +88,11 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "brief",
             title: "Orient: what changed, who holds what, what is blocked",
-            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. Pass model (your model id). Without session one is minted; send it with every call, or writes are warned. Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: full rules you hold; if current, only safety rules come. work: your order id. budget aims tokens, rules too. Read-only.".into(),
+            description: "Start here: status overview: changes since your last brief, who holds what, blocked work, retractions (ack them in reconcile) and next work. Without session one is minted; send it on every call, else writes warn. Example: {} first; then {\"session\":\"s-1-ab12\",\"rules_v\":\"r-1a2b3c4d\"}. rules_v: full rules you hold; if current, only safety rules come. budget aims tokens, rules too. Read-only.".into(),
             schema: obj(json!({
-                "since":{"type":"string","description":"A brief's marker like \"m:120\"; default: your last."},
+                "since":{"type":"string","description":"Marker like \"m:120\"; default: your last."},
                 "focus":{"type":"string"},
-                "model":{"type":"string"},
+                "model":{"type":"string","description":"Your harness's model id, not a guess."},
                 "work":{"type":"string"},
                 "client_session":{"type":"string"},
                 "lost_context":{"type":"boolean"},
@@ -101,8 +101,8 @@ pub fn catalog() -> Vec<ToolDef> {
                 "rules_v":{"type":"string"},
                 "reconcile":{"type":"object","additionalProperties":false,"properties":{
                     "ack":{"type":"array","items":{"type":"string"}},
-                    "check":{"type":"array","items":{"type":"string","description":"Like \"FT-12@v:3\"."},"description":"Are these still current?"},
-                    "wake":{"type":"string","description":"Like \"wake-1\"."}}}
+                    "check":{"type":"array","items":{"type":"string","description":"Like \"FT-12@v:3\"."},"description":"Still current?"},
+                    "wake":{"type":"string","description":"Wake version, like \"wake-1\"."}}}
             }), vec![]),
             read_only: true, destructive: false, idempotent: true, write: false, always_load: true,
         },
@@ -199,7 +199,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "claim",
             title: "Claim items (a lease) or renew one",
-            description: "Claim (lock, reserve, take, assign, own) items with a lease: others cannot change them until it expires. Returns claim id, token (keep it), generations. Same idempotency_key: same token while leased, until a restart. Writes to claimed items need the claim; a lapsed lease another took is stale_generation. paths (file, dir/**), devices: what you touch. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-<new key>\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},...}.".into(),
+            description: "Claim (lock, reserve, take, assign, own) items with a lease: others cannot change them until it expires. Returns claim id, token (keep it), generations. Same idempotency_key: same token while leased, until a restart. Writes to claimed items need the claim; a lapsed lease another took is stale_generation. paths, devices: not yet. Example: {\"ids\":[\"FT-12\"],\"idempotency_key\":\"k-<new key>\"}; renew: {\"renew\":{\"id\":\"cl-3\",\"token\":\"...\"},...}.".into(),
             schema: obj(json!({
                 "ids":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},
                 "ttl_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Default 900."},
@@ -220,7 +220,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "claims":{"type":"array","minItems":1,"maxItems":50,"description":"Many claims at once; instead of claim and token.","items":{"type":"object","additionalProperties":false,"required":["claim"],"properties":{"claim":{"type":"string"},"token":{"type":"string"}}}},
                 "reason":{"type":"string","minLength":1,"maxLength":500,"description":"Why; shown in each item's history. waiting needs WAKE: <if> -> <step>."},
                 "disposition":{"type":"string","enum":crate::writes::RELEASE_DISPOSITIONS},
-                "wake":{"type":"object","description":"{on,ref,then,by}"},
+                "wake":{"type":"object","description":"Not yet."},
                 "idempotency_key": key_prop()}), vec!["disposition","idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },
@@ -231,6 +231,7 @@ pub fn catalog() -> Vec<ToolDef> {
             schema: obj(json!({
                 "id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000},
                 "comments":{"type":"array","minItems":1,"maxItems":50,"description":"Many comments at once; instead of id and body.","items":{"type":"object","additionalProperties":false,"required":["id","body"],"properties":{"id":{"type":"string"},"body":{"type":"string","minLength":1,"maxLength":4000}}}},
+                "reverses":{"type":"string","description":"Not yet."},
                 "idempotency_key": key_prop()}), vec!["idempotency_key"]),
             read_only: false, destructive: false, idempotent: true, write: true, always_load: false,
         },

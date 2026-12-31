@@ -219,6 +219,8 @@ pub struct Core<S: disc::Store> {
     pub(crate) recall: crate::recall::Cache,
     /// Refused plans kept for `fix_draft` (FT-1643); shared like `recall`.
     pub(crate) drafts: crate::drafts::Drafts,
+    /// What each session has been told once ([`Core::first_time`]).
+    told: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     /// The day-file journal ([`Core::with_journal`]); keeps nothing unless set.
     pub journal: Arc<dyn crate::journal::Journal>,
 }
@@ -364,6 +366,7 @@ where
             show: None,
             recall: Default::default(),
             drafts: Default::default(),
+            told: Default::default(),
             journal: Arc::new(crate::journal::NoJournal),
         }
     }
@@ -404,8 +407,18 @@ where
             show: self.show.clone(),
             recall: Arc::clone(&self.recall),
             drafts: Arc::clone(&self.drafts),
+            told: Arc::clone(&self.told),
             journal: Arc::clone(&self.journal),
         }
+    }
+
+    /// True the first time it is asked for `session` and `about`, false after.
+    /// Kept in memory, so a restart tells once more.
+    pub fn first_time(&self, session: &str, about: &str) -> bool {
+        self.told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((session.to_owned(), about.to_owned()))
     }
 
     /// Keep the journal of refusals and advice here.
@@ -608,7 +621,12 @@ where
         let session = note.session.clone().or_else(|| note.handle.clone());
         self.log_refused(name, who, &r, session.as_deref());
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        crate::journal::after_call(self, name, &named, &r, &note, ms);
+        // only ids go to the journal: a named argument may be any text
+        let ids: Vec<String> = named
+            .into_iter()
+            .filter(|s| parse_id(&**self.store.schema(), s).is_ok())
+            .collect();
+        crate::journal::after_call(self, name, &ids, &r, &note, ms);
         (r, note)
     }
 
@@ -1316,7 +1334,7 @@ where
                 Some(json!({"id": id, "kind": "registry", "fields": f}))
             }
             _ if id == "@status" || id.starts_with("@status/") => {
-                let mut f = crate::status_draw::registry(self, id, max_bytes)?;
+                let mut f = crate::status_draw::registry(self, id, who, max_bytes)?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }
