@@ -267,6 +267,7 @@ impl Engine {
         if !live {
             return out;
         }
+        self.note_active_units(device, report, now_ms);
         // a map that is missing or refused judges nothing and closes nothing
         let Some(expected) = self.maps.get(device).map(DependencyMap::expected) else {
             return out;

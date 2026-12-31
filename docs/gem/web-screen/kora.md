@@ -17,6 +17,8 @@ Kora is the watcher of your devices. This page lists the problems she has open, 
 - **Open one.** It says what to do, since when, and the line that came from the device. That line is shown as plain text and is never followed.
 - **Stop the notices.** "Got it" stops phone notices about it while it lasts, 30 days at most. "Snooze 1 day" and "Snooze 1 week" stop them for that long. If the problem gets worse you are told again. "Tell me again" undoes a stop. For a problem that is part of a notice about several devices, that notice stops too. Nothing on any device changes. With phone notices off there is nothing to stop, and the page says so.
 
+Phone notices that are due and that Home Assistant did not take are listed at the top until they are sent.
+
 ## Example
 
 Your phone says a box is not answering. You tap it, read "Check its power and network", and press "Snooze 1 day" because you know it is unplugged.

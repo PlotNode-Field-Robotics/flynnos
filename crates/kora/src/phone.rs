@@ -15,6 +15,10 @@
 //! that is down she sends nothing. A dead FlynnOS is reported by the Home
 //! Assistant watcher (`flynnos_down_notice`), outside this program.
 //!
+//! **One notice per loop.** A waking unit is followed by device and unit, not
+//! by incident, until state reports show it running again. A notice that was
+//! due is owed until Home Assistant takes it, for a day.
+//!
 //! **Before a notice goes:**
 //! * it has been open on every look for [`HOLD_MS`] (hardware trouble goes
 //!   at once);
@@ -85,9 +89,19 @@ pub const WAKING_UNITS: [&str; 3] = [
     "caddy.service",
     "flynnos-resolver.service",
 ];
-/// A loop whose lines repeated, and then stopped for this long, has
-/// recovered and no longer wakes.
+/// A unit with no failure line for this long may have recovered.
 const LOOP_QUIET_MS: i64 = 5 * 60 * 1000;
+/// ...and has, once every state report for this long had it active.
+pub(crate) const LOOP_STEADY_MS: i64 = 2 * kora_core::expect::REPORT_EVERY_MS;
+/// Unclean starts of `flynnosd` this close together are a crash loop.
+const CRASH_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// This many of them.
+const CRASHES: usize = 3;
+/// The crash loop's own notice is not tried again sooner than this, also by
+/// a new process.
+const CRASH_AGAIN_MS: i64 = 10 * 60 * 1000;
+/// The key of the notice about `flynnosd` itself.
+const SELF_KEY: &str = "self:flynnosd";
 /// What systemd's and the Tentacle's restart-loop lines say (the shapes of
 /// the `restart_loop` playbook).
 const LOOP_WORDS: [&str; 4] = [
@@ -147,17 +161,101 @@ fn waking_loop(r: &IncidentRecord) -> bool {
             .any(|e| of_waking_unit(r, e) && says(e, &LOOP_WORDS))
 }
 
-/// Has the loop stopped? Only where its lines repeated and then went quiet.
-/// One line alone (the Tentacle's poll says a loop once) tells nothing, and a
-/// unit systemd gave up on is down however quiet it is.
-fn loop_recovered(r: &IncidentRecord, now_ms: i64) -> bool {
-    let lines = || r.events.iter().filter(|e| of_waking_unit(r, e));
-    !lines().any(|e| says(e, &GAVE_UP_WORDS))
-        && lines().map(|e| e.count).sum::<u64>() >= 2
-        && lines()
-            .map(|e| e.last_ms)
-            .max()
-            .is_some_and(|t| now_ms.saturating_sub(t) > LOOP_QUIET_MS)
+/// What the incidents say now about one waking unit on one device.
+#[derive(Debug, Clone, Default)]
+struct UnitSeen {
+    /// The loop as these incidents have it.
+    now: Loop,
+    /// An open incident says it loops or is down: worth remembering.
+    failing: bool,
+    /// Expected, and not running.
+    down: bool,
+}
+
+/// One waking unit that looped or went down, until it is shown to be back.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Loop {
+    device: String,
+    unit: String,
+    /// The incident to open.
+    incident: String,
+    /// The last failure line about it, in any incident.
+    last_ms: i64,
+    /// How many failure lines.
+    lines: u64,
+    /// systemd said it starts it no more.
+    gave_up: bool,
+}
+
+/// What a remembered loop means now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopNow {
+    /// Still failing as far as can be told; `unsure` when only silence since
+    /// one line, which proves neither.
+    Failing { down: bool, unsure: bool },
+    /// Its repeated lines stopped: nothing more to say, but not shown back.
+    Quiet,
+    /// Running in every report: it is over.
+    Back,
+    /// Nothing heard for a day: forgotten, without saying it is over.
+    Forgotten,
+}
+
+fn loop_now(l: &Loop, down: bool, steady: bool, now_ms: i64) -> LoopNow {
+    let age = now_ms.saturating_sub(l.last_ms);
+    if down {
+        return LoopNow::Failing {
+            down,
+            unsure: false,
+        };
+    }
+    let quiet = age > LOOP_QUIET_MS;
+    if quiet && steady {
+        LoopNow::Back
+    } else if age > DAY_MS {
+        LoopNow::Forgotten
+    } else if quiet && !l.gave_up && l.lines >= 2 {
+        LoopNow::Quiet
+    } else {
+        LoopNow::Failing {
+            down,
+            unsure: quiet,
+        }
+    }
+}
+
+/// Add what one incident says about the waking units of its device.
+fn see_units(units: &mut BTreeMap<String, UnitSeen>, r: &IncidentRecord, now_ms: i64) {
+    let looped = r.playbooks.iter().any(|p| p == "restart_loop");
+    let expected = r.playbooks.iter().any(|p| p == kora_core::expect::PLAYBOOK);
+    let Some(device) = r.devices.first() else {
+        return;
+    };
+    for e in &r.events {
+        let Some(unit) = r.units.get(&e.fingerprint) else {
+            continue;
+        };
+        if !of_waking_unit(r, e) {
+            continue;
+        }
+        let failing = r.is_open() && (expected || (looped && says(e, &LOOP_WORDS)));
+        // old history says nothing about a loop now
+        if !failing && now_ms.saturating_sub(e.last_ms) > HOUR_MS {
+            continue;
+        }
+        let u = units.entry(format!("loop:{device}:{unit}")).or_default();
+        u.now.device.clone_from(device);
+        u.now.unit.clone_from(unit);
+        u.now.last_ms = u.now.last_ms.max(e.last_ms);
+        u.now.lines = u.now.lines.saturating_add(e.count);
+        u.now.gave_up |= says(e, &GAVE_UP_WORDS);
+        u.down |= expected && r.is_open();
+        if failing {
+            u.failing = true;
+            u.now.incident.clone_from(&r.id);
+        }
+    }
 }
 
 /// The kinds of problem that may reach the phone.
@@ -279,8 +377,10 @@ struct Fact {
     key: String,
     incident: String,
     class: Class,
-    /// Told without [`HOLD_MS`]: the incident itself already waited.
+    /// Told without [`HOLD_MS`]: it already waited, or cannot.
     at_once: bool,
+    /// Not known to be still so: told once, with no reminder.
+    unsure: bool,
     /// Device names, from their records.
     who: String,
     devices: Vec<String>,
@@ -325,6 +425,28 @@ pub(crate) struct State {
     retry_after_ms: i64,
     /// Sends in a row that were not confirmed.
     failures: u32,
+    /// Notices that were due and have not been handed over yet.
+    owed: BTreeMap<String, Owed>,
+    /// The waking units that looped or went down and are not shown back.
+    loops: BTreeMap<String, Loop>,
+    /// The last line of each loop that is over: its incident can stay open a
+    /// while, and must not start it again.
+    over: BTreeMap<String, i64>,
+    /// `flynnosd` is running: still set at a start means it did not stop.
+    running: bool,
+    /// The starts that found it still set.
+    crashes: Vec<i64>,
+    /// When the crash loop's notice was last tried.
+    crash_tried_ms: i64,
+}
+
+/// A notice that was due and has not gone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Owed {
+    incident: String,
+    class: Class,
+    who: String,
+    since_ms: i64,
 }
 
 impl State {
@@ -351,6 +473,7 @@ enum Done {
     Cleared(String),
     More,
     Digest(String),
+    Late(String),
 }
 
 struct Now<'a> {
@@ -391,7 +514,13 @@ fn notice(
 }
 
 fn url_of(portal: Option<&str>, incident: &str) -> Option<String> {
-    portal.map(|p| format!("{p}/kora?id={incident}"))
+    portal.map(|p| {
+        if incident.is_empty() {
+            format!("{p}/kora")
+        } else {
+            format!("{p}/kora?id={incident}")
+        }
+    })
 }
 
 fn tag_of(key: &str) -> String {
@@ -435,9 +564,8 @@ fn plan(
     // a hardware fault's notice is remembered for a day after it went
     st.sent
         .retain(|k, s| alive(k) || s.class.can_clear() || now.ms.saturating_sub(s.at_ms) < DAY_MS);
-    if now.ms < st.retry_after_ms {
-        return Vec::new();
-    }
+    st.owed
+        .retain(|_, o| now.ms.saturating_sub(o.since_ms) < DAY_MS);
     let night = now.day_s >= QUIET_FROM_H * 3600 || now.day_s < QUIET_TO_H * 3600;
     let mut out = Vec::new();
 
@@ -462,9 +590,24 @@ fn plan(
         {
             continue;
         }
+        if f.key == SELF_KEY && now.ms.saturating_sub(st.crash_tried_ms) < CRASH_AGAIN_MS {
+            continue;
+        }
         let again = match st.sent.get(&f.key) {
-            None => false,
+            None => {
+                // due: kept until it is handed over, should it end first
+                st.owed.entry(f.key.clone()).or_insert_with(|| Owed {
+                    incident: f.incident.clone(),
+                    class: f.class,
+                    who: f.who.clone(),
+                    since_ms: now.ms,
+                });
+                false
+            }
             Some(s) => {
+                if f.unsure {
+                    continue;
+                }
                 let every = if f.class.wakes() { 4 * HOUR_MS } else { DAY_MS };
                 if now.ms.saturating_sub(s.at_ms) < every {
                     continue;
@@ -493,7 +636,7 @@ fn plan(
                 "active"
             },
             url_of(portal, &f.incident).as_deref(),
-            true,
+            !f.incident.is_empty(),
         );
         let s = Sent {
             incident: f.incident.clone(),
@@ -502,6 +645,21 @@ fn plan(
             at_ms: now.ms,
         };
         out.push((n, Done::Sent(f.key.clone(), s)));
+    }
+    for (key, o) in &st.owed {
+        if night || room == 0 || alive(key) || st.snoozed.contains_key(key) {
+            continue;
+        }
+        room -= 1;
+        let n = notice(
+            &tag_of(key),
+            &format!("Earlier: {}", o.class.title(&o.who)),
+            "Kora could not send this when it happened. Open Kora to see if it is still so.",
+            "active",
+            url_of(portal, &o.incident).as_deref(),
+            false,
+        );
+        out.push((n, Done::Late(key.clone())));
     }
     for (key, s) in &st.sent {
         if room > 0 && !alive(key) && s.class.can_clear() {
@@ -544,6 +702,9 @@ fn plan(
         );
         out.push((n, Done::Digest(now.day.to_string())));
     }
+    if now.ms < st.retry_after_ms {
+        return Vec::new();
+    }
     out
 }
 
@@ -553,6 +714,7 @@ fn went(st: &mut State, done: Done, now_ms: i64) {
     st.hour.push(now_ms);
     match done {
         Done::Sent(key, s) => {
+            st.owed.remove(&key);
             st.sent.insert(key, s);
         }
         Done::Cleared(key) => {
@@ -561,6 +723,9 @@ fn went(st: &mut State, done: Done, now_ms: i64) {
         }
         Done::More => st.more_ms = now_ms,
         Done::Digest(day) => st.digest_day = day,
+        Done::Late(key) => {
+            st.owed.remove(&key);
+        }
     }
 }
 
@@ -601,8 +766,14 @@ impl Kora {
             .map(|r| r.id.as_str())
             .collect();
         let mut facts: BTreeMap<String, Fact> = BTreeMap::new();
+        let mut units: BTreeMap<String, UnitSeen> = BTreeMap::new();
         let mut digest: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for r in &all {
+            if r.kind == IncidentKind::Events
+                && r.devices.iter().any(|d| g.real.may_be_server(d, now_ms))
+            {
+                see_units(&mut units, r, now_ms);
+            }
             if r.is_open() {
                 for (p, words) in DIGEST {
                     if r.playbooks.iter().any(|x| x == p) {
@@ -629,8 +800,8 @@ impl Kora {
             let Some(class) = Class::of(r, &self.cfg.sleepy_devices, server) else {
                 continue;
             };
-            let down = class == Class::Core && waking_down(r);
-            if class == Class::Core && !down && loop_recovered(r, now_ms) {
+            // told per unit, below: one notice for one loop
+            if class == Class::Core {
                 continue;
             }
             let who = if class == Class::Several {
@@ -648,25 +819,121 @@ impl Kora {
                     key: r.fingerprint.clone(),
                     incident: r.id.clone(),
                     class,
-                    // down for ten minutes before its incident opened
-                    at_once: down,
+                    at_once: false,
+                    unsure: false,
                     who,
                     devices: r.devices.clone(),
                     urgency: r.urgency,
                 },
             );
         }
+        let mut alive: BTreeSet<String> = all
+            .iter()
+            .filter(|r| r.is_open())
+            .map(|r| r.fingerprint.clone())
+            .collect();
+        let mut st = lock_state(&self.phone);
+        for (key, u) in &units {
+            let new = st.over.get(key).is_none_or(|t| u.now.last_ms > *t);
+            if u.failing && new && !st.loops.contains_key(key) {
+                st.loops.insert(key.clone(), u.now.clone());
+            }
+            if let Some(l) = st.loops.get_mut(key) {
+                l.last_ms = l.last_ms.max(u.now.last_ms);
+                l.lines = l.lines.max(u.now.lines);
+                l.gave_up |= u.now.gave_up;
+                if u.failing {
+                    l.incident = u.now.incident.clone();
+                }
+            }
+        }
+        // another incident about a looping unit alone is the same loop, not
+        // a second notice
+        for r in &all {
+            let covered = !r.units.is_empty()
+                && r.devices.first().is_some_and(|d| {
+                    r.units
+                        .values()
+                        .all(|u| st.loops.contains_key(&format!("loop:{d}:{u}")))
+                });
+            if covered
+                && facts
+                    .get(&r.fingerprint)
+                    .is_some_and(|f| matches!(f.class, Class::Service | Class::Urgent))
+            {
+                facts.remove(&r.fingerprint);
+            }
+        }
+        let mut gone = Vec::new();
+        let mut forgotten = Vec::new();
+        for (key, l) in &st.loops {
+            let down = units.get(key).is_some_and(|u| u.down);
+            let steady = g.real.steady(&l.device, &l.unit, now_ms);
+            match loop_now(l, down, steady, now_ms) {
+                LoopNow::Failing { down, unsure } => {
+                    facts.insert(
+                        key.clone(),
+                        Fact {
+                            key: key.clone(),
+                            incident: l.incident.clone(),
+                            class: Class::Core,
+                            // down for ten minutes before its incident opened
+                            at_once: down,
+                            unsure,
+                            who: name(&l.device),
+                            devices: vec![l.device.clone()],
+                            urgency: Urgency::Normal,
+                        },
+                    );
+                    alive.insert(key.clone());
+                }
+                LoopNow::Quiet => {
+                    alive.insert(key.clone());
+                }
+                LoopNow::Back => gone.push(key.clone()),
+                LoopNow::Forgotten => forgotten.push(key.clone()),
+            }
+        }
+        for key in gone {
+            if let Some(l) = st.loops.remove(&key) {
+                st.over.insert(key, l.last_ms);
+            }
+        }
+        for key in forgotten {
+            if let Some(l) = st.loops.remove(&key) {
+                st.over.insert(key.clone(), l.last_ms);
+            }
+            st.sent.remove(&key);
+        }
+        st.over
+            .retain(|_, t| now_ms.saturating_sub(*t) < 2 * DAY_MS);
+        st.crashes
+            .retain(|t| now_ms.saturating_sub(*t) < CRASH_WINDOW_MS);
+        let looping = st.crashes.len() >= CRASHES
+            || (st.sent.contains_key(SELF_KEY) && !st.crashes.is_empty());
+        if looping {
+            facts.insert(
+                SELF_KEY.to_string(),
+                Fact {
+                    key: SELF_KEY.to_string(),
+                    incident: String::new(),
+                    class: Class::Core,
+                    at_once: true,
+                    unsure: false,
+                    who: "The server".to_string(),
+                    devices: Vec::new(),
+                    urgency: Urgency::Normal,
+                },
+            );
+            alive.insert(SELF_KEY.to_string());
+        }
+        drop(st);
         let lines = digest
             .into_iter()
             .map(|(words, who)| {
                 let who: Vec<String> = who.into_iter().collect();
                 format!("{}: {words}", who.join(", "))
             })
-            .collect();
-        let alive = all
-            .iter()
-            .filter(|r| r.is_open())
-            .map(|r| r.fingerprint.clone())
             .collect();
         (facts.into_values().collect(), lines, alive)
     }
@@ -697,8 +964,9 @@ impl Kora {
             // switched off: a stop from before must not mute anything later
             let had = {
                 let mut st = lock_state(&self.phone);
-                let had = !st.snoozed.is_empty();
+                let had = !st.snoozed.is_empty() || !st.owed.is_empty();
                 st.snoozed.clear();
+                st.owed.clear();
                 had
             };
             if had {
@@ -725,6 +993,14 @@ impl Kora {
             &now,
             self.cfg.portal_url.as_deref(),
         );
+        // saved before the send: a process that dies in it has still tried
+        if due
+            .iter()
+            .any(|(_, d)| matches!(d, Done::Sent(k, _) if k == SELF_KEY))
+        {
+            lock_state(&self.phone).crash_tried_ms = now_ms;
+        }
+        self.phone_save_or_warn();
         let started = std::time::Instant::now();
         for (data, done) in due.into_iter().take(SENDS_PER_TICK) {
             if sink.stopping() || started.elapsed() >= TICK_BUDGET {
@@ -734,6 +1010,7 @@ impl Kora {
             match sink.send(service, &data) {
                 Ok(()) => {
                     if let Done::Sent(_, s) = &done
+                        && !s.incident.is_empty()
                         && let Some(r) = lock(&self.inner).real.incident_mut(&s.incident)
                     {
                         r.alerted_ms = Some(now_ms);
@@ -795,6 +1072,54 @@ impl Kora {
             .filter(|t| *t > now_ms)
     }
 
+    /// `flynnosd` started. A start that finds the last run never stopped
+    /// is counted; [`CRASHES`] of them in [`CRASH_WINDOW_MS`] are a crash
+    /// loop, which the next [`Kora::phone_tick`] tells at once. It is kept
+    /// on disk, so a process that dies young still adds to it.
+    pub fn phone_started(&self, now_ms: i64) {
+        if !self.cfg.phone {
+            return;
+        }
+        {
+            let mut st = lock_state(&self.phone);
+            if st.running {
+                st.crashes.push(now_ms);
+            }
+            st.running = true;
+            st.crashes
+                .retain(|t| now_ms.saturating_sub(*t) < CRASH_WINDOW_MS);
+        }
+        self.phone_save_or_warn();
+    }
+
+    /// `flynnosd` is stopping in order (a restart, an update).
+    pub fn phone_stopped(&self) {
+        if !self.cfg.phone {
+            return;
+        }
+        lock_state(&self.phone).running = false;
+        self.phone_save_or_warn();
+    }
+
+    /// The notices that are due and that Home Assistant has not taken: what
+    /// is wrong, on which device, since when. Empty while sends work.
+    pub(crate) fn phone_owed(&self) -> Vec<Value> {
+        let st = lock_state(&self.phone);
+        if st.failures == 0 {
+            return Vec::new();
+        }
+        st.owed
+            .values()
+            .map(|o| {
+                json!({
+                    "incident": o.incident,
+                    "title": o.class.title(&o.who),
+                    "since_ms": o.since_ms,
+                })
+            })
+            .collect()
+    }
+
     /// Stop notices about an incident's problem for `hours` (0: tell me
     /// again), or with `None` as long as it lasts ("Got it"); 30 days at
     /// most. For a member of a problem on several devices, that notice stops
@@ -818,22 +1143,29 @@ impl Kora {
                 .as_deref()
                 .and_then(|x| g.real.incident(x))
                 .filter(|x| x.urgency == Urgency::Urgent);
+            let stop = |urgency, devices| Snooze {
+                until_ms: until,
+                urgency,
+                devices,
+            };
+            // its loop is told by unit, so that is stopped too
+            let loops = r.devices.iter().flat_map(|d| {
+                r.units
+                    .values()
+                    .filter(|u| WAKING_UNITS.contains(&u.as_str()))
+                    .map(move |u| (format!("loop:{d}:{u}"), stop(r.urgency, 1)))
+            });
             std::iter::once(r)
                 .chain(several)
-                .map(|r| {
-                    let s = Snooze {
-                        until_ms: until,
-                        urgency: r.urgency,
-                        devices: r.devices.len(),
-                    };
-                    (r.fingerprint.clone(), s)
-                })
+                .map(|r| (r.fingerprint.clone(), stop(r.urgency, r.devices.len())))
+                .chain(loops)
                 .collect()
         };
         let before = {
             let mut st = lock_state(&self.phone);
             let before = st.snoozed.clone();
             for (key, s) in stops {
+                st.owed.remove(&key);
                 if hours == 0 {
                     st.snoozed.remove(&key);
                 } else {
@@ -884,6 +1216,7 @@ mod tests {
             incident: format!("inc-{key}"),
             class,
             at_once: false,
+            unsure: false,
             who: "box".into(),
             devices: vec!["DV-1".into()],
             urgency: Urgency::Normal,

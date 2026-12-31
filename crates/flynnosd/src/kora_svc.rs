@@ -345,6 +345,10 @@ where
             std::thread::Builder::new()
                 .name("kora-tick".into())
                 .spawn(move || {
+                    // at once, not after the first tick: a process in a
+                    // crash loop may not live that long
+                    k.phone_started(now_ms());
+                    k.phone_tick(now_ms(), &phone);
                     while !stop.sleep(TICK) {
                         let s: Option<&dyn kora::TicketSink> =
                             if tickets { Some(&sink) } else { None };
@@ -352,6 +356,7 @@ where
                         // nothing unless `[kora] phone` is on
                         k.phone_tick(now_ms(), &phone);
                     }
+                    k.phone_stopped();
                 })
                 .map_err(|e| format!("cannot start the kora tick: {e}"))?,
         );
