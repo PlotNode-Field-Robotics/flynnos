@@ -27,6 +27,7 @@ use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
 use crate::principal::{Principal, Role};
 use crate::said::{self, Relayed};
+use crate::settings::Shown;
 use flynnos_items::canon::hash_value;
 use flynnos_items::model::{JournalRec, View};
 use flynnos_items::plan::{Op, Planned, Presented, Refused};
@@ -977,14 +978,11 @@ where
     /// With `items`, `comments` may say the newest comment number the caller
     /// was shown for an item (`{"FT-3": 12}`).
     #[allow(clippy::type_complexity)]
-    fn inline_marks(
-        &self,
-        ops: &Value,
-    ) -> Result<(Vec<(u64, Option<u32>)>, BTreeMap<u64, u64>), Failure> {
+    fn inline_marks(&self, ops: &Value) -> Result<(Vec<(u64, Option<u32>)>, Shown), Failure> {
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut marks = Vec::new();
-        let mut shown = BTreeMap::new();
+        let mut shown = Shown::default();
         let list = ops.as_array().filter(|l| !l.is_empty() && l.len() <= 200);
         let Some(list) = list else {
             return Err(Failure {
@@ -1008,10 +1006,9 @@ where
                 continue;
             }
             let o = op.as_object().cloned().unwrap_or_default();
-            if let Some(k) = o
-                .keys()
-                .find(|k| !["op", "ids", "items", "all", "comments"].contains(&k.as_str()))
-            {
+            if let Some(k) = o.keys().find(|k| {
+                !["op", "ids", "items", "all", "comments", "claims"].contains(&k.as_str())
+            }) {
                 problems.push(Problem::new(
                     format!("{path}/{k}"),
                     "invalid_argument",
@@ -1034,16 +1031,20 @@ where
                 );
                 continue;
             }
-            if let Some(c) = o.get("comments") {
+            for (key, what, map) in [
+                ("comments", "comment number", &mut shown.comments),
+                ("claims", "claim number", &mut shown.claims),
+            ] {
+                let Some(c) = o.get(key) else { continue };
                 for (k, v) in c.as_object().into_iter().flatten() {
                     match (flynnos_items::plan::parse_id(schema, k), v.as_u64()) {
                         (Ok(n), Some(no)) => {
-                            shown.insert(n, no);
+                            map.insert(n, no);
                         }
                         _ => problems.push(Problem::new(
-                            format!("{path}/comments/{k}"),
+                            format!("{path}/{key}/{k}"),
                             "invalid_argument",
-                            "comments is an object of id to comment number, like {\"FT-3\":12}",
+                            format!("{key} is an object of id to {what}, like {{\"FT-3\":12}}"),
                         )),
                     }
                 }

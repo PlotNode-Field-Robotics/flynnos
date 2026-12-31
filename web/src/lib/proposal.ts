@@ -52,6 +52,16 @@ export function rejectProposal(p: Proposal): Promise<unknown> {
   return asOwner({ op: 'void', id: p.id, expected_version: p.v }, 'Flynn rejected it in the Portal', [p.id]);
 }
 
+/** The one line for everything that waits for his yes, for the bell, Home and Now. */
+export function proposalWords(p: Proposals): string {
+  const what = p.procedures.length === 0 ? 'rule' : p.rules.length === 0 ? 'procedure' : 'rules and procedure';
+  const one = p.total === 1;
+  return `${p.total} ${what}${one ? '' : 's'} wait${one ? 's' : ''} for your yes`;
+}
+
+/** Where the block that holds them is on Home. */
+export const RULES_HASH = '#h-rules';
+
 /** What went wrong, in plain words. */
 export function sayProposal(e: unknown): string {
   if (e instanceof Unconfirmed) return 'No clear reply came back, so it is not known if it was saved. Reload before you try again.';

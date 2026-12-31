@@ -9,11 +9,13 @@
   import { clear, cleared, commit, isCleared, undoClear } from './noticeClear.svelte';
   import { onMount } from 'svelte';
   import { navigate, openItem } from './router.svelte';
+  import { showRules } from './showRules.svelte';
 
   let { onopen }: { onopen?: () => void } = $props();
   const all = $derived(notices());
   const rows = $derived(all.filter((n) => !isCleared(n)));
   const hidden = $derived(all.filter(isCleared));
+  const clearable = $derived(rows.filter((n) => !n.fixed));
   let showHidden = $state(false);
 
   // clears a reload left unwritten
@@ -31,6 +33,7 @@
     if (n.open === 'page') return;
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     if ('item' in n.open) openItem(e, n.open.item);
+    else if (n.fixed) showRules(e);
     else {
       e.preventDefault();
       navigate(n.open.view);
@@ -54,10 +57,12 @@
   </p>
 {/each}
 {#if acts.failed}<p class="undo" role="alert">{acts.failed}</p>{/if}
-{#if rows.length > 0}
+{#if clearable.length > 0}
   <div class="clear-all">
-    <button type="button" class="btn btn-quiet" onclick={() => clear(rows)}>Clear all</button>
+    <button type="button" class="btn btn-quiet" onclick={() => clear(clearable)}>Clear all</button>
   </div>
+{/if}
+{#if rows.length > 0}
   <ul class="notices" data-testid="notices">
     {#each rows as n (n.key)}
       <li>
@@ -67,7 +72,7 @@
           {#if n.detail}<span class="n-detail">{n.detail}</span>{/if}
           {#if n.item?.since_ms}<span class="n-detail">{waited(n.item.since_ms)}</span>{/if}
         </a>
-        <button type="button" class="x" aria-label={`Clear notification: ${n.title}`} title="Clear" onclick={() => clear([n])}>×</button>
+        {#if !n.fixed}<button type="button" class="x" aria-label={`Clear notification: ${n.title}`} title="Clear" onclick={() => clear([n])}>×</button>{/if}
         </div>
         {#if n.item?.v}<NoticeActions row={n.item} onopen={closed} />{/if}
       </li>

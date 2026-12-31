@@ -42,7 +42,8 @@ const DEVICE_DOWN = new Set(['down', 'key_failed']);
 const DEVICE_OLD = new Set(['stale', 'updating']);
 
 export function deriveLight(i: LightInput): Light {
-  const waiting = i.digest?.needs_flynn.total ?? 0;
+  // the rules and procedures that wait for his yes are one row
+  const waiting = (i.digest?.needs_flynn.total ?? 0) + (i.digest?.proposals ? 1 : 0);
   const arcadeNeeds = i.health?.arcade.state === 'needs';
   const devices = i.health?.devices.targets ?? [];
   const down = devices.filter((d) => DEVICE_DOWN.has(d.state));

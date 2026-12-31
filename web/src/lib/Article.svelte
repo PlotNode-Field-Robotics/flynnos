@@ -429,7 +429,7 @@
               {#if r.state === 'checked'}
                 {#if r.read}Checked: you read version {r.read}{#if r.read_at}&nbsp;on {day.format(new Date(r.read_at))}{/if}{#if r.read < r.v}, and no one else has changed the text since{/if}.{:else}Checked: all the text is yours.{/if}
               {:else if r.read}
-                <strong>Changed since you read it</strong>: you read version {r.read}; {(r.agents ?? []).join(', ') || 'someone else'} changed it from version {r.since ?? r.read + 1}.
+                <strong>Changed since you read it</strong>: you read version {r.read}, it is version {r.v} now; last changed by {r.agents?.at(-1) ?? 'someone else'}.
               {:else}
                 <strong>Not checked by you yet</strong>{#if r.agents?.length}&nbsp;(written by {r.agents.join(', ')}){/if}.
               {/if}

@@ -5,6 +5,11 @@
   "label": "Now",
   "hint": "Who is doing what, and what is stuck",
   "component": "Now",
-  "under": "more",
-  "show": "refused"
+  "show": "refused",
+  "menu": {
+    "key": "now",
+    "icon": "now",
+    "group": "more",
+    "order": 12
+  }
 }

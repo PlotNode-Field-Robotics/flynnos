@@ -5,6 +5,7 @@
   import ProposalText from './ProposalText.svelte';
   import { confirmProposals, sayProposal, type Proposal, type Proposals } from './proposal';
   import { itemHref, openItem } from './router.svelte';
+  import { rulesAsked } from './showRules.svelte';
 
   let { proposals, ondone }: { proposals: Proposals; ondone: () => unknown } = $props();
 
@@ -15,6 +16,14 @@
 
   const can = $derived(proposals.rules.filter((r) => !r.blocked));
   const chosen = $derived(can.filter((r) => ticked[r.id] === r.v));
+
+  let block = $state<HTMLElement>();
+  $effect(() => {
+    if (!rulesAsked.on || !block) return;
+    rulesAsked.on = false;
+    block.scrollIntoView({ block: 'start' });
+    block.focus({ preventScroll: true });
+  });
 
   function tick(r: Proposal, on: boolean) {
     if (on) ticked[r.id] = r.v;
@@ -36,7 +45,7 @@
   }
 </script>
 
-<section class="rules" aria-labelledby="h-rules">
+<section class="rules" aria-labelledby="h-rules" tabindex="-1" bind:this={block}>
   <h2 id="h-rules">Rules waiting for you <span class="n">{proposals.total}</span></h2>
   {#each proposals.rules as r (r.id)}
     <div class="row" data-rule={r.id}>

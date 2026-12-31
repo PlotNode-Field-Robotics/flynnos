@@ -25,6 +25,7 @@ use flynnos_items::model::View;
 use flynnos_items::schema::Schema;
 use flynnos_items::store::ItemReader;
 use flynnos_mcp::overview;
+use flynnos_mcp::waiting::on_flynn;
 use flynnos_portal_api::WorkSource;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -177,7 +178,8 @@ fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
     }
     let working_g = Group::new(working_rows);
 
-    // waiting on the owner, overdue, due soon: the tickets plugin's own sections
+    // overdue and due soon: the tickets plugin's own sections; waiting on the
+    // owner: the one answer of `on_flynn`
     let d = overview::dates(schema, v, now, SECTION_ROWS);
     let rows_of = |s: &overview::Section| -> Vec<Value> {
         s.rows
@@ -191,7 +193,16 @@ fn build(v: &View, schema: &dyn Schema, now: i64) -> Value {
             })
             .collect()
     };
-    let needs = Group::of_section(&d.needs, rows_of(&d.needs));
+    let on = on_flynn(v, schema, now);
+    let asked = overview::Section {
+        total: on.len(),
+        rows: on
+            .iter()
+            .take(SECTION_ROWS)
+            .map(|&id| overview::SectionRow { id, due: None })
+            .collect(),
+    };
+    let needs = Group::of_section(&asked, rows_of(&asked));
     let overdue = Group::of_section(&d.overdue, rows_of(&d.overdue));
     let due_soon = Group::of_section(&d.due_soon, rows_of(&d.due_soon));
 
@@ -295,6 +306,7 @@ mod tests {
     use flynnos_items::store::{Committed, CounterRng, ManualClock};
     use flynnos_mcp::{Core, Ident};
     use flynnos_platform::HomeZone;
+    use flynnos_portal_api::{HomeSource, NowSource};
     use flynnos_tron::{Done, OwnerProof, OwnerVerifier, Plugins, Principal, Tron, TronConfig};
     use std::sync::Arc;
 
@@ -349,6 +361,211 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    /// FT-2022: one store with every case, and Home, the bell, Now, Work and
+    /// the brief name the same items.
+    #[test]
+    fn regression_2022_one_waiting_list() {
+        let tron = real();
+        let agent = Principal::mcp("claude", "s1");
+        let c = run(
+            &tron,
+            &agent,
+            json!([
+                {"op":"ask","fields":{"subject":"synthetic asked?","choices":["yes","no"]}},
+                {"op":"create","kind":"question","fields":{"subject":"synthetic parked?"}},
+                {"op":"ask","fields":{"subject":"synthetic put off?"}},
+                {"op":"ask","fields":{"subject":"synthetic cleared?"}},
+                {"op":"create","kind":"task","fields":{"subject":"synthetic on him","status":"waiting","waiting_on":"owner: plug it in"}},
+                {"op":"create","kind":"task","fields":{"subject":"synthetic typed wait","status":"todo"}},
+                {"op":"create","kind":"idea","fields":{"subject":"synthetic parked idea","status":"parked","waiting_on":"owner"}},
+                {"op":"create","kind":"task","fields":{"subject":"synthetic on a part","status":"waiting","waiting_on":"part"}}
+            ]),
+            "key-one-0001",
+        );
+        let id = |i: usize| c.created[i].0;
+        run(
+            &tron,
+            &agent,
+            json!([{"op":"update","id":display(id(2)),"expected_version":"v:1","set":{"start":"2999-01-01"}}]),
+            "key-one-0002",
+        );
+        let core = Arc::new(Core::new(
+            Arc::clone(&tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        ));
+        let who = Ident::local(Some(Actor {
+            agent: "desk-z".into(),
+            session: "desk-z-s1".into(),
+        }));
+        let call = |tool: &str, args: Value| {
+            let r = core.call(tool, args.as_object().cloned(), &who);
+            assert!(!r.is_error.unwrap_or(false), "{tool}: {r:?}");
+            r.structured_content.clone().unwrap_or(Value::Null)
+        };
+        let held = call(
+            "claim",
+            json!({"ids":[display(id(5))],"idempotency_key":"key-one-0003"}),
+        );
+        call(
+            "release",
+            json!({"claim": held["data"]["claim"], "token": held["data"]["token"],
+                "disposition": "waiting",
+                "wake": {"on":"flynn","ref":"a synthetic pick","then":"go on"},
+                "idempotency_key": "key-one-0004"}),
+        );
+        let flynn = Principal::web_human("flynn", "portal:s-test-1");
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        // Home, Now, Work and the brief: the count and the items of each
+        let screens = || {
+            let digest = home(&tron);
+            let needs = &digest["needs_flynn"];
+            let now = crate::portal_now::StoreNow::new(Arc::clone(&core)).board();
+            let work = StoreWork::new(tron.reader()).overview();
+            let work = &work["waiting_on_flynn"];
+            let brief = call("brief", json!({}));
+            let of = |rows: &Value, key: &str| {
+                let rows = rows.as_array().unwrap().iter();
+                sorted(rows.map(|r| r[key].as_str().unwrap().to_owned()).collect())
+            };
+            let asks = &now["waiting_on_you"];
+            [
+                (needs["total"].clone(), of(&needs["rows"], "id")),
+                (asks["count"].clone(), of(&asks["rows"], "item")),
+                (work["total"].clone(), of(&work["rows"], "id")),
+                (
+                    brief["needs_flynn_total"].clone(),
+                    of(&brief["needs_flynn"], "id"),
+                ),
+            ]
+        };
+        let want = sorted([0, 3, 4, 5].iter().map(|&i| display(id(i))).collect());
+        let all = [(); 4].map(|()| (json!(4), want.clone()));
+        assert_eq!(screens(), all, "Home, Now, Work, the brief");
+        assert_eq!(bell(&tron), want);
+
+        // Clear all empties the bell and changes nothing anywhere else
+        let clear = json!([{"op":"mark_seen","all":true}]);
+        tron.mark_seen_inline(&flynn, &clear, "key-one-0005")
+            .unwrap();
+        assert_eq!(screens(), all, "after Clear all");
+        assert_eq!(bell(&tron), Vec::<String>::new());
+    }
+
+    /// FT-2022: a cleared notice returns when the ticket is released to him
+    /// again with a new ask, which changes no version and adds no comment; and
+    /// a wait tied to a question nobody asked is listed.
+    #[test]
+    fn regression_2022_a_new_ask_returns_and_an_unasked_question_hides_nothing() {
+        let tron = real();
+        let agent = Principal::mcp("claude", "s1");
+        let c = run(
+            &tron,
+            &agent,
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"synthetic typed wait","status":"todo"}},
+                {"op":"create","kind":"task","fields":{"subject":"synthetic tied to a draft","status":"todo"}},
+                {"op":"create","kind":"question","fields":{"subject":"synthetic never asked?"}}
+            ]),
+            "key-two-0001",
+        );
+        let id = |i: usize| display(c.created[i].0);
+        let core = Arc::new(Core::new(
+            Arc::clone(&tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        ));
+        let who = Ident::local(Some(Actor {
+            agent: "desk-z".into(),
+            session: "desk-z-s1".into(),
+        }));
+        let release = |item: String, on_ref: String, then: &str, key: &str| {
+            let call = |tool: &str, args: Value| {
+                let r = core.call(tool, args.as_object().cloned(), &who);
+                assert!(!r.is_error.unwrap_or(false), "{tool}: {r:?}");
+                r.structured_content.clone().unwrap_or(Value::Null)
+            };
+            let held = call(
+                "claim",
+                json!({"ids":[item],"idempotency_key":format!("{key}-claim")}),
+            );
+            call(
+                "release",
+                json!({"claim": held["data"]["claim"], "token": held["data"]["token"],
+                    "disposition": "waiting",
+                    "wake": {"on":"flynn","ref":on_ref,"then":then},
+                    "idempotency_key": format!("{key}-release")}),
+            );
+        };
+        release(id(0), "a synthetic pick".into(), "pick one", "key-two-0002");
+        release(id(1), id(2), "say which", "key-two-0003");
+        let both = vec![id(0), id(1)];
+        assert_eq!(bell(&tron), both);
+
+        let flynn = Principal::web_human("flynn", "portal:s-test-1");
+        let clear = json!([{"op":"mark_seen","all":true}]);
+        tron.mark_seen_inline(&flynn, &clear, "key-two-0004")
+            .unwrap();
+        assert_eq!(bell(&tron), Vec::<String>::new());
+        release(
+            id(0),
+            "another synthetic pick".into(),
+            "pick again",
+            "key-two-0005",
+        );
+        assert_eq!(bell(&tron), vec![id(0)], "the new ask is back");
+        let digest = home(&tron);
+        let row = digest["needs_flynn"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(id(0)))
+            .unwrap();
+        assert_eq!(
+            (&row["ask"], &row["acts"]),
+            (&json!("pick again"), &json!("later"))
+        );
+        // and can be cleared again, at the same version
+        tron.mark_seen_inline(&flynn, &clear, "key-two-0006")
+            .unwrap();
+        assert_eq!(bell(&tron), Vec::<String>::new());
+    }
+
+    fn home(tron: &Arc<Tron<MemStore>>) -> Value {
+        crate::portal_home::StoreHome::new(
+            Arc::clone(tron),
+            Arc::new(recognizer::SystemStatus::platform()),
+            flynnos_devices::health::Board::new(),
+            flynnos_portal_api::BuildInfo {
+                server: "flynnosd test".into(),
+                web_dir: None,
+            },
+        )
+        .digest(&flynnos_portal_api::DigestQuery::default())
+    }
+
+    /// The bell lists the rows that are not cleared.
+    fn bell(tron: &Arc<Tron<MemStore>>) -> Vec<String> {
+        home(tron)["needs_flynn"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["cleared"] != json!(true))
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect()
     }
 
     #[test]

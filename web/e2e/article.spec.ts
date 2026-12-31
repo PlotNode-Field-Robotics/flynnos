@@ -527,10 +527,10 @@ test('a read version shows checked with no button; a later agent write shows wha
   await expect(page.getByTestId('mark-read')).toHaveCount(0);
 });
 
-test('a version read before an agent changed it is unchecked again and names who changed it', async ({ page }) => {
+test('regression_2022_read_version_words: a version read before an agent changed it says which version it is now and who wrote last', async ({ page }) => {
   await openForReview(page, { state: 'unchecked', v: 3, note: 'x', read: 1, by: 'flynn', since: 2, agents: ['desk-a'] }, { status: 500, body: { error: 'internal' } });
   await expect(page.getByTestId('review-state')).toContainText('Changed since you read it');
-  await expect(page.getByTestId('review-state')).toContainText('you read version 1; desk-a changed it from version 2');
+  await expect(page.getByTestId('review-state')).toContainText('you read version 1, it is version 3 now; last changed by desk-a');
   await page.getByTestId('mark-read').click();
   await expect(page.getByTestId('review-msg')).toContainText('Not saved');
 });

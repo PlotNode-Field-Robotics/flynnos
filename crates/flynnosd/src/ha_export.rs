@@ -18,9 +18,11 @@ use flynnos_ha_export::model::{SeaCounts, UpEntry};
 use flynnos_ha_export::mqtt::{Host, Level};
 use flynnos_ha_export::update::Installer;
 use flynnos_items::model::View;
+use flynnos_items::schema::Schema;
+use flynnos_mcp::waiting::on_flynn;
 use flynnos_platform::Shutdown;
 use flynnos_tickets::computed::{
-    DAY_MS, DayFn, Weights, When, computed, day_number, group_of, lane_on, parse_when,
+    DAY_MS, DayFn, Weights, When, computed, day_number, group_of, parse_when,
 };
 use flynnos_tickets::kinds::{Group, is_ticket};
 use recognizer::source::{RunError, Runner};
@@ -32,9 +34,8 @@ use std::time::Duration;
 /// Count the Sea for Home Assistant: numbers only, never a ticket's text.
 ///
 /// - open: tickets not closed and not in a finished group;
-/// - waiting on Flynn: open tickets in the `needs_flynn` lane (the same lane
-///   `brief` lists: `waiting_on = owner` except on a parked idea, or a
-///   question that was asked, and not put off with a future `start`);
+/// - waiting on Flynn: the list `brief`, Home and Now show
+///   ([`flynnos_mcp::waiting::on_flynn`]);
 /// - active: open tickets in the active group (doing, exploring, discussing);
 /// - unanswered questions: open questions with no `answer` (TK-015's meaning);
 /// - overdue: open tickets the tickets plugin itself computes as `overdue`
@@ -46,8 +47,11 @@ use std::time::Duration;
 /// `now` is milliseconds since the epoch and `day` turns one into the home
 /// zone's date, the same two inputs the plugin's own computed fields use.
 /// Counts and one date: no title, id or text of any ticket is kept.
-pub fn sea_counts(view: &View, now: i64, day: &DayFn) -> SeaCounts {
-    let mut c = SeaCounts::default();
+pub fn sea_counts(view: &View, schema: &dyn Schema, now: i64, day: &DayFn) -> SeaCounts {
+    let mut c = SeaCounts {
+        waiting_on_flynn: on_flynn(view, schema, now).len() as u32,
+        ..SeaCounts::default()
+    };
     let today = day_number(&day(now)).unwrap_or(now.div_euclid(DAY_MS));
     let weights = Weights::default();
     for it in view
@@ -60,9 +64,6 @@ pub fn sea_counts(view: &View, now: i64, day: &DayFn) -> SeaCounts {
             continue;
         }
         c.open += 1;
-        if lane_on(view, it, today, now) == Some("needs_flynn") {
-            c.waiting_on_flynn += 1;
-        }
         if group == Some(Group::Active) {
             c.active += 1;
         }
@@ -202,9 +203,10 @@ struct DaemonInputs {
 
 impl Inputs for DaemonInputs {
     fn sea_counts(&self) -> Option<SeaCounts> {
+        let schema = self.rt_tron.schema().clone();
         Some(
             self.rt_tron
-                .read(|view, now| sea_counts(view, now, &self.day)),
+                .read(|view, now| sea_counts(view, &*schema, now, &self.day)),
         )
     }
 
@@ -359,7 +361,8 @@ mod tests {
     /// The ledger's counts at the test clock, days in UTC.
     fn counts(t: &Tron<MemStore>) -> SeaCounts {
         let day = flynnos_tickets::computed::utc_day();
-        t.reader().read(|v, now| sea_counts(v, now, &day))
+        let schema = t.reader().schema().clone();
+        t.reader().read(|v, now| sea_counts(v, &*schema, now, &day))
     }
 
     /// Today (the test clock's UTC date) as a day number, and a date `n`
@@ -463,7 +466,10 @@ mod tests {
         assert_eq!(utc.due_today, 1, "20:00 today has not");
         let west = flynnos_tickets::computed::utc_day();
         let west: DayFn = Arc::new(move |ms| west(ms - 9 * 3_600_000));
-        let c = t.reader().read(|v, now| sea_counts(v, now, &west));
+        let schema = t.reader().schema().clone();
+        let c = t
+            .reader()
+            .read(|v, now| sea_counts(v, &*schema, now, &west));
         // home date is the 14th: Pump A is due today, not overdue
         assert_eq!(c.due_today, 1);
         assert_eq!(c.next_due, Some(today() - 1));

@@ -40,7 +40,7 @@
   import TicketLinks from '../lib/TicketLinks.svelte';
   import EpicChildren from '../lib/EpicChildren.svelte';
   import RecordFacts from '../lib/RecordFacts.svelte';
-  import { isRecord } from '../lib/record';
+  import { isRecord, ruleHeading, ruleWords } from '../lib/record';
   import AssetPanel from '../lib/AssetPanel.svelte';
   import { assetWord } from '../lib/assets';
   import NotesAbout from '../lib/NotesAbout.svelte';
@@ -150,7 +150,7 @@
   const still = (id: string) => route.id === id;
 
   const item = $derived(load.phase === 'ok' ? load.item : null);
-  const heading = $derived(item ? (item.title ?? item.id) : (route.id ?? 'Item'));
+  const heading = $derived(item ? (item.title ?? (item.kind === 'rule' ? ruleHeading(item) : item.id)) : (route.id ?? 'Item'));
 
   // the kinds' field lists (status choices and the rest) come from the
   // registry: the copy on this device at once, then the server's
@@ -1112,7 +1112,9 @@
 
 <!-- a field's value as the grid draws it: status a pill, priority a dot, tags chips -->
 {#snippet value(f: ItemField)}
-  {#if f.name === 'status'}
+  {#if ruleWords(item?.kind, f.name, f.value)}
+    <span data-field={f.name} data-code={fieldText(f)} data-prov={f.prov ?? undefined}>{@render plain(f, ruleWords(item?.kind, f.name, f.value) ?? '')}</span>
+  {:else if f.name === 'status'}
     <span class="st" data-tone={TONE[fieldText(f)] ?? 'todo'} data-field={f.name} data-code={fieldText(f)} data-prov={f.prov ?? undefined}>{@render plain(f, word(f.name, fieldText(f)))}</span>
   {:else if f.name === 'priority'}
     <span class="pr" data-tone={fieldText(f)} data-field={f.name} data-code={fieldText(f)} data-prov={f.prov ?? undefined}>{@render plain(f, word(f.name, fieldText(f)))}</span>

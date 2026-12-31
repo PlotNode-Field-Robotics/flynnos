@@ -8,6 +8,10 @@
   // its real age. Text only: nothing here is rendered as markup.
   import { onMount } from 'svelte';
   import { ago } from '../lib/greeting';
+  import { light } from '../lib/light.svelte';
+  import { proposalWords, RULES_HASH } from '../lib/proposal';
+  import { hrefFor } from '../lib/router.svelte';
+  import { showRules } from '../lib/showRules.svelte';
   import { status } from '../lib/status.svelte';
   import type { WorkGroup, WorkResponse, WorkRow } from '../lib/types';
   import { getWork } from '../lib/work';
@@ -157,7 +161,16 @@
 
     <section aria-labelledby="w-needs" class="block" data-stale={failed ? 'true' : 'false'}>
       <h2 id="w-needs">Waiting on Flynn</h2>
-      {@render group(work.waiting_on_flynn, 'waiting_on_flynn', 'Nothing is waiting on you.')}
+      {#if light.digest?.proposals}
+        <ul class="rows">
+          <li>
+            <a class="row" href={hrefFor('home') + RULES_HASH} onclick={showRules}><span class="line">{proposalWords(light.digest.proposals)}</span></a>
+          </li>
+        </ul>
+      {/if}
+      {#if !light.digest?.proposals || work.waiting_on_flynn.total > 0}
+        {@render group(work.waiting_on_flynn, 'waiting_on_flynn', 'Nothing is waiting on you.')}
+      {/if}
     </section>
 
     <section aria-labelledby="w-blocked" class="block" data-stale={failed ? 'true' : 'false'}>

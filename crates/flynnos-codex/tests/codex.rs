@@ -957,6 +957,24 @@ fn review_receipts_are_flynns_and_bound_to_a_version() {
     assert_eq!(t.reg("@codex")["needs"]["unchecked_count"], 0);
 }
 
+/// FT-2022: the last of `agents` is the one who wrote last, so the page can
+/// say who that was.
+#[test]
+fn regression_2022_the_last_writer_of_an_article_is_last() {
+    let t = boot();
+    let id = t.article(json!({"title":"Test lamp","body":"x"}));
+    let other = Principal::mcp("remote-claude", "s2");
+    let ops = json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"y"}}]);
+    let p = t.tron.plan(&other, &ops, None).unwrap();
+    t.tron.apply(&other, p.n, &t.key()).unwrap();
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"z"}}]));
+    let c = t.computed(&id);
+    assert_eq!(
+        c["review_detail"]["agents"],
+        json!(["remote-claude", "claude"])
+    );
+}
+
 /// C6 (FT-1033): a rollback never touches Flynn's own words or marks: not
 /// past a version he wrote, never a words article, and his pin, star and
 /// flynn-saw claims stay as they are.

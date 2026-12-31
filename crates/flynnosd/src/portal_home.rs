@@ -32,6 +32,7 @@ use flynnos_devices::health::{Board, Level, State};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, FieldMap, ItemState, Meta, View};
 use flynnos_items::schema::{Schema, is_sensitive};
+use flynnos_mcp::waiting::{Marks, OWNER, in_lane, on_flynn};
 use flynnos_portal_api::{BuildInfo, CaughtUpError, DigestQuery, HomeSource};
 use flynnos_tickets::computed::{group_of, names_owner};
 use flynnos_tickets::kinds::{self, Group, is_ticket, parent_code};
@@ -42,7 +43,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The name the owner's own writes carry.
-const OWNER: &str = "flynn";
 /// The most groups, lines' sample titles and rows in the answer.
 const MAX_GROUPS: usize = 12;
 const SAMPLE: usize = 3;
@@ -409,17 +409,11 @@ fn status_back(it: &ItemState) -> Option<String> {
     )
 }
 
-/// The owner's seen markers: how far he has seen each item.
-struct Seen {
-    versions: BTreeMap<u64, u32>,
-    comments: BTreeMap<u64, u64>,
-}
-
 /// What a row of the Portal's waiting list needs beyond its title (FT-2022):
 /// the version to write against, what he has to do, since when, the status to
 /// hand it back in, and an asked question's choices. A field the kind marks
 /// sensitive is never read.
-fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &Seen, row: &mut Value) {
+fn add_waiting_detail(v: &View, schema: &dyn Schema, marks: &Marks, row: &mut Value, now: i64) {
     let Some((n, it)) = row
         .get("id")
         .and_then(Value::as_str)
@@ -438,9 +432,29 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, seen: &Seen, row: &mut Valu
     if talk > 0 {
         row["comment_no"] = json!(talk);
     }
-    if seen.versions.get(&n).is_some_and(|m| *m >= it.version)
-        && seen.comments.get(&n).copied().unwrap_or(0) >= talk
-    {
+    // what the buttons can do: "Done" takes his name off `waiting_on`, so a
+    // ticket that only a release hands him has none; another kind only opens
+    if !is_ticket(&it.kind) {
+        row["acts"] = json!("open");
+    } else if !in_lane(v, schema, it, now) {
+        row["acts"] = json!("later");
+    }
+    if let Some(no) = v.released_for_flynn(n) {
+        row["wait_no"] = json!(no);
+        let then = v
+            .claims
+            .get(&no)
+            .and_then(|c| c.ended.as_ref())
+            .and_then(|e| v.journal.get(&e.meta.rc))
+            .and_then(|j| j.blob.get("wake")?.get("then")?.as_str());
+        if let Some(then) = then {
+            row["ask"] = json!(clip_words(
+                &flynnos_items::ids::scrub_person_ids(then),
+                MAX_TITLE
+            ));
+        }
+    }
+    if marks.cleared(v, it) {
         row["cleared"] = json!(true);
     }
     let spec = schema.kind(&it.kind);
@@ -505,26 +519,27 @@ fn focus(v: &View, schema: &dyn Schema, now: i64) -> Value {
     json!({"asks": group(asks), "doing": group(doing), "waiting": group(waiting)})
 }
 
-/// What needs the owner (from the tickets plugin's own computation, through
-/// the schema's public `brief`) and the open loops.
-fn needs_and_loops(v: &View, schema: &dyn Schema, seen: &Seen, now: i64) -> (Value, Value) {
-    let sections = schema.brief(v, now, MAX_ROWS, None);
-    let total = sections
-        .get("needs_flynn_total")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let (mut rows, dropped) = clean_needs(
-        v,
-        schema,
-        sections
-            .get("needs_flynn")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice),
-    );
+/// What needs the owner ([`on_flynn`], the list Now, Work and the brief give)
+/// and the open loops. A row he cleared is marked, for the bell, and counts
+/// here like any other; every one of them is sent, so the bell can say how
+/// many and show them.
+fn needs_and_loops(v: &View, schema: &dyn Schema, marks: &Marks, now: i64) -> (Value, Value) {
+    let asked: Vec<Value> = on_flynn(v, schema, now)
+        .into_iter()
+        .map(|n| json!({"id": display(n)}))
+        .collect();
+    let (mut rows, _) = clean_needs(v, schema, &asked);
+    let total = rows.len();
     for r in &mut rows {
-        add_waiting_detail(v, schema, seen, r);
+        add_waiting_detail(v, schema, marks, r, now);
     }
-    let total = total.saturating_sub(dropped as u64);
+    let mut open = 0;
+    rows.retain(|r| {
+        r["cleared"] == json!(true) || {
+            open += 1;
+            open <= MAX_ROWS
+        }
+    });
     let mut loops: Vec<(i64, u64, Value)> = v
         .items
         .iter()
@@ -632,10 +647,7 @@ where
         let schema = reader.schema().clone();
         let mark = self.tron.portal_seen(OWNER);
         // read before the read model: marking takes these two the other way round
-        let seen = Seen {
-            versions: self.tron.seen(OWNER),
-            comments: self.tron.seen_comments(OWNER),
-        };
+        let marks = Marks::read(&self.tron);
         reader.read(|v, now| {
             let head = head_of(v);
             // which window: a look-back asked for, else the one mark, else none
@@ -653,7 +665,7 @@ where
                 }
             };
             let mut out = build_digest(v, &*schema, from);
-            let (needs, loops) = needs_and_loops(v, &*schema, &seen, now);
+            let (needs, loops) = needs_and_loops(v, &*schema, &marks, now);
             let o = out.as_object_mut().expect("object");
             if let Some(p) = crate::portal_proposal::waiting(v, &*schema) {
                 o.insert("proposals".into(), p);
