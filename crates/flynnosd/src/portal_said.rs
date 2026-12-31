@@ -250,8 +250,7 @@ mod tests {
 
         /// A ticket he made on the Portal and two relayed answers on it.
         fn two_answers(&self) {
-            let ticket = json!([{"op": "create", "kind": "task",
-                "fields": {"subject": "Synthetic shed"}}]);
+            let ticket = json!([{"op": "capture", "subject": "Synthetic shed"}]);
             let Ok(Done::Applied(made)) = self.tron.apply_inline(&person(), &ticket, "k-said-0001")
             else {
                 panic!("the ticket is made");
