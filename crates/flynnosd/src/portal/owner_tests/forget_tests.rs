@@ -354,6 +354,56 @@ fn the_list_holds_the_files_on_no_item_and_codex_counts_the_same() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FT-2010: a loose file's page pictures pass the same gate as its download.
+/// There is no worker here, so a file that passes answers `Unavailable` and
+/// every other one `NotFound`.
+#[test]
+fn only_a_loose_pdf_that_may_be_downloaded_has_pages() {
+    use flynnos_portal_api::{BlobSource, PageAnswer};
+    let (mut t, dir) = rig_with_files("pages");
+    let pdf = |t: &Rig, n: u32| {
+        let text = format!("%PDF-1.4\nsynthetic {n}\n");
+        stored(t, &text, &format!("k-pages-up-{n}"))
+    };
+    let [loose, attached, hidden, gone] = [1, 2, 3, 4].map(|n| pdf(&t, n));
+    let words = stored(&t, "synthetic words", "k-pages-up-5");
+    let note = written(&t, "note", "k-pages-note");
+    attach_to(&t, &note, &attached, "k-pages-att-1");
+    as_agent(
+        &t,
+        json!([{"op": "create", "kind": "person", "fields": {"full_name": "Synthetic Person"}}]),
+        "k-pages-person",
+    );
+    let who = only_of_kind(&t, "person");
+    attach_to(&t, &who, &hidden, "k-pages-att-2");
+    // taken off again: on nothing, listed, but still private
+    detach_from(&t, &hidden, "k-pages-det");
+    let (id, action) = planned(&t, forget_of(&t, &gone));
+    let proof = t.step_up(&action);
+    let r = t.apply(&proof, &id, "k-pages-forget");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let src = crate::portal_blob::StoreBlob::new(t.cmds.core.tron.reader(), dir.join("blobs"));
+    assert!(matches!(
+        src.unattached_page(&loose, 1, 400),
+        PageAnswer::Unavailable
+    ));
+    let unknown = "a".repeat(64);
+    for (why, hash) in [
+        ("attached", &attached),
+        ("a hidden kind used it", &hidden),
+        ("forgotten", &gone),
+        ("not a PDF", &words),
+        ("unknown", &unknown),
+    ] {
+        assert!(
+            matches!(src.unattached_page(hash, 1, 400), PageAnswer::NotFound),
+            "{why}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_agent_is_not_shown_the_list() {
     let (t, dir) = rig_with_files("list-who");

@@ -59,6 +59,43 @@ impl Rig {
     }
 }
 
+/// How agents write them: one `apply`, no plan, naming a ticket somebody
+/// else holds (FT-2023).
+#[test]
+fn an_inline_status_update_links_a_claimed_ticket_and_says_what_it_capped() {
+    let r = rig();
+    for n in 1..=41 {
+        r.call(
+            "apply",
+            json!({"ops": [{"op": "capture", "subject": format!("Synthetic job {n}")}],
+                "idempotency_key": format!("k-status-job-{n:04}")}),
+        );
+    }
+    let claim = json!({"ids": ["FT-1"], "ttl_s": 600, "idempotency_key": "k-status-claim"});
+    let held = r.core.call(
+        "claim",
+        claim.as_object().cloned(),
+        &common::agent("desk-b"),
+    );
+    assert!(!held.is_error.unwrap_or(false), "{held:?}");
+    let version = || r.call("get", json!({"ids": ["FT-1"]}))["items"][0]["v"].clone();
+    let before = version();
+
+    let body: Vec<String> = (1..=41).map(|n| format!("FT-{n}")).collect();
+    let answer = r.call(
+        "apply",
+        json!({"ops": [{"op": "create", "kind": "status_update",
+                "fields": {"title": "Synthetic", "body": body.join(" ")}}],
+            "idempotency_key": "k-status-inline"}),
+    );
+    assert!(answer.to_string().contains("links_capped"), "{answer}");
+    let got = r.call("get", json!({"ids": ["SU-1"], "view": "work"}));
+    let links = got["items"][0]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 40, "{got}");
+    assert_eq!(links[0]["to"], "FT-1");
+    assert_eq!(version(), before, "a mention is not a change of the ticket");
+}
+
 #[test]
 fn with_none_there_is_no_block_but_the_model_says_how_to_write_one() {
     let r = rig();

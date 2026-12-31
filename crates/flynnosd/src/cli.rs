@@ -47,6 +47,8 @@ commands:
                       the running service applies them as the owner on the CLI channel):
     add-category <code> <label>   add a top-level category, e.g. saw \"S.A.W.\"
     apply <file>                  plan and apply a JSON list of ops as the owner
+    backfill-status-links [apply] link old status updates to what their text names
+                                  (FT-2023); counts only, unless `apply` is given
     show <id> [<path>]            print a rule or instruction, or a procedure, as it would
                                   be confirmed; a procedure: every file, digest,
                                   front-matter keys (allowed-tools flagged); with a path,
@@ -168,6 +170,11 @@ pub enum OwnerCmd {
     },
     Apply {
         file: PathBuf,
+    },
+    /// `owner backfill-status-links [apply]`: count, or make, the missing
+    /// text links (FT-2023).
+    BackfillStatusLinks {
+        apply: bool,
     },
     Confirm {
         id: String,
@@ -455,7 +462,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         }
         "owner" => {
             let sub = rest.first().ok_or(
-                "`owner` needs one of: add-category, apply, show, confirm, portal-enrol-link, approval-device, kora",
+                "`owner` needs one of: add-category, apply, backfill-status-links, show, confirm, portal-enrol-link, approval-device, kora",
             )?;
             let args = &rest[1..];
             if sub == "portal-enrol-link" {
@@ -555,6 +562,18 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 ("kora", _) => {
                     return Err(
                         "`owner kora` takes nothing or `keys` (list), `accept DEVICE FINGERPRINT`, `refuse DEVICE FINGERPRINT`, `revoke DEVICE`, `grants` (list), `grant accept WATCHER FINGERPRINT`, `grant refuse WATCHER FINGERPRINT` or `grant revoke WATCHER`"
+                            .into(),
+                    );
+                }
+                ("backfill-status-links", []) => {
+                    Command::Owner(OwnerCmd::BackfillStatusLinks { apply: false })
+                }
+                ("backfill-status-links", [w]) if w == "apply" => {
+                    Command::Owner(OwnerCmd::BackfillStatusLinks { apply: true })
+                }
+                ("backfill-status-links", _) => {
+                    return Err(
+                        "`owner backfill-status-links` takes nothing (count only) or `apply`"
                             .into(),
                     );
                 }
@@ -746,6 +765,15 @@ mod tests {
 
     #[test]
     fn owner_commands() {
+        for (args, apply) in [(&[][..], false), (&["apply"][..], true)] {
+            let mut all = vec!["owner", "backfill-status-links"];
+            all.extend(args);
+            assert_eq!(
+                p(&all).unwrap().command,
+                Command::Owner(OwnerCmd::BackfillStatusLinks { apply })
+            );
+        }
+        assert!(p(&["owner", "backfill-status-links", "now"]).is_err());
         assert_eq!(
             p(&["owner", "add-category", "saw", "S.A.W."])
                 .unwrap()
