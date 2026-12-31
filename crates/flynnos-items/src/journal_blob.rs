@@ -20,16 +20,16 @@ pub struct JournalBlob(Repr);
 enum Repr {
     /// What `serde_json` writes for the value: no spaces, keys sorted.
     Text(Box<str>),
-    /// A value whose text does not read back as the same value. Only a float
-    /// can do that (the default parser may be one bit off), so it is kept
-    /// parsed and every read sees exactly what was written.
+    /// A value whose text does not read back as the same value (a float the
+    /// default parser gets one bit off, or nesting past its depth limit). It
+    /// is kept parsed, so every read sees exactly what was written.
     Tree(Box<Value>),
 }
 
 impl JournalBlob {
     pub fn new(value: &Value) -> Self {
         let text = value.to_string();
-        if has_float(value) && serde_json::from_str::<Value>(&text).ok().as_ref() != Some(value) {
+        if serde_json::from_str::<Value>(&text).ok().as_ref() != Some(value) {
             return JournalBlob(Repr::Tree(Box::new(value.clone())));
         }
         JournalBlob(Repr::Text(text.into_boxed_str()))
@@ -120,17 +120,14 @@ impl std::fmt::Debug for JournalBlob {
 }
 
 fn read(text: &str) -> Value {
-    // the text is what serde_json itself wrote for a value
-    serde_json::from_str(text).unwrap_or_default()
-}
-
-fn has_float(v: &Value) -> bool {
-    match v {
-        Value::Number(n) => n.is_f64(),
-        Value::Array(a) => a.iter().any(has_float),
-        Value::Object(o) => o.values().any(has_float),
-        _ => false,
-    }
+    // `new` read this very text back before keeping it, so a failure means
+    // the memory changed under us: never a quiet `Null`
+    serde_json::from_str(text).unwrap_or_else(|e| {
+        crate::model::note_fault(format!(
+            "a journal entry held in memory could not be read back: {e}. Restart the server."
+        ));
+        Value::Null
+    })
 }
 
 /// The text of the top-level member `key` of a compact JSON object; `None`
@@ -236,5 +233,42 @@ mod tests {
                 assert_eq!(r.u64(k), v.get(k).and_then(Value::as_u64));
             }
         }
+    }
+
+    /// A float the default parser does not read back exactly, found by a
+    /// fixed walk over the bit patterns.
+    fn inexact_float() -> f64 {
+        let mut bits: u64 = 0x3fb9_9999_9999_999a;
+        for _ in 0..100_000 {
+            bits = bits.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let x = f64::from_bits(bits);
+            if x.is_finite() && serde_json::from_str::<f64>(&json!(x).to_string()).ok() != Some(x) {
+                return x;
+            }
+        }
+        panic!("every float reads back: the parsed fallback for floats is not needed any more");
+    }
+
+    #[test]
+    fn regression_ft_1913_a_blob_that_does_not_read_back_stays_parsed() {
+        let x = inexact_float();
+        let mut deep = json!(1);
+        for _ in 0..200 {
+            deep = json!([deep]);
+        }
+        for v in [
+            json!({"op": "apply", "n": x, "list": [x]}),
+            json!({"op": "apply", "deep": deep}),
+        ] {
+            let r = JournalBlob::new(&v);
+            assert_eq!(r.tree(), Some(&v));
+            assert_eq!(r.parse(), v);
+            assert_eq!(r.get("n"), v.get("n").cloned());
+            assert_eq!(r.get("deep"), v.get("deep").cloned());
+            assert_eq!(r.str("op").as_deref(), Some("apply"));
+            assert!(r.has("op") && !r.has("missing"));
+            assert_eq!(r.text_len(), v.to_string().len());
+        }
+        assert!(JournalBlob::new(&json!({"n": 1.5})).tree().is_none());
     }
 }

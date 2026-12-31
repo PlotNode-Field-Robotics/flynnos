@@ -144,6 +144,11 @@ impl Status {
 
     /// The JSON body of `/health`.
     pub fn json(&self) -> String {
+        self.body(self.ledger.get().and_then(|l| l.read_fault()))
+    }
+
+    /// The body, with the ledger record that could not be read back, if any.
+    fn body(&self, read_fault: Option<&str>) -> String {
         let ledger = self.ledger.get();
         let (records, head_seq) = match ledger {
             Some(l) => (l.records(), l.head_seq()),
@@ -164,13 +169,16 @@ impl Status {
                 "read_only",
                 format!(",\"reason\":{}", serde_json::Value::from(why)),
             ),
+            // not "ok", and not "read_only": the updater rolls back on
+            // nothing but the latter, and writes still work
+            None if read_fault.is_some() => ("degraded", String::new()),
             None => ("ok", String::new()),
         };
         let cert = match self.cert_health() {
             Some(c) => format!(",\"portal_cert\":{}", c.json()),
             None => String::new(),
         };
-        let fault = match ledger.and_then(|l| l.read_fault()) {
+        let fault = match read_fault {
             Some(why) => format!(",\"ledger_read_error\":{}", serde_json::Value::from(why)),
             None => String::new(),
         };
@@ -412,6 +420,27 @@ mod tests {
                 && j.contains("\"records\":10")
                 && j.contains("\"head_seq\":9")
         );
+    }
+
+    /// A record that cannot be read back is shown, and `status` stops saying
+    /// `ok` without saying `read_only`, which the updater acts on.
+    #[test]
+    fn regression_ft_1913_health_shows_a_read_fault() {
+        let s = Status::new();
+        let why = "ledger record 7 could not be read back from disk";
+        // not ready yet: still "starting"
+        assert!(s.body(Some(why)).contains("\"status\":\"starting\""));
+        s.set_ready(true);
+        let j: serde_json::Value = serde_json::from_str(&s.body(Some(why))).unwrap();
+        assert_eq!(j["status"], "degraded", "{j}");
+        assert_eq!(j["ledger_read_error"], why, "{j}");
+        let j: serde_json::Value = serde_json::from_str(&s.body(None)).unwrap();
+        assert_eq!(j["status"], "ok", "{j}");
+        assert!(j.get("ledger_read_error").is_none(), "{j}");
+        s.set_read_only("no space left");
+        let j: serde_json::Value = serde_json::from_str(&s.body(Some(why))).unwrap();
+        assert_eq!(j["status"], "read_only", "{j}");
+        assert_eq!(j["ledger_read_error"], why, "{j}");
     }
 
     /// A store that takes its first batch and then fails.

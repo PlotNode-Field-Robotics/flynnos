@@ -439,10 +439,14 @@ pub fn read_fault() -> Option<&'static str> {
 /// Logs a failed read-back and keeps it for `/health`. Only the first is kept
 /// and logged: a failing disk would repeat it on every call.
 fn note_read_fault(da: u64, seq: u64, why: &str) {
-    let text = format!(
+    note_fault(format!(
         "ledger record {seq} (device action DA-{da}) could not be read back from disk: {why}. \
          Check the disk that holds the ledger, then restart the server."
-    );
+    ));
+}
+
+/// Keeps and logs the first thing that could not be read back.
+pub(crate) fn note_fault(text: String) {
     if READ_FAULT.set(text.clone()).is_ok() {
         eprintln!("flynnos: {text}");
     }
@@ -891,7 +895,8 @@ impl View {
         let no = *self.item_claim.get(&item)?;
         let claim = self.claims.get(&no).filter(|c| c.released)?;
         let rc = claim.ended.as_ref()?.meta.rc;
-        let on = self.journal.get(&rc)?.blob.get("wake")?.get("on")?;
+        let wake = self.journal.get(&rc)?.blob.get("wake")?;
+        let on = wake.get("on")?;
         (on.as_str() == Some("flynn")).then_some(no)
     }
 

@@ -7,6 +7,7 @@ use flynnos_items::model::{Comment, View};
 use flynnos_tron::said::{MAX_WORDS_CHARS, ask_entry, owner_labels};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 pub(crate) const REGISTRY: &str = "@said";
 /// The most rows one read gives.
@@ -69,9 +70,9 @@ fn question(q: &Value, said: &Value, max: usize) -> (Value, bool) {
 
 /// Every comment that keeps his words or a round put to him, and sits on a
 /// live item, oldest first.
-fn kept(v: &View) -> Vec<(&Comment, Value, u64)> {
-    // walks every comment on each call; once journal blobs are kept as text,
-    // `j.blob` here must go through `JournalRec`'s blob accessor
+fn kept(v: &View) -> Vec<(&Comment, Rc<Value>, u64)> {
+    // walks every comment on each call: the journal is asked only for the two
+    // member names, and a blob is parsed only for a comment that has one
     let mut all: Vec<&Comment> = v
         .comments
         .values()
@@ -89,15 +90,21 @@ fn kept(v: &View) -> Vec<(&Comment, Value, u64)> {
     for c in &all {
         first.entry(c.meta.rc).or_insert(c.no);
     }
+    // one parsed copy for all the comments of a batch
+    let mut blobs: BTreeMap<u64, Rc<Value>> = BTreeMap::new();
     all.into_iter()
         .filter(|c| v.items.get(&c.item).is_some_and(|i| !i.voided))
         .filter_map(|c| {
-            let kept = &v.journal.get(&c.meta.rc)?.blob;
-            if !kept.has("said") && !kept.has("ask") {
-                return None;
-            }
-            let blob = kept.parse();
-            let at = c.no - first.get(&c.meta.rc)?;
+            let rc = c.meta.rc;
+            let blob = match blobs.get(&rc) {
+                Some(b) => Rc::clone(b),
+                None => {
+                    let b = Rc::new(v.journal.get(&rc)?.blob.parse());
+                    blobs.insert(rc, Rc::clone(&b));
+                    b
+                }
+            };
+            let at = c.no - first.get(&rc)?;
             entry(&blob, "said", at).or_else(|| entry(&blob, "ask", at))?;
             Some((c, blob, at))
         })
@@ -109,7 +116,7 @@ fn kept(v: &View) -> Vec<(&Comment, Value, u64)> {
 fn row(
     v: &View,
     labels: &BTreeMap<u64, String>,
-    (c, blob, at): &(&Comment, Value, u64),
+    (c, blob, at): &(&Comment, Rc<Value>, u64),
     (words_max, q_max): (usize, usize),
     name: &impl Fn(u64) -> String,
     local: &impl Fn(i64) -> String,
