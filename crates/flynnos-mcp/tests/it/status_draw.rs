@@ -75,6 +75,16 @@ impl World {
         self.write(json!([{"op": op, "id": id, "expected_version": v}]));
     }
 
+    /// A work-order step on `id` at its current version.
+    fn step(&self, op: &str, id: &str, args: Value) {
+        let v = self.door().ok("get", json!({"ids":[id]}))["items"][0]["v"].clone();
+        let mut o = json!({"op": op, "id": id, "expected_version": v});
+        for (k, a) in args.as_object().unwrap() {
+            o[k] = a.clone();
+        }
+        self.write(json!([o]));
+    }
+
     fn head(&self) -> u64 {
         self.core.store.read(|v, _| v.last_seq)
     }
@@ -209,11 +219,17 @@ fn an_unmet_line_of_a_work_order_is_a_scope_cut() {
         "task",
         json!({"subject": "wire the bench", "status": "todo"}),
     );
-    w.make(
+    let order = w.make(
         "handoff",
         json!({"objective": "wire it", "remaining": ["fit the fuse", "add the label"],
-            "receiver": "any", "item": id, "state": "returned", "result": "partial",
-            "returned": [{"n": 1, "met": true}, {"n": 2, "met": false, "why": "no label stock"}]}),
+            "receiver": "any", "item": id}),
+    );
+    w.step("accept_handoff", &order, json!({"understood": "wire it"}));
+    w.step(
+        "return_work",
+        &order,
+        json!({"result": "partial",
+            "lines": [{"n": 1, "met": true}, {"n": 2, "met": false, "why": "no label stock"}]}),
     );
     let s = w.get("@status");
     assert_eq!(
