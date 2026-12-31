@@ -18,7 +18,7 @@
     digest.focus
       ? [
           { key: 'asks', label: 'Your asks', group: digest.focus.asks, lane: '' },
-          { key: 'needs', label: 'Needs you', group: { total: digest.needs_flynn.total, rows: digest.needs_flynn.rows.filter((r) => !r.cleared) }, lane: 'needs' },
+          { key: 'needs', label: 'Needs you', group: digest.needs_flynn, lane: 'needs' },
           { key: 'doing', label: 'In progress', group: digest.focus.doing, lane: 'progress' },
           { key: 'waiting', label: 'Blocked or waiting', group: digest.focus.waiting, lane: 'waiting' },
         ]

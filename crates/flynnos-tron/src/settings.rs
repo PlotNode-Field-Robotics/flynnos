@@ -57,6 +57,8 @@ pub(crate) struct Settings {
     seen: BTreeMap<String, BTreeMap<u64, u32>>,
     /// user -> item -> the newest comment number that user saw
     talk: BTreeMap<String, BTreeMap<u64, u64>>,
+    /// user -> item -> the newest claim released to Flynn that user saw
+    asks: BTreeMap<String, BTreeMap<u64, u64>>,
     /// user -> (ledger position, when it was marked) of the Portal's mark
     portal_seen: BTreeMap<String, (u64, i64)>,
 }
@@ -117,6 +119,9 @@ impl Settings {
             if let Some(no) = m.get(2).and_then(Value::as_u64) {
                 self.merge_talk(user, id, no);
             }
+            if let Some(no) = m.get(3).and_then(Value::as_u64) {
+                self.merge_ask(user, id, no);
+            }
         }
         self.merge(user, &marks);
     }
@@ -130,6 +135,12 @@ impl Settings {
         if head > e.0 {
             *e = (head, at_ms);
         }
+    }
+
+    fn merge_ask(&mut self, user: &str, id: u64, no: u64) {
+        let m = self.asks.entry(user.to_owned()).or_default();
+        let e = m.entry(id).or_insert(0);
+        *e = (*e).max(no);
     }
 
     fn merge_talk(&mut self, user: &str, id: u64, no: u64) {
@@ -249,6 +260,15 @@ fn seen_row(view: &View, user: &str, id: u64, seen: Option<u32>) -> Option<SeenR
     })
 }
 
+/// What the caller was shown of an item, when it says: a mark covers no more
+/// than that. `comments`: the newest comment number; `claims`: the newest
+/// claim released to Flynn.
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub(crate) comments: BTreeMap<u64, u64>,
+    pub(crate) claims: BTreeMap<u64, u64>,
+}
+
 impl<S: disc::Store> Tron<S>
 where
     S::Error: std::fmt::Debug,
@@ -266,7 +286,7 @@ where
         who: &Principal,
         marks: &[(u64, Option<u32>)],
     ) -> Result<SeenOut, Failure> {
-        let shown = BTreeMap::new();
+        let shown = Shown::default();
         self.mark_seen_with(who, marks, &shown, MAX_SEEN_MARKS, serde_json::Map::new())
     }
 
@@ -276,7 +296,7 @@ where
         &self,
         who: &Principal,
         marks: &[(u64, Option<u32>)],
-        shown: &BTreeMap<u64, u64>,
+        shown: &Shown,
         cap: usize,
         extra: serde_json::Map<String, Value>,
     ) -> Result<SeenOut, Failure> {
@@ -298,6 +318,8 @@ where
         // per item, the newest comment the mark covers: the one the caller was
         // shown, else the newest there is now
         let mut talk: BTreeMap<u64, u64> = BTreeMap::new();
+        // and the newest release to Flynn it covers, the same way
+        let mut asks: BTreeMap<u64, u64> = BTreeMap::new();
         let wanted: Vec<(u64, u32)> = self.reader.read(|v, _| {
             for (id, _) in marks {
                 let newest = v
@@ -305,9 +327,14 @@ where
                     .get(id)
                     .and_then(|c| c.last())
                     .map_or(0, |c| c.no);
-                let no = shown.get(id).map_or(newest, |n| (*n).min(newest));
+                let no = shown.comments.get(id).map_or(newest, |n| (*n).min(newest));
                 if no > 0 {
                     talk.insert(*id, no);
+                }
+                let newest = v.released_for_flynn(*id).unwrap_or(0);
+                let no = shown.claims.get(id).map_or(newest, |n| (*n).min(newest));
+                if no > 0 {
+                    asks.insert(*id, no);
                 }
             }
             let mut out = Vec::new();
@@ -348,11 +375,13 @@ where
         }
         let have = st.seen.get(&user);
         let heard = st.talk.get(&user);
+        let waited = st.asks.get(&user);
         let mut moving: BTreeMap<u64, u32> = BTreeMap::new();
         for (id, ver) in &wanted {
             let cur = have.and_then(|m| m.get(id)).copied().unwrap_or(0);
             let new_talk = talk.get(id) > heard.and_then(|m| m.get(id));
-            if *ver > cur || new_talk {
+            let new_ask = asks.get(id) > waited.and_then(|m| m.get(id));
+            if *ver > cur || new_talk || new_ask {
                 let e = moving.entry(*id).or_insert(0);
                 *e = (*e).max(*ver);
             }
@@ -365,9 +394,10 @@ where
                 "user": user,
                 "marks": moving
                     .iter()
-                    .map(|(id, v)| match talk.get(id) {
-                        Some(no) => json!([display(*id), v, no]),
-                        None => json!([display(*id), v]),
+                    .map(|(id, v)| match (talk.get(id), asks.get(id)) {
+                        (talk, Some(ask)) => json!([display(*id), v, talk, ask]),
+                        (Some(no), None) => json!([display(*id), v, no]),
+                        (None, None) => json!([display(*id), v]),
                     })
                     .collect::<Vec<_>>(),
             });
@@ -382,6 +412,9 @@ where
             for (id, _) in &list {
                 if let Some(no) = talk.get(id) {
                     st.merge_talk(&user, *id, *no);
+                }
+                if let Some(no) = asks.get(id) {
+                    st.merge_ask(&user, *id, *no);
                 }
             }
             st.merge(&user, &list);
@@ -467,7 +500,7 @@ where
             });
         }
         // one batch, all or nothing
-        let shown = BTreeMap::new();
+        let shown = Shown::default();
         self.mark_seen_with(who, &ids, &shown, MAX_SEEN_BATCH, serde_json::Map::new())
     }
 
@@ -475,6 +508,12 @@ where
     /// cleared notice returns on a later comment).
     pub fn seen_comments(&self, user: &str) -> BTreeMap<u64, u64> {
         self.settings().talk.get(user).cloned().unwrap_or_default()
+    }
+
+    /// The newest release to Flynn `user` has seen, per item, as its claim
+    /// number: a cleared notice returns on a later one.
+    pub fn seen_waits(&self, user: &str) -> BTreeMap<u64, u64> {
+        self.settings().asks.get(user).cloned().unwrap_or_default()
     }
 
     /// `user`'s seen markers (item -> version).

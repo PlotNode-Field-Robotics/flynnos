@@ -35,10 +35,9 @@ const held = new SvelteMap<string, Held>();
 
 function drop(id: string) {
   const w = light.digest?.needs_flynn;
-  const row = w?.rows.find((r) => r.id === id);
-  if (!w || !row) return;
+  if (!w?.rows.some((r) => r.id === id)) return;
   w.rows = w.rows.filter((r) => r.id !== id);
-  if (!row.cleared) w.total -= 1;
+  w.total -= 1;
 }
 
 /** Take an item's Undo away and give back what was held for it. */

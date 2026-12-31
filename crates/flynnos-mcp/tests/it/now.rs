@@ -258,10 +258,7 @@ fn people_never_appear_and_get_now_gives_the_same_board() {
     );
     assert_eq!(b["rows"].as_array().unwrap().len(), 1, "{all}");
     // under the store's lock, the same board and no deadlock
-    let under = r
-        .core
-        .store
-        .read(|v, now| board_of(&r.core, v, now, &Default::default()));
+    let under = r.core.store.read(|v, now| board_of(&r.core, v, now));
     assert_eq!(under, b);
     let got = r.ok("get", json!({"ids":["@now"]}));
     assert_eq!(got["items"][0]["fields"], b, "{got}");

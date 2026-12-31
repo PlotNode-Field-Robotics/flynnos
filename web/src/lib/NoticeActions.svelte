@@ -57,12 +57,14 @@
 </script>
 
 <div class="acts" role="group" aria-label={`Actions for ${row.id}`}>
+  {#if row.acts !== 'open'}
   {#if toAnswer}
     <button type="button" class="btn btn-primary" disabled={busy} aria-expanded={panel === 'answer'} onclick={() => toggle('answer')}>Answer</button>
-  {:else}
+  {:else if !row.acts}
     <button type="button" class="btn btn-primary" disabled={busy} onclick={() => markDone(row)}>Done</button>
   {/if}
   <button type="button" class="btn" disabled={busy} aria-expanded={panel === 'later'} onclick={() => toggle('later')}>Not now</button>
+  {/if}
   <a class="btn btn-quiet" href={itemHref(row.id)} onclick={open}>Open</a>
 </div>
 

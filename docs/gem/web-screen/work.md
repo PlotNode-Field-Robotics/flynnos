@@ -14,7 +14,7 @@ Work answers "where are we" without opening Claude. It lists open tickets in gro
 ## What you can do
 
 - **See who is working.** Working now lists each hold an agent has taken on tickets: the agent, its session, the tickets it holds, and how many minutes the hold has left. Other sessions leave those tickets alone until it ends.
-- **See what needs you.** Waiting on Flynn lists what waits for your answer or decision, the same list Home, Notifications and Now show.
+- **See what needs you.** Waiting on Flynn lists what waits for your answer or decision, the same list Home and Now show, and Notifications apart from what you cleared there.
 - **See what is stuck.** Blocked lists tickets that cannot start, each with the open ticket it waits on. A blocker you may not see is counted as "And N more blockers not shown here", never named.
 - **See what to do next.** Next up lists open tickets that nothing blocks, nobody holds, and that have no open ticket under them, most urgent first. This is the same order Claude's own brief uses.
 - **See dates.** Overdue and Due soon list tickets with their due dates.

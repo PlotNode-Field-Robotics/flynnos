@@ -179,7 +179,7 @@ where
         return None;
     }
     // needs lane 3B
-    let board = board_of(core, cx.v, cx.now, cx.marks);
+    let board = board_of(core, cx.v, cx.now);
     let by_work: BTreeMap<&str, &Value> = board["rows"]
         .as_array()
         .into_iter()

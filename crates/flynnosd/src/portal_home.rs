@@ -32,7 +32,7 @@ use flynnos_devices::health::{Board, Level, State};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, FieldMap, ItemState, Meta, View};
 use flynnos_items::schema::{Schema, is_sensitive};
-use flynnos_mcp::waiting::{Marks, OWNER, on_flynn};
+use flynnos_mcp::waiting::{Marks, OWNER, in_lane, on_flynn};
 use flynnos_portal_api::{BuildInfo, CaughtUpError, DigestQuery, HomeSource};
 use flynnos_tickets::computed::{group_of, names_owner};
 use flynnos_tickets::kinds::{self, Group, is_ticket, parent_code};
@@ -413,7 +413,7 @@ fn status_back(it: &ItemState) -> Option<String> {
 /// the version to write against, what he has to do, since when, the status to
 /// hand it back in, and an asked question's choices. A field the kind marks
 /// sensitive is never read.
-fn add_waiting_detail(v: &View, schema: &dyn Schema, marks: &Marks, row: &mut Value) {
+fn add_waiting_detail(v: &View, schema: &dyn Schema, marks: &Marks, row: &mut Value, now: i64) {
     let Some((n, it)) = row
         .get("id")
         .and_then(Value::as_str)
@@ -431,6 +431,28 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, marks: &Marks, row: &mut Va
         .map_or(0, |c| c.no);
     if talk > 0 {
         row["comment_no"] = json!(talk);
+    }
+    // what the buttons can do: "Done" takes his name off `waiting_on`, so a
+    // ticket that only a release hands him has none; another kind only opens
+    if !is_ticket(&it.kind) {
+        row["acts"] = json!("open");
+    } else if !in_lane(v, schema, it, now) {
+        row["acts"] = json!("later");
+    }
+    if let Some(no) = v.released_for_flynn(n) {
+        row["wait_no"] = json!(no);
+        let then = v
+            .claims
+            .get(&no)
+            .and_then(|c| c.ended.as_ref())
+            .and_then(|e| v.journal.get(&e.meta.rc))
+            .and_then(|j| j.blob.get("wake")?.get("then")?.as_str());
+        if let Some(then) = then {
+            row["ask"] = json!(clip_words(
+                &flynnos_items::ids::scrub_person_ids(then),
+                MAX_TITLE
+            ));
+        }
     }
     if marks.cleared(v, it) {
         row["cleared"] = json!(true);
@@ -497,29 +519,27 @@ fn focus(v: &View, schema: &dyn Schema, now: i64) -> Value {
     json!({"asks": group(asks), "doing": group(doing), "waiting": group(waiting)})
 }
 
-/// What needs the owner ([`on_flynn`], the answer Now, Work and the brief
-/// give) and the open loops. The rows also carry what he cleared, marked, so
-/// the bell can show it again; `total` does not count those.
+/// What needs the owner ([`on_flynn`], the list Now, Work and the brief give)
+/// and the open loops. A row he cleared is marked, for the bell, and counts
+/// here like any other; every one of them is sent, so the bell can say how
+/// many and show them.
 fn needs_and_loops(v: &View, schema: &dyn Schema, marks: &Marks, now: i64) -> (Value, Value) {
-    let on = on_flynn(v, schema, now, marks);
-    let shown = |ids: &[u64]| {
-        let asked: Vec<Value> = ids.iter().map(|n| json!({"id": display(*n)})).collect();
-        clean_needs(v, schema, &asked).0
-    };
-    let mut rows = shown(&on.waiting);
+    let asked: Vec<Value> = on_flynn(v, schema, now)
+        .into_iter()
+        .map(|n| json!({"id": display(n)}))
+        .collect();
+    let (mut rows, _) = clean_needs(v, schema, &asked);
     let total = rows.len();
-    rows.truncate(MAX_ROWS);
-    let mut cleared = shown(&on.cleared);
-    cleared.truncate(MAX_ROWS);
-    rows.append(&mut cleared);
-    rows.sort_by_key(|r| {
-        r["id"]
-            .as_str()
-            .and_then(|s| flynnos_items::plan::parse_id(schema, s).ok())
-    });
     for r in &mut rows {
-        add_waiting_detail(v, schema, marks, r);
+        add_waiting_detail(v, schema, marks, r, now);
     }
+    let mut open = 0;
+    rows.retain(|r| {
+        r["cleared"] == json!(true) || {
+            open += 1;
+            open <= MAX_ROWS
+        }
+    });
     let mut loops: Vec<(i64, u64, Value)> = v
         .items
         .iter()
@@ -1538,12 +1558,11 @@ mod tests {
         assert_eq!(rows[0]["back"], "doing");
         assert_eq!(rows[0]["v"], "v:3");
         assert!(rows[0].get("cleared").is_none());
-        // clearing its notice marks the row and takes it off the count; the item
-        // is not changed
+        // clearing its notice marks the row and changes neither the count nor the item
         let flynn = Principal::web_human(OWNER, "portal:s-test-1");
         t.mark_seen(&flynn, &[(1, Some(3))]).unwrap();
         let needs = home(&t).digest(&DigestQuery::default())["needs_flynn"].clone();
-        assert_eq!(needs["total"], 0);
+        assert_eq!(needs["total"], 1);
         assert_eq!(needs["rows"][0]["cleared"], true);
         assert_eq!(needs["rows"][0]["v"], "v:3");
         // a later change brings the notice back

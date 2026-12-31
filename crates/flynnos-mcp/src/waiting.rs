@@ -1,15 +1,20 @@
-//! What waits on Flynn: the one answer behind Home, the bell, Now, Work and
-//! the brief's `needs_flynn` (FT-2022).
+//! What waits on Flynn: the one list behind Home, Now, Work, the brief's
+//! `needs_flynn`, the bell and Home Assistant's count (FT-2022).
 //!
-//! An item waits when it is in the tickets' `needs_flynn` lane, or a session
-//! released it with a typed wait on him (3A) that the lane does not show.
-//! "Not now" (a later `start`) and a parked idea are not waits. A notice he
-//! cleared is not one either, until the item changes or gets a comment.
+//! A ticket waits when it is in the tickets' `needs_flynn` lane, or was
+//! released with a typed wait on him (3A) that the lane does not show. An item
+//! of another kind waits when it names him or was released so. "Not now" (a
+//! later `start`) and a parked idea are not waits.
+//!
+//! A notice he cleared still waits: only the bell and the notifications page
+//! leave it out ([`Marks`]).
 
 use crate::wait::typed_on_flynn;
 use flynnos_items::ids::display;
-use flynnos_items::model::{ItemState, View};
-use flynnos_items::schema::Schema;
+use flynnos_items::model::{HIDDEN_KINDS, ItemState, View};
+use flynnos_items::schema::{Schema, is_sensitive};
+use flynnos_tickets::computed::waits_on_owner;
+use flynnos_tickets::kinds::is_ticket;
 use flynnos_tron::Tron;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,6 +28,7 @@ const LANE: &str = "needs_flynn";
 pub struct Marks {
     versions: BTreeMap<u64, u32>,
     comments: BTreeMap<u64, u64>,
+    waits: BTreeMap<u64, u64>,
 }
 
 impl Marks {
@@ -35,60 +41,82 @@ impl Marks {
         Marks {
             versions: tron.seen(OWNER),
             comments: tron.seen_comments(OWNER),
+            waits: tron.seen_waits(OWNER),
         }
     }
 
-    /// Did he clear `it` at the version and the comment it is at now?
+    /// Did he clear `it` as it is now: this version, this comment, and this
+    /// release to him? A release changes neither of the first two.
     pub fn cleared(&self, v: &View, it: &ItemState) -> bool {
         let talk = v
             .comments
             .get(&it.id)
             .and_then(|c| c.last())
             .map_or(0, |c| c.no);
+        let asked = v.released_for_flynn(it.id).unwrap_or(0);
         self.versions.get(&it.id).is_some_and(|m| *m >= it.version)
             && self.comments.get(&it.id).copied().unwrap_or(0) >= talk
+            && self.waits.get(&it.id).copied().unwrap_or(0) >= asked
     }
 }
 
-/// Item numbers, each list in id order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OnFlynn {
-    pub waiting: Vec<u64>,
-    /// Would wait, but he cleared the notice.
-    pub cleared: Vec<u64>,
+/// Is it in the tickets' lane of what needs him? The lane is worked out only
+/// for one that could be: the full computation is not cheap.
+pub fn in_lane(v: &View, schema: &dyn Schema, it: &ItemState, now: i64) -> bool {
+    let asked =
+        it.kind == "question" && it.fields.get("status").and_then(Value::as_str) == Some("asked");
+    (asked || waits_on_owner(it))
+        && schema
+            .computed(v, it, now)
+            .get("lane")
+            .and_then(Value::as_str)
+            == Some(LANE)
 }
 
-fn in_lane(v: &View, schema: &dyn Schema, it: &ItemState, now: i64) -> bool {
-    schema
-        .computed(v, it, now)
-        .get("lane")
-        .and_then(Value::as_str)
-        == Some(LANE)
+fn waits(v: &View, schema: &dyn Schema, it: &ItemState, now: i64) -> bool {
+    if !is_ticket(&it.kind) {
+        return waits_on_owner(it) || typed_on_flynn(v, it.id);
+    }
+    in_lane(v, schema, it, now)
+        || (typed_on_flynn(v, it.id) && {
+            // the lane's own rules (put off, parked) for a typed wait too
+            let mut as_if = it.clone();
+            as_if.fields.insert("waiting_on".into(), json!("owner"));
+            in_lane(v, schema, &as_if, now)
+        })
 }
 
-pub fn on_flynn(v: &View, schema: &dyn Schema, now: i64, marks: &Marks) -> OnFlynn {
-    let mut out = OnFlynn::default();
-    for (&id, it) in &v.items {
-        if it.voided || it.closed.is_some() {
-            continue;
+/// Everything that waits on him, as item numbers in id order.
+pub fn on_flynn(v: &View, schema: &dyn Schema, now: i64) -> Vec<u64> {
+    v.items
+        .values()
+        .filter(|it| !it.voided && it.closed.is_none())
+        .filter(|it| {
+            !HIDDEN_KINDS.contains(&it.kind.as_str()) && schema.hidden_unless(it).is_none()
+        })
+        .filter(|it| waits(v, schema, it, now))
+        .map(|it| it.id)
+        .collect()
+}
+
+/// A row as the tickets plugin writes one, for anything on the list.
+fn row(schema: &dyn Schema, it: &ItemState) -> Value {
+    let spec = schema.kind(&it.kind);
+    let title = ["subject", "title", "name"].iter().find_map(|f| {
+        if spec.is_some_and(|k| k.field(f).is_some_and(|s| is_sensitive(&s.ty))) {
+            return None;
         }
-        let waits = in_lane(v, schema, it, now)
-            || (typed_on_flynn(v, id) && {
-                // the lane's own rules (put off, parked) for a typed wait too
-                let mut as_if = it.clone();
-                as_if.fields.insert("waiting_on".into(), json!("owner"));
-                in_lane(v, schema, &as_if, now)
-            });
-        if !waits {
-            continue;
-        }
-        if marks.cleared(v, it) {
-            out.cleared.push(id);
-        } else {
-            out.waiting.push(id);
+        it.fields.get(*f).filter(|x| x.is_string())
+    });
+    let mut r = json!({"id": display(it.id), "kind": it.kind, "title": title});
+    if it.kind == "question" {
+        for f in ["choices", "recommendation"] {
+            if let Some(x) = it.fields.get(f) {
+                r[f] = x.clone();
+            }
         }
     }
-    out
+    r
 }
 
 /// The schema's brief sections with `needs_flynn` as [`on_flynn`] has it.
@@ -98,38 +126,20 @@ pub fn brief_sections(
     now: i64,
     limit: usize,
     since: Option<u64>,
-    marks: &Marks,
 ) -> serde_json::Map<String, Value> {
     let mut m = schema.brief(v, now, limit, since);
-    let on = on_flynn(v, schema, now, marks);
-    let listed = m.get("needs_flynn_total").and_then(Value::as_u64);
-    // nothing cleared and nothing added: the plugin's own section stands
-    if on.cleared.is_empty() && listed == Some(on.waiting.len() as u64) {
+    let on = on_flynn(v, schema, now);
+    // the list only adds to the lane, so an equal count is the same list
+    if m.get("needs_flynn_total").and_then(Value::as_u64) == Some(on.len() as u64) {
         return m;
     }
-    let all = schema.brief(v, now, usize::MAX, None);
-    let theirs: BTreeMap<&str, &Value> = all
-        .get("needs_flynn")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|r| Some((r["id"].as_str()?, r)))
-        .collect();
     let rows: Vec<Value> = on
-        .waiting
         .iter()
         .take(limit)
-        .filter_map(|id| {
-            let named = display(*id);
-            if let Some(r) = theirs.get(named.as_str()) {
-                return Some((*r).clone());
-            }
-            let it = v.items.get(id)?;
-            let title = it.fields.get("subject").cloned();
-            Some(json!({"id": named, "kind": it.kind, "title": title}))
-        })
+        .filter_map(|id| v.items.get(id))
+        .map(|it| row(schema, it))
         .collect();
-    m.insert("needs_flynn_total".into(), json!(on.waiting.len()));
+    m.insert("needs_flynn_total".into(), json!(on.len()));
     m.insert("needs_flynn".into(), Value::Array(rows));
     m
 }

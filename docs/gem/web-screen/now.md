@@ -13,7 +13,7 @@ Now answers "what is happening, and what is stuck" in one look, without asking a
 
 ## What you can do
 
-- **See what needs you.** "Waiting on you" counts what waits for you, the same list Home, Work and Notifications show, says how many tickets your answers free, and lists each one. Proposed rules and procedures add one row, such as "3 rules wait for your yes", which opens them on Home. A question you parked or put off, and a notice you cleared, are not counted.
+- **See what needs you.** "Waiting on you" counts what waits for you, the same list Home and Work show, says how many tickets your answers free, and lists each one. Proposed rules and procedures add one row, such as "3 rules wait for your yes", which opens them on Home. A question you parked or put off is not counted. Clearing a notice does not change this count.
 - **See who is working.** Working has one row for each session: the ticket it is on, its role and model, when it last changed something and what it holds.
 - **See why something is not moving.** Each row says what it waits for, since when, and what happens next: you, another ticket, tests, a review, a merge, going live, a device job, a helper, or a set time.
 - **Spot what is stuck.** A red row waits on nothing, or waits on something that is already done. A row that waits on nothing says what is known, such as "No news for 3 hours". Red rows are listed first.

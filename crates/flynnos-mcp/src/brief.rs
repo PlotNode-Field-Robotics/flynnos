@@ -1384,10 +1384,8 @@ where
 
         // ---- everything the read model gives, under one read
         let limit = req.limit;
-        let marks = crate::waiting::Marks::read(&self.tron);
         let mut g = self.store.read(|v, now| {
             self.gather(
-                &marks,
                 v,
                 now,
                 req,
@@ -2385,7 +2383,6 @@ where
     #[allow(clippy::too_many_arguments)]
     fn gather(
         &self,
-        marks: &crate::waiting::Marks,
         v: &View,
         now: i64,
         req: &Req,
@@ -2562,7 +2559,7 @@ where
         let head_text = marker_text(head_marker(v));
         // `m:none` means from the very start: no basis for the plugin sections
         let since = basis.filter(|s| *s != BEFORE_FIRST);
-        let sections = crate::waiting::brief_sections(v, &*schema, now, limit, since, marks);
+        let sections = crate::waiting::brief_sections(v, &*schema, now, limit, since);
         // legacy: the last 40 events when there is no basis
         let lo = basis.map_or_else(|| marker.saturating_sub(39), first_unseen);
         let floor = lo.saturating_sub(1);

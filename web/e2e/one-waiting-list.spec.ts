@@ -49,6 +49,12 @@ test('regression_2022_rules_wait_on_him: Home, the bell and Now count the rules 
   await main.getByRole('link', { name: '3 rules wait for your yes' }).click();
   await expect(page.getByRole('heading', { name: /Rules waiting for you/ })).toBeInViewport();
 
+  await page.goto('/work');
+  const waitingBlock = page.getByRole('region', { name: 'Waiting on Flynn' });
+  await expect(waitingBlock.getByRole('link', { name: '3 rules wait for your yes' })).toBeVisible();
+  await expect(waitingBlock).not.toContainText('Nothing is waiting on you');
+  await page.goto('/now');
+
   const nav = await openMenu(page);
   await nav.getByRole('button', { name: /Notifications/ }).click();
   const list = page.getByRole('region', { name: 'Notifications' });
@@ -91,4 +97,29 @@ test('regression_2022_rule_page_in_plain_words', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('RL-901 Synthetic rule: keep the made-up lamp off at night.');
   await expect(page.locator('[data-field="state"]')).toHaveText('Waits for your yes');
   await expect(page.locator('[data-field="goes_live"]')).toHaveText('Live as soon as you confirm');
+});
+
+test('regression_2022_cleared_rows_still_wait, and no button that does nothing', async ({ page }) => {
+  const state = waiting(undefined);
+  const row = (id: string, more: object) => ({ id, kind: 'task', title: `Synthetic ${id}`, v: 'v:1', ...more });
+  (state.home.digest as Record<string, unknown>).needs_flynn = {
+    total: 3,
+    rows: [row('FT-901', { cleared: true }), row('FT-902', { acts: 'later', wait_no: 4 }), row('FT-903', { acts: 'open' })],
+  };
+  await mockApi(page, state);
+  await page.goto('/');
+  const needs = page.locator('[data-focus="needs"]');
+  await expect(needs.getByRole('heading')).toHaveText('Needs you 3');
+  await expect(needs).toContainText('Synthetic FT-901');
+
+  const nav = await openMenu(page);
+  await nav.getByRole('button', { name: /Notifications/ }).click();
+  const list = page.getByRole('region', { name: 'Notifications' });
+  await expect(list).toContainText('1 cleared from this list, still waiting.');
+  const later = list.getByRole('group', { name: 'Actions for FT-902' });
+  await expect(later.getByRole('button', { name: 'Not now' })).toBeVisible();
+  await expect(later.getByRole('button', { name: 'Done' })).toHaveCount(0);
+  const open = list.getByRole('group', { name: 'Actions for FT-903' });
+  await expect(open.getByRole('link', { name: 'Open' })).toBeVisible();
+  await expect(open.getByRole('button')).toHaveCount(0);
 });

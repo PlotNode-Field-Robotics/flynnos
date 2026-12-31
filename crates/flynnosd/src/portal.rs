@@ -947,7 +947,7 @@ pub fn start(
                 rt.tron.reader(),
             )))
             // the work overview (stage 6): one index over the ledger
-            .with_work(Arc::new(StoreWork::new(Arc::clone(&rt.tron))))
+            .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
             // the "Now" board: the same one `get @now` gives
             .with_now(Arc::new(crate::portal_now::StoreNow::new(
                 crate::portal_now::core_for(rt),

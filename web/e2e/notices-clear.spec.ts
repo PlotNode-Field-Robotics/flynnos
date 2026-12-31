@@ -31,13 +31,7 @@ async function start(page: Page, targets: Obj[] = []) {
     writes.push(env);
     const op = env.ops?.[0];
     if (op?.op !== 'mark_seen') return route.fallback();
-    // as the server does: a cleared row is marked and leaves the total
-    const needs = (state.home.digest as Obj).needs_flynn;
-    for (const r of needs.rows) {
-      if (r.cleared || op.items[r.id] !== r.v) continue;
-      r.cleared = true;
-      needs.total -= 1;
-    }
+    for (const r of (state.home.digest as Obj).needs_flynn.rows) if (op.items[r.id] === r.v) r.cleared = true;
     return route.fulfill({ json: { ok: true, moved: Object.keys(op.items).length } });
   });
   await page.goto('/notes');

@@ -120,8 +120,6 @@ pub struct PackCx<'a> {
     pub since: Option<u64>,
     pub resumed: bool,
     pub budget: usize,
-    /// His cleared notices, read before the store was.
-    pub marks: &'a crate::waiting::Marks,
 }
 
 /// The parts that have something to say, by their key in the pack, in pack
@@ -663,7 +661,6 @@ where
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|f| !f.is_empty());
-    let marks = crate::waiting::Marks::read(&core.tron);
     let read = core.store.read(|v, now| {
         let order = order_of(v, order_no)?;
         let focus = asked_focus
@@ -697,7 +694,6 @@ where
             since,
             resumed,
             budget,
-            marks: &marks,
         };
         let said_cx = PackCx {
             since: if afresh { None } else { since },

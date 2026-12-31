@@ -1,6 +1,6 @@
-// Clearing a notice (FT-2022): it leaves the list and the ticket is not
-// closed, put off or edited. It no longer counts as waiting on him until the
-// item changes or gets a comment (crates/flynnos-mcp waiting.rs). For a waiting item the server keeps it (a `mark_seen` marker at the
+// Clearing a notice (FT-2022): it leaves the list and nothing else happens.
+// The ticket is not closed, put off or edited, and every count keeps counting
+// it. For a waiting item the server keeps it (a `mark_seen` marker at the
 // version shown, so it is the same on every device and a later change shows it
 // again). A marker only moves forward, so it is written after the time for an
 // Undo, and is kept here until then so that a reload does not lose it. A row
@@ -22,14 +22,16 @@ interface Kept {
   pending: Record<string, string>;
   /** The newest comment seen on each of those: id -> number. */
   talk: Record<string, number>;
+  /** The release to him each of those showed: id -> claim number. */
+  waits: Record<string, number>;
 }
 
 function load(): Kept {
   try {
     const o = JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Kept>;
-    return { here: o.here ?? {}, pending: o.pending ?? {}, talk: o.talk ?? {} };
+    return { here: o.here ?? {}, pending: o.pending ?? {}, talk: o.talk ?? {}, waits: o.waits ?? {} };
   } catch {
-    return { here: {}, pending: {}, talk: {} };
+    return { here: {}, pending: {}, talk: {}, waits: {} };
   }
 }
 
@@ -41,7 +43,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 
 function save() {
   try {
-    localStorage.setItem(KEY, JSON.stringify({ here: cleared.here, pending: cleared.pending, talk: cleared.talk }));
+    localStorage.setItem(KEY, JSON.stringify({ here: cleared.here, pending: cleared.pending, talk: cleared.talk, waits: cleared.waits }));
   } catch {
     // no storage: the clear lasts as long as the page
   }
@@ -56,7 +58,7 @@ function mark(n: Notice): string {
 
 export function isCleared(n: Notice): boolean {
   const i = n.item;
-  if (i?.v) return i.cleared === true || (cleared.pending[i.id] === i.v && cleared.talk[i.id] === (i.comment_no ?? 0));
+  if (i?.v) return i.cleared === true || (cleared.pending[i.id] === i.v && cleared.talk[i.id] === (i.comment_no ?? 0) && (cleared.waits[i.id] ?? 0) === (i.wait_no ?? 0));
   return cleared.here[n.key] === mark(n);
 }
 
@@ -67,6 +69,8 @@ export function clear(rows: Notice[]) {
       cleared.pending[n.item.id] = n.item.v;
       // 0: no comment yet, so one made before the write still shows the row
       cleared.talk[n.item.id] = n.item.comment_no ?? 0;
+      if (n.item.wait_no) cleared.waits[n.item.id] = n.item.wait_no;
+      else delete cleared.waits[n.item.id];
     } else cleared.here[n.key] = mark(n);
     batch.push(n.key);
   }
@@ -82,6 +86,7 @@ export function undoClear() {
     delete cleared.here[key];
     delete cleared.pending[key.slice('item:'.length)];
     delete cleared.talk[key.slice('item:'.length)];
+    delete cleared.waits[key.slice('item:'.length)];
   }
   batch = [];
   cleared.undo = 0;
@@ -96,16 +101,12 @@ export async function commit() {
   const items = { ...cleared.pending };
   if (Object.keys(items).length === 0) return;
   const comments = Object.fromEntries(Object.entries(cleared.talk).filter(([id]) => id in items));
-  const op = { op: 'mark_seen', items, ...(Object.keys(comments).length > 0 ? { comments } : {}) };
+  const claims = Object.fromEntries(Object.entries(cleared.waits).filter(([id]) => id in items));
+  const op = { op: 'mark_seen', items, ...(Object.keys(comments).length > 0 ? { comments } : {}), ...(Object.keys(claims).length > 0 ? { claims } : {}) };
   const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [op], idempotency_key: `bell-clear-${crypto.randomUUID()}` };
   try {
     await confirmed(postJson<unknown>('/command', env));
-    const w = light.digest?.needs_flynn;
-    for (const r of w?.rows ?? []) {
-      if (!w || r.cleared || items[r.id] !== r.v || comments[r.id] !== (r.comment_no ?? 0)) continue;
-      r.cleared = true;
-      w.total -= 1;
-    }
+    for (const r of light.digest?.needs_flynn.rows ?? []) if (items[r.id] === r.v && comments[r.id] === (r.comment_no ?? 0) && (claims[r.id] ?? 0) === (r.wait_no ?? 0)) r.cleared = true;
   } catch (e) {
     cleared.failed = `Not cleared. ${failText(e)}`;
     void reloadLight();
@@ -114,6 +115,7 @@ export async function commit() {
     if (cleared.pending[id] !== v) continue;
     delete cleared.pending[id];
     delete cleared.talk[id];
+    delete cleared.waits[id];
   }
   save();
 }

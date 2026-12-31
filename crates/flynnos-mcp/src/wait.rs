@@ -19,7 +19,7 @@ use flynnos_items::model::{
 };
 use flynnos_periscope::{EventKind, Periscope};
 use flynnos_platform::HomeZone;
-use flynnos_tickets::computed::waits_on_owner;
+use flynnos_tickets::computed::{lane_of, waits_on_owner};
 use flynnos_tron::Principal;
 use flynnos_tron::interim::reach::{job_in_view, parse_job};
 use rmcp::model::CallToolResult;
@@ -487,7 +487,9 @@ struct Stated {
 
 /// The wait the ledger records for `ticket`. The newest statement wins,
 /// however it was written.
-fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<Stated> {
+/// `asks_replace`: does a question put in front of it later, still open, take
+/// the place of what was stated?
+fn recorded(v: &View, ticket: u64, it: &ItemState, asks_replace: bool) -> Option<Stated> {
     let claim = v.item_claim.get(&ticket).and_then(|n| v.claims.get(n));
     // the release of the newest claim: a later claim ends an older wait
     let released = claim
@@ -521,7 +523,8 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<Stated> {
         });
     let newest = released.into_iter().chain(noted).max_by_key(|s| s.seq);
     // a later write of what it waits on, or a later question, replaces it
-    let later = restated(it).max(asked_at(v, ticket));
+    let asked = if asks_replace { asked_at(v, ticket) } else { 0 };
+    let later = restated(it).max(asked);
     if let Some(s) = newest.filter(|s| s.seq > later) {
         return Some(s);
     }
@@ -573,28 +576,35 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<Stated> {
     stated(other, since, 0)
 }
 
-/// Is `ticket` released with a typed wait on Flynn that still stands, and
-/// that names no question (a question is listed for itself)? Only a typed
-/// wait has a `then`.
-pub(crate) fn typed_on_flynn(v: &View, ticket: u64) -> bool {
+/// Is `item` released with a typed wait on Flynn that still stands? Not when
+/// a question it waits on is listed for itself, or he put that one off; a
+/// question nobody asked leaves the item to be listed.
+pub(crate) fn typed_on_flynn(v: &View, item: u64) -> bool {
     let Some(it) = v
         .items
-        .get(&ticket)
+        .get(&item)
         .filter(|i| i.closed.is_none() && !i.voided)
     else {
         return false;
     };
-    let Some(Stated { wake, seq, .. }) = recorded(v, ticket, it) else {
+    if v.released_for_flynn(item).is_none() {
+        return false;
+    }
+    // a question put in front of it later does not end the wait it was released with
+    let Some(Stated { wake, seq, .. }) = recorded(v, item, it, false) else {
         return false;
     };
-    let names_question = item_id(&wake.reff)
-        .and_then(|i| v.items.get(&i))
-        .is_some_and(|q| q.kind == "question");
+    let question = |i: u64| v.items.get(&i).filter(|q| q.kind == "question");
+    let his = |q: &ItemState| lane_of(v, q) == Some("needs_flynn");
+    let named = item_id(&wake.reff).and_then(question);
+    // only a typed wait has a `then`
     wake.on == On::Flynn
         && !wake.then.is_empty()
-        && !names_question
-        && open_asks(v, ticket).is_empty()
-        && !answered(v, ticket, seq)
+        && !named.is_some_and(|q| q.closed.is_some() || q.voided || his(q))
+        && !open_asks(v, item)
+            .iter()
+            .any(|(q, _)| question(*q).is_some_and(his))
+        && !answered(v, item, seq)
 }
 
 /// The ticket's wait, its state and since when (ms). `None`: no wait.
@@ -610,7 +620,7 @@ pub fn wait_of(v: &View, cx: &WaitCx<'_>, ticket: u64) -> Option<(Wake, WaitStat
         .items
         .get(&ticket)
         .filter(|i| i.closed.is_none() && !i.voided)?;
-    let Stated { wake, since, seq } = recorded(v, ticket, it)?;
+    let Stated { wake, since, seq } = recorded(v, ticket, it, true)?;
     let state = match (wake.on, wake.reff.is_empty()) {
         // his answer ends a wait on him, whichever way it was written
         (On::Flynn, _) if open_asks(v, ticket).is_empty() && answered(v, ticket, seq) => {
