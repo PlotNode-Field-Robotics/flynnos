@@ -296,6 +296,7 @@ mod tests {
             last_ms: 1,
             count: 1,
             message: msg.into(),
+            unit: None,
         }
     }
 

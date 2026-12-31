@@ -682,6 +682,7 @@ impl Engine {
                 last_ms: now_ms,
                 count: 1,
                 message,
+                unit: e.unit.clone(),
             }],
             playbooks: vec![PLAYBOOK.to_string()],
             would_haves: old

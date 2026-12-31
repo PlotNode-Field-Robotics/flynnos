@@ -619,6 +619,7 @@ impl Engine {
                 last_ms: e.time_ms,
                 count: 1,
                 message,
+                unit: e.unit.clone(),
             }],
             playbooks: matching,
             // kept only while it flaps, so the list does not grow for ever

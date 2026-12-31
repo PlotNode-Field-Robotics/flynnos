@@ -805,6 +805,10 @@ pub struct IncidentEvent {
     pub count: u64,
     /// Its scrubbed message (the first one).
     pub message: String,
+    /// The systemd unit it is about, if any. Absent from a record written
+    /// before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 /// The cause of an incident: the most upstream thing that went wrong.
