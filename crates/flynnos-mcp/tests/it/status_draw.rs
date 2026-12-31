@@ -370,7 +370,7 @@ fn regression_review_disputed_words_are_not_listed_as_decided() {
         .find(|j| j.blob.get("said").is_some())
         .expect("his words were kept");
     receipt.blob["said"][0]["label"] = json!("disputed");
-    let schema = w.core.store.reader().schema().clone();
+    let schema = w.core.store.schema().clone();
     let cx = DrawCx {
         now: 1_800_000_000_000,
         local: &|t| t.to_string(),

@@ -952,7 +952,7 @@ mod tests {
         let waits = waits_cx(&core, core.store.read(|_, now| now));
         // gone: what was read above is all there is to judge with
         std::fs::remove_file(&state).unwrap();
-        let ticket = parse_id(&**core.store.reader().schema(), "FT-1").unwrap();
+        let ticket = parse_id(&**core.store.schema(), "FT-1").unwrap();
         for _ in 0..2 {
             let (_, state, _) = core
                 .store
