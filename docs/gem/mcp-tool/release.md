@@ -43,7 +43,7 @@ Send `claim`, or `claims`, not both.
 
 When FlynnOS cannot tell, the wait is unknown, which is never shown as red. GitHub is read from the watcher's saved state, so a finished CI run on a branch or an open pull request reads as unknown.
 
-The wait is kept on the release's record. The reason also gets the line `WAKE: ...`, after what you wrote, so older readers see it; a long reason cuts that line short. A later claim of the ticket ends the wait. An old `WAKE:` line reads as `other` with no date.
+The wait is kept on the release's record. The reason also gets the line `WAKE: ...`, after what you wrote, so older readers see it; a long reason cuts that line short. The newest statement wins: a later claim ends the wait, and a later write of the ticket's `status` or `waiting_on`, or a later question, replaces it. A wait on Flynn is met once he has answered. An old `WAKE:` line reads as `other` with no date.
 
 ## What comes back
 
