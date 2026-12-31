@@ -2044,3 +2044,74 @@ fn the_same_unit_on_a_device_that_is_not_the_server_does_not_wake() {
         assert_eq!(phone.calls(), usize::from(told), "{units:?}");
     }
 }
+
+#[test]
+fn a_crash_loop_seen_both_ways_wakes_once() {
+    for lines_first in [false, true] {
+        let t = Tmp::new("phoneboth");
+        let night = MIDNIGHT + 23 * HOUR;
+        let phone = Phone::default();
+        let unit = "flynnosd.service";
+        let k = {
+            let kora = open(t.path(), phone_on, night);
+            kora.phone_started(night);
+            enrol(&kora, "DV-4", night)
+        };
+        for n in 1..6 {
+            // each process is opened afresh and dies without stopping
+            let at = night + n * MIN;
+            let kora = open(t.path(), phone_on, at);
+            if lines_first {
+                send(&kora, &k, "DV-4", vec![loop_line(unit, at)], at);
+                kora.phone_tick(at, &phone);
+                kora.phone_started(at);
+            } else {
+                kora.phone_started(at);
+                send(&kora, &k, "DV-4", vec![died(unit, at)], at);
+                send(&kora, &k, "DV-4", vec![loop_line(unit, at)], at + 1);
+            }
+            kora.phone_tick(at + 1, &phone);
+        }
+        let kora = open(t.path(), phone_on, night + 20 * MIN);
+        for m in [10, 15, 20] {
+            let at = night + m * MIN;
+            send(&kora, &k, "DV-4", vec![died(unit, at)], at);
+            kora.phone_tick(at, &phone);
+        }
+        assert_eq!(phone.calls(), 1, "{lines_first}: {:?}", phone.titles());
+    }
+}
+
+#[test]
+fn an_urgent_incident_is_not_hidden_by_a_loop() {
+    let t = Tmp::new("phoneurgentloop");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    let k = enrol(&kora, "DV-4", noon);
+    let unit = "flynnosd.service";
+    send(&kora, &k, "DV-4", vec![loop_line(unit, noon)], noon);
+    kora.with_real_mut(|e| {
+        let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
+        for id in ids {
+            let r = e.incident_mut(&id).unwrap();
+            r.urgency = kora_core::wire::Urgency::Urgent;
+            // a line of the same incident that names no unit
+            let mut other = r.events[0].clone();
+            other.fingerprint = "fp-other".into();
+            other.message = "a made-up error".into();
+            r.events.push(other);
+        }
+    });
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    kora.phone_tick(noon + 10 * MIN, &phone);
+    let mut titles = phone.titles();
+    titles.sort();
+    assert_eq!(
+        titles,
+        [
+            "bench: FlynnOS may be out of reach",
+            "bench: urgent problem"
+        ]
+    );
+}

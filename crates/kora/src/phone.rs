@@ -100,7 +100,8 @@ const CRASHES: usize = 3;
 /// The crash loop's own notice is not tried again sooner than this, also by
 /// a new process.
 const CRASH_AGAIN_MS: i64 = 10 * 60 * 1000;
-/// The key of the notice about `flynnosd` itself.
+/// The one key of "FlynnOS is looping or down": the crash count and the
+/// loop seen in `flynnosd`'s lines are two inputs to the same notice.
 const SELF_KEY: &str = "self:flynnosd";
 /// What systemd's and the Tentacle's restart-loop lines say (the shapes of
 /// the `restart_loop` playbook).
@@ -255,6 +256,15 @@ fn see_units(units: &mut BTreeMap<String, UnitSeen>, r: &IncidentRecord, now_ms:
             u.failing = true;
             u.now.incident.clone_from(&r.id);
         }
+    }
+}
+
+/// The key one unit's loop is told under.
+fn notice_key(device: &str, unit: &str) -> String {
+    if unit == WAKING_UNITS[0] {
+        SELF_KEY.to_string()
+    } else {
+        format!("loop:{device}:{unit}")
     }
 }
 
@@ -573,7 +583,7 @@ fn plan(
     let mut held = 0usize;
     // the ones that wake go first, should the hour be nearly full
     let mut ordered: Vec<&Fact> = facts.iter().collect();
-    ordered.sort_by_key(|f| (!f.class.wakes(), f.key.clone()));
+    ordered.sort_by_key(|f| (!f.class.wakes(), f.key != SELF_KEY, f.key.clone()));
     for f in ordered {
         let hard = f.class == Class::Disk;
         let held_long_enough = hard
@@ -594,16 +604,7 @@ fn plan(
             continue;
         }
         let again = match st.sent.get(&f.key) {
-            None => {
-                // due: kept until it is handed over, should it end first
-                st.owed.entry(f.key.clone()).or_insert_with(|| Owed {
-                    incident: f.incident.clone(),
-                    class: f.class,
-                    who: f.who.clone(),
-                    since_ms: now.ms,
-                });
-                false
-            }
+            None => false,
             Some(s) => {
                 if f.unsure {
                     continue;
@@ -703,9 +704,26 @@ fn plan(
         out.push((n, Done::Digest(now.day.to_string())));
     }
     if now.ms < st.retry_after_ms {
+        // due while Home Assistant is not taking them
+        for (_, done) in &out {
+            owe(st, done, now.ms);
+        }
         return Vec::new();
     }
     out
+}
+
+/// A problem notice that could not be handed over: kept until it is, should
+/// the problem end first.
+fn owe(st: &mut State, done: &Done, now_ms: i64) {
+    if let Done::Sent(key, s) = done {
+        st.owed.entry(key.clone()).or_insert_with(|| Owed {
+            incident: s.incident.clone(),
+            class: s.class,
+            who: s.who.clone(),
+            since_ms: now_ms,
+        });
+    }
 }
 
 /// Home Assistant took a notice: remember it. Each one counts in the hour.
@@ -800,10 +818,16 @@ impl Kora {
             let Some(class) = Class::of(r, &self.cfg.sleepy_devices, server) else {
                 continue;
             };
-            // told per unit, below: one notice for one loop
-            if class == Class::Core {
+            // a loop is told per unit, below. An urgent incident that holds
+            // more than the loop's own lines is told as urgent too.
+            let class = if class != Class::Core {
+                class
+            } else if r.urgency == Urgency::Urgent && !r.events.iter().all(|e| of_waking_unit(r, e))
+            {
+                Class::Urgent
+            } else {
                 continue;
-            }
+            };
             let who = if class == Class::Several {
                 format!("{} devices", r.devices.len())
             } else {
@@ -847,19 +871,22 @@ impl Kora {
                 }
             }
         }
-        // another incident about a looping unit alone is the same loop, not
-        // a second notice
+        // another incident that is wholly about looping units is the same
+        // loop, not a second notice. Never an urgent one.
         for r in &all {
-            let covered = !r.units.is_empty()
+            let covered = !r.events.is_empty()
                 && r.devices.first().is_some_and(|d| {
-                    r.units
-                        .values()
-                        .all(|u| st.loops.contains_key(&format!("loop:{d}:{u}")))
+                    r.events.iter().all(|e| {
+                        r.units
+                            .get(&e.fingerprint)
+                            .is_some_and(|u| st.loops.contains_key(&format!("loop:{d}:{u}")))
+                    })
                 });
             if covered
+                && r.urgency != Urgency::Urgent
                 && facts
                     .get(&r.fingerprint)
-                    .is_some_and(|f| matches!(f.class, Class::Service | Class::Urgent))
+                    .is_some_and(|f| f.class == Class::Service)
             {
                 facts.remove(&r.fingerprint);
             }
@@ -869,12 +896,13 @@ impl Kora {
         for (key, l) in &st.loops {
             let down = units.get(key).is_some_and(|u| u.down);
             let steady = g.real.steady(&l.device, &l.unit, now_ms);
+            let told_as = notice_key(&l.device, &l.unit);
             match loop_now(l, down, steady, now_ms) {
                 LoopNow::Failing { down, unsure } => {
                     facts.insert(
-                        key.clone(),
+                        told_as.clone(),
                         Fact {
-                            key: key.clone(),
+                            key: told_as.clone(),
                             incident: l.incident.clone(),
                             class: Class::Core,
                             // down for ten minutes before its incident opened
@@ -885,10 +913,10 @@ impl Kora {
                             urgency: Urgency::Normal,
                         },
                     );
-                    alive.insert(key.clone());
+                    alive.insert(told_as);
                 }
                 LoopNow::Quiet => {
-                    alive.insert(key.clone());
+                    alive.insert(told_as);
                 }
                 LoopNow::Back => gone.push(key.clone()),
                 LoopNow::Forgotten => forgotten.push(key.clone()),
@@ -901,9 +929,9 @@ impl Kora {
         }
         for key in forgotten {
             if let Some(l) = st.loops.remove(&key) {
-                st.over.insert(key.clone(), l.last_ms);
+                st.sent.remove(&notice_key(&l.device, &l.unit));
+                st.over.insert(key, l.last_ms);
             }
-            st.sent.remove(&key);
         }
         st.over
             .retain(|_, t| now_ms.saturating_sub(*t) < 2 * DAY_MS);
@@ -912,19 +940,21 @@ impl Kora {
         let looping = st.crashes.len() >= CRASHES
             || (st.sent.contains_key(SELF_KEY) && !st.crashes.is_empty());
         if looping {
-            facts.insert(
-                SELF_KEY.to_string(),
-                Fact {
-                    key: SELF_KEY.to_string(),
-                    incident: String::new(),
-                    class: Class::Core,
-                    at_once: true,
-                    unsure: false,
-                    who: "The server".to_string(),
-                    devices: Vec::new(),
-                    urgency: Urgency::Normal,
-                },
-            );
+            let f = facts.entry(SELF_KEY.to_string()).or_insert_with(|| Fact {
+                key: SELF_KEY.to_string(),
+                incident: String::new(),
+                class: Class::Core,
+                at_once: true,
+                unsure: false,
+                who: "The server".to_string(),
+                devices: Vec::new(),
+                urgency: Urgency::Normal,
+            });
+            // the count shows it now, whatever the lines can tell, and it
+            // goes during planned work too
+            f.at_once = true;
+            f.unsure = false;
+            f.devices.clear();
             alive.insert(SELF_KEY.to_string());
         }
         drop(st);
@@ -1002,7 +1032,11 @@ impl Kora {
         }
         self.phone_save_or_warn();
         let started = std::time::Instant::now();
-        for (data, done) in due.into_iter().take(SENDS_PER_TICK) {
+        let mut due = due.into_iter().enumerate();
+        while let Some((n, (data, done))) = due.next() {
+            if n >= SENDS_PER_TICK {
+                break;
+            }
             if sink.stopping() || started.elapsed() >= TICK_BUDGET {
                 break;
             }
@@ -1026,6 +1060,10 @@ impl Kora {
                 Err(e) => {
                     let first = {
                         let mut st = lock_state(&self.phone);
+                        owe(&mut st, &done, now_ms);
+                        for (_, (_, rest)) in due.by_ref() {
+                            owe(&mut st, &rest, now_ms);
+                        }
                         not_confirmed(&mut st, now_ms);
                         st.failures == 1
                     };
@@ -1153,7 +1191,7 @@ impl Kora {
                 r.units
                     .values()
                     .filter(|u| WAKING_UNITS.contains(&u.as_str()))
-                    .map(move |u| (format!("loop:{d}:{u}"), stop(r.urgency, 1)))
+                    .map(move |u| (notice_key(d, u), stop(r.urgency, 1)))
             });
             std::iter::once(r)
                 .chain(several)
