@@ -325,3 +325,14 @@ test('a hit in a comment opens the item at that comment', async ({ page }) => {
   // the comment sits in a folded run of agent entries: it is opened and shown
   await expect(page.locator('[data-comment="3"]')).toBeInViewport();
 });
+
+test('a search that finds nothing says so above Capture this', async ({ page }) => {
+  await openShell(page, '/');
+  await page.route('**/api/v1/search?*', (r) => r.fulfill({ json: { jump: null, groups: [] } }));
+  const { dlg, box } = await openFind(page);
+  await box.fill('zzqqxx');
+  await expect(dlg.getByTestId('find-nothing')).toHaveText('Nothing found.');
+  await expect(dlg.locator('[data-find-capture]')).toBeVisible();
+  const above = await dlg.getByTestId('find-nothing').evaluate((e) => e.nextElementSibling?.hasAttribute('data-find-capture'));
+  expect(above).toBe(true);
+});

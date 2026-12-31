@@ -424,6 +424,11 @@ impl Kora {
                     self.explain_field(&r.id)
                 };
                 let mut row = incident_json(r, now_ms, ex);
+                // the names of the units its events came from, where kept
+                if !r.units.is_empty() {
+                    let names: std::collections::BTreeSet<&String> = r.units.values().collect();
+                    row["units"] = json!(names);
+                }
                 if ns != LAB {
                     let server = r.devices.iter().any(|d| eng.may_be_server(d, now_ms));
                     if let Some((what, todo)) = self.advice(r, server) {

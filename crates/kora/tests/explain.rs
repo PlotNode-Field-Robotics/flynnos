@@ -1194,3 +1194,28 @@ fn a_big_list_is_a_few_trips() {
     let trips = kora_core::scrub::trips() - before;
     assert!((1..60).contains(&trips), "{trips}");
 }
+
+#[test]
+fn regression_2010_a_problem_row_names_its_failed_unit() {
+    let tmp = Tmp::new("units");
+    let kora = open(tmp.path(), on);
+    let k = tentacle();
+    post(&kora, &k, "DV-4", "b-hello", vec![], T0);
+    let fp = batch::key_fingerprint(&k.public_key().as_ref().try_into().unwrap());
+    kora.accept("DV-4", &fp[..8], T0).unwrap();
+    let mut e = Event::new(
+        "DV-4",
+        Source::Systemd,
+        T0,
+        Severity::Error,
+        "Failed with result 'exit-code'.",
+    );
+    e.unit = Some("synthetic-backup.service".into());
+    post(&kora, &k, "DV-4", "b-1", vec![e], T0);
+    let v = kora.incidents_view(true, REAL, 10, T0);
+    assert_eq!(
+        v["incidents"][0]["units"],
+        serde_json::json!(["synthetic-backup.service"]),
+        "{v}"
+    );
+}

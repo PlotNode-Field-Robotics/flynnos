@@ -25,7 +25,7 @@ The line at the bottom says how many items the copy holds and when it was last u
 
 ## Example
 
-You type `pump ft-1`. Only tickets with a word starting `pump` and an id starting `ft-1` show. You press the best match, and the item page opens. If nothing matches, the screen says "Nothing matches." and offers Capture it.
+You type `pump ft-1`. Only tickets with a word starting `pump` and an id starting `ft-1` show. You press the best match, and the item page opens. If nothing matches, here or on the server, the screen says "Nothing found." above Capture this.
 
 ## When something goes wrong
 

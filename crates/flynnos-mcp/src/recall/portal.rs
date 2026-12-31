@@ -37,11 +37,70 @@ fn field<'a>(it: &'a ItemState, name: &str) -> Option<&'a str> {
     it.fields.get(name).and_then(Value::as_str)
 }
 
+/// Markdown as the words it shows: a snippet draws no marks. Line by line,
+/// before the lines are joined.
+fn plain(src: &str) -> String {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let mut l = line.trim();
+        // a table's rule line says nothing
+        if l.len() >= 3 && l.contains("--") && l.chars().all(|c| "|:- ".contains(c)) {
+            continue;
+        }
+        let marker = l.trim_start_matches('#');
+        if marker.len() < l.len() && marker.starts_with(' ') {
+            l = marker.trim_start();
+        }
+        while let Some(rest) = ["> ", "- ", "* ", "+ ", "[ ] ", "[x] ", "[X] "]
+            .iter()
+            .find_map(|m| l.strip_prefix(m))
+        {
+            l = rest.trim_start();
+        }
+        let cells = if l.starts_with('|') {
+            l.trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ")
+        } else {
+            l.replace(" | ", " \u{b7} ")
+        };
+        out.push(unlinked(
+            &cells.replace("**", "").replace("__", "").replace('`', ""),
+        ));
+    }
+    out.join("\n")
+}
+
+/// `[words](address)` as `words`.
+fn unlinked(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(mid) = rest.find("](") {
+        let Some(open) = rest[..mid].rfind('[') else {
+            break;
+        };
+        let Some(end) = rest[mid + 2..].find(')') else {
+            break;
+        };
+        let before = &rest[..open];
+        out.push_str(before.strip_suffix('!').unwrap_or(before));
+        out.push_str(&rest[open + 1..mid]);
+        rest = &rest[mid + 3 + end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A piece of `passage` around the first found word, on one line, and the
 /// found words in it as `[from, to]` counted as a browser counts (UTF-16).
 /// Empty when the passage says no more than the title.
 fn snippet(passage: &str, title: &str, found: &dyn Fn(&str) -> bool) -> (String, Vec<[usize; 2]>) {
-    let flat = passage.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = plain(passage)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if flat.is_empty() || flat == title {
         return (String::new(), Vec::new());
     }
@@ -373,6 +432,20 @@ mod tests {
         let (s, marks) = snippet("\u{1f600} gasket", "title", &found);
         assert_eq!((s.as_str(), marks), ("\u{1f600} gasket", vec![[3, 9]]));
         assert_eq!(snippet("title", "title", &found).0, "");
+    }
+
+    #[test]
+    fn regression_2010_a_snippet_shows_words_not_markdown() {
+        let found = |t: &str| t == "gasket";
+        let md = "## Pump\n\n| Part | Size |\n|---|:--:|\n| **gasket** | `10 mm` |\n- [the maker](https://example.org/x) says so";
+        let (s, marks) = snippet(md, "title", &found);
+        assert_eq!(
+            s,
+            "Pump Part \u{b7} Size gasket \u{b7} 10 mm the maker says so"
+        );
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let [from, to] = marks[0];
+        assert_eq!(String::from_utf16_lossy(&units[from..to]), "gasket");
     }
 
     #[test]
