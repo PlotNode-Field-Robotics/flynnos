@@ -570,9 +570,19 @@ fn refuse_answer(
 /// (`owner`), so history and the brief show Flynn's own act. Other writes
 /// are unchanged.
 pub(crate) fn marks(blob: &mut Value, who: &Principal) {
+    model_mark(blob, who);
     if let Some(id) = who.passkey() {
         blob["channel"] = json!(who.channel().as_str());
         blob["passkey"] = json!(id);
+    }
+}
+
+/// The model the caller claims (RL-77), in the journal record beside the
+/// role. `blob` is free-form: the store never reads it, and no record's
+/// encoding changes.
+pub(crate) fn model_mark(blob: &mut Value, who: &Principal) {
+    if let Some(m) = who.model() {
+        blob["model"] = json!(m);
     }
 }
 
