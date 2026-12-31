@@ -465,7 +465,7 @@ pub struct Loaded<S> {
 impl<S: Store> Loaded<S> {
     /// Replay and verify the whole chain of `store`, and keep the result.
     pub fn verify(store: S) -> Result<Self, disc::StoreFault<S::Error>> {
-        let state = disc::load(&store, &Sha256Digest)?;
+        let state = disc::load_released(&store, &Sha256Digest)?;
         Ok(Loaded {
             store,
             state: Some(state),
@@ -1049,7 +1049,7 @@ where
                 }
                 state
             }
-            None => disc::load(&store, &Sha256Digest)
+            None => disc::load_released(&store, &Sha256Digest)
                 .map_err(|e| format!("ledger does not load: {e:?}"))?,
         };
         let mut registry = Registry::new();
@@ -1083,7 +1083,11 @@ where
                 continue;
             }
             stream_ver.insert(r.header.stream, r.header.sver);
-            trail::fold_into::<ItemsProjection>(&registry, &mut view, &[entry_of(r)])
+            let payload = state
+                .payload(r.header.seq, &Sha256Digest)
+                .map_err(|e| format!("ledger does not load: {e}"))?;
+            let entry = entry_with(r, payload.into_owned());
+            trail::fold_into::<ItemsProjection>(&registry, &mut view, &[entry])
                 .map_err(|e| format!("ledger does not read: {e:?}"))?;
         }
         view.compact();
@@ -1093,6 +1097,11 @@ where
                 view.bad.len(),
                 view.bad[0]
             ));
+        }
+        // the read model is built: the payloads can stay on disk (FT-1913)
+        let mut state = state;
+        if let Some(source) = store.payload_source() {
+            state.release_payloads(source);
         }
         Ok(Shared {
             health: Arc::new(LedgerHealth::new(&state)),
@@ -2321,10 +2330,11 @@ where
             // is still a true prefix of it.
             g.poisoned = Some(why.clone());
             let _ = self.health.stopped.set(why.clone());
-            let stored = g.state.records()[..first_seq as usize].to_vec();
-            // these records replayed before; if they ever did not, an empty
-            // chain gives a checkpoint nothing to sign
-            g.state = disc::replay_owned(stored, &Sha256Digest).unwrap_or_default();
+            // the batch starts where a batch ended; if it ever did not, an
+            // empty chain gives a checkpoint nothing to sign
+            if !g.state.truncate_to_batch(first_seq as usize) {
+                g.state = State::default();
+            }
             return Err(match e {
                 OutOfStep | Diverged | Format(_) | Verify(_) => Failure::new(
                     "internal_error",
@@ -2359,6 +2369,9 @@ where
             });
         }
         g.stream_ver.extend(ver);
+        if let Some(source) = g.store.payload_source() {
+            g.state.release_payloads(source);
+        }
         self.health.note(&g.state);
         let head = g.state.head().map(|h| hex(&h.h)).unwrap_or_default();
         Ok(Committed {
@@ -2376,13 +2389,18 @@ where
     }
 }
 
+/// The entry of a record that still holds its payload.
 fn entry_of(r: &disc::Record) -> Entry {
+    entry_with(r, r.payload.clone())
+}
+
+fn entry_with(r: &disc::Record, payload: Vec<u8>) -> Entry {
     Entry {
         seq: r.header.seq,
         kind: r.header.kind,
         sv: r.header.sv,
         stream: r.header.stream,
-        payload: r.payload.clone(),
+        payload,
     }
 }
 

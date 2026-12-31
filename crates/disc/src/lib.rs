@@ -51,7 +51,10 @@ pub use header::{
 };
 pub use seal::{SEAL_KIND, SEAL_LEN, SEAL_SV, Seal};
 pub use state::{
-    Head, State, VerifyError, VerifyKind, decode_all, encode_all, replay, replay_owned,
-    step_checks, verify_chain,
+    Head, PayloadError, PayloadFault, State, VerifyError, VerifyKind, decode_all, encode_all,
+    replay, replay_owned, step_checks, verify_chain,
 };
-pub use store::{Store, StoreFault, load, persist, persist_new, persist_new_deferred};
+pub use store::{
+    PayloadSource, Store, StoreFault, load, load_released, persist, persist_new,
+    persist_new_deferred,
+};

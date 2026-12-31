@@ -12,8 +12,10 @@ use crate::header::{
     FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_OUTSIDE, LABEL_OWNER, Record,
 };
 use crate::seal::{SEAL_KIND, SEAL_SV, Seal};
+use crate::store::PayloadSource;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
@@ -30,6 +32,59 @@ struct StreamEntry {
     version: u32,
     seqs: Vec<u64>,
 }
+
+/// Which records have left their payload in the store, and where to read it.
+/// Not part of the ledger's value: two states compare by their records.
+#[derive(Clone, Default)]
+struct Released {
+    /// `records[..upto]` hold no payload.
+    upto: usize,
+    source: Option<Arc<dyn PayloadSource>>,
+}
+
+impl PartialEq for Released {
+    fn eq(&self, _: &Released) -> bool {
+        true
+    }
+}
+
+impl Eq for Released {}
+
+impl core::fmt::Debug for Released {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Released({})", self.upto)
+    }
+}
+
+/// Why [`State::payload`] gave no payload. It never gives a wrong one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayloadError {
+    pub seq: u64,
+    pub kind: PayloadFault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadFault {
+    /// There is no such record.
+    Missing,
+    /// The store could not give the record's bytes.
+    Read,
+    /// The bytes are not this record: header, length or payload hash differ.
+    Mismatch,
+}
+
+impl core::fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let why = match self.kind {
+            PayloadFault::Missing => "is not in the ledger",
+            PayloadFault::Read => "cannot be read from the store",
+            PayloadFault::Mismatch => "does not match its length and hash in the store",
+        };
+        write!(f, "ledger record {} {why}", self.seq)
+    }
+}
+
+impl core::error::Error for PayloadError {}
 
 /// The ledger as a value. Always ends on a batch seal (or is empty).
 ///
@@ -52,6 +107,7 @@ pub struct State {
     by_hash: BTreeMap<[u8; 32], u64>,
     /// Payload hash of a non-seal record in a sealed batch -> its first `seq`.
     sealed: BTreeMap<[u8; 32], u64>,
+    released: Released,
 }
 
 impl Default for State {
@@ -82,10 +138,15 @@ impl State {
             by_kind: BTreeMap::new(),
             by_hash: BTreeMap::new(),
             sealed: BTreeMap::new(),
+            released: Released::default(),
         }
     }
 
     /// Every record, in `seq` order.
+    ///
+    /// After [`State::release_payloads`] the released records have an empty
+    /// `payload` (`plen` still says its length, so they do not encode or
+    /// replay): read a payload with [`State::payload`].
     pub fn records(&self) -> &[Record] {
         &self.records
     }
@@ -138,6 +199,70 @@ impl State {
     /// The record with this `seq`.
     pub fn record(&self, seq: u64) -> Option<&Record> {
         self.records.get(usize::try_from(seq).ok()?)
+    }
+
+    /// The payload of record `seq`: from memory, or read back from the store
+    /// and checked against the header this state holds.
+    pub fn payload<D: Digest>(&self, seq: u64, d: &D) -> Result<Cow<'_, [u8]>, PayloadError> {
+        let fault = |kind| PayloadError { seq, kind };
+        let i = usize::try_from(seq).map_err(|_| fault(PayloadFault::Missing))?;
+        let r = self.records.get(i).ok_or(fault(PayloadFault::Missing))?;
+        if i >= self.released.upto {
+            return Ok(Cow::Borrowed(&r.payload));
+        }
+        let bytes = self
+            .released
+            .source
+            .as_ref()
+            .and_then(|s| s.record_bytes(seq));
+        let bytes = bytes.ok_or(fault(PayloadFault::Read))?;
+        match Record::decode(&bytes) {
+            Ok((got, used))
+                if used == bytes.len()
+                    && got.header == r.header
+                    && payload_hash(d, &got.payload) == r.header.phash =>
+            {
+                Ok(Cow::Owned(got.payload))
+            }
+            _ => Err(fault(PayloadFault::Mismatch)),
+        }
+    }
+
+    /// Drop from memory the payloads of the records `source` has synced; they
+    /// are read from it from now on. The newest record always stays (the next
+    /// write compares it with the store). `source` must read the store this
+    /// state is persisted to. Costs the records newly released.
+    pub fn release_payloads(&mut self, source: Arc<dyn PayloadSource>) {
+        let durable = usize::try_from(source.durable_len()).unwrap_or(usize::MAX);
+        let upto = durable.min(self.records.len().saturating_sub(1));
+        for r in self.records.iter_mut().take(upto).skip(self.released.upto) {
+            r.payload = Vec::new();
+        }
+        self.released.upto = self.released.upto.max(upto);
+        self.released.source = Some(source);
+    }
+
+    /// Cut the ledger back to its first `len` records, which must end a
+    /// batch: for a batch the store did not take. Gives the state a replay of
+    /// those records gives, without reading a payload. `false` (nothing
+    /// changed) if `len` is past the end or inside a batch.
+    pub fn truncate_to_batch(&mut self, len: usize) -> bool {
+        let last = match len.checked_sub(1) {
+            None => None,
+            Some(i) => match self.records.get(i).map(|r| r.header) {
+                Some(h) if h.kind == SEAL_KIND => Some((h, self.hashes[i])),
+                _ => return false,
+            },
+        };
+        self.rollback_to(Checkpoint {
+            len,
+            head: last.map(|(hd, h)| Head { seq: hd.seq, h }),
+            t_prev: last.map(|(hd, _)| hd.t),
+            epoch: last.map_or(1, |(hd, _)| hd.epoch),
+        });
+        self.sealed.retain(|_, seq| *seq < len as u64);
+        self.released.upto = self.released.upto.min(len);
+        true
     }
 
     /// The chain hash of the record with this `seq`.
@@ -380,19 +505,22 @@ pub fn step_checks(
 /// Fold `records` into a state, checking every rule. Fails at the first bad
 /// record.
 pub fn replay<D: Digest>(records: &[Record], d: &D) -> Result<State, VerifyError> {
-    replay_cows(records.iter().map(Cow::Borrowed), records.len(), d)
+    replay_cows(records.iter().map(Cow::Borrowed), records.len(), d, None)
 }
 
 /// Like [`replay`], but takes the records by value, so none is copied.
 pub fn replay_owned<D: Digest>(records: Vec<Record>, d: &D) -> Result<State, VerifyError> {
     let n = records.len();
-    replay_cows(records.into_iter().map(Cow::Owned), n, d)
+    replay_cows(records.into_iter().map(Cow::Owned), n, d, None)
 }
 
-fn replay_cows<'a, D: Digest>(
+/// `n` is how many records to expect (room is made for them). With a
+/// `source`, each payload it has synced is released as soon as it was checked.
+pub(crate) fn replay_cows<'a, D: Digest>(
     records: impl Iterator<Item = Cow<'a, Record>>,
     n: usize,
     d: &D,
+    source: Option<Arc<dyn PayloadSource>>,
 ) -> Result<State, VerifyError> {
     let mut st = State::new();
     st.reserve(n);
@@ -452,10 +580,13 @@ fn replay_cows<'a, D: Digest>(
             st.commit(first);
             first = i + 1;
         }
+        if let Some(s) = &source {
+            st.release_payloads(s.clone());
+        }
     }
-    if first != n {
+    if first != st.len() {
         return Err(VerifyError {
-            seq: n as u64,
+            seq: st.len() as u64,
             kind: VerifyKind::Incomplete,
         });
     }

@@ -9,9 +9,22 @@
 //! lookup (`Store::blob`, for approval envelopes).
 
 use crate::digest::Digest;
-use crate::header::FormatError;
-use crate::state::{State, VerifyError, replay_owned};
+use crate::header::{FormatError, Record};
+use crate::state::{State, VerifyError, replay_cows, replay_owned};
+use alloc::borrow::Cow;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// Reads stored records back while the store is being written to, so a state
+/// need not keep their payloads in memory (FT-1913). Shared by many readers.
+/// Nothing it returns is trusted: [`State::payload`] checks every byte.
+pub trait PayloadSource: Send + Sync {
+    /// The canonical bytes of record `seq`, or `None` if they cannot be read.
+    fn record_bytes(&self, seq: u64) -> Option<Vec<u8>>;
+
+    /// Records `0..durable_len()` are synced to stable storage.
+    fn durable_len(&self) -> u64;
+}
 
 /// A byte store for the ledger's records, in `seq` order.
 pub trait Store {
@@ -42,6 +55,12 @@ pub trait Store {
 
     /// Make everything written so far durable.
     fn sync(&mut self) -> Result<(), Self::Error>;
+
+    /// A reader of this store's records, if it has one. Without it every
+    /// payload stays in memory.
+    fn payload_source(&self) -> Option<Arc<dyn PayloadSource>> {
+        None
+    }
 
     fn is_empty(&self) -> Result<bool, Self::Error> {
         Ok(self.len()? == 0)
@@ -164,15 +183,43 @@ pub fn load<S: Store, D: Digest>(store: &S, d: &D) -> Result<State, StoreFault<S
     let n = store.len().map_err(StoreFault::Store)?;
     let mut records = Vec::with_capacity(usize::try_from(n).unwrap_or(0).min(1 << 20));
     for seq in 0..n {
-        let bytes = store.read(seq).map_err(StoreFault::Store)?;
-        let bytes = bytes.ok_or(StoreFault::OutOfStep)?;
-        let (r, used) = crate::header::Record::decode(&bytes).map_err(StoreFault::Format)?;
-        if used != bytes.len() {
-            return Err(StoreFault::Format(FormatError::Short));
-        }
-        records.push(r);
+        records.push(read_record(store, seq)?);
     }
     replay_owned(records, d).map_err(StoreFault::Verify)
+}
+
+fn read_record<S: Store>(store: &S, seq: u64) -> Result<Record, StoreFault<S::Error>> {
+    let bytes = store.read(seq).map_err(StoreFault::Store)?;
+    let bytes = bytes.ok_or(StoreFault::OutOfStep)?;
+    let (r, used) = Record::decode(&bytes).map_err(StoreFault::Format)?;
+    if used != bytes.len() {
+        return Err(StoreFault::Format(FormatError::Short));
+    }
+    Ok(r)
+}
+
+/// [`load`] for a store with a [`PayloadSource`]: each record is read, checked
+/// and its payload released before the next, so the payloads are never in
+/// memory together. Without a source it is `load`.
+pub fn load_released<S: Store, D: Digest>(store: &S, d: &D) -> Result<State, StoreFault<S::Error>> {
+    let Some(source) = store.payload_source() else {
+        return load(store, d);
+    };
+    let n = store.len().map_err(StoreFault::Store)?;
+    let mut bad = None;
+    let records = (0..n).map_while(|seq| match read_record(store, seq) {
+        Ok(r) => Some(Cow::Owned(r)),
+        Err(e) => {
+            bad = Some(e);
+            None
+        }
+    });
+    let room = usize::try_from(n).unwrap_or(0).min(1 << 20);
+    let state = replay_cows(records, room, d, Some(source));
+    match bad {
+        Some(e) => Err(e),
+        None => state.map_err(StoreFault::Verify),
+    }
 }
 
 #[cfg(test)]
