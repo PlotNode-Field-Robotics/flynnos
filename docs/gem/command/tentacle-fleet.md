@@ -15,7 +15,7 @@ To stop all Mac updates, make a file named `hold-mac` in its state folder with t
 
 ### tentacle-fleet
 
-Does one run and prints one line about what it did. `--dry-run` decides and prints, and changes and writes nothing. Check the spelling: it ignores words it does not know, so a mistyped `--dry-run` does a real run. It exits 0 when all went well, 2 when it could not start, 3 when a release's files did not check out and 1 for any other failure.
+Does one run and prints one line about what it did. `--dry-run` decides and prints, and changes and writes nothing. A word it does not know, such as a mistyped `--dry-run`, stops it before it does anything. It exits 0 when all went well, 2 when it could not start, 3 when a release's files did not check out and 1 for any other failure.
 
 Changes: may install a new Tentacle on your devices, write its own state folder, and file tickets and status updates.
 

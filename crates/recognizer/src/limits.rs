@@ -1,0 +1,284 @@
+//! The service's own cgroup use against its limits (FT-2016): tasks and
+//! memory. A value that was not read is `None`, never zero.
+
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// From this share of a limit on, [`warnings`] says so.
+const WARN_PCT: u128 = 80;
+
+/// One limit as the cgroup file has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    At(u64),
+    /// The file says `max`: there is no limit.
+    NoLimit,
+}
+
+impl Limit {
+    fn parse(text: &str) -> Option<Limit> {
+        match text.trim() {
+            "max" => Some(Limit::NoLimit),
+            n => n.parse().ok().map(Limit::At),
+        }
+    }
+
+    fn number(self) -> Option<u64> {
+        match self {
+            Limit::At(n) => Some(n),
+            Limit::NoLimit => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceLimits {
+    pub tasks_current: Option<u64>,
+    pub tasks_max: Option<Limit>,
+    pub memory_current: Option<u64>,
+    pub memory_high: Option<Limit>,
+    pub memory_max: Option<Limit>,
+    /// File cache the kernel can take back (`memory.stat` `inactive_file`).
+    pub memory_inactive_file: Option<u64>,
+}
+
+/// The cgroup v2 path of this process from `/proc/self/cgroup`, only when it
+/// is a systemd service's own. A login session or a shell has other limits
+/// than FlynnOS, so it is not read.
+fn own_service(text: &str) -> Option<&str> {
+    let path = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::/"))?
+        .trim_end();
+    (path.ends_with(".service") && path.split('/').all(|c| c != "..")).then_some(path)
+}
+
+/// Read the limits of this process's service under `root` (`/` on a real
+/// machine). `None` when there is nothing to read.
+pub(crate) fn read(root: &Path, read: impl Fn(&Path) -> Option<String>) -> Option<ServiceLimits> {
+    let cgroup = read(&root.join("proc/self/cgroup"))?;
+    let dir = root.join("sys/fs/cgroup").join(own_service(&cgroup)?);
+    let number = |f: &str| read(&dir.join(f))?.trim().parse::<u64>().ok();
+    let limit = |f: &str| Limit::parse(&read(&dir.join(f))?);
+    let l = ServiceLimits {
+        tasks_current: number("pids.current"),
+        tasks_max: limit("pids.max"),
+        memory_current: number("memory.current"),
+        memory_high: limit("memory.high"),
+        memory_max: limit("memory.max"),
+        memory_inactive_file: read(&dir.join("memory.stat")).and_then(|t| {
+            let n = t.lines().find_map(|l| l.strip_prefix("inactive_file "))?;
+            n.trim().parse().ok()
+        }),
+    };
+    (l != ServiceLimits::default()).then_some(l)
+}
+
+impl ServiceLimits {
+    /// The `service_limits` block of `@system`. A limit is a number, `"max"`
+    /// (none set) or null (not read). Memory's `pct` is against `memory.max`,
+    /// else against `memory.high`.
+    pub(crate) fn json(&self) -> Value {
+        let limit = |l: Option<Limit>| match l {
+            Some(Limit::At(n)) => json!(n),
+            Some(Limit::NoLimit) => json!("max"),
+            None => Value::Null,
+        };
+        let pct = |used: Option<u64>, of: Option<u64>| {
+            let p = crate::model::pct(used?, of?)?;
+            Some((p * 10.0).round() / 10.0)
+        };
+        let number = |l: Option<Limit>| l.and_then(Limit::number);
+        let ceiling = number(self.memory_max).or(number(self.memory_high));
+        json!({
+            "tasks": {
+                "current": self.tasks_current,
+                "max": limit(self.tasks_max),
+                "pct": pct(self.tasks_current, number(self.tasks_max)),
+            },
+            "memory": {
+                "current_bytes": self.memory_current,
+                "inactive_file_bytes": self.memory_inactive_file,
+                "high_bytes": limit(self.memory_high),
+                "max_bytes": limit(self.memory_max),
+                "pct": pct(self.memory_current, ceiling),
+            },
+        })
+    }
+}
+
+/// Plain-words lines for an `@system` snapshot whose tasks or memory are at or
+/// above 80% of the limit. Empty when they are not, or were not read. Memory
+/// is counted without the reclaimable file cache, when that was read.
+pub fn warnings(snapshot: &Value) -> Vec<String> {
+    let num = |p: &str| snapshot.pointer(p).and_then(Value::as_u64);
+    let close = |used: u64, of: u64| of > 0 && u128::from(used) * 100 >= u128::from(of) * WARN_PCT;
+    let mut out = Vec::new();
+    if let (Some(used), Some(of)) = (
+        num("/service_limits/tasks/current"),
+        num("/service_limits/tasks/max"),
+    ) && close(used, of)
+    {
+        out.push(format!(
+            "FlynnOS is using {used} of {of} tasks: close to its limit"
+        ));
+    }
+    if let (Some(used), Some(of)) = (
+        num("/service_limits/memory/current_bytes"),
+        num("/service_limits/memory/max_bytes").or(num("/service_limits/memory/high_bytes")),
+    ) {
+        let cache = num("/service_limits/memory/inactive_file_bytes").unwrap_or(0);
+        let used = used.saturating_sub(cache);
+        if close(used, of) {
+            out.push(format!(
+                "FlynnOS is using {} of {} MiB of memory: close to its limit",
+                used >> 20,
+                of >> 20
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const UNIT: &str = "system.slice/example.service";
+
+    /// A synthetic `/proc/self/cgroup` and the service's cgroup files.
+    fn tree(name: &str, cgroup: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("limits-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("sys/fs/cgroup").join(UNIT);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.join("proc/self")).unwrap();
+        fs::write(root.join("proc/self/cgroup"), cgroup).unwrap();
+        for (f, body) in files {
+            fs::write(dir.join(f), body).unwrap();
+        }
+        root
+    }
+
+    fn take(root: PathBuf) -> Option<ServiceLimits> {
+        let l = read(&root, |p| fs::read_to_string(p).ok());
+        let _ = fs::remove_dir_all(root);
+        l
+    }
+
+    fn snap(l: ServiceLimits) -> Value {
+        json!({"service_limits": l.json()})
+    }
+
+    #[test]
+    fn numbers_pct_and_warnings_at_80() {
+        let l = take(tree(
+            "full",
+            &format!("0::/{UNIT}\n"),
+            &[
+                ("pids.current", "52\n"),
+                ("pids.max", "64\n"),
+                ("memory.current", "741343232\n"),
+                ("memory.high", "671088640\n"),
+                ("memory.max", "805306368\n"),
+            ],
+        ))
+        .unwrap();
+        let j = l.json();
+        assert_eq!(j["tasks"], json!({"current": 52, "max": 64, "pct": 81.3}));
+        assert_eq!(j["memory"]["pct"], 92.1);
+        assert_eq!(j["memory"]["high_bytes"], 671_088_640u64);
+        assert_eq!(
+            warnings(&snap(l)),
+            [
+                "FlynnOS is using 52 of 64 tasks: close to its limit",
+                "FlynnOS is using 707 of 768 MiB of memory: close to its limit",
+            ]
+        );
+    }
+
+    #[test]
+    fn file_cache_does_not_light_the_warning() {
+        let files = [
+            ("memory.current", "760000000\n"),
+            ("memory.max", "805306368\n"),
+            (
+                "memory.stat",
+                "anon 100000000\ninactive_file 600000000\nactive_file 5\n",
+            ),
+        ];
+        let l = take(tree("cache", &format!("0::/{UNIT}\n"), &files)).unwrap();
+        assert_eq!(l.json()["memory"]["inactive_file_bytes"], 600_000_000u64);
+        assert!(warnings(&snap(l)).is_empty());
+        // unread memory.stat: the whole count is what there is to go by
+        let l = take(tree("nostat", &format!("0::/{UNIT}\n"), &files[..2])).unwrap();
+        assert_eq!(warnings(&snap(l)).len(), 1);
+    }
+
+    #[test]
+    fn the_line_starts_exactly_at_80() {
+        let at = |used| ServiceLimits {
+            tasks_current: Some(used),
+            tasks_max: Some(Limit::At(100)),
+            ..Default::default()
+        };
+        assert!(warnings(&snap(at(79))).is_empty());
+        assert_eq!(warnings(&snap(at(80))).len(), 1);
+    }
+
+    #[test]
+    fn max_means_no_limit() {
+        let l = take(tree(
+            "max",
+            &format!("0::/{UNIT}\n"),
+            &[
+                ("pids.current", "60000\n"),
+                ("pids.max", "max\n"),
+                ("memory.current", "900\n"),
+                ("memory.high", "1000\n"),
+                ("memory.max", "max\n"),
+            ],
+        ))
+        .unwrap();
+        let j = l.json();
+        assert_eq!(j["tasks"]["max"], "max");
+        assert_eq!(j["tasks"]["pct"], Value::Null);
+        // no hard limit: the soft one is the ceiling
+        assert_eq!(j["memory"]["max_bytes"], "max");
+        assert_eq!(j["memory"]["pct"], 90.0);
+        assert_eq!(warnings(&snap(l)).len(), 1);
+    }
+
+    #[test]
+    fn missing_files_are_null_not_zero() {
+        let l = take(tree(
+            "some",
+            &format!("0::/{UNIT}\n"),
+            &[("pids.current", "9\n"), ("memory.max", "junk\n")],
+        ))
+        .unwrap();
+        let j = l.json();
+        assert_eq!(j["tasks"], json!({"current": 9, "max": null, "pct": null}));
+        assert_eq!(j["memory"]["current_bytes"], Value::Null);
+        assert_eq!(j["memory"]["max_bytes"], Value::Null);
+        assert!(warnings(&snap(l)).is_empty());
+        let none = take(tree("none", &format!("0::/{UNIT}\n"), &[]));
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn only_a_service_cgroup_is_read() {
+        for cgroup in [
+            "0::/user.slice/user-1000.slice/session-3.scope\n",
+            "0::/\n",
+            "0::/system.slice/../example.service\n",
+            "4:memory:/system.slice/example.service\n",
+        ] {
+            let files = [("pids.current", "1\n")];
+            assert_eq!(take(tree("other", cgroup, &files)), None, "{cgroup}");
+        }
+        assert!(warnings(&json!({"service_limits": null})).is_empty());
+    }
+}

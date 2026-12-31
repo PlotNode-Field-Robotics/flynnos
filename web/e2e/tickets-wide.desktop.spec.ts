@@ -37,3 +37,14 @@ for (const layout of ['table', 'timeline', 'board'] as const) {
     await isFull();
   });
 }
+
+test('a reload with a ticket open keeps the list as it was filtered (FT-2010)', async ({ page }) => {
+  const two = [...items, { ...items[0]!, id: 'FT-12', title: 'Paint the synthetic fence', seq: 12 }];
+  await openShell(page, '/views?kind=task&q=tomatoes', { items: two, head: 30 });
+  const list = page.locator('[data-ticket-list]');
+  await list.locator('a[href="/i/FT-11"]').first().click();
+  await expect(page).toHaveURL(/\/i\/FT-11$/);
+  await page.reload();
+  await expect(list.locator('[data-ticket="FT-11"]')).toBeVisible();
+  await expect(list.locator('[data-ticket="FT-12"]')).toHaveCount(0);
+});
