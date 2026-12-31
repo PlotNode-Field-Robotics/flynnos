@@ -149,6 +149,28 @@ fn only_the_lead_gets_the_three_parts() {
 }
 
 #[test]
+fn an_order_the_lead_issued_is_on_the_desk_wherever_its_ticket_is() {
+    let r = rig("pm");
+    let session = r.lead()["session"].as_str().unwrap().to_owned();
+    // the field `parent` is the issuing session; the op's own `parent` is the
+    // item above in the tree, which takes only an item id
+    let order = |parent: &str| {
+        r.write(json!([{"op":"create","kind":"task",
+            "fields":{"subject":"paint the shed","status":"doing"}}]));
+        r.write(json!([{"op":"create","kind":"handoff","fields":{
+            "objective":"paint the shed","item":r.newest("task"),"remaining":["paint"],
+            "receiver":"any","role":"builder","parent":parent}}]));
+        r.newest("handoff")
+    };
+    let mine = order(&session);
+    order("s-99-zzzz");
+    let pack = r.brief(json!({"session":session,"budget":8000}));
+    let l = lines(&pack);
+    assert_eq!(l.len(), 1, "{pack}");
+    assert!(l[0].starts_with(&format!("{mine} ")), "{pack}");
+}
+
+#[test]
 fn twelve_helpers_fit_about_420_tokens() {
     let r = rig("pm");
     for n in 0..12 {
