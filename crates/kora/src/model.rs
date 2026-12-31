@@ -59,7 +59,8 @@ pub struct IncidentRecord {
     /// The ticket (`FT-n`), once written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
-    /// When it last alerted the phone.
+    /// When Home Assistant last took a phone notice about it
+    /// ([`crate::phone`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerted_ms: Option<i64>,
     /// How many times it came back after closing (FT-1360): the same

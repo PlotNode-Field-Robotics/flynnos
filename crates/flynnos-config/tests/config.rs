@@ -1100,6 +1100,26 @@ fn flynnos(t: &Tmp, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+/// `--help` answered "unknown flag --help" (FT-2009).
+#[test]
+fn asking_for_help_prints_it_and_runs_nothing() {
+    let t = Tmp::new();
+    std::fs::write(t.path("flynnos.toml"), BASE).unwrap();
+    let help = flynnos(&t, &["help"]);
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["apply", "--help"],
+        &["apply", "-h"],
+    ] {
+        let o = flynnos(&t, args);
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{args:?}: {said}");
+        assert_eq!(o.stdout, help.stdout, "{args:?}");
+    }
+    assert!(!t.path("out/flynnosd.toml").exists());
+}
+
 #[test]
 fn cli_end_to_end() {
     let t = Tmp::new();

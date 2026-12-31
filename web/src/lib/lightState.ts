@@ -80,10 +80,12 @@ export function lightWords(l: Light): string {
   }
 }
 
-export function tabTitle(l: Light): string {
-  if (l.state === 'needs') return `(${l.count}) FlynnOS`;
-  if (l.state === 'stale') return 'FlynnOS (old readings)';
-  return 'FlynnOS';
+export function tabTitle(l: Light, place = ''): string {
+  // the screen or record comes first, so tabs can be told apart (FT-2010)
+  const name = place ? `${place} · FlynnOS` : 'FlynnOS';
+  if (l.state === 'needs') return `(${l.count}) ${name}`;
+  if (l.state === 'stale') return `${name} (old readings)`;
+  return name;
 }
 
 /** The tab icon file and the status-bar tint for each state. */
