@@ -48,10 +48,16 @@ pub const DISPUTED: &str = "disputed";
 pub const MAX_ABOUT: usize = 20;
 const MAX_OUTSIDE: usize = 6;
 const MAX_NAME_CHARS: usize = 40;
-/// The longest `words` of a `relay_answer`.
+/// The longest `words` of a `relay_answer`: a short quote of his answer,
+/// never a word log (RL-90).
 pub const MAX_WORDS_CHARS: usize = 400;
-/// The longest question and the longest reason.
+/// The longest question. It is kept whole.
+pub const MAX_Q_CHARS: usize = 2000;
+/// The longest choice or reason.
 pub const MAX_LINE_CHARS: usize = 200;
+/// The question lengths tried, longest first, until a comment's text fits.
+/// The receipt and the decision record keep the question whole.
+const SHOWN_Q: [usize; 4] = [MAX_Q_CHARS, 600, 300, 200];
 /// The most questions one `relay_answer` carries (RL-2 rounds).
 pub const MAX_QUESTIONS: usize = 8;
 const MAX_CHOICES: usize = 8;
@@ -355,6 +361,8 @@ pub(crate) struct Relayed {
     ask: Option<Value>,
     /// the answer; `None` for a round just asked
     said: Option<Value>,
+    /// the whole text to show him, for a round just asked
+    show: Option<String>,
     /// every ticket the round names
     pub about: Vec<String>,
     /// the `create` op of the decision record of a design-weight answer
@@ -364,10 +372,7 @@ pub(crate) struct Relayed {
 impl Relayed {
     /// The text to show him, for a round just asked.
     pub(crate) fn to_show(&self) -> Option<&str> {
-        match self.said {
-            Some(_) => None,
-            None => self.comment["body"].as_str(),
-        }
+        self.show.as_deref()
     }
 }
 
@@ -502,7 +507,7 @@ impl Check<'_> {
         };
         self.known(at, o, &["n", "q", "choices", "rec", "why", "gate", "pos"]);
         let n = self.number(&format!("{at}/n"), o.get("n"));
-        let q = self.line(&format!("{at}/q"), o.get("q"), MAX_LINE_CHARS);
+        let q = self.line(&format!("{at}/q"), o.get("q"), MAX_Q_CHARS);
         let choices = self.choices(&format!("{at}/choices"), o.get("choices"));
         let why = match o.get("why") {
             None => None,
@@ -681,9 +686,37 @@ impl Check<'_> {
     }
 }
 
-/// One question's lines, the recommendation with it.
-fn lines(t: &mut String, q: &Question) {
-    t.push_str(&format!("\n{}. {}", q.n, q.q));
+/// `s` in at most `max` characters, ending in `mark` when some was left off.
+fn shorten(s: &str, max: usize, mark: &str) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let kept = max.saturating_sub(mark.chars().count());
+    s.chars().take(kept).chain(mark.chars()).collect()
+}
+
+/// The mark on a text cut in a comment on `item`: the call that reads it whole.
+fn cut_mark(item: &str) -> String {
+    format!(" [cut: get @said/whole/{item}]")
+}
+
+/// The first text `render` gives, at the [`SHOWN_Q`] lengths, that fits one
+/// comment; else the shortest, which [`too_long`] refuses.
+fn fit(render: impl Fn(usize) -> String) -> String {
+    let mut body = String::new();
+    for q in SHOWN_Q {
+        body = render(q);
+        if body.chars().count() <= crate::interim::MAX_INLINE_COMMENT_CHARS {
+            break;
+        }
+    }
+    body
+}
+
+/// One question's lines, the recommendation with it; the question in at most
+/// `max` characters.
+fn lines(t: &mut String, q: &Question, max: usize, mark: &str) {
+    t.push_str(&format!("\n{}. {}", q.n, shorten(&q.q, max, mark)));
     if q.choices != ["yes", "no"] {
         t.push_str(&format!("\n   Choices: {}", q.choices.join(" | ")));
     }
@@ -694,10 +727,10 @@ fn lines(t: &mut String, q: &Question) {
 }
 
 /// The text of an `ask_round` comment: what he is to be shown.
-fn ask_text(qs: &[Question]) -> String {
+fn ask_text(qs: &[Question], max: usize, mark: &str) -> String {
     let mut t = "Questions for Flynn:".to_owned();
     for q in qs {
-        lines(&mut t, q);
+        lines(&mut t, q, max, mark);
     }
     t
 }
@@ -705,7 +738,13 @@ fn ask_text(qs: &[Question]) -> String {
 /// The text of one answer's comment: what he was asked and what he answered
 /// (`choice` `None`: not answered). `words` is `None` only for a form's
 /// answer, where he typed nothing.
-fn text(qs: &[(&Question, Option<&str>)], words: Option<&str>, said_at: &str) -> String {
+fn text(
+    qs: &[(&Question, Option<&str>)],
+    words: Option<&str>,
+    said_at: &str,
+    q_max: usize,
+    mark: &str,
+) -> String {
     let at = said_at.replace('T', " ");
     let mut t = match words {
         // his words stay on the first line, so that they cannot pass for a
@@ -717,7 +756,7 @@ fn text(qs: &[(&Question, Option<&str>)], words: Option<&str>, said_at: &str) ->
         None => format!("Flynn {at}: answered in a form"),
     };
     for (q, choice) in qs {
-        lines(&mut t, q);
+        lines(&mut t, q, q_max, mark);
         t.push_str(&format!(
             "\n   Chosen: {}",
             choice.unwrap_or("not answered")
@@ -725,6 +764,10 @@ fn text(qs: &[(&Question, Option<&str>)], words: Option<&str>, said_at: &str) ->
     }
     t
 }
+
+/// The most a decision record's title and question fields hold.
+const TITLE_CHARS: usize = 200;
+const QUESTION_CHARS: usize = 1000;
 
 /// The decision record of one answered design-level question, from what was
 /// asked and relayed: nothing is typed twice.
@@ -735,8 +778,13 @@ fn decision(q: &Question, choice: &str, words: Option<&str>, said_at: &str, from
     } else {
         "decided"
     };
-    let mut f = json!({"title": q.q, "question": q.q, "options": q.choices,
-        "status": status, "source": from});
+    // the fields are short; a long question is whole in the body
+    let title = shorten(&q.q, TITLE_CHARS, " [cut]");
+    let mut f = json!({"title": title, "question": shorten(&q.q, QUESTION_CHARS, " [cut: see body]"),
+        "options": q.choices, "status": status, "source": from});
+    if title != q.q {
+        f["body"] = json!(format!("The whole question:\n\n{}", q.q));
+    }
     if choice != "other" {
         f["outcome"] = json!(choice);
         f["decided_at"] = json!(said_at.get(..10).unwrap_or(said_at));
@@ -792,7 +840,8 @@ pub(crate) fn ask(who: &Principal, op: &Value, path: &str) -> Result<Relayed, Ve
     let about = c.about(o.get("about"));
     let weight = c.weight(o.get("weight"));
     let qs = c.questions(o.get("qs"));
-    let body = ask_text(&qs);
+    let mark = cut_mark(about.first().map_or("", String::as_str));
+    let body = fit(|max| ask_text(&qs, max, &mark));
     too_long(&mut c, &body, ASK_OP);
     let (Some(weight), Some(first), true) = (weight, about.first(), c.problems.is_empty()) else {
         return Err(c.problems);
@@ -802,6 +851,8 @@ pub(crate) fn ask(who: &Principal, op: &Value, path: &str) -> Result<Relayed, Ve
         comment: json!({"op": "comment", "id": first, "body": body}),
         ask: Some(json!({"about": about, "weight": weight, "qs": asked})),
         said: None,
+        // he is shown the whole text, however the comment holds it
+        show: Some(ask_text(&qs, MAX_Q_CHARS, &mark)),
         about,
         record: None,
     })
@@ -881,7 +932,7 @@ pub(crate) fn relay(
             c.bad(
                 "/words",
                 format!(
-                    "words is {chars} characters and the most is {MAX_WORDS_CHARS}: keep only the deciding sentences of what he said"
+                    "words is {chars} characters and the most is {MAX_WORDS_CHARS}: quote only the sentences of his answer that decide it, in his own words"
                 ),
             );
         }
@@ -920,7 +971,8 @@ pub(crate) fn relay(
         if k == 0 {
             shown.extend(open.iter().map(|q| (*q, None)));
         }
-        let body = text(&shown, words, &said_at);
+        let mark = cut_mark(item);
+        let body = fit(|max| text(&shown, words, &said_at, max, &mark));
         too_long(&mut c, &body, RELAY_OP);
         let followed = (q.rec != "none").then(|| &q.rec == choice);
         let mut said = json!({"said_at": said_at,
@@ -954,6 +1006,7 @@ pub(crate) fn relay(
             comment: json!({"op": "comment", "id": item, "body": body}),
             ask,
             said: Some(said),
+            show: None,
             about: about.clone(),
             record,
         });

@@ -17,14 +17,14 @@ There are two forms. If the round was registered with [ask_round](../plan-op/ask
 - `weight`: optional, `small` or `design`.
 - `qs`: the 1 to 8 questions he was asked, each with:
   - `n`: its number, 1 to 8, used once;
-  - `q`: the question, one line of up to 200 characters;
+  - `q`: the question, one line of up to 2000 characters;
   - `choices`: 2 to 8 one-line texts, `["yes","no"]` when left out (`none` and `other` are reserved);
   - `rec`: what you recommended, one of the choices or `"none"`;
   - `why`: optional, one line of reason, up to 200 characters;
   - `gate`: optional, what a yes unblocks, one of `merge`, `deploy`, `restart_service`, `install`, `config_change`, `limit_change`, `close_as`, `ui_look`, `design_choice`, `rule_change`, `ci_change`, `scope_cut`, `buy`, `delete`, `reboot`, `power`, `other`. Give it: it is how answers are grouped later;
   - `pos`: optional, what outside AIs picked, as name to choice, at most 6.
 - `answers`: at least one `{n, choice}`. `choice` is one of that question's choices or `"other"`. A question he did not answer is left out.
-- `words`: his own words, at most 400 characters. Keep only the deciding sentences; never a transcript. In a comment's text line breaks become spaces; the receipt keeps them.
+- `words`: his own words, at most 400 characters. Quote only the deciding sentences; never a transcript. In a comment's text line breaks become spaces; the receipt keeps them. A long question is cut in a comment that cannot hold it, with `[cut: get @said/whole/<ticket>]`; the record keeps all of it, and a decision record holds it whole in its `body`.
 - `said_at`: when he said it, on his home clock, as `YYYY-MM-DDTHH:MM` with no offset.
 
 Send it to `apply` in `ops` (with or without other merge-safe ops), or in `plan` beside other ops.
@@ -39,7 +39,7 @@ A plain comment that starts `Flynn 2026-03-09 17:29: "his words"` is also listed
 
 ## When it fails
 
-- `invalid_argument`: a choice the question did not offer, a `rec` that is not a choice, `words` over 400 characters, more than 8 questions, an answer for a question that is not in `qs`, a `gate` that is not on the list, an unknown key, a `to` that is not the comment of a registered round, or a comment that would be over 4000 characters.
+- `invalid_argument`: a choice the question did not offer, a `rec` that is not a choice, `words` over 400 characters, `q` over 2000, more than 8 questions, an answer for a question that is not in `qs`, a `gate` that is not on the list, an unknown key, a `to` that is not the comment of a registered round, or a comment that would be over 4000 characters.
 - `not_found`: no such ticket.
 - `not_permitted`: the caller is not an agent.
 
