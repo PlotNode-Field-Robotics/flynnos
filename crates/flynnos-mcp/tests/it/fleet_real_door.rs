@@ -140,3 +140,65 @@ fn the_door_allows_create_and_close_and_nothing_that_answers_or_asks() {
         assert!(door.check(tool, None).is_err(), "{tool}");
     }
 }
+
+/// F-070: the session `brief` gave goes on every call, and a call refused as
+/// not oriented is sent again after one more brief. A scripted door.
+#[test]
+fn regression_1913_the_updater_sends_its_session_and_orients_again_when_asked() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("session");
+    let door = d.join("door.sh");
+    let log = d.join("calls");
+    let script = r#"#!/usr/bin/env bash
+log=LOG
+refused=0
+while IFS= read -r line; do
+  [[ $line =~ \"id\":([0-9]+) ]] || continue
+  id=${BASH_REMATCH[1]}
+  printf '%s\n' "$line" >> "$log"
+  body='{"structuredContent":{"session":"s-1-test"}}'
+  if [[ $line == *'"name":"find"'* && $refused == 0 ]]; then
+    refused=1
+    body='{"isError":true,"structuredContent":{"error":{"code":"orient_required","message":"Call brief first"}}}'
+  fi
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$body"
+done
+"#
+    .replace("LOG", log.to_str().unwrap());
+    std::fs::write(&door, script).unwrap();
+    std::fs::set_permissions(&door, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // a file just written can be "text busy" for a moment while other tests fork
+    let mut opened = None;
+    for _ in 0..20 {
+        let data = d.join("disc.seg");
+        opened = McpFlynn::start_with(
+            door.to_str().unwrap(),
+            data.to_str().unwrap(),
+            "tentacle-fleet",
+            "FT-1239",
+            false,
+        )
+        .ok();
+        if opened.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut f = opened.expect("the scripted door starts");
+    f.call("find", json!({"queries": []})).expect("sent again");
+    let calls: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &Value| v["method"] == "tools/call")
+        .collect();
+    let names: Vec<&str> = calls
+        .iter()
+        .map(|c| c["params"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["brief", "find", "brief", "find"]);
+    for c in &calls[1..] {
+        assert_eq!(c["params"]["arguments"]["session"], "s-1-test");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

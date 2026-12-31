@@ -254,6 +254,9 @@ pub struct McpFlynn {
     door: (String, String, bool),
     /// The door closed under a read of the device list.
     gone: bool,
+    /// The handle the last `brief` gave, sent on every other call so the
+    /// freshness gate knows who has oriented (F-070).
+    session: Option<String>,
 }
 
 /// How long the start of a run waits for a door that closed or cannot be
@@ -285,6 +288,8 @@ fn patiently<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
 
 /// Why a tool call did not give data.
 struct ToolErr {
+    /// The refusal's code, such as `orient_required`; empty when it had none.
+    code: String,
     trouble: String,
     message: String,
 }
@@ -342,6 +347,7 @@ impl McpFlynn {
             planned: None,
             door: (mcp.into(), data.into(), narrow),
             gone: false,
+            session: None,
         };
         f.rpc(
             "initialize",
@@ -351,7 +357,7 @@ impl McpFlynn {
         .map_err(|e| format!("{NO_ANSWER} (is flynnosd running?): {e}"))?;
         f.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .map_err(|e| format!("{NO_ANSWER}: {e}"))?;
-        let _ = f.tool("brief", json!({}), 30);
+        f.orient();
         Ok(f)
     }
 
@@ -363,6 +369,7 @@ impl McpFlynn {
         std::mem::swap(&mut self.stdin, &mut new.stdin);
         std::mem::swap(&mut self.lines, &mut new.lines);
         self.id = new.id;
+        self.session = new.session.take();
         self.gone = false;
         Ok(())
     }
@@ -407,8 +414,42 @@ impl McpFlynn {
         }
     }
 
+    /// `brief`, keeping the session it gives. A brief that fails changes
+    /// nothing: the gate warns and the calls go on.
+    fn orient(&mut self) {
+        let args = match &self.session {
+            Some(s) => json!({"session": s}),
+            None => json!({}),
+        };
+        if let Ok(b) = self.tool_once("brief", args, 30)
+            && let Some(s) = b["session"].as_str()
+        {
+            self.session = Some(s.to_owned());
+        }
+    }
+
+    /// One tool call with the session on it. Refused as not oriented: brief
+    /// once and send it again (nothing was applied).
     fn tool(&mut self, name: &str, args: Value, timeout_s: u64) -> Result<Value, ToolErr> {
+        let with_session = |session: &Option<String>| {
+            let mut a = args.clone();
+            if let (Some(s), Some(o)) = (session, a.as_object_mut()) {
+                o.insert("session".into(), json!(s));
+            }
+            a
+        };
+        match self.tool_once(name, with_session(&self.session), timeout_s) {
+            Err(e) if e.code == "orient_required" => {
+                self.orient();
+                self.tool_once(name, with_session(&self.session), timeout_s)
+            }
+            r => r,
+        }
+    }
+
+    fn tool_once(&mut self, name: &str, args: Value, timeout_s: u64) -> Result<Value, ToolErr> {
         let te = |m: String| ToolErr {
+            code: String::new(),
             trouble: String::new(),
             message: m,
         };
@@ -435,6 +476,7 @@ impl McpFlynn {
         if res["isError"] == true {
             let e = data.get("error").unwrap_or(&data);
             return Err(ToolErr {
+                code: e["code"].as_str().unwrap_or("").into(),
                 trouble: e["trouble"].as_str().unwrap_or("").into(),
                 message: e["message"]
                     .as_str()
