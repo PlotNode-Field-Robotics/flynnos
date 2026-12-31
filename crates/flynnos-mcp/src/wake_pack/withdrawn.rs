@@ -1,5 +1,6 @@
 //! The pack's `withdrawn` part (lane 2D): statements in the session's scope
-//! that no longer stand. Three sources feed one list of rows:
+//! that no longer stand. On a first wake (no earlier look) it lists every one
+//! in scope, however old. Three sources feed one list of rows:
 //!
 //! - [`linked`]: something in scope was superseded or corrected by another item;
 //! - [`dropped`]: a decision or rule in scope was withdrawn, rejected or
@@ -130,10 +131,25 @@ fn end_word(kind: &str, ev: &Event) -> Option<&'static str> {
         .find(|w| *w == now)
 }
 
-/// Statements in scope (and safety rules anywhere) that someone ended.
+/// Whether the item still stands withdrawn with that word: one taken back to
+/// live since is not listed.
+fn still(it: &ItemState, word: &str) -> bool {
+    ["status", "state"]
+        .iter()
+        .any(|f| it.fields.get(*f).and_then(Value::as_str) == Some(word))
+}
+
+/// Statements in scope (and, since an earlier look, safety rules anywhere)
+/// that someone ended.
 fn dropped(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
+    let since_start = cx.since.is_none();
     for (id, it) in &cx.v.items {
         if !inside.contains(id) && !safety_rule(it) {
+            continue;
+        }
+        // a first wake also asks only about the job, not about every rule
+        // ever retired
+        if since_start && !inside.contains(id) {
             continue;
         }
         let ended = it
@@ -142,7 +158,9 @@ fn dropped(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
             .rev()
             .take_while(|h| h.seq >= lo)
             .find_map(|h| Some((h, end_word(&it.kind, &h.ev)?)));
-        if let Some((h, how)) = ended.filter(|(h, _)| h.meta.session != cx.session.id) {
+        if let Some((h, how)) =
+            ended.filter(|(h, how)| h.meta.session != cx.session.id && still(it, how))
+        {
             let mut row = about(cx, it, how, h);
             row.fields.insert("by".into(), json!(who_of(&h.meta)));
             rows.add(row);
@@ -222,11 +240,10 @@ where
     inside.extend(cx.scope.work);
     inside.extend(cx.scope.ticket);
     let mut rows = Rows::default();
-    if let Some(marker) = cx.since {
-        let lo = first_unseen(marker);
-        linked(cx, &inside, lo, &mut rows);
-        dropped(cx, &inside, lo, &mut rows);
-    }
+    // no earlier look: from the start, so a new session is told too
+    let lo = cx.since.map_or(0, first_unseen);
+    linked(cx, &inside, lo, &mut rows);
+    dropped(cx, &inside, lo, &mut rows);
     read_log(core, cx, &mut rows);
     // lane 8D: replace `None` with `crate::impact::reached(core, cx)`
     let reached: Option<Value> = None;
@@ -293,6 +310,34 @@ mod tests {
             with_cx(&core, &s, &[], Some(from), |cx| part(&core, cx)),
             None
         );
+    }
+
+    #[test]
+    fn regression_ft1913_a_first_wake_lists_superseded_decisions_of_its_job() {
+        let core = core();
+        let made = write(
+            &core,
+            "desk-a",
+            json!([
+                {"op":"create","kind":"decision","fields":{"title":"Paint it red"}},
+                {"op":"create","kind":"decision","fields":{"title":"Paint it blue"}}
+            ]),
+            "k-wd-seed-0003",
+        );
+        write(
+            &core,
+            "helper",
+            json!([{"op":"link","from":made[1],"type":"supersedes","to":made[0]}]),
+            "k-wd-link-0003",
+        );
+        // the session is new: it has no earlier look and has read nothing
+        let s = session(&core);
+        let scope = [made[0].as_str()];
+        let got = with_cx(&core, &s, &scope, None, |cx| part(&core, cx)).expect("withdrawn");
+        let r = &got["rows"][0];
+        assert_eq!(r["id"], made[0].as_str(), "{got}");
+        assert_eq!(r["how"], "superseded", "{got}");
+        assert_eq!(r["by"], made[1].as_str(), "{got}");
     }
 
     #[test]
