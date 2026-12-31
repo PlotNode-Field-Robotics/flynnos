@@ -3,7 +3,7 @@
   // asset, with search, filters and a sort. Everything comes from
   // GET /api/v1/assets; when it cannot be read the screen says so and keeps
   // the last answer marked out of date (RL-16).
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import AssetForm from '../lib/AssetForm.svelte';
   import { assetWord, getAssets, NO_FILTER, placeName, shownAssets, type AssetFilter, type AssetsResponse } from '../lib/assetList';
   import { blobHref } from '../lib/item';
@@ -44,6 +44,18 @@
   });
 
   // a change notice on the stream: look again shortly (one look for a burst)
+  // no connection marks the list out of date at once; coming back reads it
+  // again (a plain flag: the effect must not depend on what load() reads)
+  let cut = false;
+  $effect(() => {
+    if (status.reach === 'down') cut = true;
+    else if (cut && status.reach === 'up') {
+      cut = false;
+      untrack(() => void load());
+    }
+  });
+  const stale = $derived(failed || status.reach === 'down');
+
   $effect(() => {
     const s = status.lastSeq;
     if (s === null) return;
@@ -62,7 +74,7 @@
     {/if}
   </div>
 
-  {#if failed}
+  {#if stale}
     <div class="stale" role="alert" data-testid="stale">
       <p>{data ? 'Cannot read the latest. This list is out of date.' : 'Cannot load your assets. Nothing is shown because nothing has been read.'}</p>
       <button class="btn" type="button" onclick={() => void load()} disabled={loading}>Try again</button>
@@ -108,6 +120,14 @@
       </select>
     </div>
 
+    {#if data.total > data.assets.length}
+      <p class="hint" data-testid="cut">Showing the newest {data.assets.length} of {data.total}. Search and filters cover only those.</p>
+    {/if}
+    {#if (data.places_total ?? 0) > data.places.length}
+      <p class="hint" data-testid="places-cut">
+        Only {data.places.length} of {data.places_total} places are listed. The others show as their id and cannot be picked here.
+      </p>
+    {/if}
     <p class="hint" role="status" data-testid="count">
       {rows.length} of {data.total} asset{data.total === 1 ? '' : 's'}
     </p>

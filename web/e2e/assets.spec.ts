@@ -56,6 +56,50 @@ test('fifty assets list, search, filter and open', async ({ page }) => {
   await expect(page).toHaveURL(/\/i\/AS-17$/);
 });
 
+test('a list that cannot be read says so, and offers to try again', async ({ page }) => {
+  await openShell(page);
+  let down = true;
+  await page.route('**/api/v1/assets', (route) => (down ? route.fulfill({ status: 500, json: { error: 'internal' } }) : route.fulfill({ json: answer })));
+  await page.goto('/assets');
+  const main = page.getByRole('main');
+  await expect(main.getByTestId('stale')).toContainText('Cannot load your assets');
+  down = false;
+  await main.getByRole('button', { name: 'Try again' }).click();
+  await expect(main.getByTestId('asset-list')).toBeVisible();
+  await expect(main.getByTestId('stale')).toHaveCount(0);
+});
+
+test('no assets yet, and a capped list, are said', async ({ page }) => {
+  await openShell(page);
+  let body: object = { ...answer, total: 0, assets: [] };
+  await page.route('**/api/v1/assets', (route) => route.fulfill({ json: body }));
+  await page.goto('/assets');
+  await expect(page.getByTestId('no-assets')).toHaveText('There are no assets yet.');
+  body = { ...answer, total: 60, places_total: 7 };
+  await page.reload();
+  await expect(page.getByTestId('cut')).toContainText('Showing the newest 50 of 60');
+  await expect(page.getByTestId('places-cut')).toContainText('Only 2 of 7 places');
+});
+
+test('offline marks the open list out of date, and coming back reads it again', async ({ page, context }) => {
+  await openShell(page);
+  let reads = 0;
+  await page.route('**/api/v1/assets', (route) => {
+    reads += 1;
+    return route.fulfill({ json: answer });
+  });
+  await page.goto('/assets');
+  const main = page.getByRole('main');
+  await expect(main.getByTestId('asset-list')).toBeVisible();
+  await expect(main.getByTestId('stale')).toHaveCount(0);
+  await context.setOffline(true);
+  await expect(main.getByTestId('stale')).toContainText('out of date');
+  const before = reads;
+  await context.setOffline(false);
+  await expect(main.getByTestId('stale')).toHaveCount(0);
+  await expect.poll(() => reads).toBeGreaterThan(before);
+});
+
 test('three assets in a row without leaving the form; only the fields that fit are asked', async ({ page }) => {
   const state = await openShell(page);
   await page.route('**/api/v1/assets', (route) => route.fulfill({ json: { ...answer, total: 0, assets: [], types: ['tool', 'vehicle'] } }));

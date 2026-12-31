@@ -36,6 +36,8 @@ export interface AssetsResponse {
   total: number;
   assets: AssetRow[];
   places: Place[];
+  /** How many places there are; `places` may hold fewer. */
+  places_total?: number;
   types: string[];
   lifecycles: string[];
   place_types: string[];
