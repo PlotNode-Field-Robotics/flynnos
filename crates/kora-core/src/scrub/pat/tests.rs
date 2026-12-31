@@ -5,7 +5,7 @@
 use super::super::{SEATED, Scrubber, cut_password_values, cut_secret_values, patterns};
 use super::*;
 
-fn narrow_patterns() -> [(&'static str, &'static Pat); 13] {
+fn narrow_patterns() -> [(&'static str, &'static Pat); 11] {
     let p = patterns();
     [
         ("url_creds", &p.url_creds),
@@ -17,8 +17,6 @@ fn narrow_patterns() -> [(&'static str, &'static Pat); 13] {
         ("led_value", &p.led_value),
         ("flag_value", &p.flag_value),
         ("login_flag", &p.login_flag),
-        ("nested_tail", &p.nested_tail),
-        ("nested_bare", &p.nested_bare),
         ("carry_head", &p.carry_head),
         ("short_password", &p.short_password),
     ]
@@ -279,5 +277,23 @@ fn the_scrubber_says_the_same_with_the_patterns_as_written() {
     let (old, new) = (run(true), run(false));
     for ((old, new), text) in old.iter().zip(&new).zip(&texts) {
         assert_eq!(new, old, "{text:?}");
+    }
+}
+
+#[test]
+fn regression_1913_a_long_line_of_secret_keys_is_linear_work() {
+    // characters made into bytes for one line: a few times its length at
+    // most, never the length once per key. The inner function, so that the
+    // work is on this thread, where it is counted.
+    let made = |part: &str, len: usize| {
+        let line = part.repeat(len / part.len());
+        super::MAPPED.set(0);
+        std::hint::black_box(super::super::cut_secret_values_here(&line));
+        super::MAPPED.get()
+    };
+    for part in ["auth=é ", "password=synthetic1 é ", "auth=api_key=é \"é\" "] {
+        let len = 16 << 10;
+        let n = made(part, len);
+        assert!(n <= 16 * len, "{part}: {n} for a line of {len}");
     }
 }

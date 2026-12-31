@@ -47,6 +47,8 @@ pub(super) struct Pat(Engine);
 thread_local! {
     /// Search with the patterns as written, to compare.
     pub(super) static AS_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Characters made into stand-in bytes on this thread.
+    pub(super) static MAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Pat {
@@ -189,6 +191,8 @@ impl Mapped {
             bytes.push(stand_in(c, fold, word));
         }
         starts.push(text.len());
+        #[cfg(test)]
+        MAPPED.set(MAPPED.get() + bytes.len());
         Mapped { bytes, starts }
     }
 }

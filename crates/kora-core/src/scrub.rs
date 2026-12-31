@@ -623,16 +623,19 @@ fn compiled() -> &'static Patterns {
             login_flag: Pat::narrow(
                 r#"(^|[\s(\[{,;"'`=|])(-[A-Za-z0-9#]{0,12}[uU]|--user|--proxy-user)((?:\\*["'])?[ \t]*,[ \t]*|[ \t]*=[ \t]*|[ \t]*)((?:\\*["'])?)(?:"[^"\n]{0,128}"|'[^'\n]{0,128}'|(?:[^\s:"'=\-/,][^\s:"',]{0,127})?):"#,
             ),
+            // These two run as written, not over stand-in bytes: `nested_end`
+            // asks them about the whole rest of the line for every secret key,
+            // and making the bytes each time is work by the square of the line.
             // What follows a secret key's bare value when that value is
             // itself a key (`secret=api_key="x"`: the value `api_key=` ends
             // at the quote): an optional separator and a quoted value, the
             // quoted forms of `value` above.
-            nested_tail: Pat::narrow(
+            nested_tail: Pat::text(r(
                 r#"\A([ \t]*[:=])?[ \t]*(?:\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|["'][^\s"']{1,256})"#,
-            ),
+            )),
             // The bare value after a nested secret key and white space
             // (`credentials: access_key: X`).
-            nested_bare: Pat::narrow(r#"\A[ \t]+[^\s"'&,;}]{1,256}"#),
+            nested_bare: Pat::text(r(r#"\A[ \t]+[^\s"'&,;}]{1,256}"#)),
             // `<userinfo>@host.domain` with no scheme, the user part
             // including `/` (a base64 credential): judged in code like the
             // user part of a URL (`scrub_url_run`).
