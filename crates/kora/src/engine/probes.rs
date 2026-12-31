@@ -369,6 +369,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());

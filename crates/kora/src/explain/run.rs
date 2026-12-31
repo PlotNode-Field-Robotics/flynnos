@@ -296,7 +296,6 @@ mod tests {
             last_ms: 1,
             count: 1,
             message: msg.into(),
-            unit: None,
         }
     }
 
@@ -332,6 +331,7 @@ mod tests {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         }
     }
 

@@ -1257,6 +1257,7 @@ impl Engine {
                 reopens: 0,
                 returned_ms: Vec::new(),
                 unheard: Default::default(),
+                units: Default::default(),
             });
         if reopened {
             // it starts again with the weight of this occurrence, not the
@@ -1292,6 +1293,9 @@ impl Engine {
             }
         }
         rec.events = events;
+        if let Some(unit) = &e.unit {
+            rec.units.insert(e.fingerprint.clone(), unit.clone());
+        }
         let was_closed = rec.closed_ms.take().is_some();
         // one closed by something else while the grouper still held it is
         // back too
@@ -1670,6 +1674,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         self.cross.entry(class.to_string()).or_default().open = Some(id.clone());
         // the per-device incidents of this class join it
@@ -1768,6 +1773,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         let mut evidence = vec![format!(
             "last heartbeat {quiet_s}s ago, every {}s expected",
@@ -1841,6 +1847,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
@@ -1964,6 +1971,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
