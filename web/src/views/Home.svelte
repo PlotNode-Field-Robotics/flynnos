@@ -14,6 +14,8 @@
   import { ago, greeting } from '../lib/greeting';
   import Line from '../lib/Line.svelte';
   import RulesWaiting from '../lib/RulesWaiting.svelte';
+  import StillLive from '../lib/StillLive.svelte';
+  import { replacedBy, type Proposal } from '../lib/proposal';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
   import { hrefFor, itemHref, keepInStep, keptInStep, linkClick, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
@@ -24,6 +26,8 @@
   let now = $state(new Date());
   let digest = $state<DigestResponse | null>(null);
   let digestFailed = $state(false);
+  /** Rules confirmed here, to say what each one leaves live (FT-483). */
+  let confirmed = $state<Proposal[]>([]);
   let health = $state<HealthStrip | null>(null);
   let healthFailed = $state(false);
   let devices = $state<DevicesResponse | null>(null);
@@ -256,8 +260,11 @@
     {#if digest}<Focus {digest} />{/if}
 
     {#if digest?.proposals}
-      <RulesWaiting proposals={digest.proposals} ondone={loadDigest} />
+      <RulesWaiting proposals={digest.proposals} ondone={loadDigest} onconfirmed={(list: Proposal[]) => (confirmed = [...confirmed, ...list])} />
     {/if}
+    {#each confirmed.flatMap((p) => replacedBy(p)) as r (r.of)}
+      <StillLive of={r.of} replaces={r.replaces} />
+    {/each}
     <AssetsWaiting />
 
     <section aria-labelledby="h-digest" class="block">

@@ -758,6 +758,34 @@ fn retire_is_the_owners_and_names_a_decision() {
     );
 }
 
+/// FT-483: the owner may name the live rule that replaces one, and nothing
+/// that is not a live rule.
+#[test]
+fn a_rule_is_retired_by_another_live_rule_only() {
+    let t = boot();
+    let old = live(&t, "RULE-C-02", "must");
+    let new = live(&t, "RULE-C-03", "must");
+    let waiting = propose(&t, "RULE-C-04", "must");
+    let o = owner(&t);
+    for by in [&old, &waiting, &"RL-999".to_owned()] {
+        refused(
+            run(&t, &o, json!([{"op":"retire","id":old,"by":by}])),
+            &["is not another live rule"],
+        );
+    }
+    refused(
+        run(&t, &agent(), json!([{"op":"retire","id":old,"by":new}])),
+        &["not_permitted"],
+    );
+    ok(run(&t, &o, json!([{"op":"retire","id":old,"by":new}])));
+    assert_eq!(field(&t, &old, "retired_by"), json!(new));
+    // a retired rule replaces nothing
+    refused(
+        run(&t, &o, json!([{"op":"retire","id":new,"by":old}])),
+        &["is not another live rule"],
+    );
+}
+
 #[test]
 fn a_proposed_rule_can_still_be_cleaned_up_by_an_agent() {
     let t = boot();

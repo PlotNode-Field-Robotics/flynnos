@@ -2,7 +2,7 @@
 // match crates/flynnosd/src/portal_item.rs) and the plain words it shows.
 
 import { BUILD_HEADER, BUILD_ID, failure, getJson, postJson } from './api';
-import type { Proposal } from './proposal';
+import type { Proposal, ReplacesLive, Retiring } from './proposal';
 
 /** Who made a change, and from what kind of source (F-065.2). */
 export type Prov = 'flynn' | 'agent' | 'outside';
@@ -274,6 +274,10 @@ export interface AssetView {
 export interface ItemResponse {
   /** A proposed rule or procedure, as it is read before a yes (FT-483). */
   proposal?: Proposal;
+  /** A live rule: what retiring it needs (FT-483). */
+  retire?: Retiring;
+  /** A rule that says it replaces rules that are still live. */
+  replaces_live?: ReplacesLive;
   id: string;
   kind: string;
   v: string;

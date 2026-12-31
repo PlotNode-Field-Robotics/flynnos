@@ -47,6 +47,10 @@ test('three rules are confirmed on one check, at the versions shown', async ({ p
   for (const n of [1, 2, 3]) await list.getByRole('checkbox', { name: `Confirm RL-90${n}` }).check();
   await list.getByRole('button', { name: 'Confirm 3 with Face ID / Touch ID' }).click();
   await expect(list).toHaveCount(0);
+  // FT-483: nothing was retired; each still-live rule is named with a link
+  await expect(page.getByTestId('still-live')).toHaveCount(3);
+  // these take effect at the switch-over, so no link to retire yet
+  await expect(page.getByTestId('still-live').first()).toContainText('RL-901 takes effect at the switch-over. Retire RL-906 after that.');
   expect(state.ownerApplied).toEqual([op(1), op(2), op(3)]);
   expect(state.calls.filter((c) => c === 'POST /owner/finish')).toHaveLength(1);
   expect(state.commands).toEqual([]);

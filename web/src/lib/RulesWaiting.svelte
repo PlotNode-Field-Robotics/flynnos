@@ -7,7 +7,7 @@
   import { itemHref, openItem } from './router.svelte';
   import { rulesAsked } from './showRules.svelte';
 
-  let { proposals, ondone }: { proposals: Proposals; ondone: () => unknown } = $props();
+  let { proposals, ondone, onconfirmed }: { proposals: Proposals; ondone: () => unknown; onconfirmed: (list: Proposal[]) => void } = $props();
 
   /** Ticked: id -> the version that was on screen. A newer one is not ticked. */
   let ticked = $state<Record<string, string>>({});
@@ -35,7 +35,9 @@
     busy = true;
     said = '';
     try {
-      await confirmProposals($state.snapshot(chosen) as Proposal[]);
+      const list = $state.snapshot(chosen) as Proposal[];
+      await confirmProposals(list);
+      onconfirmed(list);
       ticked = {};
     } catch (e) {
       said = sayProposal(e);
