@@ -189,6 +189,8 @@ where
         if r.is_error == Some(true) {
             return;
         }
+        // every write call of a session comes through here, after it ran
+        crate::session_card::committed(self, session, r);
         let Some(Value::Object(m)) = r.structured_content.as_mut() else {
             return;
         };
@@ -236,6 +238,7 @@ where
         let resolved = sx.resolve(&actor.agent, handle.as_deref());
         if let Resolved::Ok(s) = resolved {
             sx.touch(&s.id, def.write);
+            crate::session_card::note_order(self, &s);
             let mut me = who.clone();
             me.actor = Some(Actor {
                 agent: actor.agent.clone(),
@@ -333,7 +336,6 @@ where
         let Some(sx) = self.sextant.as_ref() else {
             return json!({"enabled": false, "sessions": [], "counters": null});
         };
-        let now = self.store.read(|_, now| now);
         let mut rows = sx.registry();
         rows.sort_by_key(|(s, _)| parse_handle(&s.id).unwrap_or(u64::MAX));
         // by default only the live ones, the rest as a count (FT-952, FT-1658)
@@ -342,30 +344,32 @@ where
         } else {
             0
         };
-        let sessions: Vec<Value> = rows
-            .iter()
-            .filter(|(_, st)| !live_only || st.as_str() == "live")
-            .map(|(s, st)| {
-                let mut row = json!({
-                    "id": s.id,
-                    "agent": s.agent,
-                    "door": s.door.as_str(),
-                    "status": st.as_str(),
-                    "idle_s": (now - s.last_call_ms).max(0) / 1000,
-                    "cursor": s.cursor.map(|m| format!("m:{m}")),
-                    "focus": s.focus,
-                    "briefs": s.briefs,
-                    "writes": s.writes,
-                    // self-reported, never checked
-                    "model_claimed": s.model,
-                });
-                // FT-952: a key that holds nothing (cursor, focus) is left out
-                if let Some(m) = row.as_object_mut() {
-                    m.retain(|_, v| !v.is_null());
-                }
-                row
-            })
-            .collect();
+        let sessions: Vec<Value> = self.store.read(|v, now| {
+            rows.iter()
+                .filter(|(_, st)| !live_only || st.as_str() == "live")
+                .map(|(s, st)| {
+                    let mut row = json!({
+                        "id": s.id,
+                        "agent": s.agent,
+                        "door": s.door.as_str(),
+                        "status": st.as_str(),
+                        "idle_s": (now - s.last_call_ms).max(0) / 1000,
+                        "cursor": s.cursor.map(|m| format!("m:{m}")),
+                        "focus": s.focus,
+                        "briefs": s.briefs,
+                        "writes": s.writes,
+                        // self-reported, never checked
+                        "model_claimed": s.model,
+                    });
+                    // FT-952: a key that holds nothing (cursor, focus) is left out
+                    if let Some(m) = row.as_object_mut() {
+                        m.retain(|_, v| !v.is_null());
+                    }
+                    crate::session_card::describe(self, v, now, s, &mut row);
+                    row
+                })
+                .collect()
+        });
         let c = sx.counters();
         let mut out = json!({
             "enabled": true,
