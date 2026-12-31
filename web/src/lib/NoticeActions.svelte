@@ -4,7 +4,7 @@
   // it goes through the same passkey check as on the question's page.
   import { acts, markDone, notNow } from './noticeActions.svelte';
   import { dayIn, MAX_PUT_OFF_DAYS } from './noticeDays';
-  import { refreshLight } from './light.svelte';
+  import { reloadLight } from './light.svelte';
   import { answerQuestion, MAX_ANSWER, sayAnswer } from './questionAnswer';
   import { itemHref, openItem } from './router.svelte';
   import type { NeedsRow } from './types';
@@ -15,6 +15,12 @@
   let words = $state('');
   /** The choice he picked, by place in the list; sent only by the Send button. */
   let picked = $state<number | null>(null);
+  // a pick is a place in the list, so it does not outlive a changed item
+  const version = $derived(row.v);
+  $effect(() => {
+    void version;
+    picked = null;
+  });
   const answerText = $derived(picked !== null ? (row.choices?.[picked] ?? '') : words);
   /** The furthest day an item can be put off to, so nothing drops out of sight for long. */
   const lastDay = dayIn(MAX_PUT_OFF_DAYS);
@@ -22,6 +28,8 @@
   let answering = $state(false);
   let said = $state('');
   const busy = $derived(!!acts.busy[row.id] || answering);
+  /** A question is answered, never marked done. */
+  const toAnswer = $derived(row.asked || row.kind === 'question');
 
   async function answer(text: string) {
     if (!row.v || !text.trim()) return;
@@ -35,7 +43,7 @@
       said = sayAnswer(e);
     } finally {
       answering = false;
-      void refreshLight();
+      void reloadLight();
     }
   }
 
@@ -49,7 +57,7 @@
 </script>
 
 <div class="acts" role="group" aria-label={`Actions for ${row.id}`}>
-  {#if row.asked}
+  {#if toAnswer}
     <button type="button" class="btn btn-primary" disabled={busy} aria-expanded={panel === 'answer'} onclick={() => toggle('answer')}>Answer</button>
   {:else}
     <button type="button" class="btn btn-primary" disabled={busy} onclick={() => markDone(row)}>Done</button>

@@ -89,15 +89,27 @@ peers_window_min = 10
 ```
 
 ### sextant.retention_days
-<!-- gem: config-key/flynnosd.sextant.retention_days | 6775c0e7604da256 -->
+<!-- gem: config-key/flynnosd.sextant.retention_days | cc06aa5e322feb1a -->
 
-Value: 1..3650, default 90: day files of the operational store older than this are pruned
+Value: 1..3650, default 90: day files of the operational store older than this leave the live set (replayed at start)
 
-How many days the day files of the orientation store (under `sextant/` in the data folder) are kept. Older ones are deleted when the service starts and at each new day. Default 90, from 1 to 3650. This is only about the orientation notes, not the ledger. A session still in use is carried forward into today's file, so it is not lost.
+How many days a day file of the orientation store (under `sextant/` in the data folder) stays in the live set: the files the service replays when it starts, whose sessions it holds in memory. When the service starts and at each new day, older files leave that set. What happens to them is [sextant.archive](#sextantarchive). Default 90, from 1 to 3650. A larger number means more memory and a slower start; you do not need one to keep the read log. This is only about the orientation notes, not the ledger. A session still in use is carried forward into today's file, so it is not lost.
 
 ```toml
 [sextant]
 retention_days = 90
+```
+
+### sextant.archive
+<!-- gem: config-key/flynnosd.sextant.archive | 86b4f8705bd3beb9 -->
+
+Value: bool, default true: keep the day files that leave the live set in sextant/archive/; false deletes them
+
+Whether the read log is kept for good. With `true` (the default) a day file that leaves the live set is moved, unchanged, to `sextant/archive/` in the data folder. The service never replays it and never deletes it, so it costs disk space only; remove files by hand if you ever want to. A name already there is never written over: the newer file gets a number (`2026-01-01.1.jsonl`). The `sextant open` log line gives `archived_files` and `archived_bytes`. With `false` the file is deleted, as before; files already in the archive stay.
+
+```toml
+[sextant]
+archive = true
 ```
 
 ### sextant.budget_default
