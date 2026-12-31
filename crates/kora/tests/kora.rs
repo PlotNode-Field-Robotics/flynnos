@@ -2304,6 +2304,7 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
                 last_ms: T0,
                 count: n,
                 message: "a made-up error".into(),
+                unit: None,
             }],
             playbooks: Vec::new(),
             would_haves: Vec::new(),
@@ -2329,6 +2330,7 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
             last_ms: T0,
             count: 4,
             message: "another made-up error".into(),
+            unit: None,
         });
         store.append_incident(&c).unwrap();
         // an open note (only the new_template playbook) folds away too
