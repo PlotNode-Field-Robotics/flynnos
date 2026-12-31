@@ -287,6 +287,21 @@ pub(crate) fn portal_only_item_problems(
         .collect()
 }
 
+/// The fields of a work order (a `handoff` with an `item`) that only its
+/// steps write: `accept_handoff`, `return_work` and the issue itself. The
+/// issuer and a plain `update` set every other field.
+pub const CARD_STEP_OWNED: [&str; 9] = [
+    "state",
+    "accepted_by",
+    "understood",
+    "result",
+    "returned",
+    "parent",
+    "claim",
+    "cursor",
+    "card_hash",
+];
+
 /// What a work order (a `handoff` record) keeps to, for every writer but the
 /// owner and a Portal person, whatever op the write came from:
 ///
@@ -294,7 +309,13 @@ pub(crate) fn portal_only_item_problems(
 ///   to `open`, alone);
 /// - its `paths` and `devices` only ever narrow;
 /// - a line of `returned` says `confirmed` only when the owner wrote it;
-/// - once a session holds it, only that session says how it came out.
+/// - once a session holds it, only that session says how it came out;
+/// - on a work order, [`CARD_STEP_OWNED`] and `item` are written by no
+///   `update`, `for_each` or `undo`. The one exception is `state` set to
+///   `closed`, which on an accepted card is for the session that holds it.
+///
+/// `plugin_ops` names the request ops that were plugin ops, by place: what
+/// tells a step from a plain write.
 ///
 /// Judged at plan and again under the writer lock, since a stale plan is
 /// merged with a change that touched other fields.
@@ -302,6 +323,7 @@ pub(crate) fn handoff_problems(
     who: &Principal,
     planned: &Planned,
     view: &View,
+    plugin_ops: &BTreeMap<usize, String>,
 ) -> Vec<flynnos_items::schema::Problem> {
     use crate::principal::Role;
     use flynnos_items::plan::Effect;
@@ -331,6 +353,11 @@ pub(crate) fn handoff_problems(
     let mut out = Vec::new();
     for (i, e) in planned.effects.iter().enumerate() {
         let mut bad: Vec<(String, &str)> = Vec::new();
+        let op = planned.effect_op.get(i).and_then(|n| planned.ops.get(*n));
+        let step = op
+            .and_then(|o| top_op(&o.src))
+            .and_then(|n| plugin_ops.get(&n))
+            .is_some_and(|n| n == "accept_handoff" || n == "return_work");
         let id = match e {
             Effect::Create { kind, fields, .. } => {
                 if kind == KIND && claims(fields, None) {
@@ -422,20 +449,34 @@ pub(crate) fn handoff_problems(
                         "accept_handoff takes it over once that session holds no claim and runs no job",
                     ));
                 }
+                if it.fields.contains_key("item") && !step {
+                    let to = set.get("state").and_then(Value::as_str);
+                    let held = text("state") == Some("accepted") && holder != caller;
+                    for f in CARD_STEP_OWNED.into_iter().chain(["item"]) {
+                        if !differs(f) || (f == "state" && to == Some("closed") && !held) {
+                            continue;
+                        }
+                        let fix = match f {
+                            "state" if to == Some("closed") => {
+                                "accept_handoff takes the card over first, then close it"
+                            }
+                            "state" if to == Some("returned") => "use return_work",
+                            "state" | "accepted_by" | "understood" => "use accept_handoff",
+                            "result" | "returned" => "use return_work",
+                            _ => "it is set when the card is issued: make a new card",
+                        };
+                        bad.push((format!("{f} of {name} is not written by an update"), fix));
+                    }
+                }
             }
         }
         if bad.is_empty() {
             continue;
         }
-        let at = planned
-            .effect_op
-            .get(i)
-            .and_then(|n| planned.ops.get(*n))
-            .map_or_else(String::new, |o| o.src.clone());
-        out.extend(
-            bad.into_iter()
-                .map(|(m, fix)| Problem::new(at.clone(), "not_permitted", m).fix(fix)),
-        );
+        let at = op.map_or_else(String::new, |o| o.src.clone());
+        out.extend(bad.into_iter().map(|(m, fix)| {
+            Problem::new(at.clone(), "not_permitted", format!("{m}; {fix}")).fix(fix)
+        }));
     }
     out
 }
@@ -510,10 +551,11 @@ pub(crate) fn under_lock(
     live: &Planned,
     recs: &[WriteRec],
     reasons: &BTreeMap<usize, String>,
+    plugin_ops: &BTreeMap<usize, String>,
     who: &Principal,
     now: i64,
 ) -> Result<(), Failure> {
-    let problems = handoff_problems(who, live, view);
+    let problems = handoff_problems(who, live, view, plugin_ops);
     if let Some(first) = problems.first() {
         return Err(Failure {
             code: "not_permitted",

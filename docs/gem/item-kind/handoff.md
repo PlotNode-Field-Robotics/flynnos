@@ -58,6 +58,7 @@ These hold for every writer but the owner, whatever op the write comes from:
 - `paths` and `devices` only ever narrow. Wider work is a new card.
 - A line of `returned` says `confirmed` only when the owner wrote it.
 - Once a session holds the card, only that session says how it came out.
+- On a work order, no `update`, `for_each` or `undo` writes `state`, `accepted_by`, `understood`, `result`, `returned`, `parent`, `claim`, `cursor`, `card_hash` or `item`: `accept_handoff` and `return_work` do. The one exception is `state` set to `closed`, which on an accepted card is for the session that holds it.
 
 ## Example
 

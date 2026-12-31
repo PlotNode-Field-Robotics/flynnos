@@ -362,3 +362,83 @@ fn an_order_is_taken_and_returned_without_a_plan() {
     }
     assert_eq!(field(&t, &h, "state"), json!("returned"));
 }
+
+/// Plan then apply, and the receipt of the write.
+fn receipt(t: &Tron<MemStore>, who: &Principal, ops: Value) -> String {
+    let p = t.plan(who, &ops, None).expect("plan");
+    match t.apply(who, p.n, &key()) {
+        Ok(Done::Applied(a)) => format!("rc-{}", a.committed.no),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn accepted_by_is_not_forged_by_update_for_each_or_undo() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    ok(&t, &first(), accept(&h));
+    let taken = receipt(&t, &second(), accept(&h));
+    let n = num(&t, &h);
+    let v = t.reader().read(|v, _| format!("v:{}", v.items[&n].version));
+    for forge in [
+        set(&t, &h, json!({"accepted_by":"s-1"})),
+        json!([{"op":"for_each","values":[h],"template":{"op":"update","id":"{value}",
+            "expected_version":v,"set":{"accepted_by":"s-1"}}}]),
+        json!([{"op":"undo","receipt":taken}]),
+    ] {
+        refused(&t, &first(), forge, "use accept_handoff");
+    }
+    assert_eq!(field(&t, &h, "accepted_by"), json!("s-2"));
+    refused(&t, &first(), returned(&h), "is held by s-2");
+}
+
+#[test]
+fn a_card_is_not_unmade_and_an_accepted_one_is_closed_by_its_holder() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    ok(&t, &first(), accept(&h));
+    let v = set(&t, &h, json!({}))[0]["expected_version"].clone();
+    refused(
+        &t,
+        &second(),
+        json!([{"op":"update","id":h,"expected_version":v,"unset":["item"]}]),
+        "make a new card",
+    );
+    let close = json!({"state":"closed"});
+    refused(
+        &t,
+        &second(),
+        set(&t, &h, close.clone()),
+        "takes the card over",
+    );
+    ok(&t, &first(), set(&t, &h, close));
+}
+
+#[test]
+fn every_field_of_a_card_is_the_issuers_or_a_steps() {
+    use flynnos_items::schema::Schema;
+    let issuing = [
+        "item",
+        "role",
+        "objective",
+        "model",
+        "paths",
+        "devices",
+        "orders",
+        "remaining",
+        "established",
+        "constraints",
+        "receiver",
+        "worktree",
+        "branch",
+    ];
+    let schema = flynnos_records::RecordSchema::default();
+    for f in &schema.kind("handoff").unwrap().fields {
+        let name = f.name.as_str();
+        assert_ne!(
+            issuing.contains(&name),
+            flynnos_tron::CARD_STEP_OWNED.contains(&name),
+            "{name}"
+        );
+    }
+}
