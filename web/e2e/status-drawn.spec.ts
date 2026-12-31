@@ -38,6 +38,8 @@ const updates = [
     },
   },
   { ...base, id: 'SU-1', title: 'Typed by hand', body: '- **Panel** in' },
+  { ...base, id: 'SU-0', title: 'Older one', body: null, drawn_left_out: true },
+  { ...base, id: 'SU-00', title: 'Big one', body: null, drawn: { sections: [], cut: 'rows left out' } },
 ];
 
 test.beforeEach(async ({ page }) => {
@@ -61,6 +63,14 @@ test('an update with no body shows what the ledger drew, with the writer’s vie
   const fixed = u.getByRole('region', { name: 'Corrections' });
   await expect(fixed.getByText('FT-2')).toBeVisible();
   await expect(fixed.getByRole('link')).toHaveCount(0);
+});
+
+test('what was left out is said', async ({ page }) => {
+  const older = page.getByTestId('status-update').filter({ hasText: 'Older one' });
+  await expect(older.getByText('only the newest updates are drawn here')).toBeVisible();
+  const big = page.getByTestId('status-update').filter({ hasText: 'Big one' });
+  await expect(big.getByText('Some rows are left out here')).toBeVisible();
+  await expect(big.getByText('Nothing was recorded')).toHaveCount(0);
 });
 
 test('a typed update looks as it did', async ({ page }) => {
