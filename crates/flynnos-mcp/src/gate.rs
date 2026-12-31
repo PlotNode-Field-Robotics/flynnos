@@ -43,6 +43,8 @@ pub(crate) struct CallNote {
     pub session: Option<String>,
     /// The gate's outcome for this call: only `Warn` and `Refuse` are kept.
     pub gate: Option<GateOutcome>,
+    /// A takeover warning for this call, shown by the footer.
+    pub warning: Option<String>,
     /// The draft this call's `fix_draft` came from (FT-1643), and the ops
     /// it expanded to, for the activity feed.
     pub draft: Option<String>,
@@ -294,9 +296,7 @@ where
         who: &Ident,
         note: &mut CallNote,
     ) -> Option<CallToolResult> {
-        if let Some(r) = crate::takeover::refuse(self, name, args, who, note) {
-            return Some(r);
-        }
+        note.warning = crate::takeover::warning(self, name, args, note);
         if name == "plan" || !gated::<S>(name, args) || self.gate_principal(who).is_none() {
             return None;
         }
@@ -541,7 +541,7 @@ where
             .filter(|_| drift >= self.brief_cfg.drift_quiet)
             .map(|s| self.read_changed(sx, &s.id, effective_cursor(s)));
         let (changed, brief_due) = changed.map_or((None, false), |(c, due)| (Some(c), due));
-        let text = footer(&FooterIn {
+        let mut text = footer(&FooterIn {
             head,
             has_session: session.is_some(),
             session_capable,
@@ -560,7 +560,10 @@ where
         // FT-977: clients show the structured answer when there is one, so
         // a footer that says something to act on (drift, an ack, the gate,
         // call brief) goes in it too, as `_footer`
-        if footer_acts(&text)
+        if let Some(w) = &note.warning {
+            text = format!("{text}\n{w}");
+        }
+        if (footer_acts(&text) || note.warning.is_some())
             && let Some(Value::Object(m)) = r.structured_content.as_mut()
         {
             m.insert("_footer".into(), json!(text));
