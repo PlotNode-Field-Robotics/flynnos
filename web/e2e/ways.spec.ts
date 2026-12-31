@@ -1,22 +1,19 @@
 import { expect, openMenu, openShell, test } from './fixtures';
 import { newState } from './mockapi';
 
-// Ways in that must lead somewhere (FT-1639, FT-1640): Assets to the asset
-// list, Home to loops, Work and Devices, Back out of a device, and a bell that
+// Ways in that must lead somewhere (FT-1639, FT-1640): Assets to the assets, Home to loops,
+// Work and Devices, Back out of a device, and a bell that
 // does not say "Nothing waiting" when it could not look. All data is synthetic.
 
-test('Assets says it has no screen of its own and leads to the list of assets', async ({ page }) => {
-  const base = newState();
-  const registry = structuredClone(base.registry) as { kinds: Record<string, unknown>[] };
-  const task = registry.kinds.find((k) => k.name === 'task')!;
-  registry.kinds.push({ ...task, name: 'asset', prefix: 'AS', label: 'Assets', singular: 'asset' });
-  const items = [{ id: 'AS-1', kind: 'asset', title: 'Synthetic generator', tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 1 }];
-  await openShell(page, '/assets', { registry, items });
+test('Assets leads to the assets, with no excuse in the way', async ({ page }) => {
+  await openShell(page, '/');
+  const row = { id: 'AS-1', name: 'Synthetic generator', type: 'power', lifecycle: 'in_service', confirm: 'confirmed', make: null, model: null, tags: [], place: null, picture: null, updated: 1_760_000_000_000 };
+  await page.route('**/api/v1/assets', (r) => r.fulfill({ json: { total: 1, assets: [row], places: [], types: ['power'], lifecycles: ['in_service'], place_types: [] } }));
+  await page.goto('/assets');
   const main = page.getByRole('main');
   await expect(main).not.toContainText('data routes');
-  await main.getByRole('link', { name: 'Open the list of assets' }).click();
-  await expect(page).toHaveURL(/\/views\?.*kind=asset/);
-  await expect(main).toContainText('Synthetic generator');
+  await main.getByRole('link', { name: /Synthetic generator/ }).click();
+  await expect(page).toHaveURL(/\/i\/AS-1$/);
 });
 
 test('Home leads to open loops, Work and Devices', async ({ page }) => {
