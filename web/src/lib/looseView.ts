@@ -18,9 +18,15 @@ export async function fileText(url: string): Promise<string> {
   return (await get(url)).text();
 }
 
-/** How many pages the PDF has, by drawing its first one. */
-export async function loosePages(hex: string): Promise<number> {
-  const n = Number((await get(loosePageHref(hex, 1))).headers.get('x-page-count'));
-  if (!Number.isInteger(n) || n < 1) throw new Error('no page count');
-  return n;
+/**
+ * One page of a PDF, drawn by the server, and how many pages there are: one
+ * request for both. It is put on a canvas, because an `<img>` of the same
+ * address would ask again (the answer is not kept) and the page rules allow no
+ * `blob:` address.
+ */
+export async function loosePage(hex: string, page: number): Promise<{ picture: ImageBitmap; pages: number }> {
+  const res = await get(loosePageHref(hex, page));
+  const pages = Number(res.headers.get('x-page-count'));
+  if (!Number.isInteger(pages) || pages < 1) throw new Error('no page count');
+  return { picture: await createImageBitmap(await res.blob()), pages };
 }

@@ -21,6 +21,8 @@ async function openList(page: Page, file: ReturnType<typeof row>) {
 }
 
 const drawn = (img: ReturnType<Page['locator']>) => expect.poll(() => img.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+/** A PDF page is on its canvas at the picture's own width (an untouched canvas is 300 wide). */
+const painted = (frame: ReturnType<Page['locator']>) => expect.poll(() => frame.locator('canvas').evaluate((el) => (el as HTMLCanvasElement).width)).toBe(1);
 
 test('a loose picture is drawn although the server sends it as a download', async ({ page }) => {
   const list = await openList(page, row(PICTURE, 'photo.png', 'image/png'));
@@ -52,13 +54,27 @@ test('a loose PDF pages forward, and a page the worker was too busy for is asked
   await expect(view.getByRole('alert')).toBeVisible();
   await view.getByRole('button', { name: 'Try again' }).click();
   await expect(view).toContainText('Page 1 of 2');
-  await drawn(view.getByRole('img', { name: 'Page 1 of manual.pdf' }));
+  await painted(view.getByRole('img', { name: 'Page 1 of manual.pdf' }));
   await view.getByRole('button', { name: 'Next page' }).click();
   await view.getByRole('button', { name: 'Try again' }).click();
   await expect(view).toContainText('Page 2 of 2');
-  const second = view.getByRole('img', { name: 'Page 2 of manual.pdf' });
-  await expect(second).toHaveAttribute('src', `/api/v1/owner/files/${FILE}?page=2&w=1200`);
-  await drawn(second);
+  await painted(view.getByRole('img', { name: 'Page 2 of manual.pdf' }));
+});
+
+test('a loose PDF page is asked for once, not once for the count and again to show it', async ({ page }) => {
+  const list = await openList(page, row(FILE, 'manual.pdf', 'application/pdf'));
+  const asked: string[] = [];
+  await page.route('**/api/v1/owner/files/*', (route) => {
+    asked.push(new URL(route.request().url()).search);
+    return route.fulfill({ status: 200, contentType: 'image/png', headers: { 'x-page-count': '2' }, body: PNG_1PX });
+  });
+  await list.getByRole('button', { name: 'Open manual.pdf' }).click();
+  const view = list.getByTestId('loose-view');
+  await painted(view.getByRole('img', { name: 'Page 1 of manual.pdf' }));
+  expect(asked).toEqual(['?page=1&w=1200']);
+  await view.getByRole('button', { name: 'Next page' }).click();
+  await painted(view.getByRole('img', { name: 'Page 2 of manual.pdf' }));
+  expect(asked).toEqual(['?page=1&w=1200', '?page=2&w=1200']);
 });
 
 test('a hostile loose Markdown file is inert', async ({ page }) => {

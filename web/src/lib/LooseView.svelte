@@ -5,7 +5,7 @@
   import { blobHref } from './item';
   import Markdown from './Markdown.svelte';
   import type { ViewKind } from './looseKind';
-  import { looseHref, loosePageHref, loosePages, fileText } from './looseView';
+  import { looseHref, loosePage, fileText } from './looseView';
   import { status } from './status.svelte';
 
   let { hex, name, kind, attached = false }: { hex: string; name: string; kind: ViewKind; attached?: boolean } = $props();
@@ -14,19 +14,41 @@
   let words = $state<string | null>(null);
   let pages = $state(0);
   let page = $state(1);
+  let drawing = $state.raw<ImageBitmap | null>(null);
+  let canvas = $state<HTMLCanvasElement>();
+  /** Only the newest ask is shown: an answer for a page already turned is dropped. */
+  let ask = 0;
   let failed = $state(false);
   // the offline copy keeps no file bytes, so Open could only fail there
   const offline = $derived(status.auth === 'unreachable');
 
   async function load() {
+    const mine = ++ask;
     failed = false;
+    drawing = null;
     try {
-      if (kind === 'pdf') pages = await loosePages(hex);
-      else if (kind !== 'picture') words = await fileText(attached ? blobHref(hex) : looseHref(hex));
+      if (kind === 'pdf') {
+        const got = await loosePage(hex, page);
+        if (mine !== ask) return;
+        pages = got.pages;
+        drawing = got.picture;
+      } else if (kind !== 'picture') words = await fileText(attached ? blobHref(hex) : looseHref(hex));
     } catch {
-      failed = true;
+      if (mine === ask) failed = true;
     }
   }
+
+  function turn(by: number) {
+    page += by;
+    void load();
+  }
+
+  $effect(() => {
+    if (!canvas || !drawing) return;
+    canvas.width = drawing.width;
+    canvas.height = drawing.height;
+    canvas.getContext('2d')?.drawImage(drawing, 0, 0);
+  });
 
   function toggle() {
     open = !open;
@@ -48,11 +70,15 @@
         <p class="hint" role="status">Loading the file.</p>
       {:else}
         <p class="turn">
-          <button type="button" class="btn btn-quiet" disabled={page <= 1} onclick={() => (page -= 1)}>Previous page</button>
+          <button type="button" class="btn btn-quiet" disabled={page <= 1} onclick={() => turn(-1)}>Previous page</button>
           <span>Page {page} of {pages}</span>
-          <button type="button" class="btn btn-quiet" disabled={page >= pages} onclick={() => (page += 1)}>Next page</button>
+          <button type="button" class="btn btn-quiet" disabled={page >= pages} onclick={() => turn(1)}>Next page</button>
         </p>
-        <img src={loosePageHref(hex, page)} alt={`Page ${page} of ${name}`} onerror={() => (failed = true)} />
+        {#if drawing}
+          <div role="img" aria-label={`Page ${page} of ${name}`}><canvas bind:this={canvas}></canvas></div>
+        {:else}
+          <p class="hint" role="status">Loading the page.</p>
+        {/if}
       {/if}
     {:else if words === null}
       <p class="hint" role="status">Loading the file.</p>
@@ -74,7 +100,8 @@
     padding: var(--sp-3);
   }
 
-  img {
+  img,
+  canvas {
     display: block;
     max-width: 100%;
     height: auto;
