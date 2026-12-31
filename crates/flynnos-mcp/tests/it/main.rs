@@ -3,6 +3,7 @@
 //! A new test file goes in this folder and gets its `mod` line here.
 
 mod activity;
+mod add_asset;
 mod apply_release_retry;
 mod apps;
 mod assets;
@@ -39,6 +40,7 @@ mod fleet;
 mod fleet_real_door;
 mod forgotten;
 mod forms;
+mod friction_asset_fields;
 mod friction_b6_finish;
 mod friction_b8;
 mod friction_batch6;
