@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -309,8 +309,39 @@ pub trait Carry: Send + Sync {
 /// The real thing.
 pub struct SystemCarry;
 
-fn drain(mut r: impl Read + Send + 'static, max: usize) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
+/// A child that is killed and waited for however the call ends. Dropped
+/// without that it stays a zombie, which counts against the service's task
+/// limit until the service restarts (FT-2016).
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Asked before each thread is started: an error stands for the start's own,
+/// so a test can be at the task limit.
+type MayStart<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
+
+/// A helper thread, or an error: `std::thread::spawn` panics when the task
+/// limit is reached.
+fn helper<T: Send + 'static>(
+    start: MayStart,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<std::thread::JoinHandle<T>, String> {
+    start()
+        .and_then(|()| std::thread::Builder::new().spawn(f))
+        .map_err(|e| format!("cannot run ssh: {e}"))
+}
+
+fn drain(
+    start: MayStart,
+    mut r: impl Read + Send + 'static,
+    max: usize,
+) -> Result<std::thread::JoinHandle<Vec<u8>>, String> {
+    helper(start, move || {
         let (mut out, mut buf) = (Vec::new(), [0u8; 8192]);
         while let Ok(n) = r.read(&mut buf) {
             if n == 0 {
@@ -332,42 +363,47 @@ impl Carry for SystemCarry {
 
     fn ssh(&self, args: &[String], stdin: &[u8], timeout: Duration) -> Result<Raw, String> {
         let ssh = crate::tools::tool_path("ssh")?;
-        let mut child = Command::new(ssh)
+        let child = Command::new(ssh)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot run ssh: {e}"))?;
-        let mut to = child.stdin.take().ok_or("no stdin")?;
-        let bytes = stdin.to_vec();
-        // its own thread: a device that does not read must not block us
-        let feed = std::thread::spawn(move || {
-            let _ = to.write_all(&bytes);
-        });
-        let out = drain(child.stdout.take().ok_or("no stdout")?, ANSWER_MAX);
-        let err = drain(child.stderr.take().ok_or("no stderr")?, 64 * 1024);
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait().map_err(|e| e.to_string())? {
-                Some(s) => break s,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("the device stopped answering".into());
-                }
-                None => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
-        let _ = feed.join();
-        let stdout = out.join().unwrap_or_default();
-        let stderr = err.join().unwrap_or_default();
-        Ok(Raw {
-            status: status.code().unwrap_or(-1),
-            stdout,
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        })
+        talk(child, stdin, timeout, &mut || Ok(()))
     }
+}
+
+/// Feed a started `ssh` and take its answer. Every way out reaps it.
+fn talk(child: Child, stdin: &[u8], timeout: Duration, start: MayStart) -> Result<Raw, String> {
+    let mut guard = Reaped(child);
+    let child = &mut guard.0;
+    let mut to = child.stdin.take().ok_or("no stdin")?;
+    let bytes = stdin.to_vec();
+    // its own thread: a device that does not read must not block us
+    let feed = helper(start, move || {
+        let _ = to.write_all(&bytes);
+    })?;
+    let out = drain(start, child.stdout.take().ok_or("no stdout")?, ANSWER_MAX)?;
+    let err = drain(start, child.stderr.take().ok_or("no stderr")?, 64 * 1024)?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(s) => break s,
+            None if Instant::now() >= deadline => {
+                return Err("the device stopped answering".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let _ = feed.join();
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    Ok(Raw {
+        status: status.code().unwrap_or(-1),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// What is known about a device without asking it.
@@ -681,13 +717,30 @@ impl Reach {
         hit
     }
 
-    /// Look which of these devices answer, all at once.
-    pub fn look(&self, list: &[Machine], now_ms: i64) {
+    /// Look which of these devices answer, all at once. `true`: a thread
+    /// could not be started, so some were looked at one by one.
+    pub fn look(&self, list: &[Machine], now_ms: i64) -> bool {
+        self.look_with(list, now_ms, &mut || Ok(()))
+    }
+
+    fn look_with(&self, list: &[Machine], now_ms: i64, start: MayStart) -> bool {
+        let mut fell_back = false;
         std::thread::scope(|s| {
             for m in list {
-                s.spawn(|| self.find(m, now_ms));
+                // `s.spawn` panics at the task limit, which would end the
+                // caller's watch for good: then look here, one by one
+                let own = start().and_then(|()| {
+                    std::thread::Builder::new().spawn_scoped(s, move || {
+                        self.find(m, now_ms);
+                    })
+                });
+                if own.is_err() {
+                    fell_back = true;
+                    self.find(m, now_ms);
+                }
             }
         });
+        fell_back
     }
 
     fn args(&self, m: &Machine, address: &str, command: String) -> Vec<String> {
@@ -1656,5 +1709,116 @@ boot() {"#;
         assert!(!valid_address("-oProxyCommand=x") && !valid_address("a b") && !valid_address(""));
         assert!(valid_address("bench.local") && valid_address("fd00::1"));
         assert!(valid_login("claude") && !valid_login("-l") && !valid_login("a b"));
+    }
+
+    /// Every `ssh` waits until the test lets go, then fails as a timeout does.
+    #[derive(Default)]
+    struct Stuck {
+        /// (running now, the most at once, let go)
+        state: Mutex<(usize, usize, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Carry for Stuck {
+        fn answers(&self, _: &str, _: u16) -> bool {
+            true
+        }
+        fn ssh(&self, _: &[String], _: &[u8], _: Duration) -> Result<Raw, String> {
+            let mut s = self.state.lock().unwrap();
+            s.0 += 1;
+            s.1 = s.1.max(s.0);
+            self.changed.notify_all();
+            while !s.2 {
+                s = self.changed.wait(s).unwrap();
+            }
+            s.0 -= 1;
+            Err("the device stopped answering".into())
+        }
+    }
+
+    #[test]
+    fn ft2016_one_call_over_the_cap_is_refused_and_a_timeout_frees_its_place() {
+        let carry = Arc::new(Stuck::default());
+        let r = Reach::with_carry(&std::env::temp_dir(), carry.clone());
+        let ask = || r.check(&machine(), 0, "J-1", 0, 1000).unwrap_err().trouble;
+        std::thread::scope(|s| {
+            let held: Vec<_> = (0..IN_FLIGHT_MAX).map(|_| s.spawn(ask)).collect();
+            let (full, wait) = carry
+                .changed
+                .wait_timeout_while(carry.state.lock().unwrap(), Duration::from_secs(30), |s| {
+                    s.0 < IN_FLIGHT_MAX
+                })
+                .unwrap();
+            let timed_out = wait.timed_out();
+            drop(full);
+            let extra = s.spawn(ask);
+            let refused_by = Instant::now() + Duration::from_secs(30);
+            while !extra.is_finished() && Instant::now() < refused_by {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // let go before any assert: a failure must not hang the scope
+            carry.state.lock().unwrap().2 = true;
+            carry.changed.notify_all();
+            assert!(!timed_out, "the calls did not all start");
+            assert_eq!(extra.join().unwrap(), Trouble::NotNow);
+            for h in held {
+                assert_eq!(h.join().unwrap(), Trouble::Broke);
+            }
+        });
+        // every place is free again: the next call reaches the device
+        assert_eq!(ask(), Trouble::Broke);
+        assert_eq!(carry.state.lock().unwrap().1, IN_FLIGHT_MAX);
+    }
+
+    /// Refuses the `n`th thread and every one after it.
+    fn full_from(n: u32) -> impl FnMut() -> std::io::Result<()> {
+        let mut asked = 0;
+        move || {
+            asked += 1;
+            if asked < n {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
+        }
+    }
+
+    #[test]
+    fn ft2016_a_thread_that_cannot_start_is_an_error_and_leaves_no_child() {
+        for n in 1..=3 {
+            let child = Command::new("sleep")
+                .arg("100")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id().to_string();
+            let e = talk(child, b"x", Duration::from_secs(30), &mut full_from(n)).unwrap_err();
+            assert!(e.starts_with("cannot run ssh"), "thread {n}: {e}");
+            // a zombie would still take a signal
+            let there = Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!there.success(), "thread {n} left the child behind");
+        }
+    }
+
+    #[test]
+    fn ft2016_a_look_that_cannot_start_threads_still_sees_every_device() {
+        let r = Reach::with_carry(&std::env::temp_dir(), Arc::new(Stuck::default()));
+        let list: Vec<Machine> = (1..=3)
+            .map(|n| Machine {
+                id: format!("DV-{n}"),
+                ..machine()
+            })
+            .collect();
+        assert!(r.look_with(&list, 0, &mut full_from(2)));
+        for m in &list {
+            assert!(r.seen(&m.id).is_some_and(|s| s.up), "{}", m.id);
+        }
+        assert!(!r.look(&list, 0));
     }
 }

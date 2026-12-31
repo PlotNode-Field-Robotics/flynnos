@@ -1181,11 +1181,27 @@ mod tests {
             .unwrap()
             .to_owned();
 
+        let asset = save(json!({"op": "create", "kind": "asset",
+            "fields": {"name": "Synthetic lamp post"}}))["created"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
         let choices = page(&a)["link_choices"].as_array().unwrap().clone();
         assert!(choices.iter().any(|c| c["says"] == "fixed by"));
+        // a ticket is linked to an asset from its own page (FT-2012)
+        assert!(
+            choices
+                .iter()
+                .any(|c| c["says"] == "is about" && c["ends"] == json!(["AS"]))
+        );
         for c in &choices {
             for end in c["ends"].as_array().unwrap() {
-                let far = if end == "CDX" { &cdx } else { &b };
+                let far = match end.as_str() {
+                    Some("CDX") => &cdx,
+                    Some("AS") => &asset,
+                    _ => &b,
+                };
                 let (from, to) = if c["dir"] == "in" {
                     (far, &a)
                 } else {

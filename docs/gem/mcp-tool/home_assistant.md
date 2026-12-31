@@ -21,7 +21,7 @@ Nothing is blocked. Ask Flynn before changing solar or battery settings, before 
 - `tool`: runs one of those tools. They are the easy way for devices, areas, integrations, history and logs.
 - `ws`: any WebSocket command, the ones Home Assistant's own screens use. This is the way for dashboards (`lovelace/config`, `lovelace/config/save`), traces, backups, and apps (`supervisor/api`).
 - `rest`: any request of the REST API. Automations, scripts and scenes are saved this way.
-- `card`: changes one card of a dashboard, without sending the whole dashboard back. See [Change one card](#change-one-card).
+- `card`: changes one card of a dashboard, without sending the whole dashboard back. See "Change one card" below.
 
 The other arguments:
 

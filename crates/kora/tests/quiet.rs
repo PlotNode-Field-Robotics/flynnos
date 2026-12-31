@@ -1465,3 +1465,194 @@ fn a_clock_that_ran_ahead_once_does_not_block_later_samples() {
     );
     assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 0);
 }
+
+// ---- FT-2014: phone notices, through `phone_tick` and a made-up phone ----
+
+#[derive(Default)]
+struct Phone {
+    got: Mutex<Vec<serde_json::Value>>,
+    down: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl kora::phone::PhoneSink for Phone {
+    fn send(&self, service: &str, data: &serde_json::Value) -> Result<(), String> {
+        assert_eq!(service, "notify.mobile_app_test");
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("made-up outage".into());
+        }
+        self.got.lock().unwrap().push(data.clone());
+        Ok(())
+    }
+}
+
+impl Phone {
+    fn titles(&self) -> Vec<String> {
+        let got = self.got.lock().unwrap();
+        got.iter()
+            .map(|n| n["title"].as_str().unwrap().to_string())
+            .collect()
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn phone_on(c: &mut KoraConfig) {
+    c.phone = true;
+    c.phone_service = Some("notify.mobile_app_test".into());
+}
+
+/// A day boundary after `T0`, so local hours are easy to say.
+const MIDNIGHT: i64 = (T0 / DAY + 1) * DAY;
+
+fn alerted(kora: &Kora) -> Vec<Option<i64>> {
+    kora.with_real(|e| e.incidents().map(|r| r.alerted_ms).collect())
+}
+
+fn disk_trouble(kora: &Kora, at: i64) {
+    let k = enrol(kora, "DV-4", at);
+    send(
+        kora,
+        &k,
+        "DV-4",
+        vec![disk_error("DV-4", Severity::Error, at)],
+        at,
+    );
+}
+
+#[test]
+fn with_the_phone_off_nothing_is_sent() {
+    let t = Tmp::new("phoneoff");
+    let kora = open(t.path(), |_| {}, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    assert_eq!(phone.calls(), 0);
+    assert_eq!(alerted(&kora), [None]);
+}
+
+#[test]
+fn a_notice_taken_is_marked_and_not_sent_again_after_a_restart() {
+    let t = Tmp::new("phonerestart");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    assert_eq!(phone.titles(), ["bench: disk trouble"]);
+    assert_eq!(alerted(&kora), [Some(noon)]);
+    drop(kora);
+    let kora = open(t.path(), phone_on, noon + MIN);
+    kora.phone_tick(noon + 2 * MIN, &phone);
+    assert_eq!(phone.calls(), 1);
+}
+
+#[test]
+fn an_unconfirmed_send_marks_nothing_and_is_tried_again_later() {
+    let t = Tmp::new("phonefail");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let phone = Phone::default();
+    phone.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    kora.phone_tick(noon, &phone);
+    assert_eq!((phone.calls(), alerted(&kora)), (1, vec![None]));
+    kora.phone_tick(noon + MIN, &phone);
+    assert_eq!(phone.calls(), 1, "waits before the next try");
+    phone
+        .down
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    kora.phone_tick(noon + 5 * MIN, &phone);
+    assert_eq!(phone.titles(), ["bench: disk trouble"]);
+    assert_eq!(alerted(&kora), [Some(noon + 5 * MIN)]);
+}
+
+#[test]
+fn quiet_hours_follow_the_clock_when_it_changes_for_summer() {
+    let t = Tmp::new("phonedst");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    // the clocks go forward at 13:15 UTC: -7 h before, -6 h after
+    let change = MIDNIGHT + 13 * HOUR + 15 * MIN;
+    kora.set_home_offset(Arc::new(
+        move |at| {
+            if at < change { -7 * 3600 } else { -6 * 3600 }
+        },
+    ));
+    let at = MIDNIGHT + 12 * HOUR + 50 * MIN;
+    let k = enrol(&kora, "DV-4", at);
+    let full = Event::new("DV-4", Source::Metrics, at, Severity::Warning, "/ 95% full")
+        .with_field("condition", "disk_full")
+        .with_field("state", "over")
+        .with_field("subject", "/");
+    send(&kora, &k, "DV-4", vec![full], at);
+    let phone = Phone::default();
+    // 06:00 local: quiet
+    kora.phone_tick(MIDNIGHT + 13 * HOUR, &phone);
+    assert_eq!(phone.calls(), 0);
+    // 07:30 local; without the change it would be 06:30
+    kora.phone_tick(MIDNIGHT + 13 * HOUR + 30 * MIN, &phone);
+    assert_eq!(phone.titles(), ["bench: a disk is nearly full"]);
+}
+
+#[test]
+fn the_digest_leaves_out_what_is_over() {
+    let t = Tmp::new("phonedigest");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let k = enrol(&kora, "DV-4", MIDNIGHT);
+    let at = MIDNIGHT + 8 * HOUR;
+    let waiting = updates("DV-4", "1 macOS update(s) waiting: A", at);
+    send(&kora, &k, "DV-4", vec![waiting], at);
+    kora.with_real_mut(|e| {
+        let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
+        for id in ids {
+            e.incident_mut(&id).unwrap().closed_ms = Some(at);
+        }
+    });
+    let phone = Phone::default();
+    kora.phone_tick(MIDNIGHT + 9 * HOUR, &phone);
+    assert_eq!(phone.calls(), 0, "{:?}", phone.titles());
+}
+
+#[test]
+fn with_the_phone_on_the_old_alert_count_stays_at_none() {
+    for (on, want) in [(false, 1), (true, 0)] {
+        let t = Tmp::new("phonealerts");
+        let kora = open(
+            t.path(),
+            |c| {
+                if on {
+                    phone_on(c)
+                }
+            },
+            T0,
+        );
+        let k = enrol(&kora, "DV-4", T0);
+        beat(&kora, &k, "DV-4", T0);
+        kora.tick(T0 + 10 * MIN, None);
+        assert_eq!(kora.take_alerts(), want, "phone on: {on}");
+    }
+}
+
+#[test]
+fn a_reopened_incident_stands_on_its_own_again() {
+    let t = Tmp::new("phonecross");
+    let kora = open(t.path(), |_| {}, T0);
+    let a = enrol(&kora, "DV-4", T0);
+    let b = enrol(&kora, "DV-13", T0);
+    fail(&kora, &a, "DV-4", "a.service", T0);
+    fail(&kora, &b, "DV-13", "a.service", T0 + MIN);
+    let next = T0 + 2 * DAY;
+    kora.with_real_mut(|e| e.close_stale(next - HOUR));
+    fail(&kora, &a, "DV-4", "a.service", next);
+    let again: Vec<(u32, Option<String>)> = kora.with_real(|e| {
+        e.incidents()
+            .filter(|r| r.is_open())
+            .map(|r| (r.reopens, r.cross.clone()))
+            .collect()
+    });
+    assert_eq!(again, [(1, None)]);
+}
