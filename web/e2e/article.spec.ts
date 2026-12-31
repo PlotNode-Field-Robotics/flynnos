@@ -608,11 +608,11 @@ test('a tag that repeats the area is drawn once (FT-2010)', async ({ page }) => 
   await expect(header.getByText('bench', { exact: true })).toHaveCount(1);
 });
 
-test('the files entry says Attached files when the text has its own Files heading (FT-2010)', async ({ page }) => {
+test('the files entry says Attachments when the text has its own Files heading (FT-2010)', async ({ page }) => {
   await open(page, withBody('## Files\n\nSynthetic words about files.'));
   // the rail and the phone bar list the same sections; the rail may be hidden
   const contents = page.getByRole('navigation', { name: 'Contents and facts', exact: true, includeHidden: true });
-  await expect(contents.getByRole('link', { name: 'Attached files', exact: true, includeHidden: true })).toHaveCount(1);
+  await expect(contents.getByRole('link', { name: 'Attachments', exact: true, includeHidden: true })).toHaveCount(1);
   await expect(contents.getByRole('link', { name: 'Files', exact: true, includeHidden: true })).toHaveCount(1);
 });
 
@@ -620,7 +620,7 @@ test('the files entry is just Files otherwise (FT-2010)', async ({ page }) => {
   await open(page);
   const contents = page.getByRole('navigation', { name: 'Contents and facts', exact: true, includeHidden: true });
   await expect(contents.getByRole('link', { name: 'Files', exact: true, includeHidden: true })).toHaveCount(1);
-  await expect(contents.getByRole('link', { name: 'Attached files', exact: true, includeHidden: true })).toHaveCount(0);
+  await expect(contents.getByRole('link', { name: 'Attachments', exact: true, includeHidden: true })).toHaveCount(0);
 });
 
 const attachedWords = (name: string, hex: string) => ({ name, blob: `blob:sha256:${hex}`, size: 40, mime: 'text/plain', at: T0, by: 'desk-a', caption: null, versions: 1, older: [] });
