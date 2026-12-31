@@ -45,7 +45,7 @@ fn flynn_wrote(view: &View, seq: u64) -> bool {
         .values()
         .rev()
         .find(|j| j.first_seq <= seq)
-        .is_some_and(|j| seq < j.first_seq + u64::from(j.count) && writer_is_flynn(&j.blob))
+        .is_some_and(|j| seq < j.first_seq + u64::from(j.count) && writer_is_flynn(&j.blob.parse()))
 }
 
 /// Work out the text changes of article `it`.

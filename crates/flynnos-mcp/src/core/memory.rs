@@ -79,13 +79,17 @@ pub fn holders(v: &View, s: &disc::State) -> Value {
     // the journal it is built from, `(agent, key) -> (hash, receipt)`.
     let (mut keys, mut key_bytes, mut key_heap) = (0, 0, 0);
     for j in v.journal.values() {
-        journal += json_len!(&j.blob);
-        journal_heap +=
-            heap::value(&j.blob) + heap::meta(&j.meta) + heap::btree::<(u64, u32)>(j.touched.len());
-        if let Some(key) = j.blob.get("key").and_then(Value::as_str) {
-            let hash = j.blob.get("hash").and_then(Value::as_str).unwrap_or("");
+        journal += j.blob.text_len() as u64;
+        journal_heap += j
+            .blob
+            .tree()
+            .map_or_else(|| heap::owned(j.blob.text_len()), heap::value)
+            + heap::meta(&j.meta)
+            + heap::btree::<(u64, u32)>(j.touched.len());
+        if let Some(key) = j.blob.str("key").as_deref() {
+            let hash = j.blob.str("hash").unwrap_or_default();
             keys += 1;
-            for t in [j.meta.agent.as_str(), key, hash] {
+            for t in [j.meta.agent.as_str(), key, &hash] {
                 key_bytes += t.len() as u64;
                 key_heap += heap::owned(t.len());
             }

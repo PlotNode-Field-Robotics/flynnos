@@ -130,6 +130,6 @@ where
             .read(|v, _| v.items.get(&id).map(|i| version_token(i.version)))
     }
     fn engine_records(&self) -> Vec<(u64, Value)> {
-        self.store.read(|v, _| v.journal.values().map(|j| (j.no, json!({"blob": j.blob, "meta": {"agent": j.meta.agent, "session": j.meta.session, "t": j.meta.t}}))).collect())
+        self.store.read(|v, _| v.journal.values().map(|j| (j.no, json!({"blob": j.blob.parse(), "meta": {"agent": j.meta.agent, "session": j.meta.session, "t": j.meta.t}}))).collect())
     }
 }

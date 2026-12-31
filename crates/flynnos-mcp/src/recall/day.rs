@@ -368,7 +368,8 @@ where
     ) {
         let (date, time) = when(c.meta.t);
         let blob = v.journal.get(&c.meta.rc).map(|j| &j.blob);
-        let role = blob.and_then(|b| b.get("role")).and_then(Value::as_str);
+        let role = blob.and_then(|b| b.str("role"));
+        let role = role.as_deref();
         // PERISCOPE's own lines: the pull request's title in them is GitHub's
         if c.meta.agent == "periscope" {
             let what = if c.body.starts_with("merged in ") {

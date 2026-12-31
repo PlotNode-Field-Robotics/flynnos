@@ -174,7 +174,7 @@ pub fn note_author(v: &View, it: &ItemState) -> String {
 pub fn note_by_flynn(v: &View, it: &ItemState) -> bool {
     v.journal
         .get(&it.created.rc)
-        .is_some_and(|j| flynnos_tron::clu::written_by_owner(&j.blob))
+        .is_some_and(|j| flynnos_tron::clu::written_by_owner(&j.blob.parse()))
 }
 
 /// The live notes about item `id` (an `about` link from the note to it), in

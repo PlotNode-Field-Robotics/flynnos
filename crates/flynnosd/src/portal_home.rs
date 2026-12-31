@@ -1287,11 +1287,11 @@ mod tests {
                 let j = v
                     .journal
                     .values()
-                    .rfind(|j| j.blob.get("ns").and_then(Value::as_str) == Some("portal_seen"))
+                    .rfind(|j| j.blob.str("ns").as_deref() == Some("portal_seen"))
                     .expect("the mark is journaled");
                 (
                     j.meta.agent.clone(),
-                    j.blob["why"].as_str().unwrap().to_owned(),
+                    j.blob.at("why").as_str().unwrap().to_owned(),
                 )
             });
             assert_eq!(who, OWNER);

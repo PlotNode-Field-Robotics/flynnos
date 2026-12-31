@@ -68,7 +68,7 @@ fn epic_with_children_is_one_atomic_batch() {
         assert_eq!(v.children[&1].len(), 3);
         assert_eq!(v.items[&2].links.len(), 1);
         assert_eq!(v.open_blockers(3), vec![2]);
-        assert_eq!(v.journal[&c.no].blob, json!({"k":1}));
+        assert_eq!(v.journal[&c.no].blob, json!({"k":1}).into());
         assert_eq!(v.items[&1].version, 1);
         assert_eq!(v.items[&2].version, 1); // a link changes no item's version
         assert_eq!(v.items[&2].history.len(), 2); // created + link

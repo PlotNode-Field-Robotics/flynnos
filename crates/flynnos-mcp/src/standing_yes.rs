@@ -267,10 +267,13 @@ fn answered(v: &View) -> Vec<Answered> {
         let start = *first.entry(c.meta.rc).or_insert(c.no);
         places.insert(c.no, (c, c.no - start));
     }
-    let receipt = |c: &Comment| v.journal.get(&c.meta.rc).map(|j| &j.blob);
+    let receipt = |c: &Comment| {
+        let j = v.journal.get(&c.meta.rc)?;
+        (j.blob.has("said") || j.blob.has("ask")).then(|| j.blob.parse())
+    };
     let mut out = Vec::new();
     for (c, at) in places.values() {
-        let Some(said) = receipt(c).and_then(|b| entry(b, "said", *at)) else {
+        let Some(said) = receipt(c).and_then(|b| entry(&b, "said", *at)) else {
             continue;
         };
         // the ask is beside the answer, or in the comment `to` names
@@ -278,7 +281,7 @@ fn answered(v: &View) -> Vec<Answered> {
             Some((a, p)) => (*a, *p),
             None => (*c, *at),
         };
-        let Some(ask) = receipt(ask_at).and_then(|b| entry(b, "ask", ask_place)) else {
+        let Some(ask) = receipt(ask_at).and_then(|b| entry(&b, "ask", ask_place)) else {
             continue;
         };
         let Some(item) = v.items.get(&ask_at.item) else {
@@ -406,8 +409,8 @@ pub fn kind_of(v: &View, tool: &str, op: &Value) -> Option<Kind> {
         return None;
     }
     // a ticket he wrote is his to close
-    let made = &v.journal.get(&item.created.rc)?.blob;
-    if made["role"] == "human" || flynnos_tron::clu::written_by_owner(made) {
+    let made = v.journal.get(&item.created.rc)?.blob.parse();
+    if made["role"] == "human" || flynnos_tron::clu::written_by_owner(&made) {
         return None;
     }
     let met = item.fields.get("acceptance").is_none_or(|a| {

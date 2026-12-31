@@ -222,7 +222,8 @@ fn may_undo<'a>(
     // the same role TRON stamped on the write. Agent names are
     // self-asserted, so a name alone never reaches a write TRON stamped as
     // the owner's.
-    let wrote_as = j.blob.get("role").and_then(Value::as_str);
+    let wrote_as = j.blob.str("role");
+    let wrote_as = wrote_as.as_deref();
     // (the fused writers, comment and claim, stamp no role; nothing they
     // write is undoable, and the checks below say so)
     let own = who.agent() == j.meta.agent && wrote_as.is_none_or(|r| r == who.role().as_str());
@@ -255,9 +256,10 @@ fn may_undo<'a>(
             .fix("plan the change back by hand"),
         ));
     }
-    let wrote = j.blob.get("op").and_then(Value::as_str).unwrap_or("");
-    if NOT_UNDOABLE_WRITES.contains(&wrote) || j.blob.get("settings").is_some() {
-        let what = if j.blob.get("settings").is_some() {
+    let wrote = j.blob.str("op").unwrap_or_default();
+    let wrote: &str = &wrote;
+    if NOT_UNDOABLE_WRITES.contains(&wrote) || j.blob.has("settings") {
+        let what = if j.blob.has("settings") {
             "a settings write"
         } else {
             wrote
@@ -299,6 +301,7 @@ fn undone_by(view: &View, rc: u64) -> Option<(u64, String)> {
     let undoes = |j: &JournalRec, n: u64| {
         j.blob
             .get("undoes")
+            .as_ref()
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(&format!("rc-{n}"))))
     };

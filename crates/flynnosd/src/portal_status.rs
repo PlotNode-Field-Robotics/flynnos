@@ -235,8 +235,7 @@ fn row_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) -> V
     let role = v
         .journal
         .get(&it.created.rc)
-        .and_then(|j| j.blob.get("role"))
-        .and_then(Value::as_str);
+        .and_then(|j| j.blob.str("role"));
     let mut row = json!({
         "id": display(it.id),
         "at_ms": it.created.t,

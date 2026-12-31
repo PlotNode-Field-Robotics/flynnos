@@ -56,7 +56,7 @@ where
                 .values()
                 .filter(|c| c.live(cx.now) && !mine(cx, c));
         for c in others {
-            let Some(blob) = cx.v.journal.get(&c.rc).map(|j| &j.blob) else {
+            let Some(blob) = cx.v.journal.get(&c.rc).map(|j| j.blob.parse()) else {
                 continue;
             };
             let Some(first) = c.items.keys().next().copied() else {

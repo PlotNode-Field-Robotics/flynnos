@@ -373,7 +373,7 @@ impl World {
     fn blobs(&self) -> Vec<Value> {
         self.core
             .store
-            .read(|v, _| v.journal.values().map(|j| j.blob.clone()).collect())
+            .read(|v, _| v.journal.values().map(|j| j.blob.parse()).collect())
     }
 }
 

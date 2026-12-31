@@ -218,11 +218,10 @@ pub(crate) fn unvoid_problems(
                     let wrote_as = view
                         .journal
                         .get(&h.meta.rc)
-                        .and_then(|j| j.blob.get("role"))
-                        .and_then(|r| r.as_str());
+                        .and_then(|j| j.blob.str("role"));
                     !who.agent().is_empty()
                         && h.meta.agent == who.agent()
-                        && wrote_as == Some(who.role().as_str())
+                        && wrote_as.as_deref() == Some(who.role().as_str())
                         && now - h.meta.t <= crate::undo::UNDO_WINDOW_MS
                 })
         });
@@ -978,7 +977,7 @@ mod tests {
         let journal = |blob: serde_json::Value| JournalRec {
             no: 5,
             meta: meta.clone(),
-            blob,
+            blob: blob.into(),
             touched: Default::default(),
             first_seq: 9,
             count: 3,

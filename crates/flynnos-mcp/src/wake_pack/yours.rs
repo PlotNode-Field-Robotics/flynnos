@@ -46,7 +46,7 @@ where
     let other = cx.session.work.and_then(|n| {
         let order = format!("CP-{n}");
         let mut receipts = cx.v.journal.values().rev();
-        receipts.find(|r| r.blob["w"] == order.as_str() && r.meta.session != sid)
+        receipts.find(|r| r.blob.at("w") == order.as_str() && r.meta.session != sid)
     });
     if let Some(r) = other {
         let mut theirs = sheet(core, cx.v, &of(cx, &r.meta.session, &r.meta.agent), CAPS);

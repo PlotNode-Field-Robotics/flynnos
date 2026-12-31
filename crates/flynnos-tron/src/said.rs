@@ -110,7 +110,7 @@ fn comment_no(s: &str) -> Option<u64> {
 
 /// Comment `cm` with its batch's journal blob and its place in that batch (a
 /// batch's comments are numbered in a row).
-fn placed(v: &View, cm: u64) -> Option<(&Comment, &Value, u64)> {
+fn placed(v: &View, cm: u64) -> Option<(&Comment, Value, u64)> {
     let found = v.comments.values().flatten().find(|c| c.no == cm)?;
     let first = v
         .comments
@@ -119,7 +119,11 @@ fn placed(v: &View, cm: u64) -> Option<(&Comment, &Value, u64)> {
         .filter(|c| c.meta.rc == found.meta.rc)
         .map(|c| c.no)
         .min()?;
-    Some((found, &v.journal.get(&found.meta.rc)?.blob, cm - first))
+    Some((
+        found,
+        v.journal.get(&found.meta.rc)?.blob.parse(),
+        cm - first,
+    ))
 }
 
 fn entry_at<'a>(blob: &'a Value, key: &str, at: u64) -> Option<&'a Value> {
@@ -132,7 +136,7 @@ fn entry_at<'a>(blob: &'a Value, key: &str, at: u64) -> Option<&'a Value> {
 /// The `ask` entry of comment `cm` (`{about, weight?, qs}`), if it asked.
 pub fn ask_entry(v: &View, cm: u64) -> Option<Value> {
     let (_, blob, at) = placed(v, cm)?;
-    entry_at(blob, "ask", at).cloned()
+    entry_at(&blob, "ask", at).cloned()
 }
 
 /// The label each comment was last given from the Portal, by comment number.
@@ -141,10 +145,13 @@ pub fn owner_labels(v: &View) -> BTreeMap<u64, String> {
     let mut out = BTreeMap::new();
     // journal numbers rise, so the last record wins
     for j in v.journal.values() {
-        let b = &j.blob;
-        if b["role"] != "human" || b["channel"] != "web" {
+        if !j.blob.has("label_of")
+            || j.blob.str("role").as_deref() != Some("human")
+            || j.blob.str("channel").as_deref() != Some("web")
+        {
             continue;
         }
+        let b = &j.blob.parse();
         let of = &b["label_of"];
         if let (Some(cm), Some(label)) =
             (of["to"].as_str().and_then(comment_no), of["label"].as_str())
@@ -168,19 +175,25 @@ pub(crate) fn asked(v: &View, cm: u64) -> Option<Asked> {
     if v.items.get(&c.item).is_none_or(|i| i.voided) {
         return None;
     }
-    let entry = entry_at(blob, "ask", at)?.clone();
+    let entry = entry_at(&blob, "ask", at)?.clone();
     let to = format!("cm-{cm}");
-    let own = entry_at(blob, "said", at);
+    let own = entry_at(&blob, "said", at).cloned();
     let later = v
         .journal
         .values()
-        .filter_map(|j| j.blob.get("said")?.as_array())
+        .filter_map(|j| match j.blob.get("said") {
+            Some(Value::Array(a)) => Some(a),
+            _ => None,
+        })
         .flatten()
         .filter(|s| s["to"].as_str() == Some(to.as_str()));
     let answered = own
         .into_iter()
         .chain(later)
-        .filter_map(|s| s["answers"].as_array())
+        .filter_map(|s| match s.get("answers") {
+            Some(Value::Array(a)) => Some(a.clone()),
+            _ => None,
+        })
         .flatten()
         .filter_map(|a| Some((a["n"].as_u64()?, a["choice"].as_str()?.to_owned())))
         .collect();
@@ -247,10 +260,10 @@ pub fn shown(said: &Value, ask: Option<&Value>, body: &str) -> Option<Shown> {
 /// The hash of what is shown of comment `cm` as the ledger has it now.
 fn shown_hash(v: &View, cm: u64) -> Option<String> {
     let (c, blob, at) = placed(v, cm)?;
-    let said = entry_at(blob, "said", at)?;
+    let said = entry_at(&blob, "said", at)?;
     let ask = match said["to"].as_str() {
         Some(to) => comment_no(to).and_then(|n| ask_entry(v, n)),
-        None => entry_at(blob, "ask", at).cloned(),
+        None => entry_at(&blob, "ask", at).cloned(),
     };
     shown(said, ask.as_ref(), &c.body).map(|s| s.hash)
 }
@@ -291,7 +304,7 @@ pub(crate) fn label_op(
         .filter(|cm| {
             placed(v, *cm).is_some_and(|(c, blob, at)| {
                 v.items.get(&c.item).is_some_and(|i| !i.voided)
-                    && entry_at(blob, "said", at).is_some()
+                    && entry_at(&blob, "said", at).is_some()
             })
         })
         .ok_or_else(|| bad("to", "to is a comment that keeps his words, as cm-7".into()))?;

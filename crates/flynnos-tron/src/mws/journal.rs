@@ -487,10 +487,10 @@ where
                 if out.len() >= limit.max(1) {
                     break;
                 }
-                let b = &rec.blob;
-                if b.get("mws").and_then(Value::as_str) != Some(ATOMIC_TAG) {
+                if rec.blob.str("mws").as_deref() != Some(ATOMIC_TAG) {
                     continue;
                 }
+                let b = rec.blob.parse();
                 let part = |k: &str| {
                     b.get(k)
                         .cloned()

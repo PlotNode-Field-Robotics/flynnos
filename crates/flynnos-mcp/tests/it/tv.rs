@@ -110,8 +110,11 @@ fn rig_with(ha: Option<u16>) -> Rig {
         },
     )
     .with_reach(Some(Arc::new(reach)))
-    .with_uploads(uploads())
-    .with_test_pin_wait(std::time::Duration::ZERO);
+    .with_uploads(uploads());
+    // The hook exists only with debug assertions. The nightly release build
+    // (virtual-arcade) waits the real time and checks the same things.
+    #[cfg(debug_assertions)]
+    let core = core.with_test_pin_wait(std::time::Duration::ZERO);
     let core = match ha {
         Some(port) => core.with_ha_on(ha_key_file(), &[port]),
         None => core,

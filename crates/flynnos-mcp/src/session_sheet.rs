@@ -61,13 +61,13 @@ pub(crate) struct Of<'a> {
 fn wrote(r: &JournalRec, of: &Of<'_>) -> bool {
     r.meta.session == of.sid
         && of.agent.is_none_or(|a| a == r.meta.agent)
-        && r.blob["op"] != "device"
+        && r.blob.at("op") != "device"
 }
 
 /// The claims a receipt names (a renew or a release) or made.
 fn claims_of<'a>(v: &'a View, r: &JournalRec) -> Vec<&'a ClaimRec> {
-    let mut nos: BTreeSet<u64> = r.blob["claim"].as_u64().into_iter().collect();
-    if let Some(l) = r.blob["claims"].as_array() {
+    let mut nos: BTreeSet<u64> = r.blob.at("claim").as_u64().into_iter().collect();
+    if let Some(l) = r.blob.at("claims").as_array() {
         nos.extend(l.iter().filter_map(Value::as_u64));
     }
     nos.extend(v.claims.values().filter(|c| c.rc == r.no).map(|c| c.no));
@@ -78,14 +78,14 @@ fn write_row<S: disc::Store>(core: &Core<S>, v: &View, r: &JournalRec) -> Value
 where
     S::Error: std::fmt::Debug,
 {
-    let claimed = if matches!(r.blob["op"].as_str(), Some("claim" | "release")) {
+    let claimed = if matches!(r.blob.at("op").as_str(), Some("claim" | "release")) {
         claims_of(v, r)
     } else {
         Vec::new()
     };
     let mut ids: BTreeSet<u64> = r.touched.keys().copied().collect();
-    ids.extend(r.blob["item"].as_u64());
-    if let Some(l) = r.blob["items"].as_array() {
+    ids.extend(r.blob.at("item").as_u64());
+    if let Some(l) = r.blob.at("items").as_array() {
         ids.extend(l.iter().filter_map(Value::as_u64));
     }
     ids.extend(claimed.iter().flat_map(|c| c.items.keys().copied()));
@@ -96,7 +96,7 @@ where
         .filter(|c| c.meta.rc == r.no)
         .map(|c| format!("cm-{}", c.no))
         .collect();
-    let mut row = json!({"receipt": format!("rc-{}", r.no), "op": r.blob["op"],
+    let mut row = json!({"receipt": format!("rc-{}", r.no), "op": r.blob.at("op"),
         "at": core.local(r.meta.t)});
     if !ids.is_empty() {
         row["ids"] = json!(
@@ -110,7 +110,7 @@ where
         }
     }
     // the plan it applied, so the session can tell which of its plans landed
-    if let Some(p) = r.blob["plan"].as_str() {
+    if let Some(p) = r.blob.at("plan").as_str() {
         row["plan"] = json!(p);
     }
     if !claimed.is_empty() {

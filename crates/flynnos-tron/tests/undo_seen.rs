@@ -202,7 +202,7 @@ fn undo_of_a_status_update_restores_it_and_an_unset_field_comes_back_unset() {
     assert_eq!(field(&t, "FT-1", "priority"), None);
     assert_eq!(field(&t, "FT-1", "tags"), Some(json!(["a"])));
     // the undo's engine record names what it undid
-    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.parse());
     assert_eq!(blob["undoes"], json!([format!("rc-{rc}")]));
     // undo of the undo redoes
     undo(&t, &agent(), un);
@@ -349,7 +349,7 @@ fn an_agent_undo_of_an_owner_set_field_needs_a_reason() {
         json!([{"op": "undo", "receipt": format!("rc-{rc}"), "reason": "set by mistake"}]),
     );
     assert_eq!(field(&t, "FT-1", "status"), Some(json!("todo")));
-    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.parse());
     assert_eq!(blob["reasons"]["0"], json!("set by mistake"));
     // the owner's own undo of an agent write needs no reason
     let rc = run(
@@ -991,7 +991,7 @@ fn an_undo_restores_the_setter_too_so_kr_001_still_guards_the_owners_value() {
     // claude set it last, so its own undo needs no reason
     let un = undo(&t, &agent(), rc);
     assert_eq!(field(&t, "FT-1", "status"), Some(json!("doing")));
-    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.parse());
     assert_eq!(blob["restored"], json!([["FT-1", "/fields/status", rc]]));
     // the value is the owner's again: another agent needs a reason
     let r = t
@@ -1284,7 +1284,7 @@ fn a_link_an_undo_makes_again_is_still_the_owners() {
     let un = undo(&t, &agent(), rc);
     let again = t.reader().read(|v, _| v.links.live().next().unwrap().no);
     assert!(again > lk, "a new record");
-    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.parse());
     assert_eq!(
         blob["restored"],
         json!([["link", "FT-1", "relates", "FT-2", rc]])
@@ -1347,7 +1347,7 @@ fn an_undo_restores_the_closer_of_open_or_closed() {
     );
     let un = undo(&t, &agent(), rc);
     assert_eq!(closed(&t, "FT-1"), Some(Some("done".into())));
-    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.parse());
     assert_eq!(blob["restored"], json!([["FT-1", "/closed", rc]]));
     // closed by the owner again, as far as KR-001 is concerned
     let r = t
@@ -1386,7 +1386,7 @@ fn an_undo_restores_the_setter_of_the_tags() {
     );
     let un = undo(&t, &agent(), rc);
     assert_eq!(field(&t, "FT-2", "tags"), Some(json!(["solar"])));
-    let blob = t.reader().read(|v, _| v.journal[&un].blob.clone());
+    let blob = t.reader().read(|v, _| v.journal[&un].blob.parse());
     assert_eq!(blob["restored"], json!([["FT-2", "/fields/tags", rc]]));
     let r = t
         .plan(

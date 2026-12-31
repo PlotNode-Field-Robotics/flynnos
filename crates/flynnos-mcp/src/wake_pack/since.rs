@@ -127,6 +127,7 @@ where
             cx.v.journal
                 .get(&c.rc)
                 .and_then(|j| j.blob.get("paths"))
+                .as_ref()
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()

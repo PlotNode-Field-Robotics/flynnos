@@ -11,7 +11,7 @@ fn reversed(core: &Core<MemStore>) -> Vec<Value> {
     core.store.read(|v, _| {
         v.journal
             .values()
-            .filter_map(|j| j.blob.get("reverses").cloned())
+            .filter_map(|j| j.blob.get("reverses"))
             .collect()
     })
 }

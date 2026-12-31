@@ -535,7 +535,7 @@ impl T {
     fn journal_model(&self) -> Option<String> {
         self.core.store.read(|v, _| {
             let j = v.journal.values().next_back().unwrap();
-            j.blob["model"].as_str().map(str::to_owned)
+            j.blob.at("model").as_str().map(str::to_owned)
         })
     }
 }

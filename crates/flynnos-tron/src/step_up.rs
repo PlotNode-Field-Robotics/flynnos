@@ -564,14 +564,13 @@ fn refuse_target(
         "undo" => {
             let role = crate::undo::parse_receipt(Some(&Value::String(target.to_owned())))
                 .and_then(|rc| view.journal.get(&rc))
-                .and_then(|j| j.blob.get("role"))
-                .and_then(Value::as_str);
-            (role != Some(UNDO_ROLE)).then(|| {
+                .and_then(|j| j.blob.str("role"));
+            (role.as_deref() != Some(UNDO_ROLE)).then(|| {
                 not_permitted(
                     format!("{path}/receipt"),
                     format!(
                         "a passkey step-up undoes only an agent's change; {target} was written by {}",
-                        role.unwrap_or("no agent")
+                        role.as_deref().unwrap_or("no agent")
                     ),
                 )
             })

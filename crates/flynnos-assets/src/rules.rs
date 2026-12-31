@@ -84,10 +84,7 @@ pub fn setter_role(view: &View, item: ItemId, field: &str) -> Option<String> {
         .rev()
         .find(|h| h.ev.changed().contains(&ptr))?;
     let j = view.journal.get(&h.meta.rc)?;
-    j.blob
-        .get("role")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    j.blob.str("role").as_deref().map(str::to_owned)
 }
 
 fn confirm_needs_confidence(l: &Look<'_>, id: ItemId) -> Option<Witness> {

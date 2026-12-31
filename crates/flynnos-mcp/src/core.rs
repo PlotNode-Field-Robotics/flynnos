@@ -2108,9 +2108,10 @@ where
         if let Some(u) = v
             .journal
             .get(&h.meta.rc)
-            .and_then(|j| j.blob.get("undoes"))
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty())
+            .and_then(|j| match j.blob.get("undoes") {
+                Some(Value::Array(a)) if !a.is_empty() => Some(a),
+                _ => None,
+            })
         {
             o["undoes"] = if u.len() == 1 { u[0].clone() } else { json!(u) };
         }
@@ -2219,7 +2220,7 @@ where
         // who wrote it and why, from the write's engine record: the role
         // TRON gave the writer, and the reasons its ops gave (F-015 #5)
         if let Some(j) = v.journal.get(&h.meta.rc) {
-            if let Some(r) = j.blob.get("role").and_then(Value::as_str) {
+            if let Some(r) = j.blob.str("role").as_deref() {
                 o["role"] = json!(r);
             }
             let mut reasons: Vec<&str> = o["reasons"]
@@ -2227,9 +2228,16 @@ where
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             // only the reasons of the ops that touched this item (FT-347)
-            let mine = flynnos_items::store::reasons_of(&j.blob, id);
+            // parsed only when it has something to say: a feed builds
+            // thousands of rows
+            let blob = if j.blob.has("reasons") || j.blob.has("intent") {
+                j.blob.parse()
+            } else {
+                Value::Null
+            };
+            let mine = flynnos_items::store::reasons_of(&blob, id);
             reasons.extend(mine.iter().map(String::as_str));
-            if let Some(st) = j.blob.pointer("/intent/steps").and_then(Value::as_array) {
+            if let Some(st) = blob.pointer("/intent/steps").and_then(Value::as_array) {
                 reasons.extend(
                     st.iter()
                         .filter_map(|s| s.pointer("/args/reason")?.as_str()),

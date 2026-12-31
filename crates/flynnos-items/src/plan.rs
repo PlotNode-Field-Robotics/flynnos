@@ -7396,13 +7396,12 @@ impl<'a> Sim<'a> {
                         _ => continue,
                     }
                     let blob = &self.view.journal.get(&h.meta.rc)?.blob;
-                    let get = |k: &str| blob.get(k).and_then(Value::as_str);
-                    return Some((get("role")?, get("channel")));
+                    return Some((blob.str("role")?, blob.str("channel")));
                 }
                 None
             });
-        if let Some((role, channel)) = writer {
-            let flynn = role == "owner" || (role == "human" && channel == Some("web"));
+        if let Some((role, channel)) = &writer {
+            let flynn = role == "owner" || (role == "human" && channel.as_deref() == Some("web"));
             if !reopened && ((flynn && !self.owner) || role == "connector") {
                 return None;
             }
@@ -8187,6 +8186,7 @@ impl<'a> Sim<'a> {
                 .journal
                 .get(&h.meta.rc)
                 .and_then(|j| j.blob.get("restored"))
+                .as_ref()
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()

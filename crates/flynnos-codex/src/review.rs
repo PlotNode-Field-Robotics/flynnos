@@ -31,7 +31,7 @@ pub const STATES: &[&str] = &["checked", "unchecked"];
 pub fn by_flynn(view: &View, h: &HistEntry) -> bool {
     view.journal
         .get(&h.meta.rc)
-        .is_some_and(|j| writer_is_flynn(&j.blob))
+        .is_some_and(|j| writer_is_flynn(&j.blob.parse()))
 }
 
 /// [`by_flynn`], from a write's journal record.
