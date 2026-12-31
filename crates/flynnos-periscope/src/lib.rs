@@ -261,6 +261,16 @@ impl RepoCfg {
             format!("/repos/{r}/releases?per_page=5"),
         ]
     }
+
+    /// The check runs of one commit, the latest of each.
+    pub fn check_runs_path(&self, sha: &str) -> String {
+        format!("/repos/{}/commits/{sha}/check-runs?per_page=100", self.repo)
+    }
+
+    /// The reviews of one pull request, oldest first.
+    pub fn reviews_path(&self, n: u64) -> String {
+        format!("/repos/{}/pulls/{n}/reviews?per_page=100", self.repo)
+    }
 }
 
 /// A transport reply.
@@ -285,6 +295,8 @@ pub struct Pr {
     pub title: String,
     pub author: String,
     pub branch: String,
+    /// The head commit: hex only, `None` when GitHub did not say.
+    pub head_sha: Option<String>,
     pub draft: bool,
     /// `open`, `merged` or `closed`.
     pub state: &'static str,
@@ -334,6 +346,10 @@ pub struct Run {
     pub created_ms: i64,
     pub updated_ms: i64,
     pub url: String,
+    /// The commit it ran on (empty when GitHub did not say).
+    pub head_sha: String,
+    /// 1 for the first run, more for a re-run.
+    pub attempt: u64,
 }
 
 /// One job of an unfinished run: what is building, and on which runner.
@@ -370,6 +386,10 @@ pub struct RepoState {
     /// All recent runs, for the queue.
     pub runs: Vec<Run>,
     pub releases: Vec<Release>,
+    /// Main's finished push runs, the part of `main_runs` that is saved.
+    pub main_done: Vec<MainRun>,
+    /// Open pull request number -> what was read of its head commit.
+    pub pr_facts: BTreeMap<u64, PrFacts>,
     /// The jobs of the newest unfinished runs (as far as the job budget
     /// reached): live state only.
     pub jobs: Vec<Job>,
@@ -1065,6 +1085,10 @@ pub fn parse_pulls(body: &str) -> Result<Vec<Pr>, String> {
                 title,
                 author: p["user"]["login"].as_str().unwrap_or("").to_string(),
                 branch,
+                head_sha: p["head"]["sha"]
+                    .as_str()
+                    .filter(|s| valid_sha(s))
+                    .map(str::to_string),
                 draft: p["draft"].as_bool().unwrap_or(false),
                 state,
                 updated_ms: time_of(p, "updated_at").unwrap_or(0),
@@ -1112,6 +1136,8 @@ pub fn parse_runs(body: &str) -> Result<Vec<Run>, String> {
                 created_ms: time_of(r, "created_at").unwrap_or(0),
                 updated_ms: time_of(r, "updated_at").unwrap_or(0),
                 url: str_of(r, "html_url"),
+                head_sha: str_of(r, "head_sha"),
+                attempt: r["run_attempt"].as_u64().unwrap_or(1),
             })
         })
         .collect())
@@ -1742,6 +1768,8 @@ pub struct Periscope {
     /// Job lists one poll may read in all (0: none). The service sets it
     /// from the rate headroom its config leaves.
     job_budget: usize,
+    /// Check-run and review lists one poll may read in all (0: none).
+    detail_budget: usize,
     /// Tickets named by merged pull requests, followed to "live".
     tracks: Vec<Track>,
     /// `repo#n` -> (merge state, when read) of open pull requests old enough
@@ -1971,7 +1999,13 @@ impl Periscope {
     ) -> Vec<Event> {
         let mut out = Vec::new();
         let mut budget = self.job_budget;
-        for cfg in self.repos.clone().into_iter().filter(|c| due(c)) {
+        let mut details = self.detail_budget;
+        let picked: Vec<RepoCfg> = self.repos.iter().filter(|c| due(c)).cloned().collect();
+        let mut repos_left = picked.len();
+        for cfg in picked {
+            // each repository gets its share; what one leaves goes on
+            let share = details.div_ceil(repos_left.max(1));
+            repos_left -= 1;
             let got = self.read_repo(http, &cfg).map(|l| {
                 let jobs = self.read_jobs(http, &cfg, &l.3, &mut budget);
                 (l, jobs)
@@ -1983,7 +2017,11 @@ impl Periscope {
                     let horizon = st
                         .polled_ms
                         .map_or(now_ms - FIRST_LOOK_MS, |t| t - SLACK_MS);
+                    let main_done = prstate::main_done(&cfg, &main_runs, &runs);
+                    let pr_facts = std::mem::take(&mut st.pr_facts);
                     *st = RepoState {
+                        main_done,
+                        pr_facts,
                         open,
                         closed,
                         main_runs,
@@ -1994,7 +2032,9 @@ impl Periscope {
                         polled_ms: Some(now_ms),
                         error: None,
                     };
-                    let st = st.clone();
+                    let mut st = st.clone();
+                    details -= self.read_pr_facts(http, &cfg, &mut st, share, now_ms);
+                    self.state.insert(cfg.repo.clone(), st.clone());
                     out.extend(self.derive(&cfg, &st, horizon, now_ms));
                     out.extend(self.poll_sched(http, &cfg, &st, now_ms));
                     self.read_merge_states(http, &cfg, &st, now_ms);
@@ -2984,10 +3024,26 @@ impl Periscope {
                     json!({
                         "polled": s.polled_ms,
                         "error": s.error,
-                        "open_prs": s.open.iter().map(|p| json!({
-                            "pr": p.number, "title": p.title, "draft": p.draft,
-                            "updated": p.updated_ms, "refs": p.refs, "trusted": p.trusted,
-                            "created": p.created_ms, "titled": p.titled,
+                        "open_prs": s.open.iter().map(|p| {
+                            let mut row = json!({
+                                "pr": p.number, "title": p.title, "draft": p.draft,
+                                "updated": p.updated_ms, "refs": p.refs, "trusted": p.trusted,
+                                "created": p.created_ms, "titled": p.titled,
+                                // additive (FT-1913): absent in older files
+                                "sha": p.head_sha,
+                            });
+                            // a branch or check name is text its author chose:
+                            // a stranger's is not saved
+                            if p.trusted {
+                                row["branch"] = json!(p.branch);
+                            }
+                            if let Some(f) = s.pr_facts.get(&p.number) {
+                                prstate::save_facts(&mut row, f, p.trusted);
+                            }
+                            row
+                        }).collect::<Vec<_>>(),
+                        "main_runs": s.main_done.iter().map(|r| json!({
+                            "created": r.created_ms, "conclusion": r.conclusion,
                         })).collect::<Vec<_>>(),
                         // only unfinished runs: what the queue counts
                         "runs": s.runs.iter().filter(|r| r.status != "completed").map(|r| json!({
@@ -3201,6 +3257,12 @@ impl Periscope {
             if !known(r) {
                 continue;
             }
+            let pr_facts = s["open_prs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| Some((x["pr"].as_u64()?, prstate::load_facts(x)?)))
+                .collect();
             let open = s["open_prs"]
                 .as_array()
                 .into_iter()
@@ -3210,7 +3272,11 @@ impl Periscope {
                         number: x["pr"].as_u64()?,
                         title: str_of(x, "title"),
                         author: String::new(),
-                        branch: String::new(),
+                        branch: str_of(x, "branch").chars().take(255).collect(),
+                        head_sha: x["sha"]
+                            .as_str()
+                            .filter(|s| valid_sha(s))
+                            .map(str::to_string),
                         draft: x["draft"].as_bool().unwrap_or(false),
                         state: "open",
                         updated_ms: x["updated"].as_i64().unwrap_or(0),
@@ -3242,6 +3308,8 @@ impl Periscope {
                         created_ms: 0,
                         updated_ms: 0,
                         url: String::new(),
+                        head_sha: String::new(),
+                        attempt: 1,
                     })
                 })
                 .collect();
@@ -3267,6 +3335,8 @@ impl Periscope {
                 r.clone(),
                 RepoState {
                     open,
+                    pr_facts,
+                    main_done: prstate::load_main_runs(&s["main_runs"]),
                     runs,
                     jobs,
                     jobs_read: s["jobs_read"].as_bool().unwrap_or(false),
@@ -3377,6 +3447,11 @@ pub const WEBHOOK_KEYS: &[(&str, &str)] = &[
 ];
 
 pub mod ledger;
+mod prstate;
+pub use prstate::{
+    CheckRun, CiState, KEEP_MAIN_RUNS, MainRun, PrFacts, Review, ci_state, parse_check_runs,
+    parse_reviews,
+};
 
 #[cfg(feature = "service")]
 pub mod config;

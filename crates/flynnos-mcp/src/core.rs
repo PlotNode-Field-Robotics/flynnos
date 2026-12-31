@@ -16,6 +16,11 @@ use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
+mod memory;
+/// What the ledger and read model hold, for the memory budget test (FT-1913).
+#[doc(hidden)]
+pub use memory::holders as memory_holders;
+
 pub const DEFAULT_MAX_BYTES: usize = 24_000;
 
 /// The fields the `get` work view adds to the summary's (FT-889).
@@ -224,8 +229,15 @@ pub struct Core<S: disc::Store> {
     /// `recall`'s index (FT-854), rebuilt when the ledger moves; shared by
     /// every client of this kernel.
     pub(crate) recall: crate::recall::Cache,
+    /// The last count of what holds memory, for `@system` (FT-1913); shared
+    /// like `recall`.
+    memory_sample: memory::Sample,
     /// Refused plans kept for `fix_draft` (FT-1643); shared like `recall`.
     pub(crate) drafts: crate::drafts::Drafts,
+    /// What each session has been told once ([`Core::first_time`]).
+    told: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// The day-file journal ([`Core::with_journal`]); keeps nothing unless set.
+    pub journal: Arc<dyn crate::journal::Journal>,
 }
 
 /// Counts one call in flight until dropped.
@@ -342,6 +354,8 @@ where
         cfg: Config,
         activity: lightcycle::FeedConfig,
     ) -> Self {
+        let recall = crate::recall::Cache::default();
+        memory::register(&recall);
         Core {
             store: tron.reader(),
             tron,
@@ -373,8 +387,11 @@ where
             door_allow: None,
             procedure_loads: Arc::new(crate::loads::Loads::memory()),
             show: None,
-            recall: Default::default(),
+            recall,
+            memory_sample: Default::default(),
             drafts: Default::default(),
+            told: Default::default(),
+            journal: Arc::new(crate::journal::NoJournal),
         }
     }
 
@@ -416,8 +433,26 @@ where
             procedure_loads: Arc::clone(&self.procedure_loads),
             show: self.show.clone(),
             recall: Arc::clone(&self.recall),
+            memory_sample: Arc::clone(&self.memory_sample),
             drafts: Arc::clone(&self.drafts),
+            told: Arc::clone(&self.told),
+            journal: Arc::clone(&self.journal),
         }
+    }
+
+    /// True the first time it is asked for `session` and `about`, false after.
+    /// Kept in memory, so a restart tells once more.
+    pub fn first_time(&self, session: &str, about: &str) -> bool {
+        self.told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((session.to_owned(), about.to_owned()))
+    }
+
+    /// Keep the journal of refusals and advice here.
+    pub fn with_journal(mut self, journal: Arc<dyn crate::journal::Journal>) -> Self {
+        self.journal = journal;
+        self
     }
 
     /// Let `get` with `show: true` leave "Show me" requests in the service's
@@ -623,10 +658,26 @@ where
             .as_ref()
             .map(|m| result::named_ids(m, 5))
             .unwrap_or_default();
+        // the plan an apply names, for the journal (its id is not an item's)
+        let plan = args
+            .as_ref()
+            .and_then(|m| m.get("plan_id"))
+            .and_then(Value::as_str)
+            .filter(|p| p.starts_with("pl-"))
+            .map(str::to_owned);
+        let started = std::time::Instant::now();
         let r = self.dispatch_inner(name, args, who, &mut note);
         let r = result::refine(name, &named, r);
         let session = note.session.clone().or_else(|| note.handle.clone());
         self.log_refused(name, who, &r, session.as_deref());
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // only ids go to the journal: a named argument may be any text
+        let ids: Vec<String> = named
+            .into_iter()
+            .filter(|s| parse_id(&**self.store.schema(), s).is_ok())
+            .chain(plan)
+            .collect();
+        crate::journal::after_call(self, name, &ids, &r, &note, ms);
         (r, note)
     }
 
@@ -1010,6 +1061,15 @@ where
                         .is_some_and(|l| l.iter().any(|f| f == "history"));
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
+                // the process that answers: flynnosd, or an MCP server of its
+                // own (`collector` says which). Only when asked for by name: the
+                // count walks the ledger while writers wait
+                if sel
+                    .as_ref()
+                    .is_some_and(|l| l.iter().any(|f| f == "memory_breakdown"))
+                {
+                    snap["memory_breakdown"] = self.memory_breakdown();
+                }
                 // seconds since each metric was read, against the snapshot's
                 // own time, instead of 13 epoch-ms numbers (FT-898); view
                 // full keeps the raw stamps
@@ -1316,6 +1376,27 @@ where
                 let mut f = self.store.read(|v, _| {
                     crate::said::read(v, id, max_bytes, |i| id_str(self, v, i), |t| self.local(t))
                 })?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            "@now" => {
+                let mut f = crate::now::registry(self, who, max_bytes);
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            _ if id == "@session" || id.starts_with("@session/") => {
+                let mut f = crate::session_sheet::registry(self, id, who, max_bytes)?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            _ if id == "@status" || id.starts_with("@status/") => {
+                let mut f = crate::status_draw::registry(self, id, who, max_bytes)?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }

@@ -287,6 +287,303 @@ pub(crate) fn portal_only_item_problems(
         .collect()
 }
 
+/// The fields of a work order (a `handoff` with an `item`) that only its
+/// steps write: `accept_handoff`, `return_work` and the issue itself. The
+/// issuer and a plain `update` set every other field.
+pub const CARD_STEP_OWNED: [&str; 9] = [
+    "state",
+    "accepted_by",
+    "understood",
+    "result",
+    "returned",
+    "parent",
+    "claim",
+    "cursor",
+    "card_hash",
+];
+
+/// What a work order (a `handoff` record) keeps to, for every writer but the
+/// owner and a Portal person, whatever op the write came from:
+///
+/// - a closed card does not change, except to be reopened (its `state` set
+///   to `open`, alone);
+/// - its `paths` and `devices` only ever narrow;
+/// - once a work order came back, its other fields stand as they were, a
+///   reopen included;
+/// - a `create` of a work order says nothing a step writes;
+/// - a plain handoff that a step's fields are on never takes an `item`;
+/// - a line of `returned` says `confirmed` only when the owner wrote it;
+/// - once a session holds it, only that session says how it came out;
+/// - on a work order, [`CARD_STEP_OWNED`] and `item` are written by no
+///   `update`, `for_each` or `undo`. The one exception is `state` set to
+///   `closed`, which on an accepted card is for the session that holds it.
+///
+/// `plugin_ops` names the request ops that were plugin ops, by place: what
+/// tells a step from a plain write.
+///
+/// Each effect is judged against the card as the batch's earlier effects
+/// leave it, so no two ops together do what one may not.
+///
+/// Judged at plan and again under the writer lock, since a stale plan is
+/// merged with a change that touched other fields.
+pub(crate) fn handoff_problems(
+    who: &Principal,
+    planned: &Planned,
+    view: &View,
+    plugin_ops: &BTreeMap<usize, String>,
+) -> Vec<flynnos_items::schema::Problem> {
+    use crate::principal::Role;
+    use flynnos_items::plan::Effect;
+    use flynnos_items::schema::{FieldMap, Problem};
+    use serde_json::Value;
+    const KIND: &str = "handoff";
+    if is_portal_person(who) || who.role() == Role::Owner {
+        return Vec::new();
+    }
+    let caller = match who.session() {
+        "" => who.agent(),
+        s => s,
+    };
+    // as `parent` records it
+    let session: String = who.session().chars().take(48).collect();
+    // as `accepted_by` records it
+    let caller: String = caller.chars().take(48).collect();
+    // a confirmed line this write adds: one already there may be carried over
+    let claims = |m: &FieldMap, was: Option<&Value>| {
+        m.get("returned")
+            .and_then(Value::as_array)
+            .is_some_and(|a| {
+                a.iter().any(|l| {
+                    l.get("how").and_then(Value::as_str) == Some("confirmed")
+                        && !was.and_then(Value::as_array).is_some_and(|w| w.contains(l))
+                })
+            })
+    };
+    // a work order as issued: nothing a step writes. `parent` is the server's
+    // to fill, with the issuing session; `cursor` it fills too.
+    let issued = |m: &FieldMap| -> Vec<&'static str> {
+        if m.get("item").is_none_or(Value::is_null) {
+            return Vec::new();
+        }
+        CARD_STEP_OWNED
+            .into_iter()
+            .filter(|f| {
+                m.get(*f).is_some_and(|v| match *f {
+                    "state" => v.as_str() != Some("open"),
+                    "parent" => ![&session, &caller]
+                        .iter()
+                        .any(|s| v.as_str() == Some(s.as_str())),
+                    "cursor" => false,
+                    _ => !v.is_null(),
+                })
+            })
+            .collect()
+    };
+    const STEPS_WRITE: &str = "leave it out: accept_handoff and return_work write it";
+    // the kind and fields of each item as the effects judged so far leave it
+    let mut running: BTreeMap<u64, (String, FieldMap)> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (i, e) in planned.effects.iter().enumerate() {
+        let mut bad: Vec<(String, &str)> = Vec::new();
+        let not_issued = |f: &str| {
+            (
+                format!("{f} is not set by the issuer of a work order"),
+                STEPS_WRITE,
+            )
+        };
+        let op = planned.effect_op.get(i).and_then(|n| planned.ops.get(*n));
+        let step = op
+            .and_then(|o| top_op(&o.src))
+            .and_then(|n| plugin_ops.get(&n))
+            .is_some_and(|n| n == "accept_handoff" || n == "return_work");
+        let id = match e {
+            Effect::Create { kind, fields, .. } => {
+                if kind == KIND && claims(fields, None) {
+                    bad.push((
+                        "only the owner confirms a line".into(),
+                        "leave how out, or say said",
+                    ));
+                }
+                if kind == KIND {
+                    bad.extend(issued(fields).into_iter().map(not_issued));
+                }
+                None
+            }
+            Effect::Patch { id, .. }
+            | Effect::KindChange { id, .. }
+            | Effect::Tag { id, .. }
+            | Effect::Move { id, .. }
+            | Effect::Void { id }
+            | Effect::Unvoid { id } => Some(*id),
+            _ => None,
+        };
+        let now = id.and_then(|id| {
+            let it = view.items.get(&id)?;
+            let (kind, fields) = running
+                .entry(id)
+                .or_insert_with(|| (it.kind.clone(), it.fields.clone()));
+            Some((id, kind, fields))
+        });
+        // another kind made into a handoff is a new card too
+        if let (Effect::KindChange { to, set, unset, .. }, Some((_, kind, fields))) = (e, &now)
+            && to == KIND
+            && kind.as_str() != KIND
+        {
+            let mut new: FieldMap = (**fields).clone();
+            new.extend(set.clone());
+            new.retain(|f, _| !unset.contains(f));
+            bad.extend(issued(&new).into_iter().map(not_issued));
+        }
+        if let Some((id, kind, fields)) = &now
+            && kind.as_str() == KIND
+        {
+            let fields: &FieldMap = fields;
+            let name = flynnos_items::ids::display(*id);
+            let text = |f: &str| fields.get(f).and_then(Value::as_str);
+            let none = (FieldMap::new(), Vec::new());
+            let (set, unset) = match e {
+                Effect::Patch { set, unset, .. } | Effect::KindChange { set, unset, .. } => {
+                    (set, unset)
+                }
+                _ => (&none.0, &none.1),
+            };
+            let differs = |f: &str| {
+                set.get(f).is_some_and(|v| fields.get(f) != Some(v))
+                    || (unset.iter().any(|u| u == f) && fields.contains_key(f))
+            };
+            if text("state") == Some("closed") {
+                let reopen = matches!(e, Effect::Patch { .. })
+                    && unset.is_empty()
+                    && set.len() == 1
+                    && set.get("state").and_then(Value::as_str) == Some("open");
+                let same = matches!(e, Effect::Patch { .. })
+                    && set.keys().chain(unset.iter()).all(|f| !differs(f));
+                if !reopen && !same {
+                    bad.push((
+                        format!("{name} is closed; a closed card does not change"),
+                        "make a new card, or reopen this one: set state to open and nothing else",
+                    ));
+                }
+            } else {
+                for f in ["paths", "devices"] {
+                    let Some(old) = fields.get(f).and_then(Value::as_array) else {
+                        continue;
+                    };
+                    let old: Vec<&str> = old.iter().filter_map(Value::as_str).collect();
+                    let inside = |n: &str| {
+                        old.iter().any(|o| {
+                            *o == n
+                                || (f == "paths"
+                                    && o.strip_suffix("**")
+                                        .is_some_and(|d| d.ends_with('/') && n.starts_with(d)))
+                        })
+                    };
+                    let wider = unset.iter().any(|u| u == f)
+                        || set.get(f).is_some_and(|v| {
+                            !v.as_array()
+                                .is_some_and(|a| a.iter().all(|n| n.as_str().is_some_and(inside)))
+                        });
+                    if wider {
+                        bad.push((
+                            format!("the {f} of {name} only ever narrow"),
+                            "make a new card for the wider work",
+                        ));
+                    }
+                }
+                if claims(set, fields.get("returned")) {
+                    bad.push((
+                        "only the owner confirms a line".into(),
+                        "leave how out, or say said",
+                    ));
+                }
+                let holder = text("accepted_by").unwrap_or("");
+                let returns = differs("returned")
+                    || differs("result")
+                    || (differs("state")
+                        && set.get("state").and_then(Value::as_str) == Some("returned"));
+                if returns && !holder.is_empty() && holder != caller {
+                    bad.push((
+                        format!("{name} is held by {holder}; only that session or the owner returns it"),
+                        "accept_handoff takes it over once that session holds no claim and runs no job",
+                    ));
+                }
+                // what came back was written against these lines
+                if fields.contains_key("item")
+                    && !step
+                    // a reopen keeps the lines it came back with
+                    && (text("state") == Some("returned") || fields.contains_key("returned"))
+                    && let Some(f) = set
+                        .keys()
+                        .chain(unset.iter())
+                        .find(|f| differs(f) && !CARD_STEP_OWNED.contains(&f.as_str()))
+                {
+                    bad.push((
+                        format!("{name} came back; its {f} stands as it was"),
+                        "make a new card for what is left",
+                    ));
+                }
+                // a plain handoff that carries a step's fields does not become
+                // a work order: they would read as if the steps wrote them
+                if !fields.contains_key("item") && !step && differs("item") {
+                    let after = |f: &str| {
+                        set.get(f)
+                            .or_else(|| fields.get(f).filter(|_| !unset.iter().any(|u| u == f)))
+                    };
+                    if CARD_STEP_OWNED.into_iter().any(|f| {
+                        after(f).is_some_and(|v| f != "state" || v.as_str() != Some("open"))
+                    }) {
+                        bad.push((
+                            format!("{name} was taken or returned as a plain handoff; it does not become a work order"),
+                            "make a new card: create a handoff with item",
+                        ));
+                    }
+                }
+                if fields.contains_key("item") && !step {
+                    let to = set.get("state").and_then(Value::as_str);
+                    let held = text("state") == Some("accepted") && holder != caller;
+                    for f in CARD_STEP_OWNED.into_iter().chain(["item"]) {
+                        if !differs(f) || (f == "state" && to == Some("closed") && !held) {
+                            continue;
+                        }
+                        let fix = match f {
+                            "state" if to == Some("closed") => {
+                                "accept_handoff takes the card over first, then close it"
+                            }
+                            "state" if to == Some("returned") => "use return_work",
+                            "state" | "accepted_by" | "understood" => "use accept_handoff",
+                            "result" | "returned" => "use return_work",
+                            _ => "it is set when the card is issued: make a new card",
+                        };
+                        bad.push((format!("{f} of {name} is not written by an update"), fix));
+                    }
+                }
+            }
+        }
+        if let Some((_, kind, fields)) = now {
+            match e {
+                Effect::Patch { set, unset, .. } => {
+                    fields.extend(set.clone());
+                    fields.retain(|f, _| !unset.contains(f));
+                }
+                Effect::KindChange { to, set, unset, .. } => {
+                    kind.clone_from(to);
+                    fields.extend(set.clone());
+                    fields.retain(|f, _| !unset.contains(f));
+                }
+                _ => {}
+            }
+        }
+        if bad.is_empty() {
+            continue;
+        }
+        let at = op.map_or_else(String::new, |o| o.src.clone());
+        out.extend(bad.into_iter().map(|(m, fix)| {
+            Problem::new(at.clone(), "not_permitted", format!("{m}; {fix}")).fix(fix)
+        }));
+    }
+    out
+}
+
 pub(crate) fn steps_of(planned: &Planned, reasons: &BTreeMap<usize, String>) -> Vec<Step> {
     (0..planned.effects.len())
         .map(|i| {
@@ -357,9 +654,19 @@ pub(crate) fn under_lock(
     live: &Planned,
     recs: &[WriteRec],
     reasons: &BTreeMap<usize, String>,
+    plugin_ops: &BTreeMap<usize, String>,
     who: &Principal,
     now: i64,
 ) -> Result<(), Failure> {
+    let problems = handoff_problems(who, live, view, plugin_ops);
+    if let Some(first) = problems.first() {
+        return Err(Failure {
+            code: "not_permitted",
+            message: format!("{}; nothing was written", first.message),
+            problems,
+            ..Default::default()
+        });
+    }
     let steps = steps_of(live, reasons);
     let j = judge(rules, schema, view, recs, &steps, who, now).map_err(|m| Failure {
         code: "internal_error",

@@ -2,6 +2,7 @@
   // An asset's meters (FT-2012): the latest value of each, a new reading, and
   // a new meter. Readings are never changed: a lower value on a counter asks
   // whether the counter started again or the last reading was wrong.
+  import { meterWords } from './assets';
   import type { AssetMeter, ItemResponse } from './item';
   import { failText, saveOp } from './ticketEdit';
 
@@ -64,7 +65,7 @@
 </script>
 
 <div class="meters" data-testid="asset-meters">
-  {#each meters as m (m.name)}
+  {#each meters.map((m) => ({ m, said: meterWords(m.name, m.value) })) as { m, said } (m.name)}
     <form
       class="row"
       aria-label={m.name}
@@ -74,10 +75,13 @@
       }}
     >
       <span class="what">
-        <b>{m.name}</b>
-        {m.value ?? 'Not read yet'}{m.value != null && m.unit !== 'text' ? ` ${m.unit}` : ''}{m.at ? ` · ${m.at.slice(0, 10)}` : ''}
+        <b>{said.name}</b>
+        {said.value}{m.value != null && m.unit !== 'text' ? ` ${m.unit}` : ''}{m.at ? ` · ${m.at.slice(0, 10)}` : ''}
       </span>
-      <input type="text" inputmode={m.kind === 'text' ? 'text' : 'decimal'} aria-label="New reading of {m.name}" autocomplete="off" bind:value={drafts[m.name]} oninput={() => (lower = null)} />
+      <label>
+        <span>New reading</span>
+        <input type="text" inputmode={m.kind === 'text' ? 'text' : 'decimal'} aria-label="New reading of {m.name}" autocomplete="off" bind:value={drafts[m.name]} oninput={() => (lower = null)} />
+      </label>
       <button class="btn" type="submit" disabled={busy || !(drafts[m.name] ?? '').trim()}>Record</button>
       {#if lower === m.name}
         <p class="ask" role="alert">

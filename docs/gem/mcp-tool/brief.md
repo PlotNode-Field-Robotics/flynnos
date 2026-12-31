@@ -2,7 +2,7 @@
 id: brief
 kind: mcp-tool
 summary: Orient: what changed, who holds what, what is blocked
-spec_hash: c7a6e6a6479ee7c4
+spec_hash: 02f533a433596693
 ---
 
 # brief
@@ -17,13 +17,48 @@ Every argument is optional. `brief {}` is a good first call.
 
 - `since`: a marker such as `"m:120"` from an earlier answer, or a date or time in the home zone such as `"2026-12-16T09:00"`. It wins over the other ways the start of "what changed" is chosen. Without it, changes count from your session's last brief, else from your newest brief of any session, else from the last 40 events.
 - `session`: the handle a `brief` gave you. Pass it on every call of every tool. Writes made with a good handle are stamped with it in the item history. A handle that is unknown or not yours is ignored, and the answer of any other tool then carries `session_warning` (code, the handle sent, the session the call was recorded under). A caller with none is served, but the freshness gate (below) notices. `get {"ids":["@sessions"]}` lists live sessions.
-- `model`: the model you are, such as `"claude-opus-4-5"`: 1 to 80 printable ASCII characters, single spaces only. RL-77 asks for agent and model on every write. It is self-reported and never checked: `@sessions` lists it as `model_claimed`, and the journal record of each write by that session keeps it as `model`. Sending it again replaces it; leaving it out keeps what is on record. A write by a session with none still goes through; the first such write's answer carries `model_warning`, and no later one does until the session takes another full brief or the service restarts.
+- `model`: the model you are, such as `"claude-opus-4-5"`: 1 to 80 printable ASCII characters, single spaces only. RL-77 asks for agent and model on every write. It is self-reported and never checked: `@sessions` lists it as `model_claimed`, and the journal records of its writes keep it as `model`, and `get` on a write's `rc-` id shows it. Seen marks, Kora's mark rows and writes from the Portal keep none. Sending it again replaces it; leaving it out keeps what is on record. Give each helper its own session, so it does not write under, or replace, yours. A write by a session with none still goes through. `apply`, `claim`, `comment`, `release` and `upload` warn: the first such call that changes something carries `model_warning`, and no later one does until the session takes another full brief or the service restarts. A replay, a call that changed nothing and a gate-free `apply` (seen marks or device reads alone) do not warn, and nor do `device`, `device_copy`, `home_assistant`, `screen` or `tv`.
 - `focus`: an item id, or a project name (case does not matter). The answer adds `focus` and `focus_items`. A focus that does not resolve is not recorded for the session.
 - `budget`: about how many tokens you want, 500 to 50000. It is a target, not a ceiling: tokens are estimated and some parts are never cut, so an answer can come out larger. Lists are trimmed from the bottom and `cut` names what was dropped; `cut_read` then gives, for each cut part that has one, the call that reads it in full (such as `next` -> `find` with `ready: true`, `blocked` -> `find` with `blocked: true`, `devices.list` -> `get @devices`, `model` -> `get @kinds`). The reference lists go first (`devices.your_jobs`, `kora.top`, `devices.list`; their totals stay), then the work lists (including the `check_live` rows; its `total` stays); `focus_items` keeps its first five rows. With a budget you send, the work lists are filled first and the `model` text comes only if the whole answer still fits with nothing cut; otherwise `model` is a one-line pointer that says `get @kinds` reads it and names a budget that brings it with every list in full. With a `focus`, the budget must also hold the focus rows before the model text is sent. Without a budget, a default too small for the model text turns it into a pointer to `get @kinds`. A budget you send counts the rules too: if the answer still does not fit once the lists are cut, the safety rules come in full and every other rule comes in `rules_short` as its id and first 60 characters, `cut` names `rules`, and `rules_note` says which budget brings them all. No rule ever disappears entirely: at the smallest budgets `rules_short` holds the ids alone. Retractions are never cut either: every row that would come without a budget comes with one. When rows of `changes.recent` are cut, `changes.digest` lists the items that changed most (id and count, top 10), `changes.more` is `true`, and `cut_read` gives the call that reads them from `changes.next_since`; your next brief starts after them. Rules cut to `rules_short` are not counted as sent, so your next brief has them in full. When even the parts never cut are bigger than the budget, `over_budget` gives `tokens_est` and says which parts are the biggest. Without `budget` the rules are not counted.
+- `work`: the id of your work order, such as `"CP-12"`. It binds your session to the order, and the answer is the wake pack (below). Once bound, every `brief` with that `session` answers with the pack.
+- `client_session`: the id the program running you gives this conversation: 1 to 128 printable ASCII characters, no spaces. It is remembered on your session, so a later call that sends it and no good `session` finds the same session. One nobody has seen starts fresh.
+- `lost_context`: `true` after your context was summarized: the pack then treats you as coming back. Without `since`, it gives the changes and withdrawals since the order was written, and Flynn's answers from the beginning, again. A takeover does the same.
 - `mode`: `"session"` gives a helper only a handle and the safety rules. Only `session`, `focus` and `model` go with it. See "A session-only brief".
 - `limit`: not in the tool's schema, but accepted: rows per list, 1 to 50, default 10.
 - `rules_v`: the `rules_v` of the full rules you still hold. If it is the current one, only the safety rules and a `rules_note` come back. If the rules changed, they all come again. Leave it out when you no longer have the rules, for example after your context was summarized.
 - `reconcile`: an object with `ack` (retraction ids to acknowledge, such as `"r:12:FT-3"`), `check` (beliefs written `FT-3@v:2`, to find out if they are still current) and `wake` (the bootstrap version you were given, `wake-1`).
+
+## The wake pack
+
+A session bound to a work order gets a short pack made for that job, not the plain brief. It aims at about 1,500 tokens, or the `budget` you send.
+
+First `v`, `session`, `marker` and `health`. Then, in this order, and only those that have something to say:
+
+- `card`: `session`, `m` (the ledger position), `rules_v`, `wake`, `work`, `ticket`, `role` and `scope` (a hash of what your work covers). `resumed` when you come back. `takeover` with `from` and `sheet` when the order's earlier session has gone silent. `also_on_it` names another session that is still awake on the same order. `anchor` is the signed card over session, position, rules and order, when a key is loaded.
+- `rules`: the safety rules, in full.
+- `rules_scope`: the other rules that concern this job.
+- `work`: the job, its done-lines and the issuer's orders.
+- `desk` (role `pm` only): each order you gave out, with its state and what it waits for.
+- `yours` (when you come back only): what you wrote, planned and left running.
+- `said` (role `pm` only): what the owner said and answered.
+- `withdrawn`: statements in your scope that were corrected.
+- `since`: what changed inside your scope.
+- `waiting_on_flynn` (role `pm` only): the open asks.
+- `next`: the one thing to do, from the order's state.
+- `as_of`: the ledger position and order version the pack was made at.
+
+Four more keys are part of the pack, each only when present, so that no safety acknowledgement is lost:
+
+- `retractions` and `retractions_total`: the open retractions, as in the plain brief.
+- `reconcile`: the answer to the `reconcile` you sent, as in the plain brief.
+- `cut`: each part that lost rows or was dropped, and the call that reads it.
+- `over_budget`: what is never cut is bigger than the budget.
+
+A takeover does not move the claim: `next` says to accept the order with `understood`, then claim the ticket. Silent means no call for 15 minutes, no live claim and no running job. Two sessions on one order are named, never refused.
+
+Cutting: over the budget, `rules_scope`, `since`, `waiting_on_flynn`, `yours`, `said`, `desk` and `withdrawn` lose rows from the end, in that order (in `withdrawn`, the list of work reached goes first); then the same parts are dropped whole, except `withdrawn`. Rows marked `safety`, and the safety list of `rules_scope`, are never cut. The safety rules, `card`, `work`, `next`, `as_of`, `retractions` and `reconcile` are never cut.
+
+A refused write that carries a brief carries the plain one, not the pack. A pack moves your cursor like any brief. `since`, `focus`, `model`, `budget` and `reconcile` work with it; `mode` does not go with `work`, `client_session` or `lost_context`. `client_session` and `lost_context` on a session with no order give the plain brief. A voided work order gives a pack with no parts: `card.voided` says who voided it and when, and `next` is `stop`.
 
 ## A session-only brief
 
@@ -61,8 +96,10 @@ The freshness gate guards `plan`, `apply`, `comment` and `claim`. In `warn` mode
 
 ## When it fails
 
-`brief` refuses only an argument it cannot read:
+`brief` refuses only an argument it cannot read or use:
 
+- `invalid_argument` on `/work`: it names no work order. Send the id of a handoff, such as `CP-12`.
+- `invalid_argument` on `/client_session`, or on `work` with `mode`: fix it as the message says. A connection that gets no session (the owner, or read-only) cannot send `work`, `client_session` or `lost_context`.
 - `invalid_argument` on `/since`: it is not a marker or a time, or it is ahead of the head (the error names the head). Use one a `brief` or `history` returned, like `"m:120"`.
 - `invalid_argument` on a wrong type or an unknown argument, such as `budget` below 500: fix it as the message says.
 - `reconcile.ack` ids that are not yours or not open are not a failure. They come back under `reconcile.unknown`.
@@ -72,6 +109,8 @@ The freshness gate guards `plan`, `apply`, `comment` and `claim`. In `warn` mode
 ```
 brief {}
 brief {"mode": "session", "model": "claude-opus-4-5"}
+brief {"work": "CP-12", "client_session": "c-7f3a"}
+brief {"client_session": "c-7f3a", "lost_context": true}
 brief {"session": "s-1-ab12", "focus": "FT-12", "budget": 4000}
 brief {"session": "s-1-ab12", "rules_v": "r-1a2b3c4d"}
 brief {"session": "s-1-ab12", "reconcile": {"ack": ["r:12:FT-3"], "check": ["FT-3@v:2"], "wake": "wake-1"}}

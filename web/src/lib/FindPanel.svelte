@@ -140,6 +140,11 @@
     return parsed.scope === 'all' && needle ? list.slice(0, 4) : list;
   });
 
+  // the server has answered these words and nothing at all matched them
+  const nothing = $derived(
+    !!ask && searchState === 'idle' && found?.key === asked && !card && !jump && !others.length && !cmds.length && !groups.length,
+  );
+
   // ---- capture ----
   const cap = $state({
     phase: 'idle' as 'idle' | 'sending' | 'done' | 'failed',
@@ -398,6 +403,10 @@
       <p class="none">The search of bodies and comments did not answer.</p>
     {:else if ask && searchState === 'searching'}
       <p class="none">Searching bodies and comments</p>
+    {/if}
+
+    {#if nothing && canCapture}
+      <p class="none" role="status" data-testid="find-nothing">Nothing found.</p>
     {/if}
 
     {#if canCapture}

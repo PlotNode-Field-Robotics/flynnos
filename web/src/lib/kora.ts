@@ -7,6 +7,8 @@ export interface Incident {
   id: string;
   devices: string[];
   title: string;
+  /** The units its events came from, where the record has them. */
+  units?: string[];
   open: boolean;
   opened_ms: number;
   closed_ms: number | null;
@@ -84,6 +86,41 @@ export async function getKora(): Promise<Kora> {
     forYou,
     forYouGone: Math.max(0, (chosen.chosen ?? 0) - forYou.length),
   };
+}
+
+/**
+ * The alerts of one problem as rows: what each is, in words, and when. The same
+ * alert (id and occurrence) is one row. Two that would read the same are told
+ * apart by the second, then by a number. `names` adds the device's name, for a
+ * problem on several devices.
+ */
+export function alertLabels(
+  rows: WouldHave[],
+  names: Record<string, string> | null,
+  when: (ms: number) => string,
+): { key: string; label: string; row: WouldHave }[] {
+  const once = new Map(rows.map((r) => [`${r.id}#${r.occurrence ?? 0}`, r]));
+  const list = [...once].map(([key, row]) => {
+    const words = row.issue
+      .replace(/^Warn mode: /, '')
+      .replace(/^Kora would have opened a ticket: /, '')
+      .replace(/^Kora: /, '')
+      .replace(/^DV-\d+: /, '');
+    const what = names ? `${names[row.device] ?? row.device}: ${words}` : words;
+    return { key, row, label: `${what} (${when(row.time_ms)})` };
+  });
+  const count = (label: string) => list.filter((x) => x.label === label).length;
+  const twice = new Set(list.filter((x) => count(x.label) > 1).map((x) => x.key));
+  for (const x of list) {
+    if (twice.has(x.key)) x.label += `, at second ${new Date(x.row.time_ms).getSeconds()}`;
+  }
+  const seen = new Map<string, number>();
+  for (const x of list) {
+    const n = (seen.get(x.label) ?? 0) + 1;
+    seen.set(x.label, n);
+    if (n > 1) x.label += `, number ${n}`;
+  }
+  return list;
 }
 
 export function markRow(row: WouldHave, verdict: Verdict): Promise<unknown> {

@@ -15,6 +15,7 @@ use crate::seal::{SEAL_KIND, SEAL_SV, Seal};
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 /// The chain head: sequence number and chain hash of the newest record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +98,36 @@ impl State {
     /// Is the ledger empty?
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// An estimate of the heap the records and their indexes take: each
+    /// block at its `capacity`, rounded as a C allocator rounds it, the map
+    /// nodes taken as 7 of 11 full. It reads the state and changes nothing.
+    pub fn heap_bytes(&self) -> u64 {
+        fn block(n: usize) -> u64 {
+            if n == 0 {
+                0
+            } else {
+                ((n + 8 + 15) & !15).max(32) as u64
+            }
+        }
+        fn btree<T>(len: usize) -> u64 {
+            len.div_ceil(7) as u64 * block(16 + 11 * size_of::<T>())
+        }
+        let lists = |v: &Vec<u64>| block(v.capacity() * size_of::<u64>());
+        block(self.records.capacity() * size_of::<Record>())
+            + self
+                .records
+                .iter()
+                .map(|r| block(r.payload.capacity()))
+                .sum::<u64>()
+            + block(self.hashes.capacity() * size_of::<[u8; 32]>())
+            + btree::<(u64, StreamEntry)>(self.streams.len())
+            + self.streams.values().map(|s| lists(&s.seqs)).sum::<u64>()
+            + btree::<(u16, Vec<u64>)>(self.by_kind.len())
+            + self.by_kind.values().map(lists).sum::<u64>()
+            + btree::<([u8; 32], u64)>(self.by_hash.len())
+            + btree::<([u8; 32], u64)>(self.sealed.len())
     }
 
     /// `(seq, h)` of the newest record; `None` for the empty ledger.
@@ -206,6 +237,16 @@ impl State {
                 self.sealed.entry(r.header.phash).or_insert(i as u64);
             }
         }
+    }
+
+    /// Pack the indexes after a whole replay (FT-1913): filling a map key by
+    /// key leaves its nodes partly empty. Nothing they hold changes.
+    fn compact(&mut self) {
+        fn pack<K: Ord, V>(m: &mut BTreeMap<K, V>) {
+            *m = core::mem::take(m).into_iter().collect();
+        }
+        pack(&mut self.by_hash);
+        pack(&mut self.sealed);
     }
 
     fn reserve(&mut self, n: usize) {
@@ -418,6 +459,7 @@ fn replay_cows<'a, D: Digest>(
             kind: VerifyKind::Incomplete,
         });
     }
+    st.compact();
     Ok(st)
 }
 

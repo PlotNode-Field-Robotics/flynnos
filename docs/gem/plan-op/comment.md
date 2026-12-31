@@ -13,6 +13,7 @@ Adds a note to an item. Comments only append: they take no version, are never lo
 
 - `id`: the item, a listed record such as a ticket. Registry records like categories take no comments.
 - `body`: the note, 1 to 4000 characters, not blank.
+- `reverses` (optional): the comment (`cm-7`) or receipt (`rc-7`) this note takes back. Send it on a `comment` op in `apply` or `plan`. It is kept on the write's receipt, so one call names one target, and it does not go on a `for_each` template. The old text stays as it was.
 
 Send it one of three ways:
 
@@ -30,10 +31,16 @@ A comment an agent starts with `Flynn YYYY-MM-DD HH:MM: "` (a real date and time
 
 Each comment gets an id like `cm-7` and the call a receipt. Read the comments with `get` and view `work`. `undo` keeps comments and lists them under `kept`; a write that only added comments has no `undo`.
 
+## Taking something back
+
+Say what was wrong in the body and name it in `reverses`. FlynnOS can then tell whoever holds the affected work what to check: work written by a session that had been shown the wrong statement, and items linked to the one it sits on. Text that only names it is listed apart and labelled a guess. The list may be incomplete: the read log knows which items a session was shown, not which comments, so check it and do not take what is missing as untouched. For a whole item that was wrong, link the right one to it with `corrects`.
+
+Only Flynn withdraws his own words, a live rule or a decided decision. Anyone else's `reverses` or `corrects` on those is listed as `questioned by an agent, still stands`, with who and why.
+
 ## When it fails
 
-- `invalid_argument`: an unknown key (a comment is `op`, `id`, `body`), an id that is not an item, a blank or too long body, or an item that takes no comments. One bad comment refuses the whole batch and names each.
-- `not_found`: no such item.
+- `invalid_argument`: an unknown key (a comment is `op`, `id`, `body`, `reverses`), an id that is not an item, a blank or too long body, an item that takes no comments, or a `reverses` that is not `cm-n` or `rc-n` or is a second target in the call. One bad comment refuses the whole batch and names each.
+- `not_found`: no such item, or no such comment or receipt to reverse.
 - `not_supported`: comments beside an op that needs a plan in `apply`; plan them together.
 
 ## Example

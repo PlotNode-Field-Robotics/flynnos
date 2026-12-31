@@ -5,7 +5,7 @@
 //! the only place a kind or a status is spelled; adding one is a design
 //! change for the owner (§4.2).
 
-use flynnos_items::schema::{FieldSpec, FieldType, KindSpec};
+use flynnos_items::schema::{FieldSpec, FieldType, HOWS, KindSpec};
 
 /// The id prefix every ticket kind shares.
 pub const PREFIX: &str = "FT";
@@ -288,6 +288,22 @@ fn base(def: &KindDef, body_max: usize) -> Vec<FieldSpec> {
             false,
             "owner, part, weather, agent:<name> or free text; required while waiting",
         ),
+        FieldSpec::new(
+            "known",
+            FieldType::Object {
+                fields: vec![
+                    FieldSpec::new(
+                        "how",
+                        FieldType::Enum(HOWS.iter().map(|h| (*h).to_owned()).collect()),
+                        true,
+                        "said, ran, seen or confirmed",
+                    ),
+                    FieldSpec::new("ref", text(200), false, "what shows it"),
+                ],
+            },
+            false,
+            "how the outcome is known",
+        ),
     ]
 }
 
@@ -364,6 +380,7 @@ fn extra(name: &str) -> Vec<FieldSpec> {
         ],
         "epic" => vec![
             FieldSpec::new("goal", text(500), false, "what it is for"),
+            FieldSpec::new("orders", list(5, 200), false, "orders for this push"),
             FieldSpec::new(
                 "acceptance",
                 FieldType::Checklist { max_items: 30 },

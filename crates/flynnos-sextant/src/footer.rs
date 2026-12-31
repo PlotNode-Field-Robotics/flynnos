@@ -69,6 +69,24 @@ pub struct FooterIn<'a> {
     pub gate: Option<&'a GateOutcome>,
 }
 
+/// What only a session bound to a work order is told. The default says
+/// nothing, and the footer is then exactly the plain one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct News<'a> {
+    /// The service restarted under this session, at this local `HH:MM`. The
+    /// caller passes it once.
+    pub restarted: Option<&'a str>,
+    /// The rules in the session's scope changed since it was served them.
+    pub rules_changed: bool,
+    /// The ticket whose wait has come true.
+    pub wake: Option<&'a str>,
+}
+
+/// [`footer_with`] with no news.
+pub fn footer(f: &FooterIn<'_>) -> String {
+    footer_with(f, &News::default())
+}
+
 /// Builds the footer text.
 ///
 /// Compact: `DISC:1254 · session:1250 · retractions:1 · safe:partial`.
@@ -81,7 +99,11 @@ pub struct FooterIn<'a> {
 /// an ack or gate part appeared or `brief_due`. Without a session: `session:none`, `retractions:0`,
 /// `safe:no` and `call brief`. Capped at [`MAX_CHARS`] characters (ack ids are
 /// dropped first).
-pub fn footer(f: &FooterIn<'_>) -> String {
+///
+/// The [`News`] parts come after the drift part and before `ack:`, so a cut
+/// line keeps them: `restarted HH:MM`, `rules:changed`, `wake:<id>`. The first
+/// two add `call brief`. Without a session there is no news.
+pub fn footer_with(f: &FooterIn<'_>, news: &News<'_>) -> String {
     if !f.has_session {
         // a write without a session still shows why the gate spoke
         let gate = f
@@ -162,6 +184,17 @@ pub fn footer(f: &FooterIn<'_>) -> String {
         if let Some(p) = &drift_part {
             s.push_str(p);
             extra |= drift_asks;
+        }
+        if let Some(t) = news.restarted {
+            s.push_str(&format!(" · restarted {t}"));
+            extra = true;
+        }
+        if news.rules_changed {
+            s.push_str(" · rules:changed");
+            extra = true;
+        }
+        if let Some(id) = news.wake {
+            s.push_str(&format!(" · wake:{id}"));
         }
         if !acks.is_empty() {
             s.push_str(&format!(" · ack:{}", acks.join(",")));
@@ -380,6 +413,12 @@ mod tests {
                 wake: None,
                 key_fp: None,
                 model: None,
+                work: None,
+                parent: None,
+                client: None,
+                rules_v: None,
+                brief_hash: None,
+                carded: false,
                 briefs: 1,
                 calls: 1,
                 writes: 0,
@@ -445,6 +484,62 @@ mod tests {
         let s = footer(&f);
         assert_eq!(s.chars().count(), MAX_CHARS);
         assert!(s.ends_with('…'));
+    }
+
+    #[test]
+    fn news_parts_say_when_to_brief() {
+        let head = "DISC:1254 · session:1250 · retractions:0 · safe:yes";
+        let f = base(&[]);
+        let say = |n: News<'_>| footer_with(&f, &n);
+        assert_eq!(say(News::default()), footer(&f));
+        assert_eq!(
+            say(News {
+                restarted: Some("17:40"),
+                ..News::default()
+            }),
+            format!("{head} · restarted 17:40 · call brief")
+        );
+        assert_eq!(
+            say(News {
+                rules_changed: true,
+                ..News::default()
+            }),
+            format!("{head} · rules:changed · call brief")
+        );
+        // a met wait names the ticket and asks for nothing else
+        assert_eq!(
+            say(News {
+                wake: Some("FT-2011"),
+                ..News::default()
+            }),
+            format!("{head} · wake:FT-2011")
+        );
+    }
+
+    #[test]
+    fn a_cut_line_keeps_the_news() {
+        let long = retr(1, 1, RClass::Behavioural);
+        let open: Vec<Retraction> = (0..3)
+            .map(|i| {
+                let mut r = long.clone();
+                r.id = format!("r:12345678:{}-{i}", "ABCDEFGHIJ".repeat(3));
+                r
+            })
+            .collect();
+        let mut f = base(&open);
+        f.drift = 500;
+        let s = footer_with(
+            &f,
+            &News {
+                restarted: Some("17:40"),
+                rules_changed: true,
+                wake: Some("FT-2011"),
+            },
+        );
+        assert!(s.chars().count() <= MAX_CHARS, "{s}");
+        for part in ["restarted 17:40", "rules:changed", "wake:FT-2011"] {
+            assert!(s.contains(part), "{part}: {s}");
+        }
     }
 
     #[test]

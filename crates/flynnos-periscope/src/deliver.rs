@@ -795,6 +795,7 @@ mod tests {
                     title: "t".into(),
                     author: String::new(),
                     branch: String::new(),
+                    head_sha: None,
                     draft: false,
                     state: "open",
                     updated_ms: 0,

@@ -251,3 +251,10 @@ test("the card's id opens its record (FT-1677)", async ({ page }) => {
   await id.click();
   await expect(page).toHaveURL(/\/i\/AS-1$/);
 });
+
+test('codes on a card are plain words', async ({ page }) => {
+  await openReview(page, [card(1, { facts: [{ label: 'Lifecycle', value: 'in_service' }], proposed_by: 'up' })]);
+  await expect(page.locator('[data-card]')).toContainText('In service');
+  await expect(page.locator('[data-card]')).toContainText('Proposed by the health check.');
+  await expect(page.locator('[data-card]')).not.toContainText('in_service');
+});

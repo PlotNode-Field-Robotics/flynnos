@@ -65,7 +65,7 @@ pub const LIST_ROWS: usize = 20;
 /// `outdated` (a well-formed older version), `unknown` (a well-formed
 /// version this server never gave, such as a newer number: FT-1079) or
 /// `invalid` (not a `wake-<number>` at all). Only `outdated` lowers health.
-fn wake_state_of(w: &str) -> &'static str {
+pub(crate) fn wake_state_of(w: &str) -> &'static str {
     let num = |s: &str| {
         s.strip_prefix("wake-")
             .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -81,7 +81,7 @@ fn wake_state_of(w: &str) -> &'static str {
 }
 
 /// Is this shaped like a retraction id, `r:<seq>:<item id>`?
-fn ack_shaped(id: &str) -> bool {
+pub(crate) fn ack_shaped(id: &str) -> bool {
     let mut parts = id.splitn(3, ':');
     parts.next() == Some("r")
         && parts
@@ -597,7 +597,7 @@ impl BriefCfg {
 const MODEL_MAX: usize = 80;
 
 /// `brief`'s `model` (RL-77): short printable ASCII, single spaces only.
-fn claimed_model_arg(args: &Value) -> Result<Option<String>, Box<CallToolResult>> {
+pub(crate) fn claimed_model_arg(args: &Value) -> Result<Option<String>, Box<CallToolResult>> {
     let Some(m) = args.get("model").and_then(Value::as_str) else {
         return Ok(None);
     };
@@ -647,7 +647,7 @@ struct Req {
     by_gate: bool,
 }
 
-fn strings(v: Option<&Value>) -> Vec<String> {
+pub(crate) fn strings(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .map(|a| {
             a.iter()
@@ -660,14 +660,14 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 }
 
 /// `health.why` is codes (no spaces), then these plain-words lines.
-fn add_limit_lines(why: &mut Value, lines: &[String]) {
+pub(crate) fn add_limit_lines(why: &mut Value, lines: &[String]) {
     if let Some(a) = why.as_array_mut() {
         a.extend(lines.iter().map(|l| json!(l)));
     }
 }
 
 /// The safety-strength rules, which every brief carries.
-fn safety_rules(rules: &[RuleRow]) -> Vec<RuleRow> {
+pub(crate) fn safety_rules(rules: &[RuleRow]) -> Vec<RuleRow> {
     rules
         .iter()
         .filter(|r| r.strength() == RuleStrength::Safety)
@@ -718,7 +718,7 @@ const SMALL_BUDGET: usize = 1000;
 /// Tokens the `cut` and `cut_read` notes take after the floor trim (FT-887).
 const CUT_NOTES_RESERVE: usize = 150;
 
-fn tokens_of(text: &str) -> usize {
+pub(crate) fn tokens_of(text: &str) -> usize {
     (text.len() as f64 / CHARS_PER_TOKEN).ceil() as usize
 }
 
@@ -748,8 +748,12 @@ fn status_of(it: &ItemState) -> Value {
 
 /// Every item id string found in `v` (depth first), at most the read-log cap.
 /// Rules, the model and the card are skipped.
-fn ids_in<S: disc::Store>(core: &Core<S>, v: &Value, out: &mut BTreeSet<u64>, depth_key: &str)
-where
+pub(crate) fn ids_in<S: disc::Store>(
+    core: &Core<S>,
+    v: &Value,
+    out: &mut BTreeSet<u64>,
+    depth_key: &str,
+) where
     S::Error: std::fmt::Debug,
 {
     if out.len() >= READ_LOG_CAP || matches!(depth_key, "rules" | "card" | "model") {
@@ -831,7 +835,7 @@ where
     /// Plain words for the service's tasks or memory near their limits, from
     /// the last published system reading (never collected by `brief`). Only
     /// inside flynnosd: another server's own cgroup is not FlynnOS's.
-    fn limit_lines(&self) -> Vec<String> {
+    pub(crate) fn limit_lines(&self) -> Vec<String> {
         if !self.system_shared {
             return Vec::new();
         }
@@ -862,54 +866,17 @@ where
     }
 
     pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
+        if let Some(r) = crate::wake_pack::try_pack(self, args, who, handle) {
+            return r;
+        }
         // FT-1650: `mode` is checked against the schema ("session" only)
         if args.get("mode").is_some() {
             return self.session_brief(args, who, handle);
         }
-        let since = match args.get("since").and_then(Value::as_str) {
-            None => None,
-            Some(s) => match self.since_arg(s) {
-                Some(n) => Some(n),
-                None => {
-                    return error(
-                        "invalid_argument",
-                        format!("{s:?} is not a marker or a time"),
-                        json!({}),
-                        &[ArgError {
-                            argument: "/since".into(),
-                            code: "invalid_argument",
-                            message: crate::reads::SINCE_SHAPES.into(),
-                        }],
-                    );
-                }
-            },
+        let since = match self.since_of(args) {
+            Ok(s) => s,
+            Err(r) => return *r,
         };
-        // a marker past the head is a typo or from another store: "nothing
-        // changed" would hide every change (FT-568)
-        if let Some(n) = since {
-            let head = self.store.read(|v, _| head_marker(v));
-            let ahead = if head == BEFORE_FIRST {
-                n > 0
-            } else {
-                n > head
-            };
-            if n != BEFORE_FIRST && ahead {
-                let head_text = marker_text(head);
-                return error(
-                    "invalid_argument",
-                    format!(
-                        "marker {} is ahead of the head {head_text}; use a marker a brief returned",
-                        marker_text(n)
-                    ),
-                    json!({"head": head_text}),
-                    &[ArgError {
-                        argument: "/since".into(),
-                        code: "invalid_argument",
-                        message: "use a marker a brief returned".into(),
-                    }],
-                );
-            }
-        }
         let model = match claimed_model_arg(args) {
             Ok(m) => m,
             Err(r) => return *r,
@@ -951,6 +918,55 @@ where
         let mut r = CallToolResult::structured(value);
         r.content = vec![ContentBlock::text(text)];
         r
+    }
+
+    /// `brief`'s `since`, checked: a marker or time, not ahead of the head.
+    pub(crate) fn since_of(&self, args: &Value) -> Result<Option<u64>, Box<CallToolResult>> {
+        let since = match args.get("since").and_then(Value::as_str) {
+            None => None,
+            Some(s) => match self.since_arg(s) {
+                Some(n) => Some(n),
+                None => {
+                    return Err(Box::new(error(
+                        "invalid_argument",
+                        format!("{s:?} is not a marker or a time"),
+                        json!({}),
+                        &[ArgError {
+                            argument: "/since".into(),
+                            code: "invalid_argument",
+                            message: crate::reads::SINCE_SHAPES.into(),
+                        }],
+                    )));
+                }
+            },
+        };
+        // a marker past the head is a typo or from another store: "nothing
+        // changed" would hide every change (FT-568)
+        if let Some(n) = since {
+            let head = self.store.read(|v, _| head_marker(v));
+            let ahead = if head == BEFORE_FIRST {
+                n > 0
+            } else {
+                n > head
+            };
+            if n != BEFORE_FIRST && ahead {
+                let head_text = marker_text(head);
+                return Err(Box::new(error(
+                    "invalid_argument",
+                    format!(
+                        "marker {} is ahead of the head {head_text}; use a marker a brief returned",
+                        marker_text(n)
+                    ),
+                    json!({"head": head_text}),
+                    &[ArgError {
+                        argument: "/since".into(),
+                        code: "invalid_argument",
+                        message: "use a marker a brief returned".into(),
+                    }],
+                )));
+            }
+        }
+        Ok(since)
     }
 
     /// `brief {"mode":"session"}` (FT-1650): a session handle and the safety
@@ -1087,7 +1103,7 @@ where
     }
 
     /// The item a `focus` names: an id, or a title matched without case.
-    fn focus_hit<'a>(&self, v: &'a View, asked: &str) -> Option<&'a ItemState> {
+    pub(crate) fn focus_hit<'a>(&self, v: &'a View, asked: &str) -> Option<&'a ItemState> {
         // FT-1079: " ft-12 " names FT-12, as get reads it
         let asked = asked.trim();
         let schema = self.store.schema();
@@ -1134,7 +1150,136 @@ where
             limit: 10,
             by_gate: true,
         };
+        // the plain brief on purpose, also for a session bound to a work
+        // order: its wake pack comes from its own `brief` call
         self.build_brief(who, &req)
+    }
+
+    /// The `retractions` rows of a brief, for the reader `agent`.
+    pub(crate) fn retraction_rows(&self, rows: &[Retraction], agent: Option<&str>) -> Vec<Value> {
+        // each row's item, and whether its text is from an outside source:
+        // the item's creator or the writer of the change
+        let item_names: Vec<(String, bool)> = self.store.read(|v, _| {
+            rows.iter()
+                .map(|r| {
+                    let outside = v.items.get(&r.item).is_some_and(|it| {
+                        self.item_prov(v, it) == "outside"
+                            || it
+                                .history
+                                .iter()
+                                .any(|h| h.seq == r.seq && self.entry_prov(v, h) == "outside")
+                    });
+                    (id_str(self, v, r.item), outside)
+                })
+                .collect()
+        });
+        rows.iter()
+            .zip(&item_names)
+            .map(|(r, (name, outside))| {
+                let mut row = json!({
+                    "id": r.id, "class": r.class.as_str(), "item": name,
+                    "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
+                    "now_v": vtok(r.now_v), "changed": changed_labels(&r.changed),
+                    "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
+                    "ack": r.class.ack_required(),
+                    "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
+                });
+                if *outside {
+                    row["prov"] = json!("outside");
+                }
+                // FT-558: this chat's own writes never retract, but a helper it
+                // started (same agent, other session) still does: say so
+                if agent == Some(r.by.as_str()) {
+                    row["by_helper"] = json!(true);
+                    row["by_note"] = json!("by your helper: the same agent in another session");
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// The `reconcile` answer of a brief: `acked` and `ack_unknown` are what
+    /// acknowledging `ack` gave, `check` the beliefs to compare.
+    pub(crate) fn reconcile_block(
+        &self,
+        ack: &[String],
+        check: &[String],
+        wake_state: Option<&str>,
+        acked: &[String],
+        ack_unknown: &[String],
+    ) -> Value {
+        let rows = self.store.read(|v, _| retract::check(v, check));
+        let mut stale = Vec::new();
+        let mut current = Vec::new();
+        // a malformed ack id is listed under ack_invalid, not unknown
+        let mut unknown: Vec<String> = ack_unknown
+            .iter()
+            .filter(|a| ack_shaped(a))
+            .cloned()
+            .collect();
+        let mut invalid = Vec::new();
+        let mut ahead = Vec::new();
+        for r in rows {
+            match r.state {
+                CheckState::Ahead { now_v } => {
+                    ahead.push(format!("{} (now v:{now_v})", r.reference));
+                }
+                CheckState::Current => current.push(r.reference.clone()),
+                CheckState::Stale { .. } => stale.push(format!(
+                    "{}{}",
+                    r.reference,
+                    r.newer_than().unwrap_or_default()
+                )),
+                CheckState::Unknown => unknown.push(r.reference.clone()),
+                CheckState::Invalid => invalid.push(r.reference.clone()),
+            }
+        }
+        let mut out = json!({"acked": acked, "unknown": unknown, "stale": stale,
+               "current": current, "wake": wake_state});
+        if !invalid.is_empty() {
+            out["invalid"] = json!(invalid);
+            out["invalid_expected"] = json!("check items look like \"FT-12@v:3\"");
+        }
+        // FT-1079: a version the item never reached is not current
+        if !ahead.is_empty() {
+            out["ahead"] = json!(ahead);
+            out["ahead_note"] = json!("these items have not reached that version; get them again");
+        }
+        let bad_ack: Vec<&String> = ack.iter().filter(|a| !ack_shaped(a)).collect();
+        if !bad_ack.is_empty() {
+            out["ack_invalid"] = json!(bad_ack);
+            out["ack_expected"] =
+                json!("ack ids are retraction ids from retractions[].id, like \"r:1254:FT-12\"");
+        }
+        if matches!(wake_state, Some("invalid" | "unknown")) {
+            out["wake_expected"] = json!(format!("the current wake version is {WAKE_VERSION:?}"));
+        }
+        out
+    }
+
+    /// `health.why`: the codes in their fixed order, then the limit lines.
+    pub(crate) fn health_why(&self, why: &BTreeSet<&'static str>) -> Value {
+        let order = [
+            "ack_safety",
+            "ack_behavioural",
+            "card_unsigned",
+            "unknown_principal",
+            "wake_outdated",
+            "store_degraded",
+            "session_replaced",
+            "rule_altered",
+            "no_safety_rules",
+            "rule_waiting",
+        ];
+        let mut why_list = json!(
+            order
+                .iter()
+                .copied()
+                .filter(|w| why.contains(w))
+                .collect::<Vec<_>>()
+        );
+        add_limit_lines(&mut why_list, &self.limit_lines());
+        why_list
     }
 
     fn build_brief(&self, who: &Ident, req: &Req) -> (Value, String) {
@@ -1277,46 +1422,7 @@ where
             .cloned()
             .collect();
         let rows: Vec<Retraction> = open.iter().take(RETRACTION_ROWS).cloned().collect();
-        // each row's item, and whether its text is from an outside source:
-        // the item's creator or the writer of the change
-        let item_names: Vec<(String, bool)> = self.store.read(|v, _| {
-            rows.iter()
-                .map(|r| {
-                    let outside = v.items.get(&r.item).is_some_and(|it| {
-                        self.item_prov(v, it) == "outside"
-                            || it
-                                .history
-                                .iter()
-                                .any(|h| h.seq == r.seq && self.entry_prov(v, h) == "outside")
-                    });
-                    (id_str(self, v, r.item), outside)
-                })
-                .collect()
-        });
-        let retraction_rows: Vec<Value> = rows
-            .iter()
-            .zip(&item_names)
-            .map(|(r, (name, outside))| {
-                let mut row = json!({
-                    "id": r.id, "class": r.class.as_str(), "item": name,
-                    "seen_v": vtok(r.seen_v), "seen_at": format!("m:{}", r.seen_m),
-                    "now_v": vtok(r.now_v), "changed": changed_labels(&r.changed),
-                    "was": r.was, "is": r.is, "by": r.by, "seq": r.seq,
-                    "ack": r.class.ack_required(),
-                    "state": if r.class.ack_required() { r.state.as_str() } else { "shown_once" }
-                });
-                if *outside {
-                    row["prov"] = json!("outside");
-                }
-                // FT-558: this chat's own writes never retract, but a helper it
-                // started (same agent, other session) still does: say so
-                if agent.as_deref() == Some(r.by.as_str()) {
-                    row["by_helper"] = json!(true);
-                    row["by_note"] = json!("by your helper: the same agent in another session");
-                }
-                row
-            })
-            .collect();
+        let retraction_rows = self.retraction_rows(&rows, agent.as_deref());
         // informational rows are told once, then closed
         if let (Some(sx), Some(sid)) = (sx, sid.as_deref()) {
             for r in rows.iter().filter(|r| r.class == RClass::Informational) {
@@ -1329,84 +1435,16 @@ where
         if wake_state == Some("outdated") {
             why.insert("wake_outdated");
         }
-        let reconcile = req.reconcile.then(|| {
-            let rows = self.store.read(|v, _| retract::check(v, &req.check));
-            let mut stale = Vec::new();
-            let mut current = Vec::new();
-            // a malformed ack id is listed under ack_invalid, not unknown
-            let mut unknown: Vec<String> = ack_unknown
-                .iter()
-                .filter(|a| ack_shaped(a))
-                .cloned()
-                .collect();
-            let mut invalid = Vec::new();
-            let mut ahead = Vec::new();
-            for r in rows {
-                match r.state {
-                    CheckState::Ahead { now_v } => {
-                        ahead.push(format!("{} (now v:{now_v})", r.reference));
-                    }
-                    CheckState::Current => current.push(r.reference.clone()),
-                    CheckState::Stale { .. } => stale.push(format!(
-                        "{}{}",
-                        r.reference,
-                        r.newer_than().unwrap_or_default()
-                    )),
-                    CheckState::Unknown => unknown.push(r.reference.clone()),
-                    CheckState::Invalid => invalid.push(r.reference.clone()),
-                }
-            }
-            let mut out = json!({"acked": acked, "unknown": unknown, "stale": stale,
-                   "current": current, "wake": wake_state});
-            if !invalid.is_empty() {
-                out["invalid"] = json!(invalid);
-                out["invalid_expected"] = json!("check items look like \"FT-12@v:3\"");
-            }
-            // FT-1079: a version the item never reached is not current
-            if !ahead.is_empty() {
-                out["ahead"] = json!(ahead);
-                out["ahead_note"] =
-                    json!("these items have not reached that version; get them again");
-            }
-            let bad_ack: Vec<&String> = req.ack.iter().filter(|a| !ack_shaped(a)).collect();
-            if !bad_ack.is_empty() {
-                out["ack_invalid"] = json!(bad_ack);
-                out["ack_expected"] = json!(
-                    "ack ids are retraction ids from retractions[].id, like \"r:1254:FT-12\""
-                );
-            }
-            if matches!(wake_state, Some("invalid" | "unknown")) {
-                out["wake_expected"] =
-                    json!(format!("the current wake version is {WAKE_VERSION:?}"));
-            }
-            out
-        });
+        let reconcile = req
+            .reconcile
+            .then(|| self.reconcile_block(&req.ack, &req.check, wake_state, &acked, &ack_unknown));
 
         // ---- health
         let transient = why.contains("wake_outdated") || why.contains("session_replaced");
         let (safe, durable) = self.safe_state(who, &ack_open, transient);
         why.extend(durable);
         let known = !why.contains("unknown_principal");
-        let order = [
-            "ack_safety",
-            "ack_behavioural",
-            "card_unsigned",
-            "unknown_principal",
-            "wake_outdated",
-            "store_degraded",
-            "session_replaced",
-            "rule_altered",
-            "no_safety_rules",
-            "rule_waiting",
-        ];
-        let mut why_list = json!(
-            order
-                .iter()
-                .copied()
-                .filter(|w| why.contains(w))
-                .collect::<Vec<_>>()
-        );
-        add_limit_lines(&mut why_list, &self.limit_lines());
+        let why_list = self.health_why(&why);
 
         // ---- focus
         let focus_id: Option<String> = g.focus.as_ref().and_then(|f| f.2.clone());
@@ -2119,7 +2157,7 @@ where
     /// source wrote (FT-1771), and `about_prov: outside` to a row whose title
     /// is such a title of another item (`handed`). Only that value: it
     /// changes how the row's text is read, and the brief has a budget.
-    fn mark_outside(&self, v: &View, x: &mut Value) {
+    pub(crate) fn mark_outside(&self, v: &View, x: &mut Value) {
         match x {
             Value::Array(a) => a.iter_mut().for_each(|x| self.mark_outside(v, x)),
             Value::Object(o) => {

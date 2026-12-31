@@ -21,6 +21,23 @@ Makes a new item. It can also make it closed in the same step, so an issue that 
 
 A plan may hold at most 50 creates and 100 links.
 
+## Work orders
+
+A `handoff` that names a ticket in `item` is a work order: one assignment of that ticket to one session. The issuer sends `item`, `role` and `objective`, and may add `model`, `paths`, `devices` and `orders`. Before the plan reads it, the server fills what was left out:
+
+- `remaining`: the ticket's acceptance lines; line `n` here is done-line `n`. A card holds 20: for a ticket with more, the order is refused (`invalid_argument`) unless the issuer sends `remaining` itself. A ticket with none gets one line saying the objective is the test.
+- `established`: the ticket's version and status, its pull requests and their CI as last seen, and linked decisions.
+- `constraints`: other orders and claims on the same ticket, files or devices, and the ids of the rules for the role.
+- `receiver` (the role), `parent` (the session that issued it) and `cursor` (the ledger position).
+
+The issuer may set every field but the ones the card's steps write: `state`, `accepted_by`, `understood`, `result`, `returned`, `parent`, `claim`, `cursor` and `card_hash`. One of those in `fields`, at the top level or in a `for_each` template is refused (`invalid_argument`).
+
+A field the issuer sent is never changed. A ticket whose text is hidden gives no acceptance lines and no pull requests. A `handoff` with no `item` is not touched.
+
+The apply that wrote an order answers `work_orders`: for each, its `id`, `item`, `overlap` and a `prompt` to hand the helper as it is. An overlap is a warning, never a refusal.
+
+A retry with the same idempotency key replays, even if the ticket changed in between: the key is judged on the ops as sent.
+
 ## What comes back
 
 `plan` gives a row with the `fields` (secret values masked), `parent`, `handle` and `would_assign`, the id it expects to give. That id is advisory: another writer may take it first. After `apply`, `created` maps each `$handle` to its id and `created_ids` lists every new id.
@@ -49,6 +66,12 @@ Already fixed, in one step:
 
 ```
 {"op":"create","kind":"bug","fields":{"subject":"gauge read zero","status":"fixed"}}
+```
+
+A work order:
+
+```
+{"op":"create","kind":"handoff","item":"FT-11","role":"builder","objective":"Add the dry run","paths":["src/import/**"]}
 ```
 
 Fields at the top level, with a common status word:

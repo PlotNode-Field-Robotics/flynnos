@@ -97,6 +97,10 @@ pub trait OpStore: Send {
     /// (files, bytes) in the archive; (0, 0) when there is none or it cannot
     /// be read.
     fn archive_totals(&self) -> (u64, u64);
+    /// Where the log stands now (FT-1913): today's UTC day number and how
+    /// many lines that day's file holds, so the last line written is line
+    /// `n` of it (0: nothing yet today). A restart does not reset it.
+    fn position(&mut self) -> io::Result<(i64, u64)>;
     /// Make everything appended so far durable (day roll, shutdown).
     fn sync(&mut self) -> io::Result<()> {
         Ok(())
@@ -109,6 +113,8 @@ pub struct FileStore {
     dir: PathBuf,
     clock: Arc<dyn Clock>,
     cur: Option<(i64, File)>,
+    /// The lines in `cur`'s file.
+    lines: u64,
 }
 
 impl FileStore {
@@ -120,6 +126,7 @@ impl FileStore {
             dir,
             clock,
             cur: None,
+            lines: 0,
         })
     }
 
@@ -168,25 +175,58 @@ impl FileStore {
         }
         Ok(f)
     }
-}
 
-impl OpStore for FileStore {
-    fn append(&mut self, line: &str) -> io::Result<()> {
+    /// Today's file, opened and counted when it is not the one at hand.
+    fn today(&mut self) -> io::Result<i64> {
         let day = day_of(self.clock.now_ms());
         if self.cur.as_ref().map(|(d, _)| *d) != Some(day) {
             if let Some((_, old)) = self.cur.take() {
                 old.sync_all()?;
             }
-            self.cur = Some((day, self.open_day(day)?));
+            let mut f = self.open_day(day)?;
+            self.lines = count_lines(&mut f)?;
+            self.cur = Some((day, f));
         }
+        Ok(day)
+    }
+}
+
+/// How many newlines `f` holds, read in pieces so a big day costs no memory.
+fn count_lines(f: &mut File) -> io::Result<u64> {
+    f.seek(SeekFrom::Start(0))?;
+    let mut buf = [0u8; 8192];
+    let mut n = 0;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(n),
+            Ok(len) => n += buf[..len].iter().filter(|b| **b == b'\n').count() as u64,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+impl OpStore for FileStore {
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        self.today()?;
         let Some((_, f)) = self.cur.as_mut() else {
             return Err(io::Error::other("no open day file"));
         };
         let mut buf = String::with_capacity(line.len() + 1);
         buf.push_str(line);
         buf.push('\n');
-        f.write_all(buf.as_bytes())?;
-        f.flush()
+        let written = f.write_all(buf.as_bytes()).and_then(|()| f.flush());
+        match written {
+            Ok(()) => self.lines += 1,
+            // part of the line may be there: open, mend and count again
+            Err(_) => self.cur = None,
+        }
+        written
+    }
+
+    fn position(&mut self) -> io::Result<(i64, u64)> {
+        let day = self.today()?;
+        Ok((day, self.lines))
     }
 
     fn replay(&self, f: &mut dyn FnMut(&str)) -> io::Result<()> {
@@ -365,6 +405,12 @@ impl OpStore for MemOpStore {
         Ok(n)
     }
 
+    fn position(&mut self) -> io::Result<(i64, u64)> {
+        let day = day_of(self.clock.now_ms());
+        let n = self.lock().get(&day).map_or(0, |v| v.len() as u64);
+        Ok((day, n))
+    }
+
     fn archive_totals(&self) -> (u64, u64) {
         let a = self.archived.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = a.values().flatten().map(|l| l.len() as u64 + 1).sum();
@@ -470,6 +516,23 @@ pub enum Line {
     /// `m`: the model the session says it is (RL-77), its own line so that
     /// older lines and older readers are unaffected (they skip it).
     Model { s: String, md: String },
+    /// `w`: what the session is bound to and was served. An absent field
+    /// leaves what is on record; older readers skip the line.
+    Bind {
+        s: String,
+        /// The work order's number.
+        w: Option<u64>,
+        /// The session that issued the order.
+        p: Option<String>,
+        /// The harness's own session id.
+        cl: Option<String>,
+        /// The rules version served.
+        rv: Option<String>,
+        /// The hash of the brief served.
+        bh: Option<String>,
+    },
+    /// `d`: the session's card is on a receipt; older readers skip the line.
+    Card { s: String },
     /// `x`: retraction state change.
     Retract {
         s: String,
@@ -518,7 +581,11 @@ impl Line {
             | Line::Fail { t, .. }
             | Line::Gate { t, .. }
             | Line::GateOn { t } => Some(*t),
-            Line::Shown { .. } | Line::Snap(_) | Line::Model { .. } => None,
+            Line::Shown { .. }
+            | Line::Snap(_)
+            | Line::Model { .. }
+            | Line::Bind { .. }
+            | Line::Card { .. } => None,
         }
     }
 }
@@ -582,6 +649,29 @@ impl Line {
                 put(&mut m, "k", "m");
                 put(&mut m, "s", s.as_str());
                 put(&mut m, "md", md.as_str());
+            }
+            Line::Bind {
+                s,
+                w,
+                p,
+                cl,
+                rv,
+                bh,
+            } => {
+                put(&mut m, "k", "w");
+                put(&mut m, "s", s.as_str());
+                if let Some(w) = w {
+                    put(&mut m, "w", *w);
+                }
+                for (k, v) in [("p", p), ("cl", cl), ("rv", rv), ("bh", bh)] {
+                    if let Some(v) = v {
+                        put(&mut m, k, v.as_str());
+                    }
+                }
+            }
+            Line::Card { s } => {
+                put(&mut m, "k", "d");
+                put(&mut m, "s", s.as_str());
             }
             Line::Shown { s, i, v, m: mk } => {
                 put(&mut m, "k", "r");
@@ -719,6 +809,15 @@ impl Line {
                 s: st("s")?,
                 md: st("md")?,
             }),
+            "w" => Some(Line::Bind {
+                s: st("s")?,
+                w: u("w"),
+                p: st("p"),
+                cl: st("cl"),
+                rv: st("rv"),
+                bh: st("bh"),
+            }),
+            "d" => Some(Line::Card { s: st("s")? }),
             "r" => Some(Line::Shown {
                 s: st("s")?,
                 i: u("i")?,

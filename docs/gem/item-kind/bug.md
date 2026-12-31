@@ -2,7 +2,7 @@
 id: bug
 kind: item-kind
 summary: Something that does not work as it should, with the steps to make it happen
-spec_hash: af8f2f8a5b62a64f
+spec_hash: 39b649cda30f6250
 ---
 
 # bug
@@ -19,7 +19,9 @@ Besides the fields every ticket has, a bug has three:
 | `repro` | The steps that make it happen |
 | `repo` | The code project it belongs to |
 
-All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. Only `subject` is required.
+All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Only `subject` is required.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 

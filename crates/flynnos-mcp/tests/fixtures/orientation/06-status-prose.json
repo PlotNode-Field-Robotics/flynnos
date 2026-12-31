@@ -1,0 +1,30 @@
+{
+  "failure": 6,
+  "wrong": "A status update was prose agents could not query.",
+  "epic": {
+    "subject": "Synthetic harbour push",
+    "orders": [
+      "report once a day"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Paint the harbour buoys",
+      "acceptance": [
+        "buoys are red",
+        "buoys are numbered"
+      ],
+      "paths": []
+    },
+    {
+      "subject": "Coil the harbour ropes",
+      "acceptance": [
+        "ropes are coiled"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 2,
+  "why": "no stencil for the numbers",
+  "judgement": "Ropes are done; buoy numbers wait for a stencil."
+}

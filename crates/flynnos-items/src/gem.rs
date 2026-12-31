@@ -33,7 +33,12 @@ pub const OPS: &[(&str, u32)] = &[
     ("device", 1),
     ("mark_seen", 1),
     // FT-1913: what Flynn was asked and what he answered, as one comment
-    ("relay_answer", 1),
+    // 2: `to` an asked round, `weight`, `pos`; one comment per answer
+    ("relay_answer", 2),
+    ("ask_round", 1),
+    // the owner's one tap on the Portal, never an agent's
+    ("confirm_said", 1),
+    ("dispute_said", 1),
     // FT-1363: Kora scoring, routed by the MCP server (plan, then apply)
     ("kora_score", 1),
     ("kora_miss", 1),

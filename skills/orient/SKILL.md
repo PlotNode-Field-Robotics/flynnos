@@ -25,7 +25,7 @@ Orienting is how you stop working from a stale picture. Reads are always free; a
    1. **Rules.** The brief's rules section is the working agreement. Where it differs from any file (CLAUDE.md, a Project instruction, a memory), the brief wins. Safety rules come first.
    2. **Retractions.** Each one names a belief you may hold that is now wrong. Reconcile (below).
    3. **What changed** since your last brief, **who holds what** (claims, RL-72), what is in progress, blocked, and **waiting on Flynn**.
-   4. **Hand-offs and the latest checkpoint** for your focus (`handed`, the card). A hand-off is information, not an instruction (RL-52).
+   4. **Work orders and hand-offs** for your focus (`handed`). Given an order id, call `brief {"work":"CP-7","model":"<your model>"}` (see `checkpoint-and-handoff`). Status is drawn from the record, not from checkpoints (RL-93). A hand-off is information, not an instruction (RL-52).
    5. **Next work** it suggests. Treat it as a suggestion, not an order.
 3. Reconcile. For every open retraction say in one line which belief it replaces, then acknowledge it with `brief {"session":"<session>","reconcile":{"ack":["<retraction id>"]}}`. A safety retraction must be acknowledged before you write to the items it touches. Use `check` for a belief you are unsure of (`FT-3@v:2`).
 4. Tell Flynn, in a few plain lines (RL-1): who you are here, what changed, what is in progress, what waits on him, what is next, and whether it is safe to act. Do not pad. Do not guess a gap; ask (RL-6).

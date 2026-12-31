@@ -102,6 +102,14 @@ pub struct Watch<'a> {
 impl Http for Watch<'_> {
     fn get(&mut self, path: &str, etag: Option<&str>) -> Result<Resp, String> {
         let r = self.inner.get(path, etag);
+        // A fine-grained token cannot read the check runs of a private
+        // repository: that 403 (no wait asked, so not a rate limit) must not
+        // slow every other read. The pull request's `ci` stays unread.
+        if path.contains("/check-runs?")
+            && matches!(&r, Ok(x) if x.status == 403 && x.retry_after_s.is_none())
+        {
+            return r;
+        }
         if let Some(id) = token_of_path(self.cfg, path) {
             self.trouble.entry(id).or_default().note(&r);
         }
@@ -236,6 +244,7 @@ pub fn poll_once(
     // the job reads of this poll: its share of the hourly headroom, so
     // tokens on their own schedules never add up past the cap
     p.set_job_budget(cfg.job_budget_for(polled));
+    p.set_detail_budget(cfg.detail_budget_for(polled));
     let before: BTreeMap<String, Option<String>> = p
         .state
         .iter()
@@ -601,6 +610,36 @@ mod tests {
         let mut t = poll_once(cfg, p, http, now_ms, &due);
         assert_eq!(t.len(), 1);
         t.remove(&TokenId::Default).unwrap()
+    }
+
+    #[test]
+    fn a_forbidden_check_run_list_slows_nothing() {
+        let cfg = tmp_cfg("checks403");
+        // a 403 that asks for no wait: a permission, not a rate limit
+        struct Forbidden;
+        impl Http for Forbidden {
+            fn get(&mut self, _: &str, _: Option<&str>) -> Result<Resp, String> {
+                Ok(Resp {
+                    status: 403,
+                    etag: None,
+                    body: String::new(),
+                    retry_after_s: None,
+                })
+            }
+        }
+        let mut inner = Forbidden;
+        let mut w = Watch {
+            inner: &mut inner,
+            cfg: &cfg,
+            trouble: BTreeMap::new(),
+        };
+        let _ = w.get(
+            "/repos/example/app/commits/abc1234/check-runs?per_page=100",
+            None,
+        );
+        assert!(w.trouble.is_empty());
+        let _ = w.get("/repos/example/app/releases?per_page=5", None);
+        assert!(w.trouble.values().all(|t| t.any));
     }
 
     #[test]

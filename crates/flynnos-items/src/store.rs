@@ -367,6 +367,65 @@ struct Shared<S: Store> {
     rng: Arc<dyn Rng>,
 }
 
+/// A done close by Flynn (the owner, or a person on the Portal) stores
+/// `known.how` as `confirmed`. The planner cannot tell a Portal person from
+/// an agent; the write's journal record can, so it is set here, on every
+/// write path. Kinds with no `known` are left as they are.
+fn confirm_his_closes(view: &View, journal: &Value, recs: &mut [WriteRec]) {
+    let get = |k: &str| journal.get(k).and_then(Value::as_str);
+    let his = match get("role") {
+        Some("owner") => true,
+        Some("human") => get("channel") == Some("web"),
+        _ => false,
+    };
+    if !his {
+        return;
+    }
+    let done: Vec<u64> = recs
+        .iter()
+        .filter_map(|r| match r {
+            WriteRec::Close { id, resolution } if resolution.as_deref() == Some("done") => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    for id in done {
+        let fields_of = |r: &'_ WriteRec| match r {
+            WriteRec::Create { id: i, fields, .. } if *i == id => {
+                Some(fields.get("known").cloned())
+            }
+            WriteRec::Patch { id: i, set, .. } if *i == id => Some(set.get("known").cloned()),
+            _ => None,
+        };
+        let written = recs
+            .iter()
+            .rposition(|r| fields_of(r).is_some_and(|k| k.is_some()));
+        let held = match written {
+            Some(n) => fields_of(&recs[n]).flatten(),
+            None => view
+                .items
+                .get(&id)
+                .and_then(|i| i.fields.get("known").cloned()),
+        };
+        let Some(Value::Object(mut known)) = held else {
+            continue;
+        };
+        known.insert("how".into(), Value::String("confirmed".into()));
+        // into the write that carries it, else the item's status patch
+        let at = written.or_else(|| recs.iter().position(|r| fields_of(r).is_some()));
+        match at.map(|n| &mut recs[n]) {
+            Some(WriteRec::Create { fields, .. }) => {
+                fields.insert("known".into(), Value::Object(known));
+            }
+            Some(WriteRec::Patch { set, .. }) => {
+                set.insert("known".into(), Value::Object(known));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The provenance stamp of a write: the label each record asks for, the
 /// ceiling DISC clamps it to (`min(label, ceiling)`), and the fingerprint of
 /// the rule set that judged the batch, written into the seal. The kernel
@@ -1015,16 +1074,19 @@ where
             )
             .map_err(|e| format!("{e:?}"))?;
         let mut stream_ver = BTreeMap::new();
-        let mut entries = Vec::new();
+        // one entry at a time: a list of them all would be a second copy of
+        // every payload while the read model is built (FT-1913)
+        // the projection's own start, not a default: numbers begin at 1
+        let mut view = <ItemsProjection as trail::Projection>::empty();
         for r in state.records() {
             if r.header.kind == disc::SEAL_KIND {
                 continue;
             }
             stream_ver.insert(r.header.stream, r.header.sver);
-            entries.push(entry_of(r));
+            trail::fold_into::<ItemsProjection>(&registry, &mut view, &[entry_of(r)])
+                .map_err(|e| format!("ledger does not read: {e:?}"))?;
         }
-        let view = trail::rebuild::<ItemsProjection>(&registry, &entries)
-            .map_err(|e| format!("ledger does not read: {e:?}"))?;
+        view.compact();
         if !view.bad.is_empty() {
             return Err(format!(
                 "ledger has {} records this version cannot read (first at seq {})",
@@ -1285,11 +1347,12 @@ where
             }
         }
         let crate::rec::Resolved {
-            recs,
+            mut recs,
             created,
             handles,
         } = crate::rec::resolve(&*self.schema, &g.view, &live)
             .map_err(|m| Failure::new("internal_error", m))?;
+        confirm_his_closes(&g.view, &journal, &mut recs);
         check(&g.view, &live, &recs)?;
         let mut evs = events_for(&g.view, &self.schema.link_table(), &recs)
             .map_err(|m| Failure::new("internal_error", m))?;

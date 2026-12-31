@@ -1,10 +1,10 @@
 {
-  "description": "FlynnOS anchor: remind the agent to call brief at session start, after compaction and in every subagent; optional checkpoint reminder at Stop. PreCompact and PreToolUse are not registered (they would print nothing) and come back with the retraction gate.",
+  "description": "FlynnOS anchor: remind the agent to call brief at session start, after compaction and in every subagent; optional reminder at Stop to release the claim or return the work order. PreCompact and PreToolUse are not registered (they would print nothing) and come back with the retraction gate.",
   "hooks": {
     "SessionStart": [
       {
         "matcher": "startup|resume|clear|compact",
-        "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh", "timeout": 5 }]
+        "hooks": [{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/run.sh", "timeout": 10 }]
       }
     ],
     "SubagentStart": [

@@ -260,7 +260,14 @@
             <div><dt>Commands</dt><dd>None</dd></div>
             <div class="reach"><dt>Reach</dt><dd>Screen</dd></div>
           {:else}
-            <div><dt>Seen</dt><dd>{d.checked_ms !== null ? short(d.checked_ms) : 'Not yet'}</dd></div>
+            {#if d.checked_ms === null}
+              <div><dt>Seen</dt><dd>Not yet</dd></div>
+            {:else if d.up === true}
+              <div><dt>Seen</dt><dd>{short(d.checked_ms)}</dd></div>
+            {:else}
+              <!-- only the look is known, not when it last answered -->
+              <div><dt>Looked</dt><dd>{short(d.checked_ms)}{d.up === false ? `: ${d.down ? 'down' : 'off'}` : ''}</dd></div>
+            {/if}
             <div><dt>Last used</dt><dd>{d.last_used_ms !== null ? short(d.last_used_ms) : 'Nothing run'}</dd></div>
             <div class="reach"><dt>Reach</dt><dd>SSH</dd></div>
             {#if d.always_on}<div><dt>Always on</dt><dd>Yes</dd></div>{/if}
@@ -483,9 +490,9 @@
                 {#if open.reach !== 'screen'}
                   <dt>Always on</dt>
                   <dd data-testid="always-on">{open.always_on ? 'Yes: silence means down' : 'No: silence means off'}</dd>
-                  <dt>Seen</dt>
+                  <dt>{open.up === true ? 'Seen' : 'Looked'}</dt>
                   <dd>
-                    {#if open.up !== null && open.checked_ms !== null}{open.login_silent ? 'A watched address answered, the login did not,' : open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}Last seen {age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
+                    {#if open.up !== null && open.checked_ms !== null}{open.login_silent ? 'A watched address answered, the login did not,' : open.up ? 'Answered' : 'Did not answer'} {age(open.checked_ms)}{:else if open.checked_ms !== null}{age(open.checked_ms)}, too long ago to say if it is up{:else}Not looked at yet{/if}
                   </dd>
                 {/if}
                 <dt>Last used</dt>

@@ -1,8 +1,13 @@
 //! The service's own cgroup use against its limits (FT-2016): tasks and
 //! memory. A value that was not read is `None`, never zero.
 
+use crate::memory::ProcessMemory;
 use serde_json::{Value, json};
 use std::path::Path;
+
+/// What `@system` says when the kernel's memory controller is off for the
+/// service: a limit written in the unit does nothing then (FT-1913).
+pub const NOT_ENFORCED: &str = "limit not enforced on this machine";
 
 /// From this share of a limit on, [`warnings`] says so.
 const WARN_PCT: u128 = 80;
@@ -40,6 +45,11 @@ pub struct ServiceLimits {
     pub memory_max: Option<Limit>,
     /// File cache the kernel can take back (`memory.stat` `inactive_file`).
     pub memory_inactive_file: Option<u64>,
+    /// The process's own resident memory, read only when the cgroup has no
+    /// memory figure.
+    pub memory_process: Option<u64>,
+    /// `Some(false)`: the machine or the unit has no memory controller.
+    pub memory_enforced: Option<bool>,
 }
 
 /// The cgroup v2 path of this process from `/proc/self/cgroup`, only when it
@@ -60,7 +70,7 @@ pub(crate) fn read(root: &Path, read: impl Fn(&Path) -> Option<String>) -> Optio
     let dir = root.join("sys/fs/cgroup").join(own_service(&cgroup)?);
     let number = |f: &str| read(&dir.join(f))?.trim().parse::<u64>().ok();
     let limit = |f: &str| Limit::parse(&read(&dir.join(f))?);
-    let l = ServiceLimits {
+    let mut l = ServiceLimits {
         tasks_current: number("pids.current"),
         tasks_max: limit("pids.max"),
         memory_current: number("memory.current"),
@@ -70,8 +80,24 @@ pub(crate) fn read(root: &Path, read: impl Fn(&Path) -> Option<String>) -> Optio
             let n = t.lines().find_map(|l| l.strip_prefix("inactive_file "))?;
             n.trim().parse().ok()
         }),
+        memory_process: None,
+        memory_enforced: None,
     };
+    if l.memory_max.is_some() || l.memory_high.is_some() {
+        l.memory_enforced = Some(true);
+    } else if self::read_controllers(root, &read).is_some() {
+        // cgroup v2 is there and the service has no memory limit file
+        l.memory_enforced = Some(false);
+    }
+    if l.memory_current.is_none() {
+        l.memory_process = ProcessMemory::read(root, &read).and_then(|m| m.resident);
+    }
     (l != ServiceLimits::default()).then_some(l)
+}
+
+/// The controllers the machine's cgroup tree has.
+fn read_controllers(root: &Path, read: &impl Fn(&Path) -> Option<String>) -> Option<String> {
+    read(&root.join("sys/fs/cgroup/cgroup.controllers"))
 }
 
 impl ServiceLimits {
@@ -90,20 +116,30 @@ impl ServiceLimits {
         };
         let number = |l: Option<Limit>| l.and_then(Limit::number);
         let ceiling = number(self.memory_max).or(number(self.memory_high));
-        json!({
+        let current = self.memory_current.or(self.memory_process);
+        let mut out = json!({
             "tasks": {
                 "current": self.tasks_current,
                 "max": limit(self.tasks_max),
                 "pct": pct(self.tasks_current, number(self.tasks_max)),
             },
             "memory": {
-                "current_bytes": self.memory_current,
+                "current_bytes": current,
                 "inactive_file_bytes": self.memory_inactive_file,
                 "high_bytes": limit(self.memory_high),
                 "max_bytes": limit(self.memory_max),
-                "pct": pct(self.memory_current, ceiling),
+                "pct": pct(current, ceiling),
             },
-        })
+        });
+        let m = &mut out["memory"];
+        if self.memory_current.is_none() && self.memory_process.is_some() {
+            m["current_from"] = json!("process resident memory");
+        }
+        if self.memory_enforced == Some(false) {
+            m["enforced"] = json!(false);
+            m["note"] = json!(NOT_ENFORCED);
+        }
+        out
     }
 }
 
@@ -300,6 +336,30 @@ mod tests {
         assert!(warnings(&snap(l)).is_empty());
         let none = take(tree("none", &format!("0::/{UNIT}\n"), &[]));
         assert_eq!(none, None);
+    }
+
+    #[test]
+    fn no_memory_controller_falls_back_to_the_process_and_says_so() {
+        let root = tree(
+            "off",
+            &format!("0::/{UNIT}\n"),
+            &[("pids.current", "35\n"), ("pids.max", "512\n")],
+        );
+        fs::write(
+            root.join("sys/fs/cgroup/cgroup.controllers"),
+            "cpuset cpu io pids\n",
+        )
+        .unwrap();
+        fs::write(root.join("proc/self/status"), "VmRSS:\t  2048 kB\n").unwrap();
+        let l = take(root).unwrap();
+        let m = &l.json()["memory"];
+        assert_eq!(m["current_bytes"], 2_097_152u64);
+        assert_eq!(m["current_from"], "process resident memory");
+        assert_eq!(m["enforced"], false);
+        assert_eq!(m["note"], NOT_ENFORCED);
+        assert_eq!(m["max_bytes"], Value::Null);
+        assert_eq!(m["pct"], Value::Null);
+        assert!(warnings(&snap(l)).is_empty());
     }
 
     #[test]
