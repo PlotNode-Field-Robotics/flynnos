@@ -601,6 +601,9 @@ impl Schema for RecordSchema {
                 .chain(items.into_iter().flatten().filter_map(Value::as_str)),
         )
     }
+    fn retract(&self, kind: &KindSpec, was: &FieldMap, now: &mut FieldMap) {
+        rules::retract(&kind.name, was, now);
+    }
     fn summary_fields(&self) -> &[&str] {
         &["title", "status"]
     }

@@ -7,7 +7,7 @@ spec_hash: 15d9358459bacb91
 
 # handoff
 
-A handoff (`CP-n`, the same counter as checkpoints) is a note from one session to the next: what to do, what is settled, what is left and what must hold. Work should survive the end of a chat, so the next session reads one record and carries on. Use a `checkpoint` for a plain note of where things stand with nobody in particular to receive it.
+A handoff (`CP-n`, the same counter as checkpoints) is a note from one session to the next: what to do, what is settled, what is left and what must hold. Work should survive the end of a chat, so the next session reads one record and carries on.
 
 ## Fields
 

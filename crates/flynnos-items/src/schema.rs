@@ -257,6 +257,10 @@ pub trait Schema: Send + Sync {
     fn create_alias(&self, _kind: &str, _name: &str) -> Option<(&'static str, &'static str)> {
         None
     }
+    /// Fields that an update by anyone but the owner takes off the item in
+    /// the same write, given it before (`was`) and after (`now`): words that
+    /// vouched for what was there. Default: none.
+    fn retract(&self, _kind: &KindSpec, _was: &FieldMap, _now: &mut FieldMap) {}
     /// Fields shown in compact rows when a read names no fields.
     fn summary_fields(&self) -> &[&str];
     /// Extra checks on a whole field map after the built-in type checks.

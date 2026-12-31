@@ -1,6 +1,6 @@
 # Work a ticket: reference
 
-Rests on: RL-15, RL-25, RL-51, RL-72, RL-88, RL-94, F-062.3, CLAUDE.md (PR flow).
+Rests on: RL-15, RL-25, RL-51, RL-72, RL-88, RL-93, RL-94, RL-97, F-062.3, CLAUDE.md (PR flow).
 
 ## Calls
 
@@ -22,7 +22,7 @@ All of these, in the ticket (the same list `review` checks and a later merge too
 - it was reviewed as RL-94 says;
 - the ticket is closed and its closing comment names the PR (RL-88);
 - every done-line of the work order is answered in `return_work`;
-- every follow-up is a ticket, not a sentence in a chat (RL-93).
+- every follow-up is a ticket, not a sentence in a chat (RL-93); audit or review findings are grouped as RL-97 says (see `capture`).
 
 ## New tickets you create
 

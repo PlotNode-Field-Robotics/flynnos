@@ -32,7 +32,7 @@ Orienting is how you stop working from a stale picture. Reads are always free; a
 
 ## If FlynnOS is not reachable
 
-Follow the ladder in [reference.md](reference.md). The floor is always the same: say so in one line, only read and think, change nothing that depends on FlynnOS, and keep a list of what you could not record so it can be written back later (RL-28). Never report something as recorded that is not (RL-15).
+Follow the ladder in [reference.md](reference.md). The floor is always the same: say so in one line, only read and think, change nothing that depends on FlynnOS, and keep a list of what you could not record so it can be written back later. Never report something as recorded that is not (RL-15).
 
 ## Do not
 
