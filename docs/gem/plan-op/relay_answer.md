@@ -11,7 +11,7 @@ Records his answer together with the questions and what you recommended. When he
 
 ## What it needs
 
-There are two forms. If the round was registered with [ask_round](ask_round.md), send `to` (its comment, `cm-7`), `answers`, `words` and `said_at`; the questions come from that comment. If it was not, send `about` and `qs` with the answer, as below.
+There are two forms. If the round was registered with [ask_round](../plan-op/ask_round.md), send `to` (its comment, `cm-7`), `answers`, `words` and `said_at`; the questions come from that comment. If it was not, send `about` and `qs` with the answer, as below.
 
 - `about`: the id of the ticket the comments go on.
 - `weight`: optional, `small` or `design`.
@@ -57,7 +57,7 @@ A batch is all or nothing under one key.
 
 ## See also
 
-- [ask_round](ask_round.md): registers the questions first
+- [ask_round](../plan-op/ask_round.md): registers the questions first
 - [comment](../plan-op/comment.md): a plain note
 - [@said](../registry/said.md): everything kept of what he said
 - [apply](../mcp-tool/apply.md): takes it inline

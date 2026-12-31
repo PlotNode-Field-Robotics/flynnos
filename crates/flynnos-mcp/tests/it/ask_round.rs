@@ -117,7 +117,7 @@ fn the_text_to_show_is_the_text_stored_and_each_answer_is_a_comment() {
     assert_eq!(s["said"][0]["qs"][0]["followed"], json!(false), "{s}");
     assert_eq!(s["said"][1]["qs"][0]["followed"], json!(true), "{s}");
     // a small round writes no decision record
-    let blob = core
+    let records = core
         .store
         .read(|v, _| v.items.values().filter(|i| i.kind == "decision").count());
     assert_eq!(records, 0);
@@ -180,6 +180,7 @@ fn an_agent_can_neither_confirm_nor_dispute() {
         assert!(err && sc.to_string().contains("not_permitted"), "{sc}");
         for who in [
             Principal::mcp("a", "s"),
+            Principal::mcp_form("a", "s"),
             Principal::human("p", "s"),
             Principal::web("a", "s"),
         ] {
@@ -219,4 +220,23 @@ fn a_person_on_the_portal_taps_one_or_a_whole_day() {
         {"op":"confirm_said","to":"cm-999"}]);
     assert!(!tap(&core, &me, bad, "k-ar-0034"));
     assert_eq!(taps(&core), 3);
+}
+
+#[test]
+fn only_the_forms_write_gets_the_form_label_and_needs_no_words() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = item(&a, "k-ar-0041");
+    let ops = json!([{"op":"relay_answer","about":id,
+        "qs":[{"n":1,"q":"Keep it?","rec":"yes"}],
+        "answers":[{"n":1,"choice":"yes"}],"said_at":"2026-03-09T17:29"}]);
+    assert!(!tap(
+        &core,
+        &Principal::mcp("a", "s"),
+        ops.clone(),
+        "k-ar-0042"
+    ));
+    assert_eq!(said(&a)["count"], 0);
+    assert!(tap(&core, &Principal::mcp_form("a", "s"), ops, "k-ar-0043"));
+    assert_eq!(labels(&said(&a)), ["relayed_form_yes"]);
 }
