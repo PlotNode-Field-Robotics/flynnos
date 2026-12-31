@@ -349,8 +349,8 @@ fn a_long_round_not_yet_answered_is_shown_whole_and_read_back_whole() {
     );
     let shown = r["data"]["warnings"][0]["message"].as_str().unwrap();
     let body = last_body(&a, &id);
-    for n in 0..3 {
-        let q = qs[n]["q"].as_str().unwrap();
+    for (n, q) in qs.iter().enumerate() {
+        let q = q["q"].as_str().unwrap();
         assert!(shown.contains(q), "question {n} is shown to him whole");
     }
     assert!(body.chars().count() <= 4000 && body.contains("[cut: get @said/whole/"));
