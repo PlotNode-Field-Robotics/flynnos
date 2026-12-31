@@ -1,0 +1,32 @@
+{
+  "failure": 5,
+  "wrong": "Parallel builders edited the same files.",
+  "epic": {
+    "subject": "Synthetic pantry push",
+    "orders": [
+      "one builder to a file"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Sort the pantry jars",
+      "acceptance": [
+        "jars are sorted"
+      ],
+      "paths": [
+        "src/pantry/**"
+      ]
+    },
+    {
+      "subject": "Count the pantry shelves",
+      "acceptance": [
+        "shelves are counted"
+      ],
+      "paths": [
+        "src/pantry/shelf.rs",
+        "docs/pantry.md"
+      ]
+    }
+  ],
+  "helpers": 2
+}
