@@ -58,6 +58,50 @@ test('Not now puts it off to a day', async ({ page }) => {
   await expect(list(page)).toContainText('Nothing waiting');
 });
 
+test('Not now is still gone when the list is read from the server again', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  waiting(state, [TASK, LAMP2]);
+  await openList(page, state);
+  // the server's rule (the tickets brief): a ticket put off to a later day is not listed
+  let reads = 0;
+  await page.route(/\/home\/digest(\?|$)/, (route) => {
+    reads += 1;
+    const today = new Date().toISOString().slice(0, 10);
+    const off = ops(state).filter((o) => o.op === 'update' && o.set?.start > today).map((o) => o.id);
+    const rows = [TASK, LAMP2].filter((r) => !off.includes(r.id));
+    return route.fulfill({ json: { ...state.home.digest, needs_flynn: { total: rows.length, rows } } });
+  });
+  await group(page, 'FT-950').getByRole('button', { name: 'Not now' }).click();
+  await list(page).getByRole('button', { name: 'Tomorrow' }).click();
+  await expect(list(page)).toContainText('FT-950 put off to');
+  await page.reload();
+  const nav = await openMenu(page);
+  await nav.getByRole('button', { name: /Notifications/ }).click();
+  await expect(row(page, 'FT-952')).toBeVisible();
+  await expect(row(page, 'FT-950')).toHaveCount(0);
+  expect(reads).toBeGreaterThan(0);
+});
+
+test('a question has Answer, not Done, also while it is only open', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  waiting(state, [{ id: 'FT-953', kind: 'question', title: 'Synthetic open question', v: 'v:1' }]);
+  await openList(page, state);
+  await expect(group(page, 'FT-953').getByRole('button', { name: 'Answer', exact: true })).toBeVisible();
+  await expect(list(page).getByRole('button', { name: 'Done' })).toHaveCount(0);
+});
+
+test('a refused Undo is not offered again', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  waiting(state, [TASK]);
+  await openList(page, state);
+  await group(page, 'FT-950').getByRole('button', { name: 'Done' }).click();
+  await expect(list(page)).toContainText('FT-950 handed back.');
+  state.planRefuse = { status: 409, error: 'conflict', problems: ['synthetic: it changed'] };
+  await list(page).getByRole('button', { name: 'Undo FT-950' }).click();
+  await expect(list(page).getByRole('alert')).toContainText('was not undone');
+  await expect(list(page).getByRole('button', { name: 'Undo FT-950' })).toHaveCount(0);
+});
+
 test('an asked question offers its choices and own words, not Done', async ({ page }) => {
   const state = newState({ signedIn: true });
   waiting(state, [{ id: 'FT-951', kind: 'question', title: 'Synthetic colour?', v: 'v:1', asked: true, choices: ['Red', 'Blue'] }]);

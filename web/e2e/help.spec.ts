@@ -70,6 +70,16 @@ test('a word that is only in the text finds the page, shows the line and opens t
   await expect(line).toBeInViewport();
 });
 
+test('Enter in the find box opens the best answer', async ({ page }) => {
+  await page.setViewportSize(WIDE);
+  await openShell(page, '/help');
+  const box = page.getByRole('searchbox', { name: 'Find a page' });
+  await box.fill('sample');
+  await expect(page.getByRole('link', { name: /sample/ })).toBeVisible();
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/help\?p=mcp-tool\/sample/);
+});
+
 test('when the text cannot be searched, names still are', async ({ page }) => {
   await openShell(page, '/help', { gemSearchFails: true });
   await page.getByRole('searchbox', { name: 'Find a page' }).fill('sample');

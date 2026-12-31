@@ -108,8 +108,11 @@ export async function undoChange(id: string) {
     if (e instanceof Unconfirmed) {
       // it may have been taken back: write no note that says otherwise
       acts.failed = `${id}: no clear answer to Undo. Open it and look before you do anything else.`;
+    } else if (isConflict(e) || e instanceof ApiFailure) {
+      // refused, mostly because the item moved on: the held note may no longer be true
+      acts.failed = `${id} was not undone, it may have changed since. ${failText(e)}`;
     } else {
-      // the change stands: offer Undo again, and write its note if he leaves it
+      // it never reached the server: offer Undo again, and write its note if he leaves it
       offer(id, h);
       acts.failed = `${id} was not undone. ${failText(e)}`;
     }

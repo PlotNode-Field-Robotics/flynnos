@@ -108,3 +108,27 @@ test('a device name of only spaces is refused before anything is sent', async ({
   await expect(page.getByRole('alert').filter({ hasText: 'a name first' })).toBeVisible();
   expect(state.calls.filter((c) => c.startsWith('POST'))).toEqual([]);
 });
+
+test('a slow session check asks nobody to sign in until it has answered (FT-2010)', async ({ page }) => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await page.route('**/api/v1/auth/security', async (r) => {
+    await held;
+    await r.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"sign_in_required"}' });
+  });
+  await page.goto('/');
+  await expect(page.getByText('Checking the door')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toHaveCount(0);
+  release();
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+});
+
+test('a session check that never answers still shows the sign-in button (FT-2010)', async ({ page }) => {
+  await page.clock.install();
+  // never answered
+  await page.route('**/api/v1/auth/security', () => new Promise<void>(() => {}));
+  await page.goto('/');
+  await expect(page.getByText('Checking the door')).toBeVisible();
+  await page.clock.fastForward(7000);
+  await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
+});
