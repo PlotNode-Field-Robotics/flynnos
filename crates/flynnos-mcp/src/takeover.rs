@@ -146,7 +146,10 @@ fn superseded<'v, S: disc::Store>(
     v: &'v View,
     ticket: u64,
     sid: &str,
-) -> Option<(u64, &'v str)> {
+) -> Option<(u64, &'v str)>
+where
+    S::Error: std::fmt::Debug,
+{
     let schema = core.store.schema();
     let mut lost = None;
     for it in orders(v) {
@@ -172,7 +175,10 @@ fn superseded<'v, S: disc::Store>(
 }
 
 /// The ids a write names. A comment op names none: comments are free.
-fn written_ids<S: disc::Store>(core: &Core<S>, name: &str, args: &Value) -> Vec<u64> {
+fn written_ids<S: disc::Store>(core: &Core<S>, name: &str, args: &Value) -> Vec<u64>
+where
+    S::Error: std::fmt::Debug,
+{
     if !matches!(name, "apply" | "claim" | "upload") {
         return Vec::new();
     }
@@ -192,7 +198,10 @@ fn written_ids<S: disc::Store>(core: &Core<S>, name: &str, args: &Value) -> Vec<
     ids
 }
 
-fn walk<S: disc::Store>(core: &Core<S>, v: &Value, out: &mut Vec<u64>) {
+fn walk<S: disc::Store>(core: &Core<S>, v: &Value, out: &mut Vec<u64>)
+where
+    S::Error: std::fmt::Debug,
+{
     let schema = core.store.schema();
     let mut one = |v: &Value| {
         if let Some(n) = v.as_str().and_then(|s| parse_id(&**schema, s).ok()) {
