@@ -224,7 +224,7 @@ Value: true or false, default true; urgent incidents and silences go to the phon
 
 Sends urgent incidents and silent Tentacles to the phone, as the Home Assistant alert event `something_down` (needs `[ha_export]` on). The event carries a count only, never a device name or log text.
 
-While `phone` is on, this does nothing: only the notices of `kora.phone` go, so one problem cannot buzz the phone twice.
+While `phone` is on, this does nothing and the event is not raised: only the notices of `kora.phone` go, urgent problems among them, so one problem cannot buzz the phone twice. Switch `phone` off and the event is raised again.
 
 ```toml
 [kora]
