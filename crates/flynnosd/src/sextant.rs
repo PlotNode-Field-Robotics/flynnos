@@ -321,6 +321,8 @@ impl Service {
                 ("skipped", &stats.skipped.to_string()),
                 ("ms", &stats.ms.to_string()),
                 ("pruned_files", &stats.pruned_files.to_string()),
+                ("archived_files", &stats.archived_files.to_string()),
+                ("archived_bytes", &stats.archived_bytes.to_string()),
                 ("gate", config.sextant.gate.as_str()),
                 ("card", if key.is_some() { "signed" } else { "unsigned" }),
             ],
@@ -958,9 +960,10 @@ mod tests {
         let now = now_ms();
         svc.tick(1, &[], now).unwrap();
         assert!(old.exists());
-        // a day later: the roll prunes
+        // a day later: the roll moves it to the archive
         svc.tick(1, &[], now + 86_400_000).unwrap();
         assert!(!old.exists());
+        assert!(dir(&c.dirs.data).join("archive/2020-01-01.jsonl").exists());
     }
 
     #[test]

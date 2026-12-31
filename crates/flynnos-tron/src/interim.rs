@@ -554,7 +554,8 @@ where
         }
         // role and channel as an apply records them: the Portal reads who wrote
         // a comment (Flynn, agent, outside) from these, never from the writer
-        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
             .comment(&actor, &self.stamp(who), item, body, blob)?;
@@ -592,7 +593,8 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>(), "role": who.role().as_str(), "channel": who.channel().as_str()});
+        let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>(), "role": who.role().as_str(), "channel": who.channel().as_str()});
+        crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
             .comment_many(&actor, &self.stamp(who), list, blob)?;
@@ -662,6 +664,7 @@ where
         if !named.is_empty() {
             blob["names"] = Value::Object(named);
         }
+        crate::step_up::model_mark(&mut blob, who);
         let (existed, c) = self
             .writer
             .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
@@ -691,8 +694,9 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob =
+        let mut blob =
             json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": Value::Null});
+        crate::step_up::model_mark(&mut blob, who);
         let g = self
             .writer
             .claim(&actor, &self.stamp(who), ids, ttl_ms, note, blob)?;
@@ -729,7 +733,9 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": claim});
+        let mut blob =
+            json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": claim});
+        crate::step_up::model_mark(&mut blob, who);
         let r = self
             .writer
             .renew(&actor, &self.stamp(who), claim, token, ttl_ms, blob)?;
@@ -764,7 +770,8 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claim": claim, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claim": claim, "role": who.role().as_str()});
+        crate::step_up::model_mark(&mut blob, who);
         let how = Self::release_as(who, reason);
         let c = self
             .writer
@@ -795,7 +802,8 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claims": ids, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claims": ids, "role": who.role().as_str()});
+        crate::step_up::model_mark(&mut blob, who);
         let how = Self::release_as(who, reason);
         let c = self
             .writer
@@ -2265,6 +2273,27 @@ where
                 && let Some(o) = op.as_object_mut()
                 && let Some(t) = o.get_mut("template").and_then(Value::as_object_mut)
             {
+                if t.get("op").and_then(Value::as_str) == Some("void")
+                    && let Some(n) = t.remove("note")
+                {
+                    let tp = format!("{path}/template/note");
+                    if t.contains_key("reason") || o_has_reason {
+                        problems.push(note_and_reason(tp));
+                    } else if n.as_str().is_some_and(has_placeholder) {
+                        // the reason is one for the whole for_each, so a
+                        // placeholder would be stored as written
+                        problems.push(
+                            Problem::new(
+                                tp,
+                                "invalid_argument",
+                                "a void's note is one reason for the whole for_each, so it takes no {i} or {value}",
+                            )
+                            .fix("write words that fit every item, or send one void op per item"),
+                        );
+                    } else {
+                        t.insert("reason".into(), n);
+                    }
+                }
                 let reason = t.remove("reason");
                 if reason.is_some() && o_has_reason {
                     problems.push(
@@ -2299,6 +2328,18 @@ where
                     && !o.contains_key("reason")
                 {
                     o.insert("reason".into(), r);
+                }
+            }
+            // FT-336: a close's words go in `note`; a void, which has no
+            // comment of its own, takes `note` as its reason
+            if let Some(o) = op.as_object_mut()
+                && o.get("op").and_then(Value::as_str) == Some("void")
+                && let Some(n) = o.remove("note")
+            {
+                if o.contains_key("reason") {
+                    problems.push(note_and_reason(format!("{path}/note")));
+                } else {
+                    o.insert("reason".into(), n);
                 }
             }
             if let Some(o) = op.as_object_mut()
@@ -3003,6 +3044,23 @@ fn comment_preview(p: &mut Planned, comments: &[(u64, String)], at: &[String]) {
             "body_chars": body.chars().count(),
         }));
     }
+}
+
+/// A void sent both `note` and `reason`: one field under two names (FT-336).
+fn note_and_reason(path: String) -> Problem {
+    Problem::new(
+        path,
+        "invalid_argument",
+        "note and reason name the same thing on a void; send one",
+    )
+}
+
+/// `{i}`, `{value}`, `{value.key}` or `{prev}` not written as `{{..}}`.
+fn has_placeholder(text: &str) -> bool {
+    ["{i}", "{value}", "{value.", "{prev}"].iter().any(|p| {
+        text.match_indices(p)
+            .any(|(i, _)| !text[..i].ends_with('{'))
+    })
 }
 
 #[cfg(test)]

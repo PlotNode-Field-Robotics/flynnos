@@ -351,6 +351,11 @@ export function areaOf(i: IndexItem): string {
   return textOf(i, 'categoryLabel') ?? textOf(i, 'areaLabel') ?? i.category ?? '';
 }
 
+/** Who made a ticket, as words: "Flynn", an agent's name, or '' when not known. */
+export function makerOf(i: IndexItem): string {
+  return i.createdBy === 'flynn' ? 'Flynn' : (i.createdBy ?? '');
+}
+
 /** The words for each category code the copy holds: the server's label, else the code itself. */
 export function areaLabels(items: IndexItem[]): Map<string, string> {
   const m = new Map<string, string>();

@@ -138,12 +138,12 @@ where
         let phase = rec.phase.clone();
         let role = who.role().as_str();
         self.writer
-            .device_action(
-                &who.actor(),
-                &self.stamp(who),
-                rec,
-                |no| json!({"interim": 1, "op": "device", "phase": phase, "da": no, "role": role}),
-            )
+            .device_action(&who.actor(), &self.stamp(who), rec, |no| {
+                let mut b =
+                    json!({"interim": 1, "op": "device", "phase": phase, "da": no, "role": role});
+                crate::step_up::model_mark(&mut b, who);
+                b
+            })
             .map(|(no, _)| no)
             .map_err(|f| f.message.chars().take(200).collect())
     }
@@ -225,10 +225,11 @@ where
         action: &str,
         r: &Result<JobReport, Failed>,
     ) -> Result<u64, String> {
-        let Some(mut rec) = self
-            .reader
-            .read(|v, _| v.device_actions.get(&no).map(|d| d.rec.clone()))
-        else {
+        let Some(mut rec) = self.reader.read_chain(|v, s| {
+            v.device_actions
+                .get(&no)
+                .map(|d| d.full_rec(s).into_owned())
+        }) else {
             return Err("no such job".into());
         };
         let (ok, code, summary) = outcome_of(r);
@@ -245,7 +246,7 @@ where
 
     /// What the ledger knows about job `no`; `None` if it is none.
     pub fn device_job(&self, no: u64) -> Option<JobOf> {
-        self.reader.read(|v, _| job_in(v, no))
+        self.reader.read_chain(|v, s| job_in(v, s, no))
     }
 
     /// The newest `max` commands run on each of `devices` (`DV-3`), newest
@@ -316,10 +317,11 @@ where
         reach: &Reach,
         no: u64,
     ) -> Result<u64, String> {
-        let Some(mut rec) = self
-            .reader
-            .read(|v, _| v.device_actions.get(&no).map(|d| d.rec.clone()))
-        else {
+        let Some(mut rec) = self.reader.read_chain(|v, s| {
+            v.device_actions
+                .get(&no)
+                .map(|d| d.full_rec(s).into_owned())
+        }) else {
             return Err("no such job".into());
         };
         rec.phase = "outcome".into();
@@ -378,8 +380,8 @@ pub const RESTARTING: &str = "restarting";
 /// The summary an ended job's outcome gives for an exit code other than 0.
 const ENDED_WITH: &str = "ended with code ";
 
-/// What `v` knows about job `no`; `None` if it is none.
-pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
+/// What `v` and its ledger know about job `no`; `None` if it is none.
+pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
     let d = v.device_actions.get(&no)?;
     if d.rec.action != RUN || d.rec.phase != "intent" {
         return None;
@@ -389,11 +391,13 @@ pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
         .range(no + 1..)
         .rev()
         .find(|(_, o)| o.rec.intent == Some(no))
-        .map(|(_, o)| &o.rec);
+        .map(|(_, o)| o.full_rec(ledger));
+    let rec = d.full_rec(ledger);
     let state = last
+        .as_ref()
         .and_then(|r| r.code.clone())
         .unwrap_or_else(|| JobState::Running.as_str().to_owned());
-    let ok = last.and_then(|r| r.ok);
+    let ok = last.as_ref().and_then(|r| r.ok);
     let summary = last.and_then(|r| r.summary.clone());
     let exit = match (state.as_str(), ok) {
         ("done", Some(true)) => Some(0),
@@ -405,14 +409,13 @@ pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
     };
     Some(JobOf {
         device: d.rec.device.clone(),
-        command: d
-            .rec
+        command: rec
             .args
             .as_ref()
             .and_then(|a| a["command"].as_str())
             .unwrap_or("")
             .to_owned(),
-        why: d.rec.why.clone(),
+        why: rec.why.clone(),
         started_ms: d.meta.t,
         by: d.meta.agent.clone(),
         session: d.meta.session.clone(),
@@ -420,7 +423,7 @@ pub fn job_in(v: &View, no: u64) -> Option<JobOf> {
         ok,
         summary,
         exit,
-        limit_s: d.rec.args.as_ref().and_then(|a| a["limit_s"].as_u64()),
+        limit_s: rec.args.as_ref().and_then(|a| a["limit_s"].as_u64()),
     })
 }
 
@@ -433,7 +436,13 @@ pub const RECENT_MS: i64 = 24 * 3600 * 1000;
 /// still running at their last record and started within [`JOB_KEPT_MS`],
 /// and the others (ended, or with no outcome at all) started within
 /// [`RECENT_MS`], so old orphans never fill the list.
-pub fn jobs_by(v: &View, agent: &str, now_ms: i64, max: usize) -> Vec<(u64, JobOf)> {
+pub fn jobs_by(
+    v: &View,
+    ledger: &disc::State,
+    agent: &str,
+    now_ms: i64,
+    max: usize,
+) -> Vec<(u64, JobOf)> {
     // newest first, so the first outcome seen for a job is its last one
     let mut last: std::collections::BTreeMap<u64, bool> = std::collections::BTreeMap::new();
     let mut nos = Vec::new();
@@ -462,7 +471,7 @@ pub fn jobs_by(v: &View, agent: &str, now_ms: i64, max: usize) -> Vec<(u64, JobO
         }
     }
     nos.into_iter()
-        .filter_map(|n| Some((n, job_in(v, n)?)))
+        .filter_map(|n| Some((n, job_in(v, ledger, n)?)))
         .collect()
 }
 
