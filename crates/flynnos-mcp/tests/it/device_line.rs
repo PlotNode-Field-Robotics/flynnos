@@ -321,7 +321,7 @@ fn ft2016_a_job_a_crash_took_out_of_the_line_is_said_never_started() {
         login: "claude".into(),
         host_keys: vec![],
     };
-    let who = flynnos_tron::principal::Principal::mcp_accept("desk-a".into(), "s-1".into());
+    let who = flynnos_tron::principal::Principal::mcp_accept("desk-a", "s-1");
     let no = r
         .core
         .tron

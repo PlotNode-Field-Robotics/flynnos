@@ -176,6 +176,40 @@ where
         })
     }
 
+    /// The model the actor's session claims (RL-77), if it has a session of
+    /// this agent's and said one.
+    pub(crate) fn claimed_model(&self, a: &Actor) -> Option<String> {
+        let s = self.sextant.as_ref()?.session(&a.session)?;
+        (s.agent == a.agent).then_some(s.model).flatten()
+    }
+
+    /// RL-77: the first successful write of a session with no model on record
+    /// says so, and again only after a brief or a restart. Never a refusal.
+    pub(crate) fn warn_no_model(&self, r: &mut CallToolResult, session: &str) {
+        if r.is_error == Some(true) {
+            return;
+        }
+        let Some(Value::Object(m)) = r.structured_content.as_mut() else {
+            return;
+        };
+        let Some(sx) = self.sextant.as_ref() else {
+            return;
+        };
+        if !sx.tell_no_model(session) {
+            return;
+        }
+        let fix = format!(
+            "pass model on brief: brief {{\"mode\":\"session\",\"session\":\"{session}\",\"model\":\"<your model id>\"}}"
+        );
+        r.content.push(rmcp::model::ContentBlock::text(format!(
+            "Warning: RL-77, no model on record: {fix}"
+        )));
+        m.insert(
+            "model_warning".into(),
+            json!({"code": "no_model", "rule": "RL-77", "fix": fix}),
+        );
+    }
+
     /// Resolve the call's session and decide who it runs as.
     ///
     /// - good handle (this agent's): the call is counted on the session and,
@@ -322,6 +356,8 @@ where
                     "focus": s.focus,
                     "briefs": s.briefs,
                     "writes": s.writes,
+                    // self-reported, never checked
+                    "model_claimed": s.model,
                 });
                 // FT-952: a key that holds nothing (cursor, focus) is left out
                 if let Some(m) = row.as_object_mut() {

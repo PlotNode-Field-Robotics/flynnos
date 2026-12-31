@@ -691,7 +691,8 @@ where
         let p = flynnos_tron::principal::Principal::mcp_accept(
             actor.agent.clone(),
             actor.session.clone(),
-        );
+        )
+        .with_model(self.claimed_model(&actor));
         let done = self
             .tron
             .plan(&p, &ops, None)
@@ -919,6 +920,16 @@ where
                 &[],
             );
         };
+        // every command run has a text: none means its record cannot be read,
+        // which is said, not shown as a blank (a stop still goes)
+        if job.command.is_empty() && what != "stop" {
+            return error(
+                "internal_error",
+                format!("the record of {} cannot be read", job_id(no)),
+                json!({"job": job_id(no)}),
+                &[],
+            );
+        }
         let reach = self.reach.as_ref().expect("checked by the caller");
         let p = self.principal(&actor);
         // FT-2016: a job in line is known here; its device is not asked
@@ -1045,7 +1056,13 @@ where
     }
 
     /// The brief's `devices` block: one short line each, and the tool to use.
-    pub(crate) fn device_lines(&self, v: &View, who: &Ident, sid: Option<&str>) -> Option<Value> {
+    pub(crate) fn device_lines(
+        &self,
+        v: &View,
+        ledger: &disc::State,
+        who: &Ident,
+        sid: Option<&str>,
+    ) -> Option<Value> {
         let reach = self.reach.as_ref()?;
         let all: Vec<&ItemState> = v.items.values().filter(|it| listed(it)).collect();
         if all.is_empty() {
@@ -1096,24 +1113,25 @@ where
         // FT-899: with a session, its own jobs, and only the running ones of
         // the agent's other sessions, each marked with the session that ran it
         if let Some(a) = &who.actor {
-            let mine: Vec<Value> = own_jobs(jobs_by(v, &a.agent, now, MY_JOB_ROWS * 4), sid)
-                .into_iter()
-                .map(|(no, j, other)| {
-                    let state = if reach.line.place(no).is_some() {
-                        "queued"
-                    } else if j.state == "running" && j.past_limit(now) {
-                        "past_limit"
-                    } else {
-                        j.state.as_str()
-                    };
-                    let mut row = json!({"job": job_id(no), "device": j.device, "state": state,
+            let mine: Vec<Value> =
+                own_jobs(jobs_by(v, ledger, &a.agent, now, MY_JOB_ROWS * 4), sid)
+                    .into_iter()
+                    .map(|(no, j, other)| {
+                        let state = if reach.line.place(no).is_some() {
+                            "queued"
+                        } else if j.state == "running" && j.past_limit(now) {
+                            "past_limit"
+                        } else {
+                            j.state.as_str()
+                        };
+                        let mut row = json!({"job": job_id(no), "device": j.device, "state": state,
                         "exit": j.exit, "age": age((now - j.started_ms) / 1000)});
-                    if other {
-                        row["session"] = json!(j.session);
-                    }
-                    row
-                })
-                .collect();
+                        if other {
+                            row["session"] = json!(j.session);
+                        }
+                        row
+                    })
+                    .collect();
             if !mine.is_empty() {
                 o["your_jobs"] = json!(mine);
                 o["your_jobs_use"] = json!(

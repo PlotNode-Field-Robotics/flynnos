@@ -704,7 +704,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "kora.alerts",
-        "true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event",
+        "true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event; not raised while phone is on",
     ),
     (
         "kora.alert_cooldown_min",
