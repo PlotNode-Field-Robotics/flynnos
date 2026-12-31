@@ -6,26 +6,48 @@
 //! - a plain comment that an agent starts with `Flynn YYYY-MM-DD HH:MM: "..."`
 //!   ([`habit`]): the quoted words and the time, with no question;
 //! - the `relay_answer` op ([`relay`]): the questions, what was recommended,
-//!   what he chose and his words. The server writes the comment's text from
-//!   them, so the text and the structure are the same words.
+//!   what he chose and his words. The server writes the comments' text from
+//!   them, so the text and the structure are the same words. Each answered
+//!   question is its own comment, so he can say yes or wrong to each.
 //!
-//! The receipt keys are `said` and, for `relay_answer`, `ask`: lists whose
-//! entries name their comment by `at`, its place among the batch's comments.
-//! The ledger record format does not change.
+//! The receipt keys are `said` and `ask`: lists whose entries name their
+//! comment by `at`, its place among the batch's comments. `ask_round` writes
+//! the questions alone; `relay_answer` with `to` writes the answers alone. A
+//! later `confirm_said` or `dispute_said`, which only a person signed in on
+//! the Portal may send, writes a receipt with `label_of`; a label is never
+//! edited in place. The ledger record format does not change.
 //!
 //! Time: `said_at` is the wall clock of the owner's home zone, stored as
 //! written with no offset. The writer has no time zone of its own, and the
 //! receipt already holds the instant the words were recorded.
 
 use crate::principal::{Principal, Role};
+use flynnos_items::model::{Comment, View};
 use flynnos_items::schema::Problem;
 use flynnos_items::store::has_visible;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 /// The op's name.
 pub const RELAY_OP: &str = "relay_answer";
+/// The op that registers a round of questions before he answers.
+pub const ASK_OP: &str = "ask_round";
+/// The owner's one tap: "yes, I said that".
+pub const CONFIRM_OP: &str = "confirm_said";
+/// The owner's one tap: "wrong".
+pub const DISPUTE_OP: &str = "dispute_said";
 /// How his words reached the record: an agent typed them.
 pub const RELAYED: &str = "relayed";
+/// He picked it in a form his app showed him (only the server's form write).
+pub const FORM_YES: &str = "relayed_form_yes";
+/// He confirmed it on the Portal.
+pub const OWNER_CONFIRMED: &str = "owner_confirmed";
+/// He said on the Portal that it is wrong.
+pub const DISPUTED: &str = "disputed";
+/// The most tickets one round names.
+pub const MAX_ABOUT: usize = 20;
+const MAX_OUTSIDE: usize = 6;
+const MAX_NAME_CHARS: usize = 40;
 /// The longest `words` of a `relay_answer`.
 pub const MAX_WORDS_CHARS: usize = 400;
 /// The longest question and the longest reason.
@@ -63,8 +85,159 @@ const GATES: &[&str] = &[
 pub(crate) fn is_comment_op(op: &Value) -> bool {
     matches!(
         op.get("op").and_then(Value::as_str),
-        Some("comment" | RELAY_OP)
+        Some("comment" | RELAY_OP | ASK_OP)
     )
+}
+
+/// Whether `op` raises or disputes a label.
+pub(crate) fn is_label_op(op: &Value) -> bool {
+    matches!(
+        op.get("op").and_then(Value::as_str),
+        Some(CONFIRM_OP | DISPUTE_OP)
+    )
+}
+
+/// `cm-N` as N.
+fn comment_no(s: &str) -> Option<u64> {
+    s.strip_prefix("cm-")?.parse().ok()
+}
+
+/// Comment `cm` with its batch's journal blob and its place in that batch (a
+/// batch's comments are numbered in a row).
+fn placed(v: &View, cm: u64) -> Option<(&Comment, &Value, u64)> {
+    let found = v.comments.values().flatten().find(|c| c.no == cm)?;
+    let first = v
+        .comments
+        .values()
+        .flatten()
+        .filter(|c| c.meta.rc == found.meta.rc)
+        .map(|c| c.no)
+        .min()?;
+    Some((found, &v.journal.get(&found.meta.rc)?.blob, cm - first))
+}
+
+fn entry_at<'a>(blob: &'a Value, key: &str, at: u64) -> Option<&'a Value> {
+    blob.get(key)?
+        .as_array()?
+        .iter()
+        .find(|e| e["at"].as_u64() == Some(at))
+}
+
+/// The `ask` entry of comment `cm` (`{about, weight?, qs}`), if it asked.
+pub fn ask_entry(v: &View, cm: u64) -> Option<Value> {
+    let (_, blob, at) = placed(v, cm)?;
+    entry_at(blob, "ask", at).cloned()
+}
+
+/// The label each comment was last given from the Portal, by comment number.
+/// Only a record a signed-in person wrote counts.
+pub fn owner_labels(v: &View) -> BTreeMap<u64, String> {
+    let mut out = BTreeMap::new();
+    // journal numbers rise, so the last record wins
+    for j in v.journal.values() {
+        let b = &j.blob;
+        if b["role"] != "human" || b["channel"] != "web" {
+            continue;
+        }
+        let of = &b["label_of"];
+        if let (Some(cm), Some(label)) =
+            (of["to"].as_str().and_then(comment_no), of["label"].as_str())
+        {
+            out.insert(cm, label.to_owned());
+        }
+    }
+    out
+}
+
+/// A round as it was registered, for the answer that names it.
+pub(crate) struct Asked {
+    pub entry: Value,
+    /// the answers already relayed to it
+    pub answered: Vec<(u64, String)>,
+}
+
+/// The round comment `cm` asked, on a live item.
+pub(crate) fn asked(v: &View, cm: u64) -> Option<Asked> {
+    let (c, blob, at) = placed(v, cm)?;
+    if v.items.get(&c.item).is_none_or(|i| i.voided) {
+        return None;
+    }
+    let entry = entry_at(blob, "ask", at)?.clone();
+    let to = format!("cm-{cm}");
+    let own = entry_at(blob, "said", at);
+    let later = v
+        .journal
+        .values()
+        .filter_map(|j| j.blob.get("said")?.as_array())
+        .flatten()
+        .filter(|s| s["to"].as_str() == Some(to.as_str()));
+    let answered = own
+        .into_iter()
+        .chain(later)
+        .filter_map(|s| s["answers"].as_array())
+        .flatten()
+        .filter_map(|a| Some((a["n"].as_u64()?, a["choice"].as_str()?.to_owned())))
+        .collect();
+    Some(Asked { entry, answered })
+}
+
+/// Whether `op` is a `relay_answer` of a design-weight round, which writes
+/// decision records beside its comments.
+pub(crate) fn writes_records(v: &View, op: &Value) -> bool {
+    if op.get("op").and_then(Value::as_str) != Some(RELAY_OP) {
+        return false;
+    }
+    match op.get("to").and_then(Value::as_str) {
+        Some(to) => comment_no(to)
+            .and_then(|cm| ask_entry(v, cm))
+            .is_some_and(|a| a["weight"] == "design"),
+        None => op.get("weight").and_then(Value::as_str) == Some("design"),
+    }
+}
+
+/// A `confirm_said` or `dispute_said` read: the comment's number and the
+/// label it gives. Only a person signed in on the Portal gets past this: an
+/// agent can never confirm or dispute the owner's words.
+pub(crate) fn label_op(
+    who: &Principal,
+    v: &View,
+    op: &Value,
+    path: &str,
+) -> Result<(u64, &'static str), Problem> {
+    let name = op.get("op").and_then(Value::as_str).unwrap_or("");
+    if !crate::rules::is_portal_person(who) {
+        return Err(Problem::new(
+            format!("{path}/op"),
+            "not_permitted",
+            format!("{name} is the owner's own tap on the Portal; it is not for this caller"),
+        ));
+    }
+    let bad = |at: &str, message: String| {
+        Problem::new(format!("{path}/{at}"), "invalid_argument", message)
+    };
+    if let Some(k) = op
+        .as_object()
+        .and_then(|o| o.keys().find(|k| !["op", "to"].contains(&k.as_str())))
+    {
+        return Err(bad(k, format!("unknown property {k}; {name} takes op, to")));
+    }
+    let cm = op
+        .get("to")
+        .and_then(Value::as_str)
+        .and_then(comment_no)
+        .filter(|cm| {
+            placed(v, *cm).is_some_and(|(c, blob, at)| {
+                v.items.get(&c.item).is_some_and(|i| !i.voided)
+                    && entry_at(blob, "said", at).is_some()
+            })
+        })
+        .ok_or_else(|| bad("to", "to is a comment that keeps his words, as cm-7".into()))?;
+    let label = if name == CONFIRM_OP {
+        OWNER_CONFIRMED
+    } else {
+        DISPUTED
+    };
+    Ok((cm, label))
 }
 
 /// Only an agent relays: the owner's own typing is not relayed, and a
@@ -173,13 +346,29 @@ pub(crate) fn habit(body: &str) -> Option<Value> {
         .then(|| json!({"said_at": said_at, "label": RELAYED, "span": [start, start + len]}))
 }
 
-/// A `relay_answer` read and checked.
+/// One comment of a `relay_answer` or an `ask_round`, read and checked.
 #[derive(Clone, Debug)]
 pub(crate) struct Relayed {
     /// The `comment` op it is written as.
     pub comment: Value,
-    ask: Value,
-    said: Value,
+    /// the question, unless it was registered earlier
+    ask: Option<Value>,
+    /// the answer; `None` for a round just asked
+    said: Option<Value>,
+    /// every ticket the round names
+    pub about: Vec<String>,
+    /// the `create` op of the decision record of a design-weight answer
+    pub record: Option<Value>,
+}
+
+impl Relayed {
+    /// The text to show him, for a round just asked.
+    pub(crate) fn to_show(&self) -> Option<&str> {
+        match self.said {
+            Some(_) => None,
+            None => self.comment["body"].as_str(),
+        }
+    }
 }
 
 struct Question {
@@ -189,6 +378,42 @@ struct Question {
     rec: String,
     why: Option<String>,
     gate: Option<&'static str>,
+    /// each outside AI's pick, by name
+    pos: Option<Value>,
+}
+
+impl Question {
+    fn to_json(&self) -> Value {
+        let mut v = json!({"n": self.n, "q": self.q, "choices": self.choices, "rec": self.rec});
+        if let Some(why) = &self.why {
+            v["why"] = json!(why);
+        }
+        if let Some(gate) = self.gate {
+            v["gate"] = json!(gate);
+        }
+        if let Some(pos) = &self.pos {
+            v["pos"] = pos.clone();
+        }
+        v
+    }
+
+    /// One read back from a receipt, which this module wrote.
+    fn from_json(v: &Value) -> Option<Question> {
+        let text = |k: &str| v[k].as_str().map(str::to_owned);
+        Some(Question {
+            n: v["n"].as_u64()?,
+            q: text("q")?,
+            choices: v["choices"]
+                .as_array()?
+                .iter()
+                .filter_map(|c| c.as_str().map(str::to_owned))
+                .collect(),
+            rec: text("rec")?,
+            why: text("why"),
+            gate: GATES.iter().find(|k| v["gate"] == **k).copied(),
+            pos: v.get("pos").cloned(),
+        })
+    }
 }
 
 struct Check<'a> {
@@ -272,10 +497,10 @@ impl Check<'_> {
 
     fn question(&mut self, at: &str, v: &Value) -> Option<Question> {
         let Some(o) = v.as_object() else {
-            self.bad(at, "a question is {n, q, choices, rec, why, gate}");
+            self.bad(at, "a question is {n, q, choices, rec, why, gate, pos}");
             return None;
         };
-        self.known(at, o, &["n", "q", "choices", "rec", "why", "gate"]);
+        self.known(at, o, &["n", "q", "choices", "rec", "why", "gate", "pos"]);
         let n = self.number(&format!("{at}/n"), o.get("n"));
         let q = self.line(&format!("{at}/q"), o.get("q"), MAX_LINE_CHARS);
         let choices = self.choices(&format!("{at}/choices"), o.get("choices"));
@@ -309,14 +534,78 @@ impl Check<'_> {
             );
             return None;
         };
+        let pos = match o.get("pos") {
+            None => None,
+            Some(p) => Some(self.outside(&format!("{at}/pos"), p, &choices)?),
+        };
         Some(Question {
             n: n?,
             q: q?,
             rec: rec.to_owned(),
             why,
             gate,
+            pos,
             choices,
         })
+    }
+
+    /// `pos`: name to the choice that outside AI picked.
+    fn outside(&mut self, at: &str, v: &Value, choices: &[String]) -> Option<Value> {
+        let ok = v.as_object().is_some_and(|m| {
+            (1..=MAX_OUTSIDE).contains(&m.len())
+                && m.iter().all(|(name, pick)| {
+                    has_visible(name)
+                        && name.chars().count() <= MAX_NAME_CHARS
+                        && pick
+                            .as_str()
+                            .is_some_and(|p| p == "none" || choices.iter().any(|c| c == p))
+                })
+        });
+        if !ok {
+            self.bad(
+                at,
+                format!(
+                    "pos is 1 to {MAX_OUTSIDE} names, each with the choice it picked or \"none\""
+                ),
+            );
+            return None;
+        }
+        Some(v.clone())
+    }
+
+    /// `weight`: small or design.
+    fn weight(&mut self, v: Option<&Value>) -> Option<&'static str> {
+        match v.and_then(Value::as_str) {
+            Some("small") => Some("small"),
+            Some("design") => Some("design"),
+            _ => {
+                self.bad("/weight", "weight is \"small\" or \"design\"");
+                None
+            }
+        }
+    }
+
+    /// `ask_round`'s `about`: 1 to [`MAX_ABOUT`] ticket ids.
+    fn about(&mut self, v: Option<&Value>) -> Vec<String> {
+        let list = v
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !(1..=MAX_ABOUT).contains(&list.len()) {
+            self.bad(
+                "/about",
+                format!("about is a list of the 1 to {MAX_ABOUT} tickets that wait on the answer"),
+            );
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (i, v) in list.iter().enumerate() {
+            match v.as_str().filter(|s| !s.is_empty()) {
+                Some(s) if !out.iter().any(|x| x == s) => out.push(s.to_owned()),
+                _ => self.bad(&format!("/about/{i}"), "a ticket id, named once"),
+            }
+        }
+        out
     }
 
     fn questions(&mut self, v: Option<&Value>) -> Vec<Question> {
@@ -392,42 +681,98 @@ impl Check<'_> {
     }
 }
 
-/// The text of the comment: what he was asked and what he answered.
-fn text(qs: &[Question], answers: &[(u64, String)], words: &str, said_at: &str) -> String {
-    // his words stay on the first line, so that they cannot pass for a
-    // question, an answer or a second quote; the receipt keeps them as sent
-    let words = words.replace("\r\n", " ").replace(LINE_BREAKS, " ");
-    let mut t = format!(
-        "Flynn {}: \"{words}\" (relayed by an agent)",
-        said_at.replace('T', " ")
-    );
+/// One question's lines, the recommendation with it.
+fn lines(t: &mut String, q: &Question) {
+    t.push_str(&format!("\n{}. {}", q.n, q.q));
+    if q.choices != ["yes", "no"] {
+        t.push_str(&format!("\n   Choices: {}", q.choices.join(" | ")));
+    }
+    t.push_str(&format!("\n   Recommended: {}", q.rec));
+    if let Some(why) = &q.why {
+        t.push_str(&format!(" ({why})"));
+    }
+}
+
+/// The text of an `ask_round` comment: what he is to be shown.
+fn ask_text(qs: &[Question]) -> String {
+    let mut t = "Questions for Flynn:".to_owned();
     for q in qs {
-        t.push_str(&format!("\n{}. {}", q.n, q.q));
-        if q.choices != ["yes", "no"] {
-            t.push_str(&format!("\n   Choices: {}", q.choices.join(" | ")));
+        lines(&mut t, q);
+    }
+    t
+}
+
+/// The text of one answer's comment: what he was asked and what he answered
+/// (`choice` `None`: not answered). `words` is `None` only for a form's
+/// answer, where he typed nothing.
+fn text(qs: &[(&Question, Option<&str>)], words: Option<&str>, said_at: &str) -> String {
+    let at = said_at.replace('T', " ");
+    let mut t = match words {
+        // his words stay on the first line, so that they cannot pass for a
+        // question, an answer or a second quote; the receipt keeps them as sent
+        Some(words) => {
+            let words = words.replace("\r\n", " ").replace(LINE_BREAKS, " ");
+            format!("Flynn {at}: \"{words}\" (relayed by an agent)")
         }
-        t.push_str(&format!("\n   Recommended: {}", q.rec));
-        if let Some(why) = &q.why {
-            t.push_str(&format!(" ({why})"));
-        }
-        let choice = answers.iter().find(|(n, _)| *n == q.n);
+        None => format!("Flynn {at}: answered in a form"),
+    };
+    for (q, choice) in qs {
+        lines(&mut t, q);
         t.push_str(&format!(
             "\n   Chosen: {}",
-            choice.map_or("not answered", |(_, c)| c)
+            choice.unwrap_or("not answered")
         ));
     }
     t
 }
 
-/// Read one `relay_answer` op at `path`, or say everything wrong with it. The
-/// item `about` names is checked as any comment's is, by the caller.
-pub(crate) fn relay(who: &Principal, op: &Value, path: &str) -> Result<Relayed, Vec<Problem>> {
+/// The decision record of one answered design-level question, from what was
+/// asked and relayed: nothing is typed twice.
+fn decision(q: &Question, choice: &str, words: Option<&str>, said_at: &str, from: &str) -> Value {
+    // `other` is none of the options, so nothing is decided yet
+    let status = if choice == "other" {
+        "discussing"
+    } else {
+        "decided"
+    };
+    let mut f = json!({"title": q.q, "question": q.q, "options": q.choices,
+        "status": status, "source": from});
+    if choice != "other" {
+        f["outcome"] = json!(choice);
+        f["decided_at"] = json!(said_at.get(..10).unwrap_or(said_at));
+    }
+    if let Some(words) = words {
+        f["words"] = json!(words);
+        f["words_label"] = json!(RELAYED);
+    }
+    json!({"op": "create", "kind": "decision", "fields": f})
+}
+
+/// Refuse a comment that would be too long.
+fn too_long(c: &mut Check<'_>, body: &str, op: &str) {
+    if body.chars().count() > crate::interim::MAX_INLINE_COMMENT_CHARS {
+        c.bad(
+            "/qs",
+            format!(
+                "the comment would be over {} characters: shorten the questions, choices or reasons, or send two {op} ops",
+                crate::interim::MAX_INLINE_COMMENT_CHARS
+            ),
+        );
+    }
+}
+
+fn not_for(path: &str, op: &str) -> Vec<Problem> {
+    vec![Problem::new(
+        format!("{path}/op"),
+        "not_permitted",
+        format!("{op} is an agent writing down what was said; it is not for this caller"),
+    )]
+}
+
+/// Read one `ask_round` op at `path`, or say everything wrong with it.
+pub(crate) fn ask(who: &Principal, op: &Value, path: &str) -> Result<Relayed, Vec<Problem>> {
     if !relays(who) {
-        return Err(vec![Problem::new(
-            format!("{path}/op"),
-            "not_permitted",
-            "relay_answer is an agent writing down what the owner said; it is not for this caller",
-        )]);
+        return Err(not_for(path, ASK_OP));
     }
     let mut c = Check {
         path,
@@ -435,25 +780,113 @@ pub(crate) fn relay(who: &Principal, op: &Value, path: &str) -> Result<Relayed, 
     };
     let empty = Map::new();
     let o = op.as_object().unwrap_or(&empty);
-    c.known("", o, &["op", "about", "qs", "answers", "words", "said_at"]);
-    let about = o.get("about").and_then(Value::as_str).unwrap_or("");
-    if about.is_empty() {
-        c.bad("/about", "about is the id of the ticket the answer is on");
+    c.known("", o, &["op", "about", "weight", "qs", "form"]);
+    // the form goes through the server's own handler, which takes it off
+    if o.get("form").is_some_and(|f| f != &json!(false)) {
+        c.problems.push(Problem::new(
+            format!("{path}/form"),
+            "not_supported",
+            "a form is not offered here: send ask_round without form and relay his answer",
+        ));
     }
+    let about = c.about(o.get("about"));
+    let weight = c.weight(o.get("weight"));
     let qs = c.questions(o.get("qs"));
-    let answers = c.answers(o.get("answers"), &qs);
-    let words = o.get("words").and_then(Value::as_str).unwrap_or("");
-    let chars = words.chars().count();
-    if !has_visible(words) {
-        c.bad("/words", "words is what he said, in his own words");
-    } else if chars > MAX_WORDS_CHARS {
-        c.bad(
-            "/words",
-            format!(
-                "words is {chars} characters and the most is {MAX_WORDS_CHARS}: keep only the deciding sentences of what he said"
-            ),
-        );
+    let body = ask_text(&qs);
+    too_long(&mut c, &body, ASK_OP);
+    let (Some(weight), Some(first), true) = (weight, about.first(), c.problems.is_empty()) else {
+        return Err(c.problems);
+    };
+    let asked: Vec<Value> = qs.iter().map(Question::to_json).collect();
+    Ok(Relayed {
+        comment: json!({"op": "comment", "id": first, "body": body}),
+        ask: Some(json!({"about": about, "weight": weight, "qs": asked})),
+        said: None,
+        about,
+        record: None,
+    })
+}
+
+/// Read one `relay_answer` op at `path`, or say everything wrong with it: one
+/// comment for each answered question, in the order answered. `lookup` finds
+/// the round `to` names. The item the comments go on is checked as any
+/// comment's is, by the caller.
+pub(crate) fn relay(
+    who: &Principal,
+    op: &Value,
+    path: &str,
+    lookup: impl Fn(u64) -> Option<Asked>,
+) -> Result<Vec<Relayed>, Vec<Problem>> {
+    if !relays(who) {
+        return Err(not_for(path, RELAY_OP));
     }
+    let form = who.role() == Role::FormAgent;
+    let mut c = Check {
+        path,
+        problems: Vec::new(),
+    };
+    let empty = Map::new();
+    let o = op.as_object().unwrap_or(&empty);
+    let to = o.get("to");
+    let keys: &[&str] = if to.is_some() {
+        &["op", "to", "answers", "words", "said_at"]
+    } else {
+        &["op", "about", "weight", "qs", "answers", "words", "said_at"]
+    };
+    c.known("", o, keys);
+    let mut weight = None;
+    let mut answered = Vec::new();
+    let (about, qs, round) = match to {
+        Some(to) => {
+            let Some((to, asked)) = to.as_str().and_then(|s| Some((s, lookup(comment_no(s)?)?)))
+            else {
+                c.bad(
+                    "/to",
+                    "to is the comment of a round that was asked, as cm-7",
+                );
+                return Err(c.problems);
+            };
+            let list = |k: &str| asked.entry[k].as_array().cloned().unwrap_or_default();
+            let about: Vec<String> = list("about")
+                .iter()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect();
+            let qs: Vec<Question> = list("qs").iter().filter_map(Question::from_json).collect();
+            weight = asked.entry.get("weight").cloned();
+            answered = asked.answered;
+            (about, qs, Some(to.to_owned()))
+        }
+        None => {
+            let about = o.get("about").and_then(Value::as_str).unwrap_or("");
+            if about.is_empty() {
+                c.bad("/about", "about is the id of the ticket the answer is on");
+            }
+            if o.contains_key("weight") {
+                weight = c.weight(o.get("weight")).map(|w| json!(w));
+            }
+            (vec![about.to_owned()], c.questions(o.get("qs")), None)
+        }
+    };
+    let answers = c.answers(o.get("answers"), &qs);
+    let words = o.get("words").and_then(Value::as_str);
+    // a form's answer has picks and no words; an agent always sends words
+    let words = if form && words.is_none() {
+        None
+    } else {
+        let words = words.unwrap_or("");
+        let chars = words.chars().count();
+        if !has_visible(words) {
+            c.bad("/words", "words is what he said, in his own words");
+        } else if chars > MAX_WORDS_CHARS {
+            c.bad(
+                "/words",
+                format!(
+                    "words is {chars} characters and the most is {MAX_WORDS_CHARS}: keep only the deciding sentences of what he said"
+                ),
+            );
+        }
+        Some(words)
+    };
     let said_at = o
         .get("said_at")
         .and_then(Value::as_str)
@@ -465,52 +898,75 @@ pub(crate) fn relay(who: &Principal, op: &Value, path: &str) -> Result<Relayed, 
             "said_at is his home clock when he said it, as YYYY-MM-DDTHH:MM with no offset",
         );
     }
-    let (Some(said_at), true) = (said_at, c.problems.is_empty()) else {
+    let (Some(said_at), Some(item), true) = (said_at, about.first(), c.problems.is_empty()) else {
         return Err(c.problems);
     };
-    let body = text(&qs, &answers, words, &said_at);
-    if body.chars().count() > crate::interim::MAX_INLINE_COMMENT_CHARS {
-        c.bad(
-            "/qs",
-            format!(
-                "the comment would be over {} characters: shorten the questions, choices or reasons, or send two relay_answer ops",
-                crate::interim::MAX_INLINE_COMMENT_CHARS
-            ),
-        );
-        return Err(c.problems);
-    }
-    let answered: Vec<Value> = answers
-        .iter()
-        .map(|(n, choice)| {
-            // every answer names a question: checked above
-            let rec = qs.iter().find(|q| q.n == *n).map_or("none", |q| &q.rec);
-            let followed = (rec != "none").then(|| rec == choice);
-            json!({"n": n, "choice": choice, "followed": followed})
-        })
-        .collect();
-    let asked: Vec<Value> = qs
-        .iter()
-        .map(|q| {
-            let mut v = json!({"n": q.n, "q": q.q, "choices": q.choices, "rec": q.rec});
-            if let Some(why) = &q.why {
-                v["why"] = json!(why);
-            }
-            if let Some(gate) = q.gate {
-                v["gate"] = json!(gate);
+    // a question put to him only now and left open is kept with the first
+    let open: Vec<&Question> = if round.is_none() {
+        qs.iter()
+            .filter(|q| !answers.iter().any(|(n, _)| *n == q.n))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::new();
+    for (k, answer) in answers.iter().enumerate() {
+        let (n, choice) = answer;
+        // every answer names a question: checked above
+        let Some(q) = qs.iter().find(|q| q.n == *n) else {
+            continue;
+        };
+        let mut shown = vec![(q, Some(choice.as_str()))];
+        if k == 0 {
+            shown.extend(open.iter().map(|q| (*q, None)));
+        }
+        let body = text(&shown, words, &said_at);
+        too_long(&mut c, &body, RELAY_OP);
+        let followed = (q.rec != "none").then(|| &q.rec == choice);
+        let mut said = json!({"said_at": said_at,
+            "label": if form { FORM_YES } else { RELAYED },
+            "answers": [{"n": n, "choice": choice, "followed": followed}]});
+        if let Some(words) = words {
+            said["words"] = json!(words);
+        }
+        if let Some(to) = &round {
+            said["to"] = json!(to);
+        }
+        let ask = round.is_none().then(|| {
+            let qs: Vec<Value> = shown.iter().map(|(q, _)| q.to_json()).collect();
+            let mut v = json!({"about": about, "qs": qs});
+            if let Some(w) = &weight {
+                v["weight"] = w.clone();
             }
             v
-        })
-        .collect();
-    Ok(Relayed {
-        comment: json!({"op": "comment", "id": about, "body": body}),
-        ask: json!({"about": about, "qs": asked}),
-        said: json!({"words": words, "said_at": said_at, "label": RELAYED, "answers": answered}),
-    })
+        });
+        // one record per design-level question; the same answer relayed
+        // again writes no second one
+        let design = weight.as_ref().is_some_and(|w| w == "design");
+        let record = (design && !answered.contains(answer)).then(|| {
+            let asked_in = round.as_deref().unwrap_or("the answer's own comment");
+            let from = format!(
+                "relay_answer on {item}: question {n}, asked in {asked_in}, answered in the comment written with this record"
+            );
+            decision(q, choice, words, &said_at, &from)
+        });
+        out.push(Relayed {
+            comment: json!({"op": "comment", "id": item, "body": body}),
+            ask,
+            said: Some(said),
+            about: about.clone(),
+            record,
+        });
+    }
+    if !c.problems.is_empty() {
+        return Err(c.problems);
+    }
+    Ok(out)
 }
 
 /// Put into the journal record `blob` what `comments` (item, body) say he
-/// said. `relayed` holds the `relay_answer`s among them, each with its place
-/// in `comments`; any other comment of an agent is read for [`habit`].
+/// said. `relayed` holds what `relay_answer` and `ask_round` made of them,
+/// each with its place in `comments`; any other comment of an agent is read for [`habit`].
 pub(crate) fn record(
     blob: &mut Value,
     who: &Principal,
@@ -530,8 +986,8 @@ pub(crate) fn record(
     for (i, (_, body)) in comments.iter().enumerate() {
         match relayed.iter().find(|(k, _)| *k == i) {
             Some((_, r)) => {
-                said.push(at(i, &r.said));
-                ask.push(at(i, &r.ask));
+                said.extend(r.said.as_ref().map(|s| at(i, s)));
+                ask.extend(r.ask.as_ref().map(|a| at(i, a)));
             }
             None => said.extend(habit(body).map(|h| at(i, &h))),
         }
@@ -608,7 +1064,37 @@ mod tests {
         assert!(!lifted(&Principal::human("p", "s")));
         assert!(!lifted(&Principal::connector("c", "s")));
         let op = json!({"op": RELAY_OP});
-        let refused = relay(&Principal::connector("c", "s"), &op, "/ops/0").unwrap_err();
+        let refused = relay(&Principal::connector("c", "s"), &op, "/ops/0", |_| None).unwrap_err();
         assert_eq!(refused[0].code, "not_permitted");
+    }
+
+    #[test]
+    fn only_a_signed_in_person_may_label() {
+        let v = View::default();
+        let op = json!({"op": CONFIRM_OP, "to": "cm-1"});
+        for who in [
+            Principal::mcp("a", "s"),
+            Principal::mcp_form("a", "s"),
+            Principal::web("a", "s"),
+            Principal::human("p", "s"),
+            Principal::cli("a", "s").as_owner(),
+            Principal::connector("c", "s"),
+        ] {
+            let e = label_op(&who, &v, &op, "/ops/0").unwrap_err();
+            assert_eq!(e.code, "not_permitted", "{who:?}");
+        }
+        // the person gets as far as the comment, which is not there
+        let e = label_op(&Principal::web_human("p", "s"), &v, &op, "/ops/0").unwrap_err();
+        assert_eq!(e.code, "invalid_argument");
+    }
+
+    #[test]
+    fn only_the_forms_write_gets_the_form_label_and_needs_no_words() {
+        let op = json!({"op": RELAY_OP, "about": "FT-1",
+            "qs": [{"n": 1, "q": "Keep it?", "rec": "yes"}],
+            "answers": [{"n": 1, "choice": "yes"}], "said_at": "2026-03-09T17:29"});
+        let r = relay(&Principal::mcp_form("a", "s"), &op, "/ops/0", |_| None).unwrap();
+        assert_eq!(r[0].said.as_ref().unwrap()["label"], FORM_YES);
+        assert!(relay(&Principal::mcp("a", "s"), &op, "/ops/0", |_| None).is_err());
     }
 }

@@ -481,6 +481,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
     ),
     (
+        "now",
+        "/now",
+        "Now: what waits on you, then who is doing what and why each one is waiting, stuck ones in red (read only)",
+    ),
+    (
         "devices",
         "/devices",
         "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",

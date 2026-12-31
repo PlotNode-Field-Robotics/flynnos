@@ -1,9 +1,10 @@
 //! `get @said` (FT-1913): the comments that keep what Flynn said, newest
 //! first. The structure is in each batch's journal record (`said` and `ask`,
-//! written by `flynnos_tron::said`); this only reads it back.
+//! written by `flynnos_tron::said`); this only reads it back. A row's label is
+//! the one he last gave it on the Portal, else the one it was written with.
 
 use flynnos_items::model::{Comment, View};
-use flynnos_tron::said::MAX_WORDS_CHARS;
+use flynnos_tron::said::{MAX_WORDS_CHARS, ask_entry, owner_labels};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -21,6 +22,8 @@ const CUT: &str = " [cut]";
 fn words(said: &Value, body: &str) -> Option<(String, bool)> {
     let all = match said["words"].as_str() {
         Some(w) => w,
+        // a form's answer: he picked, and typed nothing
+        None if said["span"].is_null() => "",
         None => {
             let at = |i: usize| usize::try_from(said["span"][i].as_u64()?).ok();
             body.get(at(0)?..at(1)?)?
@@ -103,6 +106,7 @@ pub(crate) fn read(
     };
     let all = kept(v);
     let older: Vec<_> = all.iter().filter(|(c, _, _)| c.no < before).collect();
+    let labels = owner_labels(v);
     let mut rows: Vec<Value> = Vec::new();
     let mut used = AROUND;
     let mut last = 0;
@@ -112,13 +116,30 @@ pub(crate) fn read(
             continue;
         };
         let mut row = json!({"comment": format!("cm-{}", c.no), "item": name(c.item),
-            "label": said["label"], "said_at": said["said_at"], "words": words,
+            "label": labels.get(&c.no).map_or_else(|| said["label"].clone(), |l| json!(l)),
+            "said_at": said["said_at"], "words": words,
             "recorded": local(c.meta.t), "by": c.meta.agent, "session": c.meta.session});
         if cut {
             row["cut"] = json!(true);
         }
-        if let Some(qs) = entry(blob, "ask", at).and_then(|a| a["qs"].as_array()) {
-            row["qs"] = qs.iter().map(|q| question(q, said)).collect();
+        // an answer to a round asked earlier: the questions are on that ask
+        let ask = match said["to"].as_str() {
+            Some(to) => {
+                row["to"] = json!(to);
+                to.strip_prefix("cm-")
+                    .and_then(|n| n.parse().ok())
+                    .and_then(|n| ask_entry(v, n))
+            }
+            None => entry(blob, "ask", at).cloned(),
+        };
+        if let Some(qs) = ask.as_ref().and_then(|a| a["qs"].as_array()) {
+            let mine = |q: &&Value| {
+                said["to"].is_null()
+                    || said["answers"]
+                        .as_array()
+                        .is_some_and(|l| l.iter().any(|a| a["n"] == q["n"]))
+            };
+            row["qs"] = qs.iter().filter(mine).map(|q| question(q, said)).collect();
         }
         used += row.to_string().len() + 1;
         if used > max_bytes && !rows.is_empty() {
