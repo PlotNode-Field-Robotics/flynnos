@@ -179,6 +179,9 @@ use std::sync::mpsc::{SendError, Sender, channel, sync_channel};
 
 use regex::{Captures, Regex};
 
+mod pat;
+use pat::{Pat, Span};
+
 /// Scrubber settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrubConfig {
@@ -324,47 +327,47 @@ struct Patterns {
     private_key: Regex,
     private_key_open: Regex,
     private_key_end: Regex,
-    url_creds: Regex,
-    url_user_pass: Regex,
-    userinfo: Regex,
+    url_creds: Pat,
+    url_user_pass: Pat,
+    userinfo: Pat,
     basic_pair: Regex,
-    url_run: Regex,
-    jwt: Regex,
-    github: Regex,
-    aws_any: Regex,
+    url_run: Pat,
+    jwt: Pat,
+    github: Pat,
+    aws_any: Pat,
     aws_ctx: Regex,
-    aws_secret: Regex,
-    slack: Regex,
-    sk: Regex,
+    aws_secret: Pat,
+    slack: Pat,
+    sk: Pat,
     authorization: Regex,
     auth_header: Regex,
-    key_value: Regex,
-    led_value: Regex,
-    cookie: Regex,
-    flag_value: Regex,
-    login_flag: Regex,
-    prose: Regex,
-    run: Regex,
-    carry_head: Regex,
+    key_value: Pat,
+    led_value: Pat,
+    cookie: Pat,
+    flag_value: Pat,
+    login_flag: Pat,
+    prose: Pat,
+    run: Pat,
+    carry_head: Pat,
     dangling: Regex,
-    short_password: Regex,
+    short_password: Pat,
     password_command: Regex,
     space_password_command: Regex,
-    nested_tail: Regex,
-    nested_bare: Regex,
-    bare_userinfo: Regex,
+    nested_tail: Pat,
+    nested_bare: Pat,
+    bare_userinfo: Pat,
     placeholder: Regex,
     email: Regex,
     email_front: Regex,
     email_long: Regex,
     address_run: Regex,
     key_prefix: Regex,
-    odd_userinfo: Regex,
+    odd_userinfo: Pat,
     home: Regex,
-    ipv6_candidate: Regex,
+    ipv6_candidate: Pat,
     ipv4: Regex,
     mac: Regex,
-    long_token: Regex,
+    long_token: Pat,
     uuid: Regex,
 }
 
@@ -475,7 +478,7 @@ pub fn on_long_seat<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
 /// Run `f`, which searches with the patterns, on a seated thread: this one
 /// if it is, else a scrubbing thread, the short or the long one by the `len`
 /// of the text. The `regex` crate keeps the caches of a search per thread
-/// (about 85 MB for one set of these patterns), so letting every thread
+/// (tens of MB for one set of these patterns), so letting every thread
 /// search would cost a server hundreds of MB. A panic in `f` goes on in the
 /// caller, and the scrubbing thread lives on.
 fn seated<T: Send + 'static>(len: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -544,18 +547,18 @@ fn compiled() -> &'static Patterns {
             // (`host:8443/x@y`) is told apart in code (`port_path`). It may
             // be long (a base64 key, FT-1236); one past the cap is cut by
             // the host-less rule below.
-            url_creds: r(r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:([^\s@"]{1,1024})@"#),
+            url_creds: Pat::narrow(r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)[^/\s:@]{0,256}:([^\s@"]{1,1024})@"#),
             // `scheme://user:X` with no `@host` after it (a DSN cut short,
             // a host-less connection string); judged in code (a port is
             // not a password).
-            url_user_pass: r(
+            url_user_pass: Pat::narrow(
                 r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([^/\s:@\[\]"'<>]{0,256}):([^\s@"'<>/:$\{][^\s@"'<>]{0,255})"#,
             ),
             // `user:password@host.domain` with no scheme (pip, cargo, scp
             // style); group 1 is kept, group 3 is the password. The password
             // never starts with `/` (`https://user@host` is a URL, not
             // user `https`) and never holds `<` (an earlier placeholder).
-            userinfo: r(
+            userinfo: Pat::narrow(
                 r#"(^|[\s"'(\[{,;=])([A-Za-z0-9._\-]{1,64}):([^\s@:"'/<][^\s@:"'<]{5,1023})@[A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+"#,
             ),
             // `user:password`, the text inside an HTTP Basic credential.
@@ -563,26 +566,26 @@ fn compiled() -> &'static Patterns {
             // What follows `scheme://` up to the first character that is
             // not base64 (a host stops at `.` or `:`); judged in code
             // (`scrub_url_run`).
-            url_run: r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([A-Za-z0-9+/_\-]{1,1024}={0,2})(@?)"),
+            url_run: Pat::text(r(r"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([A-Za-z0-9+/_\-]{1,1024}={0,2})(@?)")),
             // A JWT and a Slack token are cut wherever they start, also with
             // letters or digits glued on in front (`xxoxp-...`, FT-1426,
             // FT-1433, FT-1434): the shapes are too specific to be part of a
             // word. The kept lead is empty.
-            jwt: r(r"()(eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,})"),
-            github: glued(r"(?:gh[pousr]_[A-Za-z0-9_]{10,255}|github_pat_[A-Za-z0-9_]{10,255})"),
+            jwt: Pat::text(r(r"()(eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,})")),
+            github: Pat::text(glued(r"(?:gh[pousr]_[A-Za-z0-9_]{10,255}|github_pat_[A-Za-z0-9_]{10,255})")),
             // An access key id anywhere, with no word boundary in front or
             // behind (`AKIAAKIA...`, `AKIA<40 hex>`): a prefix and 16 or
             // more letters and digits; the end is extended in code.
-            aws_any: r(&format!(r"(?:{AWS_PREFIXES})[A-Za-z0-9]{{10,256}}")),
+            aws_any: Pat::text(r(&format!(r"(?:{AWS_PREFIXES})[A-Za-z0-9]{{10,256}}"))),
             // What makes a bare 40-character run an AWS secret key: the
             // word `aws`, a secret access key name, or an access key id.
             aws_ctx: r(&format!(
                 r"(?i:(?:^|[^a-z])aws|secret[ _\-]?access[ _\-]?key)|(?:{AWS_PREFIXES})[A-Za-z0-9]{{16}}"
             )),
             // An AWS secret access key: exactly 40 base64 characters.
-            aws_secret: r(r"[A-Za-z0-9/+]{40}"),
-            slack: r(r"()(xox[abposr]-[A-Za-z0-9\-]{10,})"),
-            sk: glued(r"(?:sk-|glpat-|[sr]k_(?:live|test)_)[A-Za-z0-9_\-]{10,}"),
+            aws_secret: Pat::text(r(r"[A-Za-z0-9/+]{40}")),
+            slack: Pat::text(r(r"()(xox[abposr]-[A-Za-z0-9\-]{10,})")),
+            sk: Pat::text(glued(r"(?:sk-|glpat-|[sr]k_(?:live|test)_)[A-Za-z0-9_\-]{10,}")),
             // `Authorization: <scheme> <value>` or `Authorization: <value>`.
             authorization: r(
                 r#"(?i)\b((?:proxy-)?authorization["']?[ \t]*[:=][ \t]*["']?)(?:(bearer|basic|token|digest|negotiate|apikey)([ \t]+))?([^\s"',;]*=["'][^\s"']{1,256}["']?|[^\s"',;]+)"#,
@@ -601,50 +604,50 @@ fn compiled() -> &'static Patterns {
             // No `\b` in front: a name may start with `_` or a digit
             // (`_auth=`, `2fa_token=`), and a name longer than the limit
             // is still judged on its last 128 characters.
-            key_value: r(&format!(
+            key_value: Pat::narrow(&format!(
                 r#"(?i)([a-z0-9_][a-z0-9_.\-]{{0,127}})(\\*["']?[ \t]*[:=][ \t]*){value}"#
             )),
             // A value that opens with a delimiter (`password=;x`), which
             // `value` above cannot start at.
-            led_value: r(
+            led_value: Pat::narrow(
                 r#"(?i)([a-z0-9_][a-z0-9_.\-]{0,127})(\\*["']?[ \t]*[:=][ \t]*)([,;&}][^\s"']{1,256})"#,
             ),
             // `Cookie:` and `Set-Cookie:`, up to the value.
-            cookie: r(
+            cookie: Pat::text(r(
                 r#"(?i)(?:^|[^a-z0-9_.\-])(?:set-)?cookie(\\*["']?[ \t]*:[ \t]*)"#,
-            ),
+            )),
             // `--password x`, `-token x`: a flag, spaces, then a value that
             // is not itself a flag.
-            flag_value: r(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*|["'][^\s"']{1,256})"#),
+            flag_value: Pat::narrow(r#"(?i)(?:^|[\s(\[{,;])(--?)([a-z0-9_][a-z0-9_.\-]{0,127})([ \t]+)("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']*|["'][^\s"']{1,256})"#),
             // `-u name:`, `-uname:`, `--user=name:`: up to the password.
-            login_flag: r(
+            login_flag: Pat::narrow(
                 r#"(^|[\s(\[{,;"'`=|])(-[A-Za-z0-9#]{0,12}[uU]|--user|--proxy-user)((?:\\*["'])?[ \t]*,[ \t]*|[ \t]*=[ \t]*|[ \t]*)((?:\\*["'])?)(?:"[^"\n]{0,128}"|'[^'\n]{0,128}'|(?:[^\s:"'=\-/,][^\s:"',]{0,127})?):"#,
             ),
             // What follows a secret key's bare value when that value is
             // itself a key (`secret=api_key="x"`: the value `api_key=` ends
             // at the quote): an optional separator and a quoted value, the
             // quoted forms of `value` above.
-            nested_tail: r(
+            nested_tail: Pat::narrow(
                 r#"\A([ \t]*[:=])?[ \t]*(?:\\+["'](?:[^\\"'\n]|\\+[^"'\\\n]){0,1024}(?:\\+["'])?|"(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|["'][^\s"']{1,256})"#,
             ),
             // The bare value after a nested secret key and white space
             // (`credentials: access_key: X`).
-            nested_bare: r(r#"\A[ \t]+[^\s"'&,;}]{1,256}"#),
+            nested_bare: Pat::narrow(r#"\A[ \t]+[^\s"'&,;}]{1,256}"#),
             // `<userinfo>@host.domain` with no scheme, the user part
             // including `/` (a base64 credential): judged in code like the
             // user part of a URL (`scrub_url_run`).
-            bare_userinfo: r(
+            bare_userinfo: Pat::narrow(
                 r#"(^|[\s"'(\[{,;=])([A-Za-z0-9+/_\-.%]{8,512}={0,2})@([A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+)"#,
             ),
             // `with password VALUE` in prose (judged in code, `prose_value`).
-            prose: r(
+            prose: Pat::text(r(
                 r#"(?i)\b(password|passwd|passphrase|secret|token|api[ _\-]?key)((?:[ \t]+[a-z]{1,12}){0,3}[ \t]*[:=][ \t]*|[ \t]+)["']?([^\s"'<>,;]{4,256})"#,
-            ),
+            )),
             // A run of non-space text, for decoding (rule 1).
-            run: r(r"\S+"),
+            run: Pat::text(r(r"\S+")),
             // The start of a line that may continue a secret cut at the end
             // of the line before.
-            carry_head: r(r#"\A([ \t]*)([^\s"'&,;}<>]{1,1024})"#),
+            carry_head: Pat::narrow(r#"\A([ \t]*)([^\s"'&,;}<>]{1,1024})"#),
             // A secret key, header or scheme with no value yet at the end of
             // a line (the key is judged in code).
             dangling: r(
@@ -652,7 +655,7 @@ fn compiled() -> &'static Patterns {
             ),
             // `mysql -pVALUE`: a password glued to `-p` (judged in code,
             // `password_like`).
-            short_password: r(
+            short_password: Pat::narrow(
                 r#"(?:^|[\s(\[{,;])-p("(?:[^"\\\n]|\\.){0,1024}"|'[^'\n]{0,1024}'|[^\s"'\-][^\s"']{0,255})"#,
             ),
             // Commands whose `-p` takes a password glued to it.
@@ -686,19 +689,19 @@ fn compiled() -> &'static Patterns {
             // `scheme://<userinfo>@host.domain`, whatever the user part
             // holds; judged in code (only what the e-mail rule cannot take
             // whole).
-            odd_userinfo: r(
+            odd_userinfo: Pat::narrow(
                 r#"(?i)\b([a-z][a-z0-9+.\-]{0,15}://)([^\s/?#@:"'<>\\]{1,1024})@([A-Za-z0-9][A-Za-z0-9\-]{0,62}(?:\.[A-Za-z0-9\-]{1,63})+)"#,
             ),
             home: r(r"(/home/|/Users/|/var/home/|[A-Za-z]:\\Users\\)([^/\\\s:]+)"),
             // Groups of up to four hex digits joined by colons, optionally
             // ending in a dotted quad (`::ffff:192.0.2.1`) and a zone.
-            ipv6_candidate: r(
+            ipv6_candidate: Pat::text(r(
                 r"(?:[0-9A-Fa-f]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{1,4})?(?:%[A-Za-z0-9_.\-]{1,16})?",
-            ),
+            )),
             ipv4: r(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
             mac: r(r"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"),
             // `=` only as base64 padding at the end, so `KEY=value` splits.
-            long_token: r(r"[A-Za-z0-9+/_\-]{20,}={0,2}"),
+            long_token: Pat::text(r(r"[A-Za-z0-9+/_\-]{20,}={0,2}")),
             uuid: r(
                 r"\A[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\z",
             ),
@@ -1048,15 +1051,16 @@ enum Scan {
 /// pattern scanned this way has a bounded match length (key names up to
 /// 128 bytes, values up to 1024, addresses and tokens short or judged
 /// whole), so the work is at most the input length times that bound.
-fn scan<F>(re: &Regex, s: &str, mut f: F) -> String
+fn scan<F>(re: &Pat, s: &str, mut f: F) -> String
 where
-    F: FnMut(&Captures) -> Scan,
+    F: FnMut(&pat::Caps) -> Scan,
 {
     let mut out = String::with_capacity(s.len());
     let mut copied = 0;
     let mut pos = 0;
+    let hay = re.on(s);
     while pos <= s.len() {
-        let Some(c) = re.captures_at(s, pos) else {
+        let Some(c) = hay.captures_at(pos) else {
             break;
         };
         let Some(m) = c.get(0) else {
@@ -2154,7 +2158,7 @@ fn replace_count(
 /// front of it (group 1). Base64 characters glued straight on after the
 /// token (`<jwt>/K6qq...`) are taken as part of it.
 fn replace_glued(
-    re: &Regex,
+    re: &Pat,
     s: &str,
     with: &str,
     kind: &'static str,
@@ -2357,7 +2361,7 @@ fn is_placeholder(s: &str) -> bool {
 /// may end inside a secret name (`x=AAAA…Apassword=…`): back up by the
 /// longest name so it is matched whole. Each resume still moves forward by at
 /// least half the cap, so the scan stays linear.
-fn resume_after(s: &str, start: usize, end: usize, val: regex::Match) -> usize {
+fn resume_after(s: &str, start: usize, end: usize, val: Span) -> usize {
     let v = val.as_str();
     // A bare value that is itself a name (`host: token = x`) starts the next
     // pair. A quoted name (`'password' = 'x'`, Python-repr style, FT-1235)
@@ -3905,7 +3909,8 @@ fn names_next_pair(s: &str, start: usize, end: usize) -> u8 {
 fn names_behind(line: &str, whole: bool, also: fn(&str) -> bool) -> u8 {
     let pairs = &patterns().key_value;
     let (mut found, mut from) = (0, 0);
-    while let Some(c) = pairs.captures_at(line, from) {
+    let hay = pairs.on(line);
+    while let Some(c) = hay.captures_at(from) {
         let (Some(key), Some(val)) = (c.get(1), c.get(3)) else {
             break;
         };
