@@ -5,6 +5,7 @@
 
 use crate::computed::status_of;
 use crate::kinds::{self, CATEGORY_KIND, CATEGORY_PREFIX, Group, UNSORTED};
+use crate::standing;
 use flynnos_items::model::ItemState;
 use flynnos_tron::clu::{
     Change, Check, Hop, ItemId, Look, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness,
@@ -498,7 +499,7 @@ fn security_kept_by_non_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 pub const TK_019: Rule = Rule {
     id: "TK-019",
     rev: 1,
-    says: "An agent says how it knows only as said; ran and seen are written by FlynnOS and confirmed is Flynn's (refusal approved by Flynn 2026-12-30)",
+    says: "An agent says how it knows only as said; ran and seen are written by FlynnOS and confirmed is Flynn's (refusal approved by Flynn 2026-12-30); what they wrote stands until a reopen",
     fix: "send how said (or leave how out) and put what shows it in ref",
     gem: "rules/TK-019",
     code: RuleCode::NotPermitted,
@@ -523,7 +524,14 @@ pub const TK_020: Rule = Rule {
 };
 
 fn agent_update_only_says(c: &Change<'_>) -> Option<Witness> {
-    agent_only_says(c).filter(|_| c.created_kind.is_none())
+    // on a create only `confirmed`, which is Flynn's word, is refused
+    let confirmed = |v: &Value| v.get("how").and_then(Value::as_str) == Some("confirmed");
+    agent_only_says(c).filter(|_| {
+        c.created_kind.is_none()
+            || c.value.is_some_and(|v| {
+                confirmed(v) || v.as_array().is_some_and(|a| a.iter().any(confirmed))
+            })
+    })
 }
 
 fn agent_create_only_says(c: &Change<'_>) -> Option<Witness> {
@@ -534,31 +542,65 @@ fn agent_only_says(c: &Change<'_>) -> Option<Witness> {
     if c.role.gate() != Role::Agent || c.writer_is_flynn {
         return None;
     }
-    let value = c.value?;
-    let stronger = |v: &Value| {
-        v.get("how")
-            .and_then(Value::as_str)
-            .is_some_and(|h| h != "said")
-    };
-    let held = c
-        .before
-        .items
-        .get(&c.item)
-        .and_then(|it| it.fields.get(c.field));
-    let typed = match c.field {
-        "known" => stronger(value) && held.and_then(|h| h.get("how")) != value.get("how"),
-        // a line that already held that word is only being carried along
-        "acceptance" => value.as_array().is_some_and(|lines| {
-            lines.iter().filter(|l| stronger(l)).any(|l| {
-                !held.and_then(Value::as_array).is_some_and(|old| {
-                    old.iter()
-                        .any(|o| o.get("text") == l.get("text") && o.get("how") == l.get("how"))
-                })
+    let item = c.before.items.get(&c.item);
+    // a closed item here is being reopened by this batch: nothing stands
+    let open = item.filter(|it| it.closed.is_none());
+    let how = |v: &Value| v.get("how").and_then(Value::as_str).map(str::to_owned);
+    let stronger = |v: &Value| how(v).is_some_and(|h| h != "said");
+    let broken = match c.field {
+        "known" => {
+            let held = open.and_then(|it| it.fields.get("known"));
+            let typed = c
+                .value
+                .is_some_and(|v| stronger(v) && held.and_then(how) != how(v));
+            let changed = open.is_some_and(|it| {
+                held.is_some_and(stronger)
+                    && c.value != held
+                    && standing::vouched_known(c.before, it)
+            });
+            typed || changed
+        }
+        "acceptance" => {
+            let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+            let old = list(item.and_then(|it| it.fields.get("acceptance")));
+            let new = list(c.value);
+            let text = |v: &Value| v.get("text").and_then(Value::as_str).map(str::to_owned);
+            // the old line `o` is still there as `n`: a typo may be fixed,
+            // but not under `confirmed`
+            let kept = |o: &Value, n: &Value, texts: &[&str]| {
+                standing::same_but_text(o, n)
+                    && (text(o) == text(n)
+                        || (how(o).as_deref() != Some("confirmed")
+                            && text(o)
+                                .zip(text(n))
+                                .is_some_and(|(a, b)| standing::one_edit(&a, &b))
+                            && text(n)
+                                .is_some_and(|b| texts.iter().any(|a| standing::one_edit(a, &b)))))
+            };
+            let mut lost = false;
+            let mut carried = vec![false; new.len()];
+            for o in old.iter().filter(|o| stronger(o)) {
+                let Some(it) = item else { break };
+                let texts = standing::vouched_texts(c.before, it, o);
+                let found = (0..new.len())
+                    .filter(|&i| !carried[i] && kept(o, &new[i], &texts))
+                    .min_by_key(|&i| text(&new[i]) != text(o));
+                if let Some(i) = found {
+                    carried[i] = true;
+                } else if open.is_some() && !texts.is_empty() {
+                    lost = true;
+                }
+            }
+            // a line that already held that word is only being carried along
+            lost || new.iter().enumerate().any(|(i, n)| {
+                stronger(n)
+                    && !carried[i]
+                    && !old.iter().any(|o| text(o) == text(n) && how(o) == how(n))
             })
-        }),
+        }
         _ => false,
     };
-    typed.then(|| Witness::at(c.field))
+    broken.then(|| Witness::at(c.field))
 }
 
 /// The tickets plugin's rule pack.
