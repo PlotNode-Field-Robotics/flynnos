@@ -54,6 +54,8 @@ pub const MAX_REQUESTS_PER_HOUR: u64 = 4000;
 
 /// The most job lists one poll reads, whatever the headroom.
 pub const MAX_JOB_READS: usize = 10;
+/// The most check-run and review lists one poll reads, whatever the headroom.
+pub const MAX_DETAIL_READS: usize = 10;
 
 /// The lists one poll reads per repository: open and closed pull requests,
 /// main's push runs, all recent runs, releases, and (FT-1357) main's
@@ -525,13 +527,28 @@ impl Config {
     /// [`MAX_JOB_READS`]. So adding jobs never makes a config the cap
     /// accepted send more than the cap.
     pub fn job_budget(&self) -> usize {
+        self.spare_per_poll().min(MAX_JOB_READS)
+    }
+
+    /// Check-run and review lists all repositories together may read per
+    /// interval: what is left after the six lists and the job lists, at most
+    /// [`MAX_DETAIL_READS`].
+    pub fn detail_budget(&self) -> usize {
+        (self.spare_per_poll() - self.job_budget()).min(MAX_DETAIL_READS)
+    }
+
+    /// Like [`Config::job_budget_for`], of [`Config::detail_budget`].
+    pub fn detail_budget_for(&self, polled: usize) -> usize {
+        let n = self.repos.len().max(1);
+        self.detail_budget().saturating_mul(polled.min(n)) / n
+    }
+
+    /// Requests per interval that the rate cap leaves after the six lists.
+    fn spare_per_poll(&self) -> usize {
         let spacing = self.poll_spacing_s();
         let used = requests_per_hour(self.repos.len(), spacing);
         let spare_per_hour = MAX_REQUESTS_PER_HOUR.saturating_sub(used);
-        let per_poll = spare_per_hour * spacing / 3600;
-        usize::try_from(per_poll)
-            .unwrap_or(usize::MAX)
-            .min(MAX_JOB_READS)
+        usize::try_from(spare_per_hour * spacing / 3600).unwrap_or(usize::MAX)
     }
 }
 

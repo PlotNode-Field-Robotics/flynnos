@@ -874,10 +874,13 @@ pub use crate::gem::OPS;
 /// answered with how to comment, and the others are applied by the server
 /// (`apply` inline ops, `plan` for a device, the owner's words, undo).
 #[cfg(test)]
-const OUTSIDE_THE_PARSER: [&str; 8] = [
+const OUTSIDE_THE_PARSER: [&str; 11] = [
+    "ask_round",
     "comment",
+    "confirm_said",
     "confirm_words",
     "device",
+    "dispute_said",
     "kora_miss",
     "kora_score",
     "mark_seen",
@@ -888,7 +891,7 @@ const OUTSIDE_THE_PARSER: [&str; 8] = [
 /// unknown-op hint so the list is whole.
 /// FT-759: a resolution is one of a few words; the reason goes in a comment.
 const RESOLUTION_HINT: &str = "resolution is one word: done, wont_do, duplicate or obsolete (at most 200 characters); put the reason in a comment, not here";
-const OP_NAMES_ELSEWHERE: &str = "comment (its own call), relay_answer (plan or apply), undo, confirm_words and mark_seen (apply, alone), device, kora_score and kora_miss (plan, alone)";
+const OP_NAMES_ELSEWHERE: &str = "comment (its own call), ask_round and relay_answer (plan or apply), confirm_said and dispute_said (apply, the owner on the Portal), undo, confirm_words and mark_seen (apply, alone), device, kora_score and kora_miss (plan, alone)";
 const OP_NAMES: &str = "create, capture, update, move, link, unlink, attach, detach, revise, close, reopen, void, unvoid, tag, untag, ask, answer, for_each, add_category";
 /// Ops that act on one existing item by `id` and so also take `targets` or `where`.
 const BULK_OPS: [&str; 8] = [
@@ -5117,6 +5120,36 @@ impl<'a> Sim<'a> {
             after.extend(set);
             self.store_new_fields(path, idx, after)?;
         }
+        // as `known_at_close` does for an item that already exists
+        if res.as_deref() == Some("done") && ks.field("known").is_some() {
+            let how = if self.owner { "confirmed" } else { "said" };
+            let mut after = self.new[idx].fields.clone();
+            let mut known = after
+                .get("known")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let typed = known.get("how").and_then(Value::as_str);
+            if typed != Some(how) {
+                // the word is replaced before the rules look (TK-020), so
+                // say so here, as a close of an existing item does
+                if let Some(t) = typed.filter(|t| !self.owner && *t != "said") {
+                    self.warnings.push(Warning {
+                        path: path.to_owned(),
+                        code: "how_is_the_servers",
+                        message: format!(
+                            "this create and close writes known how said, not {t}: a caller only says so; FlynnOS writes ran and seen, and confirmed is Flynn's"
+                        ),
+                        score: None,
+                        rule: None,
+                        gem: None,
+                    });
+                }
+                known.insert("how".into(), Value::String(how.into()));
+                after.insert("known".into(), Value::Object(known));
+                self.store_new_fields(path, idx, after)?;
+            }
+        }
         self.new_closed.insert(idx);
         self.effects.push(Effect::CloseNew {
             idx,
@@ -7323,6 +7356,90 @@ impl<'a> Sim<'a> {
         self.link_problems(probs);
     }
 
+    /// What a done close writes into `known` (how the outcome is known), for
+    /// a kind that has the field; `None` when nothing is to be written. A
+    /// caller only ever says so (`said`; the owner `confirmed`): a stronger
+    /// word the caller typed is written back as that, with a warning. What
+    /// FlynnOS settled since the last reopen is kept, and what Flynn wrote is
+    /// never rewritten (TK-019 warns at the write that types a word).
+    fn known_at_close(
+        &mut self,
+        path: &str,
+        id: u64,
+        resolution: &Option<String>,
+    ) -> Option<Value> {
+        if resolution.as_deref() != Some("done") {
+            return None;
+        }
+        let it = self.cur.get(&id)?;
+        self.schema.kind(&it.kind)?.field("known")?;
+        let held = it.fields.get("known").cloned();
+        // who wrote the value the ledger holds, when no earlier step of this
+        // plan changed it, and whether a reopen came after (this plan's own
+        // reopen included)
+        let stored = self.view.items.get(&id);
+        let mut reopened = stored.is_some_and(|s| s.closed.is_some());
+        let writer = stored
+            .filter(|s| s.fields.get("known") == held.as_ref())
+            .and_then(|s| {
+                for h in s.history.iter().rev() {
+                    match &h.ev {
+                        crate::model::Event::Reopened { .. } => {
+                            reopened = true;
+                            continue;
+                        }
+                        crate::model::Event::Created { fields, .. }
+                            if fields.contains_key("known") => {}
+                        crate::model::Event::Patched { set, .. }
+                        | crate::model::Event::KindChanged { set, .. }
+                            if set.contains_key("known") => {}
+                        _ => continue,
+                    }
+                    let blob = &self.view.journal.get(&h.meta.rc)?.blob;
+                    let get = |k: &str| blob.get(k).and_then(Value::as_str);
+                    return Some((get("role")?, get("channel")));
+                }
+                None
+            });
+        if let Some((role, channel)) = writer {
+            let flynn = role == "owner" || (role == "human" && channel == Some("web"));
+            if !reopened && ((flynn && !self.owner) || role == "connector") {
+                return None;
+            }
+        }
+        let how = if self.owner { "confirmed" } else { "said" };
+        let mut new = serde_json::Map::new();
+        new.insert("how".into(), Value::String(how.into()));
+        if let Some(r) = held.as_ref().and_then(|k| k.get("ref")) {
+            new.insert("ref".into(), r.clone());
+        }
+        let new = Value::Object(new);
+        if held.as_ref() == Some(&new) {
+            return None;
+        }
+        let typed = held
+            .as_ref()
+            .and_then(|k| k.get("how"))
+            .and_then(Value::as_str);
+        // a value FlynnOS wrote before a reopen is only stale, not typed
+        let from_flynnos = writer.is_some_and(|(role, _)| role == "connector");
+        if !self.owner && !from_flynnos && typed.is_some_and(|t| t != "said") {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "how_is_the_servers",
+                message: format!(
+                    "{} closes with known how said, not {}: a caller only says so; FlynnOS writes ran and seen, and confirmed is Flynn's",
+                    self.id_s(id),
+                    typed.unwrap_or_default()
+                ),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+        }
+        Some(new)
+    }
+
     fn close(
         &mut self,
         i: usize,
@@ -7462,6 +7579,7 @@ impl<'a> Sim<'a> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.closed_from.insert(id, had);
+        let known = self.known_at_close(path, id, resolution);
         if let Some((_, st)) = &status_set {
             let ks = self
                 .cur
@@ -7483,7 +7601,23 @@ impl<'a> Sim<'a> {
             for u in &unset {
                 c.fields.remove(u);
             }
+            if let Some(k) = &known {
+                c.fields.insert("known".into(), k.clone());
+                set.insert("known".into(), k.clone());
+            }
             self.effects.push(Effect::Patch { id, set, unset });
+        } else if let Some(k) = known {
+            self.cur
+                .get_mut(&id)
+                .unwrap()
+                .fields
+                .insert("known".into(), k.clone());
+            let set = FieldMap::from_iter([("known".to_owned(), k)]);
+            self.effects.push(Effect::Patch {
+                id,
+                set,
+                unset: Vec::new(),
+            });
         }
         self.cur.get_mut(&id).unwrap().closed = Some(crate::model::Closed {
             resolution: resolution.clone(),
@@ -7560,6 +7694,17 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().closed = None;
         self.effects.push(Effect::Reopen { id });
         let mut row = json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)});
+        // a reopened "done" was wrong: `confirmed` goes with it, and only
+        // Flynn's own close sets it again
+        let unconfirmed = it
+            .as_ref()
+            .and_then(|it| it.fields.get("known"))
+            .filter(|k| k.get("how").and_then(Value::as_str) == Some("confirmed"))
+            .cloned()
+            .map(|mut k| {
+                k["how"] = json!("said");
+                k
+            });
         // back to the named status, else the open status it had before the
         // close, else the kind's own reopen status
         let target = status
@@ -7569,24 +7714,25 @@ impl<'a> Sim<'a> {
                 let (it, ks) = (it.as_ref()?, ks.as_ref()?);
                 self.schema.reopen_status(ks, &it.fields)
             });
+        let mut set = FieldMap::new();
         if let Some(it) = it
             && let Some(st) = target
             && it.fields.get("status").and_then(Value::as_str) != Some(st.as_str())
         {
             let from = it.fields.get("status").cloned();
-            self.cur
-                .get_mut(&id)
-                .unwrap()
-                .fields
-                .insert("status".into(), Value::String(st.clone()));
-            let mut set = FieldMap::new();
             set.insert("status".into(), Value::String(st.clone()));
+            row["status"] = json!({"from": from, "to": st});
+        }
+        if let Some(k) = unconfirmed {
+            set.insert("known".into(), k);
+        }
+        if !set.is_empty() {
+            self.cur.get_mut(&id).unwrap().fields.extend(set.clone());
             self.effects.push(Effect::Patch {
                 id,
                 set,
                 unset: Vec::new(),
             });
-            row["status"] = json!({"from": from, "to": st});
         }
         self.preview.push(row);
     }

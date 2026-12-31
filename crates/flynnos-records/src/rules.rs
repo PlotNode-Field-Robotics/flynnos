@@ -137,6 +137,7 @@ fn gated(kind: &str) -> &'static [&'static str] {
             "scope",
             "decisions",
             "goes_live",
+            "applies_to",
         ],
         PROCEDURE => PROCEDURE_CONTENT,
         _ => &["file", "code", "md", "goes_live"],
@@ -156,9 +157,9 @@ fn changed_field(before: &ItemState, after: &ItemState) -> Option<&'static str> 
 
 /// The content hash a record is confirmed under: `c-` and the first 8 hex
 /// digits of the SHA-256 of the canonical JSON (RFC 8785) of
-/// `{code, text, strength, scope}` for a rule and `{file, code, md}` for an
-/// instruction. For a procedure it is the full manifest digest
-/// ([`crate::procedure::digest_of`]). `None` for another kind or when a field
+/// `{code, text, strength, scope}` for a rule, with `applies_to` when the rule
+/// has one, and `{file, code, md}` for an instruction. For a procedure it is
+/// the full manifest digest ([`crate::procedure::digest_of`]). `None` for another kind or when a field
 /// is missing. The owner's `confirm` writes it; `RC-004` and the brief's rule
 /// source check it.
 pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
@@ -171,6 +172,13 @@ pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
     let mut o = serde_json::Map::new();
     for n in names {
         o.insert((*n).to_owned(), fields.get(*n)?.clone());
+    }
+    // where a rule applies is the owner's too; a rule without it hashes as it
+    // did before there was such a field, so its confirmation stands
+    if kind == RULE
+        && let Some(a) = fields.get("applies_to")
+    {
+        o.insert("applies_to".to_owned(), a.clone());
     }
     let h = canon::hash_value(&Value::Object(o));
     Some(format!("c-{}", &h[..8]))
@@ -232,6 +240,7 @@ pub const RC_002: Rule = Rule {
             "scope",
             "decisions",
             "goes_live",
+            "applies_to",
             "file",
             "md",
             "name",
@@ -298,6 +307,7 @@ pub const RC_004: Rule = Rule {
             "text",
             "strength",
             "scope",
+            "applies_to",
             "file",
             "md",
             "name",
@@ -384,6 +394,7 @@ pub const RC_007: Rule = Rule {
             "scope",
             "decisions",
             "goes_live",
+            "applies_to",
             "file",
             "md",
             "name",

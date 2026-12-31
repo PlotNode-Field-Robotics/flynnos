@@ -624,6 +624,23 @@ where
         {
             return refusal;
         }
+        if let Some(i) = crate::portal_said::unbound_yes(&ops) {
+            return CommandReply {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: json!({"error": "invalid_argument",
+                    "message": format!("ops/{i}: a yes says what was shown (hash); look again")}),
+            };
+        }
+        if let Some(i) = tron
+            .reader()
+            .read(|v, _| crate::portal_said::hidden_yes(v, &ops))
+        {
+            return CommandReply {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: json!({"error": "invalid_argument",
+                    "message": format!("ops/{i}: it holds characters you cannot see, so it takes no yes")}),
+            };
+        }
         match (env.mode, env.plan_id) {
             (Mode::Plan, _) => match tron.plan(&me, &ops, None) {
                 Ok(out) => plan_reply(&out),
@@ -906,7 +923,10 @@ pub fn start(
             // recent changes and undo by change set (stage 5)
             .with_changes(Arc::new(StoreChanges::new(Arc::clone(&rt.tron))))
             // the status updates, newest first (FT-677)
-            .with_status_updates(Arc::new(StoreStatus::new(rt.tron.reader())))
+            .with_status_updates(Arc::new(StoreStatus::new(
+                rt.tron.reader(),
+                rt.config.time_zone.clone(),
+            )))
             // Flynn's devices, read only (FT-745)
             .with_devices(Arc::new(crate::portal_devices::StoreDevices::new(
                 Arc::clone(&rt.tron),
@@ -928,6 +948,10 @@ pub fn start(
             )))
             // the work overview (stage 6): one index over the ledger
             .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
+            // the "Now" board: the same one `get @now` gives
+            .with_now(Arc::new(crate::portal_now::StoreNow::new(
+                crate::portal_now::core_for(rt),
+            )))
             // the asset list (FT-2012)
             .with_assets(Arc::new(
                 crate::portal_assets::StoreAssets::new(rt.tron.reader())
@@ -936,6 +960,11 @@ pub fn start(
             // checkpoints and open loops per project (stage 6)
             .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
                 rt.tron.reader(),
+            )))
+            // "Said today": what agents recorded him as saying (FT-1913)
+            .with_said(Arc::new(crate::portal_said::StoreSaid::new(
+                rt.tron.reader(),
+                rt.config.time_zone.clone(),
             )))
             // the decision register, read only (stage 6)
             .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))

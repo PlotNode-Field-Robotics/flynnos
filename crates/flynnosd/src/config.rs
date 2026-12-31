@@ -52,6 +52,7 @@
 //! peers_window_min = 30
 //! retention_days = 90
 //! archive = true                    # keep older day files in sextant/archive/; false deletes them
+//! journal = true                    # note refusals and advice in journal/; one hash a day in the ledger
 //! budget_default = 8000
 //! goal = ""                         # owner text on the card, up to 200 characters
 //! principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
@@ -114,6 +115,10 @@ pub struct Sextant {
     pub retention_days: u32,
     /// Keep those files in `sextant/archive/`; `false` deletes them.
     pub archive: bool,
+    /// Write the journal of refusals and advice (`<data>/journal/`, kept and
+    /// archived like the day files above) and hash each day of it and of the
+    /// read log into the ledger.
+    pub journal: bool,
     /// The token budget `brief` uses when it is not given one.
     pub budget_default: u32,
     /// Owner text on the card.
@@ -155,6 +160,7 @@ impl Default for Sextant {
             peers_window_min: 30,
             retention_days: 90,
             archive: true,
+            journal: true,
             budget_default: 8000,
             goal: String::new(),
             principals: ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
@@ -361,6 +367,7 @@ verify_on_start = true     # replay the whole hash chain at start
 # peers_window_min = 30
 # retention_days = 90               # day files replayed at start
 # archive = true                    # keep older ones in sextant/archive/; false deletes them
+# journal = true                    # refusals and advice, shape only, in journal/
 # budget_default = 8000
 # goal = \"\"                         # owner text on the card, up to 200 characters
 # principals = [\"desk-a\", \"desk-b\", \"code\", \"hook\", \"phone\", \"runner\"]
@@ -1065,6 +1072,9 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
     )?;
     if let Some(b) = boolean(&mut t, "archive", "sextant.archive")? {
         c.archive = b;
+    }
+    if let Some(b) = boolean(&mut t, "journal", "sextant.journal")? {
+        c.journal = b;
     }
     c.budget_default = ranged(
         &mut t,

@@ -1,0 +1,23 @@
+{
+  "failure": 2,
+  "wrong": "Helpers stopped by restarts resumed with stale assumptions.",
+  "epic": {
+    "subject": "Synthetic orchard push",
+    "orders": [
+      "pick before noon"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Label the orchard crates",
+      "acceptance": [
+        "labels are printed",
+        "labels are stuck on"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 1,
+  "note": "half of the crates are labelled",
+  "unapplied": "Label the orchard crates, second row"
+}

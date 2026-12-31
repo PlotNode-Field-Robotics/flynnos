@@ -107,6 +107,9 @@ mod marks_tests;
 mod notes;
 #[cfg(test)]
 mod notes_tests;
+mod now;
+#[cfg(test)]
+mod now_tests;
 mod owner;
 mod owner_reveal;
 #[cfg(test)]
@@ -121,6 +124,9 @@ mod review;
 #[cfg(test)]
 mod review_tests;
 mod routes;
+mod said;
+#[cfg(test)]
+mod said_tests;
 mod search;
 #[cfg(test)]
 mod search_tests;
@@ -179,6 +185,7 @@ pub use kora::KoraSource;
 pub use loops::LoopsSource;
 pub use marks::{MAX_MARKS, MarkQuery, MarkSource};
 pub use notes::{MAX_NOTES, NoteQuery, NoteSource};
+pub use now::NowSource;
 pub use owner_reveal::{MAX_REVEAL, RevealAsset, reveal_action};
 pub use registry::RegistrySource;
 pub use review::{
@@ -186,6 +193,7 @@ pub use review::{
     ReviewSource,
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
+pub use said::SaidSource;
 pub use search::SearchSource;
 pub use serve::{Limits, serve};
 pub use setup::SetupDesk;

@@ -426,7 +426,8 @@ impl std::fmt::Display for Unreadable {
 impl std::error::Error for Unreadable {}
 
 impl DeviceActionState {
-    fn new(no: u64, seq: u64, meta: Meta, rec: &DeviceActionRec) -> DeviceActionState {
+    /// As it is folded from the ledger, with its texts.
+    pub fn new(no: u64, seq: u64, meta: Meta, rec: &DeviceActionRec) -> DeviceActionState {
         let r = rec.clone();
         DeviceActionState {
             no,
@@ -467,33 +468,39 @@ impl DeviceActionState {
         self.texts.is_none()
     }
 
+    /// The record as it was written while its texts are still held here;
+    /// `None` once it was trimmed.
+    pub fn held_rec(&self) -> Option<DeviceActionRec> {
+        let r = self.rec.clone();
+        let t = (**self.texts.as_ref()?).clone();
+        Some(DeviceActionRec {
+            phase: r.phase,
+            device: r.device,
+            action: r.action,
+            version: r.version,
+            risk: r.risk,
+            plan: r.plan,
+            args: t.args,
+            args_hash: r.args_hash,
+            why: t.why,
+            hold: r.hold,
+            fence: r.fence,
+            intent: r.intent,
+            ok: r.ok,
+            code: r.code,
+            summary: t.summary,
+            snapshot: t.snapshot,
+            snapshot_hash: r.snapshot_hash,
+        })
+    }
+
     /// The record as it was written, from `ledger` when it was trimmed here.
     /// `ledger` is the one this read model was folded from. Never a record
     /// with blanks in it: a caller that writes from this must write nothing
     /// on `Err`.
     pub fn full_rec(&self, ledger: &disc::State) -> Result<DeviceActionRec, Unreadable> {
-        if let Some(t) = &self.texts {
-            let r = self.rec.clone();
-            let t = (**t).clone();
-            return Ok(DeviceActionRec {
-                phase: r.phase,
-                device: r.device,
-                action: r.action,
-                version: r.version,
-                risk: r.risk,
-                plan: r.plan,
-                args: t.args,
-                args_hash: r.args_hash,
-                why: t.why,
-                hold: r.hold,
-                fence: r.fence,
-                intent: r.intent,
-                ok: r.ok,
-                code: r.code,
-                summary: t.summary,
-                snapshot: t.snapshot,
-                snapshot_hash: r.snapshot_hash,
-            });
+        if let Some(r) = self.held_rec() {
+            return Ok(r);
         }
         let lost = Unreadable { no: self.no };
         let r = ledger.record(self.seq).ok_or(lost)?;

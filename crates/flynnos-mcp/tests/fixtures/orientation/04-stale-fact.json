@@ -1,0 +1,22 @@
+{
+  "failure": 4,
+  "wrong": "The lead told the owner something from a summary that was no longer true.",
+  "epic": {
+    "subject": "Synthetic bakery push",
+    "orders": [
+      "bake the small loaves first"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Set the oven timer",
+      "acceptance": [
+        "the timer is set"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 1,
+  "statement": "Use the copper bread tins",
+  "words": "use the steel tins instead"
+}

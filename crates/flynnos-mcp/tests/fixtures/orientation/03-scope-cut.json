@@ -1,0 +1,22 @@
+{
+  "failure": 3,
+  "wrong": "A builder dropped a feature on its own and the lead merged it.",
+  "epic": {
+    "subject": "Synthetic kite push",
+    "orders": [
+      "ship the whole kite"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Build the box kite",
+      "acceptance": [
+        "the frame holds",
+        "the tail is fitted"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 1,
+  "why": "there is no ribbon for the tail"
+}

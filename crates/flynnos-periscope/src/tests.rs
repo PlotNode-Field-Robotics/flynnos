@@ -3420,3 +3420,250 @@ fn a_strangers_pull_request_title_stays_out_of_the_brief() {
         assert!(b["stale_prs"][0]["title"].is_null());
     }
 }
+
+// ---- what typed waits and standing checks read (FT-1913) ----------------
+
+const SHA: &str = "1111111111111111111111111111111111111111";
+const SHA2: &str = "2222222222222222222222222222222222222222";
+
+fn own_pr(n: u64, sha: &str) -> Value {
+    let mut p = pr(n, "t", "open", None);
+    p["head"] = json!({"ref": "work", "sha": sha, "repo": {"full_name": "example/app"}});
+    p["base"] = json!({"repo": {"full_name": "example/app"}});
+    p
+}
+
+fn check(name: &str, sha: &str, conclusion: Option<&str>) -> Value {
+    let status = if conclusion.is_some() {
+        "completed"
+    } else {
+        "in_progress"
+    };
+    json!({"name": name, "head_sha": sha, "status": status, "conclusion": conclusion})
+}
+
+fn checks_body(list: Vec<Value>) -> String {
+    json!({"total_count": list.len(), "check_runs": list}).to_string()
+}
+
+fn review(who: &str, assoc: &str, state: &str, sha: &str) -> Value {
+    json!({"user": {"login": who}, "author_association": assoc, "state": state,
+           "commit_id": sha, "body": "review words"})
+}
+
+fn ci_of(list: &[Value]) -> CiState {
+    let (checks, complete) = parse_check_runs(&checks_body(list.to_vec()), SHA).unwrap();
+    ci_state(&checks, complete)
+}
+
+#[test]
+fn green_is_every_check_of_the_exact_commit_passing() {
+    let ok = check("a", SHA, Some("success"));
+    let skip = check("s", SHA, Some("skipped"));
+    let cut = check("a", SHA, Some("cancelled"));
+    assert_eq!(ci_of(&[ok.clone(), skip.clone()]), CiState::Green);
+    // nothing passed, or nothing for this commit
+    assert_eq!(ci_of(&[skip]), CiState::Unknown);
+    assert_eq!(
+        ci_of(&[check("a", SHA2, Some("success"))]),
+        CiState::Unknown
+    );
+    assert_eq!(
+        ci_of(&[ok.clone(), check("b", SHA, None)]),
+        CiState::Pending
+    );
+    let bad = check("b", SHA, Some("failure"));
+    assert_eq!(ci_of(&[ok.clone(), bad]), CiState::Red);
+    // cancelled is never red; it is green only when the same check passed
+    assert_eq!(ci_of(&[ok.clone(), cut.clone()]), CiState::Green);
+    let other = check("b", SHA, Some("cancelled"));
+    assert_eq!(ci_of(&[ok.clone(), other]), CiState::Unknown);
+    assert_eq!(ci_of(&[cut]), CiState::Unknown);
+    // a cut list is not proof
+    let body = json!({"total_count": 2, "check_runs": [ok]}).to_string();
+    let (checks, complete) = parse_check_runs(&body, SHA).unwrap();
+    assert_eq!(ci_state(&checks, complete), CiState::Unknown);
+}
+
+#[test]
+fn review_state_counts_writers_and_the_head_commit_only() {
+    let of = |list: Vec<Value>| parse_reviews(&Value::Array(list).to_string(), SHA).unwrap();
+    let yes = review("u1", "OWNER", "APPROVED", SHA);
+    let no = review("u2", "COLLABORATOR", "CHANGES_REQUESTED", SHA2);
+    assert_eq!(of(vec![]), Some(Review::None));
+    assert_eq!(of(vec![yes.clone()]), Some(Review::Approved));
+    assert_eq!(
+        of(vec![review("x", "NONE", "APPROVED", SHA)]),
+        Some(Review::None)
+    );
+    assert_eq!(
+        of(vec![review("u1", "OWNER", "APPROVED", SHA2)]),
+        Some(Review::None)
+    );
+    assert_eq!(
+        of(vec![yes.clone(), no.clone()]),
+        Some(Review::ChangesRequested)
+    );
+    let commented = review("u2", "COLLABORATOR", "COMMENTED", SHA);
+    assert_eq!(of(vec![no, commented]), Some(Review::ChangesRequested));
+    assert_eq!(of(vec![yes; 100]), None, "a full page may hide newer ones");
+}
+
+#[test]
+fn main_runs_are_saved_bounded_and_without_superseded_ones() {
+    let mut gh = Fake::default();
+    let mut runs: Vec<Value> = (0..25)
+        .map(|i| {
+            let at = format!("2026-01-10T10:{i:02}:00Z");
+            run(i + 1, "main", "completed", Some("success"), &at)
+        })
+        .collect();
+    // cancelled by the run that follows it
+    runs.push(run(
+        30,
+        "main",
+        "completed",
+        Some("cancelled"),
+        "2026-01-10T11:00:00Z",
+    ));
+    runs.push(run(
+        31,
+        "main",
+        "completed",
+        Some("success"),
+        "2026-01-10T11:00:00Z",
+    ));
+    runs[25]["created_at"] = json!("2026-01-10T10:59:00Z");
+    // a first run still going says nothing; a re-run still going is not green
+    runs.push(run(32, "main", "in_progress", None, "2026-01-10T11:01:00Z"));
+    let mut again = run(33, "main", "queued", None, "2026-01-10T11:02:00Z");
+    again["run_attempt"] = json!(2);
+    runs.push(again);
+    gh.set("example/app", json!([]), Value::Array(runs), json!([]));
+    let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+    p.poll(&mut gh, ms(T0));
+    let saved = p.to_json();
+    let main = saved["state"]["example/app"]["main_runs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(main.len(), KEEP_MAIN_RUNS);
+    assert_eq!(main[0]["conclusion"], "pending");
+    assert_eq!(main[1]["created"], ms("2026-01-10T11:00:00Z"));
+    assert!(main[1..].iter().all(|r| r["conclusion"] == "success"));
+    let q = Periscope::from_saved(&saved);
+    assert_eq!(q.to_json()["state"], saved["state"]);
+}
+
+#[test]
+fn open_pull_requests_carry_their_commit_checks_and_review() {
+    let cfg = RepoCfg::new("example/app", "core");
+    let mut gh = Fake::default();
+    gh.set("example/app", json!([own_pr(4, SHA)]), json!([]), json!([]));
+    gh.put(
+        cfg.check_runs_path(SHA),
+        checks_body(vec![check("test", SHA, Some("success"))]),
+    );
+    gh.put(
+        cfg.reviews_path(4),
+        json!([review("u1", "OWNER", "APPROVED", SHA)]).to_string(),
+    );
+    // no headroom: nothing extra is read and the fields stay absent
+    let mut p = Periscope::new(vec![cfg.clone()]);
+    p.poll(&mut gh, ms(T0));
+    let row = p.to_json()["state"]["example/app"]["open_prs"][0].clone();
+    assert_eq!(row["sha"], SHA);
+    assert!(row.get("ci").is_none() && row.get("review").is_none());
+
+    p.set_detail_budget(10);
+    let before = gh.calls;
+    p.poll(&mut gh, ms(T0));
+    assert_eq!(gh.calls - before, 8, "six lists, check runs, reviews");
+    let saved = p.to_json();
+    let row = &saved["state"]["example/app"]["open_prs"][0];
+    assert_eq!(row["branch"], "work");
+    assert_eq!(row["ci"], "green");
+    assert_eq!(row["review"], "approved");
+    assert_eq!(
+        row["checks"],
+        json!([{"name": "test", "conclusion": "success"}])
+    );
+    assert!(!saved.to_string().contains("review words"));
+    // nothing changed: the next poll reads neither again
+    let before = gh.calls;
+    p.poll(&mut gh, ms(T0) + 60_000);
+    assert_eq!(gh.calls - before, 6);
+    // an old file without the new fields still loads
+    let mut old = saved.clone();
+    for k in ["sha", "branch", "ci", "checks", "review"] {
+        old["state"]["example/app"]["open_prs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(k);
+    }
+    old["state"]["example/app"]
+        .as_object_mut()
+        .unwrap()
+        .remove("main_runs");
+    assert!(
+        Periscope::from_saved(&old).state["example/app"]
+            .pr_facts
+            .is_empty()
+    );
+    assert_eq!(
+        Periscope::from_saved(&saved).to_json()["state"],
+        saved["state"]
+    );
+
+    // a new head commit drops what was known of the old one
+    gh.set(
+        "example/app",
+        json!([own_pr(4, SHA2)]),
+        json!([]),
+        json!([]),
+    );
+    p.set_detail_budget(0);
+    p.poll(&mut gh, ms(T0) + 120_000);
+    let row = p.to_json()["state"]["example/app"]["open_prs"][0].clone();
+    assert!(row.get("ci").is_none() && row.get("review").is_none());
+    // a closed pull request is gone
+    gh.set("example/app", json!([]), json!([]), json!([]));
+    p.poll(&mut gh, ms(T0) + 180_000);
+    assert!(p.state["example/app"].pr_facts.is_empty());
+}
+
+#[test]
+fn a_running_workflow_on_the_commit_keeps_green_pending() {
+    let cfg = RepoCfg::new("example/app", "core");
+    let mut gh = Fake::default();
+    let mut going = run(9, "work", "in_progress", None, T0);
+    going["head_sha"] = json!(SHA);
+    gh.set(
+        "example/app",
+        json!([own_pr(4, SHA)]),
+        json!([going]),
+        json!([]),
+    );
+    gh.put(
+        cfg.check_runs_path(SHA),
+        checks_body(vec![check("quick", SHA, Some("success"))]),
+    );
+    let mut p = Periscope::new(vec![cfg]);
+    p.set_detail_budget(10);
+    p.poll(&mut gh, ms(T0));
+    assert_eq!(
+        p.to_json()["state"]["example/app"]["open_prs"][0]["ci"],
+        "pending"
+    );
+}
+
+#[cfg(feature = "service")]
+#[test]
+fn detail_reads_stay_under_the_rate_cap() {
+    let cfg = crate::config::Config::parse(
+        "state_dir = \"/x\"\ntoken_file = \"/x/t\"\n[repos]\n\"example/app\" = \"core\"\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.detail_budget(), crate::config::MAX_DETAIL_READS);
+    assert_eq!(cfg.detail_budget_for(0), 0);
+}

@@ -1,6 +1,6 @@
 ---
 name: capture
-description: Says what to record in FlynnOS and as which kind (decision, open loop, checkpoint, idea, ticket), in the same session and with Flynn's words kept exact, and how to name a record's permanent link in a reply. Use whenever Flynn says something about his systems, when you promise to do something later, and when you notice an idea, a gap or tool friction.
+description: Says what to record in FlynnOS and as which kind (decision, open loop, idea, ticket), in the same session and with Flynn's words kept exact, and how to name a record's permanent link in a reply. Use whenever Flynn says something about his systems, when you promise to do something later, and when you notice an idea, a gap or tool friction.
 metadata:
   flynnos-catalogue: desk worker
 ---
@@ -16,7 +16,9 @@ Everything Flynn says about FlynnOS is captured into FlynnOS in the same session
 |---|---|---|
 | A choice Flynn made, asked or turned down | `decision` (`F-n`), his exact words kept apart from your reading | see `decision-round` |
 | Something owed: "I'll do that later", a question awaiting a reply, a thing to check | `open_loop` (`OL-n`), with `owes` and the item it is about | `plan` create, or `apply` ops |
-| Where work stands at a milestone | `checkpoint` (`CP-n`), append-only | see `checkpoint-and-handoff` |
+| Where work stands | nothing extra: status is drawn from the record, no checkpoints (RL-93) | keep the ticket current |
+| Work passed to another agent or session | a work order (`handoff`, `CP-n`) | see `checkpoint-and-handoff` |
+| You stop and are waiting | `release` with a typed wait | see `work-ticket` |
 | A thought, a possible feature, "what if" | `idea` (`FT-n`) | `{"op":"capture","subject":"..."}` through `apply`, no plan needed |
 | Work to be done (bug, task, chore) | a ticket with category, 2+ tags, priority, parent epic and a why-body (RL-25) | `capture` with `kind`, or `create` |
 | A note on an existing item | a comment | `comment`, never locked |

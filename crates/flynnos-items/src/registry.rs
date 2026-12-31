@@ -154,6 +154,15 @@ impl Schema for Registry {
             .map(|p| p.validate(kind, fields, path))
             .unwrap_or_default()
     }
+    fn waives(&self, kind: &KindSpec, field: &str, fields: &FieldMap) -> bool {
+        self.plugin_of(kind)
+            .is_some_and(|p| p.waives(kind, field, fields))
+    }
+    fn validate_set(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        self.plugin_of(kind)
+            .map(|p| p.validate_set(kind, fields, path))
+            .unwrap_or_default()
+    }
     fn text_key(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.text_key(kind, fields)
     }
@@ -455,7 +464,10 @@ fn shape(t: &crate::schema::FieldType) -> String {
         T::Slug => "slug".into(),
         T::When => "date or datetime".into(),
         T::Money => "{amount,currency}".into(),
-        T::Checklist { max_items } => format!("list<={max_items} of {{text<=200,done:bool}}"),
+        T::Checklist { max_items } => format!(
+            "list<={max_items} of {{text<=200,done:bool,check?:merged|live|ci_green:<n>|kora_quiet:<kind>:<days>,due?:date,how?:{},ref?:text<=200}}",
+            crate::schema::HOWS.join("|")
+        ),
         T::Ref { namespaces } => format!("id {}", namespaces.join("|")),
         T::Object { fields } => {
             let f: Vec<String> = fields

@@ -22,6 +22,7 @@ pub mod gem;
 pub mod kinds;
 pub mod ops;
 pub mod rules;
+pub mod standing;
 
 use computed::{DayFn, Weights};
 use flynnos_items::ids::display;

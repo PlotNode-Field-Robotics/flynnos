@@ -6,7 +6,7 @@ Call brief first (session missing or stale); the briefing is embedded below. Ack
 DISC:5 · session:5 · retractions:1 · safe:no · ack:r:4:FT-1 · gate:refused(ack_safety) · call brief
 ---
 Applied: 1 operation(s), 1 item(s) written.
-{"data":{"ledger":{"first_seq":7,"head":"57000d454616","receipt":"rc-3","records":3},"receipt":{"record_hash":"57000d45461604e34f3a034216dacb9bd1b157bce3fbc736fcc67485fa12029b","seq_first":7,"seq_last":9,"tree_size":10},"undo":{"op":"undo","receipt":"rc-3","tool":"plan","within_s":900}},"mws":{"applied_count":1,"changed":["/fields/subject"],"items":[{"id":"FT-2","outcome":"applied","version":"v:2"}],"operation":"apply","outcome":"applied","read_with":{"arguments":{"ids":["FT-2"],"view":"work"},"tool":"get"},"repeat":"same_key","shape":"write-result/0.2"}}
+{"data":{"ledger":{"first_seq":7,"head":"160b458be494","receipt":"rc-3","records":3},"receipt":{"record_hash":"160b458be4945e2e3d2bfca52ce37732ed3dfbe6c32da61c4652f069e5f122f0","seq_first":7,"seq_last":9,"tree_size":10},"undo":{"op":"undo","receipt":"rc-3","tool":"plan","within_s":900}},"mws":{"applied_count":1,"changed":["/fields/subject"],"items":[{"id":"FT-2","outcome":"applied","version":"v:2"}],"operation":"apply","outcome":"applied","read_with":{"arguments":{"ids":["FT-2"],"view":"work"},"tool":"get"},"repeat":"same_key","shape":"write-result/0.2"}}
 Warning: RL-77, no model on record: pass model on brief: brief {"mode":"session","session":"s-1-0123","model":"<your model id>"}
 DISC:8 · session:5 · retractions:1 · safe:no · ack:r:4:FT-1 · call brief
 ---
@@ -14,6 +14,6 @@ DISC:8 · session:5 · retractions:1 · safe:no · ack:r:4:FT-1 · call brief
 DISC:8 · session:8 · retractions:0 · safe:yes
 ---
 Applied: 1 operation(s), 1 item(s) written.
-{"data":{"ledger":{"first_seq":10,"head":"2e07d4d78f7c","receipt":"rc-4","records":3},"receipt":{"record_hash":"2e07d4d78f7c1b76fb8fbf37316c4825c66fda59ae2f1dcc16fe9214e7e0060a","seq_first":10,"seq_last":12,"tree_size":13},"undo":{"op":"undo","receipt":"rc-4","tool":"plan","within_s":900}},"mws":{"applied_count":1,"changed":["/fields/subject"],"items":[{"id":"FT-1","outcome":"applied","version":"v:3"}],"operation":"apply","outcome":"applied","read_with":{"arguments":{"ids":["FT-1"],"view":"work"},"tool":"get"},"repeat":"same_key","shape":"write-result/0.2"}}
+{"data":{"ledger":{"first_seq":10,"head":"4394c95f7761","receipt":"rc-4","records":3},"receipt":{"record_hash":"4394c95f77614ac629d2e87453b544b050737f85347c1ed6362df0a253090130","seq_first":10,"seq_last":12,"tree_size":13},"undo":{"op":"undo","receipt":"rc-4","tool":"plan","within_s":900}},"mws":{"applied_count":1,"changed":["/fields/subject"],"items":[{"id":"FT-1","outcome":"applied","version":"v:3"}],"operation":"apply","outcome":"applied","read_with":{"arguments":{"ids":["FT-1"],"view":"work"},"tool":"get"},"repeat":"same_key","shape":"write-result/0.2"}}
 Warning: RL-77, no model on record: pass model on brief: brief {"mode":"session","session":"s-1-0123","model":"<your model id>"}
 DISC:11 · session:8 · retractions:0 · safe:yes
