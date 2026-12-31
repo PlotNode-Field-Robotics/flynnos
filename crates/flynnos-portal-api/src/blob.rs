@@ -361,6 +361,13 @@ pub(crate) async fn blob(State(s): State<ApiState>, req: Request) -> Response {
                 {
                     Ok(PageAnswer::Png { png, pages }) => {
                         let mut r = variant_reply(png);
+                        // a loose file is never kept, its page pictures included
+                        if loose {
+                            r.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                HeaderValue::from_static("private, no-store"),
+                            );
+                        }
                         if r.status() == StatusCode::OK
                             && let Ok(v) = HeaderValue::from_str(&pages.to_string())
                         {

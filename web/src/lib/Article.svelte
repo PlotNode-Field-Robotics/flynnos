@@ -555,7 +555,10 @@
                     {#if f.caption}<span class="cap">{f.caption}</span>{/if}
                     {#if hex}
                       {@const kind = viewKind(f.mime, f.name, f.size)}
-                      {#if kind === 'text' || kind === 'markdown'}<LooseView {hex} name={f.name} {kind} attached />{/if}
+                      {#if kind === 'text' || kind === 'markdown'}
+                        <!-- a new version of the same name is a new viewer: never the old words -->
+                        {#key hex}<LooseView {hex} name={f.name} {kind} attached />{/key}
+                      {/if}
                     {/if}
                     {#if hex && isPdf(f)}<button type="button" class="linkish read" data-testid="pdf-read" onclick={() => openPdf(f)}>Read it here</button>{/if}
                     <span class="hint">
@@ -1145,6 +1148,12 @@
     gap: var(--sp-3);
     padding: var(--sp-2) var(--sp-3);
     max-width: none;
+    min-width: 0;
+  }
+
+  /* an opened file takes the whole row, not one narrow card of it */
+  .file:has(:global([data-testid='loose-view'])) {
+    grid-column: 1 / -1;
   }
 
   /* the phone bar: only on a phone-sized screen, fixed at the bottom */
