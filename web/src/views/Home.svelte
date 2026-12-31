@@ -547,4 +547,10 @@
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
   }
+
+  /* an id is one word: never "FT-" on one line and the number on the next */
+  a.mono,
+  .rows .mono {
+    white-space: nowrap;
+  }
 </style>

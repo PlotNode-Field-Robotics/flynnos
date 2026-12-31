@@ -56,7 +56,7 @@ test('a saved menu order keeps its order and hidden entries, and gains Work and 
   });
   await openShell(page);
   const more = (await openMenu(page)).getByRole('list', { name: 'More' });
-  await expect(more.getByRole('link')).toHaveText(['Recent changes', 'Devices', 'Guides', 'GitHub', 'All screens', 'Work', 'Review']);
+  await expect(more.getByRole('link')).toHaveText(['Recent changes', 'Devices', 'Guides', 'GitHub', 'All screens', 'Work', 'Now', 'Review', 'Kora']);
 });
 
 test('Tickets, Codex, GEM and Notes open their screens', async ({ page }) => {

@@ -10,6 +10,7 @@ import { approvalHref } from './approvals';
 import { light } from './light.svelte';
 import { needs } from './needs.svelte';
 import { isCleared } from './noticeClear.svelte';
+import { proposalWords, RULES_HASH } from './proposal';
 import { hrefFor, itemHref } from './router.svelte';
 import type { NeedsRow } from './types';
 
@@ -28,6 +29,8 @@ export interface Notice {
   open: { item: string } | { view: string } | 'page';
   /** The waiting item itself, for the rows he can act on (FT-2022). */
   item?: NeedsRow;
+  /** A row that cannot be cleared: it goes when what it names is decided. */
+  fixed?: boolean;
 }
 
 /** Every waiting thing, one row each: approvals first, then items waiting on Flynn, then machines. */
@@ -42,6 +45,10 @@ export function notices(): Notice[] {
       open: 'page',
     });
   }
+  const proposals = light.digest?.proposals;
+  if (proposals) {
+    rows.push({ key: 'proposals', title: proposalWords(proposals), detail: '', href: hrefFor('home') + RULES_HASH, open: { view: 'home' }, fixed: true });
+  }
   const waiting = light.digest?.needs_flynn;
   for (const r of waiting?.rows ?? []) {
     rows.push({
@@ -53,7 +60,7 @@ export function notices(): Notice[] {
       open: { item: r.id },
     });
   }
-  const more = (waiting?.total ?? 0) - (waiting?.rows.length ?? 0);
+  const more = unlisted(waiting);
   if (more > 0) {
     rows.push({
       key: 'item:more',
@@ -88,6 +95,11 @@ export function notices(): Notice[] {
   return rows;
 }
 
+/** What the digest counts but does not list. Its total leaves out the cleared rows. */
+function unlisted(waiting: { total: number; rows: NeedsRow[] } | undefined): number {
+  return Math.max(0, (waiting?.total ?? 0) - (waiting?.rows.filter((r) => !r.cleared).length ?? 0));
+}
+
 /** What the list says with no rows: nothing waits only when the last look really read both answers. */
 export function noRowsText(): string {
   if (light.failed) return 'Could not check. Something may be waiting.';
@@ -97,14 +109,11 @@ export function noRowsText(): string {
 
 /**
  * The number on the bell and in the tab title: the rows not cleared, counting
- * the ones the digest names but does not list unless "more" was cleared. What
- * waits on him is counted elsewhere (Home, the ticket list) and is not touched.
+ * the ones the digest names but does not list unless "more" was cleared.
  */
 export function noticeCount(): number {
-  const waiting = light.digest?.needs_flynn;
   const rows = notices().filter((n) => !isCleared(n));
   const listed = rows.filter((n) => n.key !== 'item:more').length;
   const more = rows.length > listed;
-  const unlisted = more ? Math.max(0, (waiting?.total ?? 0) - (waiting?.rows.length ?? 0)) : 0;
-  return listed + unlisted;
+  return listed + (more ? unlisted(light.digest?.needs_flynn) : 0);
 }

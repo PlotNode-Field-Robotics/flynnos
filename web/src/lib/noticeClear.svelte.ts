@@ -1,6 +1,6 @@
-// Clearing a notice (FT-2022): it leaves the list and nothing else happens.
-// The ticket is not closed, put off or edited, and every count keeps counting
-// it. For a waiting item the server keeps it (a `mark_seen` marker at the
+// Clearing a notice (FT-2022): it leaves the list and the ticket is not
+// closed, put off or edited. It no longer counts as waiting on him until the
+// item changes or gets a comment (crates/flynnos-mcp waiting.rs). For a waiting item the server keeps it (a `mark_seen` marker at the
 // version shown, so it is the same on every device and a later change shows it
 // again). A marker only moves forward, so it is written after the time for an
 // Undo, and is kept here until then so that a reload does not lose it. A row
@@ -100,7 +100,12 @@ export async function commit() {
   const env: CommandEnvelope = { v: 1, mode: 'apply', ops: [op], idempotency_key: `bell-clear-${crypto.randomUUID()}` };
   try {
     await confirmed(postJson<unknown>('/command', env));
-    for (const r of light.digest?.needs_flynn.rows ?? []) if (items[r.id] === r.v && comments[r.id] === (r.comment_no ?? 0)) r.cleared = true;
+    const w = light.digest?.needs_flynn;
+    for (const r of w?.rows ?? []) {
+      if (!w || r.cleared || items[r.id] !== r.v || comments[r.id] !== (r.comment_no ?? 0)) continue;
+      r.cleared = true;
+      w.total -= 1;
+    }
   } catch (e) {
     cleared.failed = `Not cleared. ${failText(e)}`;
     void reloadLight();

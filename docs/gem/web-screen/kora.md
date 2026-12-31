@@ -9,7 +9,7 @@ spec_hash: b65641d600b8dfbf
 
 Address: `/kora`
 
-Kora is the watcher of your devices. This page lists the problems she has open, and shows problems only: it does not say how every device is doing. A phone notice from her opens the one it is about. Open the page from All screens.
+Kora is the watcher of your devices. This page lists the problems she has open, and shows problems only: it does not say how every device is doing. A phone notice from her opens the one it is about. Open the page from Kora under More in the side menu.
 
 ## What you can do
 

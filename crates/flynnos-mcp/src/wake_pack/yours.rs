@@ -142,6 +142,7 @@ mod tests {
                     since: None,
                     resumed,
                     budget: 1500,
+                    marks: &Default::default(),
                 };
                 part(&core, &cx)
             })

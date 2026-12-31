@@ -326,6 +326,7 @@ pub(super) mod tests {
                 since: None,
                 resumed: false,
                 budget: 1500,
+                marks: &Default::default(),
             })
         })
     }

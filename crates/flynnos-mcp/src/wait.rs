@@ -573,6 +573,30 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<Stated> {
     stated(other, since, 0)
 }
 
+/// Is `ticket` released with a typed wait on Flynn that still stands, and
+/// that names no question (a question is listed for itself)? Only a typed
+/// wait has a `then`.
+pub(crate) fn typed_on_flynn(v: &View, ticket: u64) -> bool {
+    let Some(it) = v
+        .items
+        .get(&ticket)
+        .filter(|i| i.closed.is_none() && !i.voided)
+    else {
+        return false;
+    };
+    let Some(Stated { wake, seq, .. }) = recorded(v, ticket, it) else {
+        return false;
+    };
+    let names_question = item_id(&wake.reff)
+        .and_then(|i| v.items.get(&i))
+        .is_some_and(|q| q.kind == "question");
+    wake.on == On::Flynn
+        && !wake.then.is_empty()
+        && !names_question
+        && open_asks(v, ticket).is_empty()
+        && !answered(v, ticket, seq)
+}
+
 /// The ticket's wait, its state and since when (ms). `None`: no wait.
 ///
 /// The newer of the typed or `WAKE:` wait of its last release and a `WAKE:`

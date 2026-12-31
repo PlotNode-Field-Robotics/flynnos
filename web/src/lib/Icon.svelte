@@ -46,6 +46,10 @@
     note: 'M5 5h14v10l-4 4H5zM15 19v-4h4M8 9h8M8 12h5',
     trash: 'M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6',
     dot: 'M12 12h.01',
+    // a clock: what is happening now
+    now: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM12 8v4l3 2',
+    // a pulse: what is wrong on the devices
+    kora: 'M3 12h4l2.5-6 5 12 2.5-6h4',
   };
 </script>
 

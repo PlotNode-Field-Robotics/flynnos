@@ -5,6 +5,11 @@
   "label": "Kora",
   "hint": "What is wrong on your devices, and what to do",
   "component": "Kora",
-  "under": "more",
-  "show": "refused"
+  "show": "refused",
+  "menu": {
+    "key": "kora",
+    "icon": "kora",
+    "group": "more",
+    "order": 37
+  }
 }

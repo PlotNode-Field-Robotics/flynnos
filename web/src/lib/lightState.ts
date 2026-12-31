@@ -42,7 +42,8 @@ const DEVICE_DOWN = new Set(['down', 'key_failed']);
 const DEVICE_OLD = new Set(['stale', 'updating']);
 
 export function deriveLight(i: LightInput): Light {
-  const waiting = i.digest?.needs_flynn.total ?? 0;
+  // the rules and procedures that wait for his yes are one row
+  const waiting = (i.digest?.needs_flynn.total ?? 0) + (i.digest?.proposals ? 1 : 0);
   const arcadeNeeds = i.health?.arcade.state === 'needs';
   const devices = i.health?.devices.targets ?? [];
   const down = devices.filter((d) => DEVICE_DOWN.has(d.state));
@@ -50,7 +51,7 @@ export function deriveLight(i: LightInput): Light {
   const devicesDown = downNames.length;
   const downRecords = devicesDown > 0 && down.every((d) => d.id.startsWith('DV-'));
   // one with a question waiting is already in `waiting`: counted once
-  const asked = down.filter((d) => i.digest?.needs_flynn.rows.some((r) => r.title?.endsWith(`(up:${d.id})`))).length;
+  const asked = down.filter((d) => i.digest?.needs_flynn.rows.some((r) => !r.cleared && r.title?.endsWith(`(up:${d.id})`))).length;
   const count = waiting + (arcadeNeeds ? 1 : 0) + devicesDown - asked;
   const old = i.failed || (i.okAt !== null && i.now - i.okAt > OLD_MS);
   const base = { count, waiting, devicesDown, downNames, downRecords, arcadeNeeds, old };

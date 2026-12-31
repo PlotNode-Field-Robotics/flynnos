@@ -70,6 +70,7 @@ mod tv;
 pub mod validate;
 pub mod view;
 pub mod wait;
+pub mod waiting;
 pub mod wake;
 pub mod wake_pack;
 mod work_order;

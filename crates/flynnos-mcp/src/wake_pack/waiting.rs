@@ -24,7 +24,7 @@ where
         return None;
     }
     // needs lane 3B
-    let board = board_of(core, cx.v, cx.now);
+    let board = board_of(core, cx.v, cx.now, cx.marks);
     let theirs = &board["waiting_on_you"];
     // item -> (title, how many open tickets the answer frees)
     let mut rows: BTreeMap<String, (String, u64)> = theirs["rows"]
