@@ -16,6 +16,7 @@ use flynnos_items::ids::{display, make_id};
 use flynnos_items::model::{Event, HIDDEN_KINDS, ItemState, View, ref_of_id};
 use flynnos_periscope::{EventKind, Periscope};
 use flynnos_platform::HomeZone;
+use flynnos_tickets::computed::waits_on_owner;
 use flynnos_tron::Principal;
 use flynnos_tron::interim::reach::{job_in, parse_job};
 use rmcp::model::CallToolResult;
@@ -451,10 +452,9 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<(Wake, i64)> {
             _ => false,
         })
         .map_or(it.updated.t, |h| h.meta.t);
-    let owner = waiting_on.is_some_and(|w| {
-        let first: String = w.chars().take_while(|c| c.is_alphabetic()).collect();
-        first.eq_ignore_ascii_case("owner") || first.eq_ignore_ascii_case("flynn")
-    });
+    // the tickets' own meaning of needs-Flynn, whatever the status; a parked
+    // idea only says what would bring it back (FT-2022)
+    let owner = waits_on_owner(it) && !(it.kind == "idea" && text("status") == Some("parked"));
     if owner {
         return Some((derived(On::Flynn, String::new()), since));
     }
@@ -474,7 +474,8 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<(Wake, i64)> {
 /// The ticket's wait, its state and since when (ms). `None`: no wait.
 ///
 /// In order: the typed or `WAKE:` wait of its last release, a `WAKE:` in its
-/// last comment, an open question blocking it, `waiting_on`, an open blocker.
+/// last comment, an open question blocking it, `waiting_on` naming Flynn, an
+/// open blocker, any other `waiting_on` of a waiting ticket.
 /// A closed ticket waits for nothing.
 pub fn wait_of(v: &View, cx: &WaitCx<'_>, ticket: u64) -> Option<(Wake, WaitState, i64)> {
     let it = v
