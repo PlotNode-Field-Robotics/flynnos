@@ -4,6 +4,7 @@
 //! characters, or a procedure with a file that cannot be shown in full, is
 //! sent as `blocked`, the same things `owner show` warns about.
 
+use crate::owner::RECORD_FIELDS;
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, ItemState, View};
 use flynnos_items::plan::parse_id;
@@ -16,6 +17,7 @@ const RULE: &str = "rule";
 const PROCEDURE: &str = "procedure";
 /// The most records the waiting list carries.
 const MAX_WAITING: usize = 25;
+const HIDDEN: &str = "It holds hidden characters, shown as <U+XXXX>. Do not confirm it.";
 
 fn text<'a>(it: &'a ItemState, f: &str) -> Option<&'a str> {
     it.fields.get(f).and_then(Value::as_str)
@@ -59,21 +61,55 @@ fn earlier_text(it: &ItemState) -> Option<String> {
     })
 }
 
+/// `text` with hidden characters written out, a leading byte-order mark too
+/// (`visible` lets that one pass), and whether there was one.
+fn seen(text: &str) -> (String, bool) {
+    let (mut out, mut any) = visible(text);
+    if text.starts_with('\u{feff}') {
+        out.insert_str(0, "<U+FEFF>");
+        any = true;
+    }
+    (out, any)
+}
+
+/// A field as it is read: a list joined, hidden characters written out.
+fn read_as(value: &Value) -> (String, bool) {
+    let one = |v: &Value| v.as_str().map_or_else(|| seen(&v.to_string()), seen);
+    let Some(list) = value.as_array() else {
+        return one(value);
+    };
+    let (parts, any): (Vec<String>, Vec<bool>) = list.iter().map(one).unzip();
+    (parts.join(", "), any.contains(&true))
+}
+
+/// Every field `owner show` prints ([`RECORD_FIELDS`]) but the text, which
+/// the card shows apart, and whether one holds a hidden character. A record
+/// with no `goes_live` goes live on the confirm, and the card says so.
+fn card_fields<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> (Vec<Value>, bool) {
+    let on_confirm = json!("on_confirm");
+    let mut hidden = false;
+    let fields = RECORD_FIELDS
+        .iter()
+        .filter(|f| **f != "text")
+        .filter_map(|f| {
+            let value = get(f).or((*f == "goes_live").then_some(&on_confirm))?;
+            let (value, any) = read_as(value);
+            hidden |= any;
+            Some(json!({"name": f, "value": value}))
+        })
+        .collect();
+    (fields, hidden)
+}
+
 /// A proposed rule as it is read before the yes.
 fn rule(v: &View, schema: &dyn Schema, it: &ItemState) -> Value {
-    let mut hidden = false;
+    let (fields, mut hidden) = card_fields(|f| it.fields.get(f));
     let mut shown = |f: &str| {
-        let (s, any) = visible(text(it, f).unwrap_or(""));
+        let (s, any) = seen(text(it, f).unwrap_or(""));
         hidden |= any;
         s
     };
-    let (code, said, strength, scope, sources) = (
-        shown("code"),
-        shown("text"),
-        shown("strength"),
-        shown("scope"),
-        shown("sources"),
-    );
+    let (code, said, sources) = (shown("code"), shown("text"), shown("sources"));
     let replaces: Vec<Value> = replaced_ids(&said)
         .iter()
         .filter_map(|id| parse_id(schema, id).ok())
@@ -87,12 +123,11 @@ fn rule(v: &View, schema: &dyn Schema, it: &ItemState) -> Value {
     let confirmed_before = it.fields.contains_key("confirmed_hash");
     json!({
         "kind": RULE, "id": display(it.id), "v": format!("v:{}", it.version),
-        "code": code, "text": said, "strength": strength, "scope": scope, "sources": sources,
-        "decisions": it.fields.get("decisions"),
+        "code": code, "text": said, "fields": fields, "sources": sources,
         "replaces": replaces,
         "earlier_text": earlier_text(it),
         "rejectable": !confirmed_before,
-        "blocked": hidden.then_some("It holds hidden characters, shown as <U+XXXX>. Do not confirm it."),
+        "blocked": hidden.then_some(HIDDEN),
     })
 }
 
@@ -138,10 +173,21 @@ fn procedure(v: &View, schema: &dyn Schema, blobs: &Path, it: &ItemState) -> Val
                 "files": files_of(v, schema, blobs, &display(o.id)).0})
         })
         .collect();
+    // the digest covers the focus too, so he reads it before the yes
+    let (focus_on, hidden): (Vec<String>, Vec<bool>) = it
+        .fields
+        .get("focus_on")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(read_as)
+        .unzip();
+    let blocked = blocked.or(hidden.contains(&true).then_some(HIDDEN));
     json!({
         "kind": PROCEDURE, "id": display(it.id), "v": format!("v:{}", it.version),
         "name": visible(name).0, "version": it.fields.get("version"),
-        "digest": text(it, "digest"), "files": files, "replaces": replaces,
+        "digest": text(it, "digest"), "focus_on": focus_on,
+        "files": files, "replaces": replaces,
         "rejectable": !it.fields.contains_key("confirmed_hash"),
         "blocked": blocked,
     })
@@ -188,7 +234,7 @@ pub(crate) fn waiting(v: &View, schema: &dyn Schema) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::replaced_ids;
+    use super::*;
 
     #[test]
     fn replaced_ids_are_those_of_the_sentence_that_says_replaces() {
@@ -198,5 +244,39 @@ mod tests {
             ["RL-1", "RL-2"]
         );
         assert!(replaced_ids("Keep RL-4 in mind.").is_empty());
+    }
+
+    /// A field added to what `owner show` prints is on the card too.
+    #[test]
+    fn every_field_owner_show_prints_is_on_the_card() {
+        let record: serde_json::Map<String, Value> = RECORD_FIELDS
+            .iter()
+            .map(|f| ((*f).to_owned(), json!([format!("synthetic {f}"), "two"])))
+            .collect();
+        let (fields, hidden) = card_fields(|f| record.get(f));
+        assert!(!hidden);
+        for f in RECORD_FIELDS.iter().filter(|f| **f != "text") {
+            let value = format!("synthetic {f}, two");
+            assert!(
+                fields.contains(&json!({"name": f, "value": value})),
+                "{f} is not on the card: {fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_character_in_any_field_blocks_and_is_written_out() {
+        for f in RECORD_FIELDS.iter().filter(|f| **f != "text") {
+            for bad in ["F-1\u{e0041}", "\u{feff}F-1"] {
+                let value = json!(["F-069", bad]);
+                let (fields, hidden) = card_fields(|n| (n == *f).then_some(&value));
+                assert!(hidden, "{f}");
+                assert!(
+                    fields.iter().any(|x| {
+                        x["name"] == *f && x["value"].as_str().unwrap().contains("<U+")
+                    })
+                );
+            }
+        }
     }
 }

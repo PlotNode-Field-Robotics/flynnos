@@ -18,10 +18,11 @@ export interface Proposal {
   v: string;
   code?: string;
   text?: string;
-  strength?: string;
-  scope?: string;
+  /** Every other field the confirm covers, hidden characters written out. */
+  fields?: { name: string; value: string }[];
   sources?: string;
-  decisions?: string[];
+  /** A procedure: the work a brief names it for. */
+  focus_on?: string[];
   /** The text it had when it was last confirmed, for one edited since. */
   earlier_text?: string | null;
   name?: string;

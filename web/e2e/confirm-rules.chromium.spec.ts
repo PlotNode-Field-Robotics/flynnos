@@ -10,10 +10,13 @@ const rule = (n: number) => ({
   kind: 'rule',
   id: `RL-${900 + n}`,
   v: 'v:1',
-  code: `ZZ-00${n}`,
   text: `Synthetic rule ${n}: keep the made-up lamp off. Replaces RL-90${n + 5}.`,
-  strength: 'should',
-  scope: 'all',
+  fields: [
+    { name: 'code', value: `ZZ-00${n}` },
+    { name: 'decisions', value: 'F-900.1' },
+    { name: 'goes_live', value: 'on_switch' },
+    { name: 'applies_to', value: 'op:close' },
+  ],
   replaces: [{ id: `RL-90${n + 5}`, state: 'live', text: `Older synthetic rule ${n}.` }],
   rejectable: true,
 });
@@ -56,6 +59,11 @@ test('the page of a proposed rule shows it in full and confirms it', async ({ pa
   const card = page.getByTestId('proposal');
   await expect(card.getByTestId('proposal-text')).toHaveText(rule(1).text);
   await expect(card).toContainText('Older synthetic rule 1.');
+  // every field the yes covers, one the page has no name for too
+  const fields = card.getByTestId('proposal-fields');
+  for (const s of ['ZZ-001', 'F-900.1', 'at the switch, not on your yes', 'applies to', 'op:close']) await expect(fields).toContainText(s);
+  await expect(card.getByRole('heading', { name: 'It says it replaces' })).toBeVisible();
+  await expect(card).toContainText('Your yes does not retire RL-906. It stays live beside this one.');
   await card.getByRole('button', { name: 'Confirm with Face ID / Touch ID' }).click();
   await expect(card).toHaveCount(0);
   expect(state.ownerApplied).toEqual([op(1)]);

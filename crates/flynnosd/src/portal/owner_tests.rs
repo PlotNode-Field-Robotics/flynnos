@@ -1482,3 +1482,38 @@ fn a_fresh_passkey_rejects_a_proposed_rule_and_not_a_confirmed_one() {
     let again = t.cmds.owner_plan(&t.stamp(), &t.cred(), t.env(reject(&t)));
     assert!(again.is_err(), "nothing left to reject");
 }
+
+/// FT-483: the card holds what the confirm covers: when the rule goes live,
+/// and the decisions with hidden characters written out, which blocks it.
+#[test]
+fn the_card_of_a_proposed_rule_shows_when_it_goes_live_and_what_is_hidden() {
+    use crate::portal_item::StoreItem;
+    use flynnos_portal_api::{ItemAnswer, ItemSource};
+    let t = rig();
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let ops = json!([{"op":"create","kind":"rule","fields":{"code":"RULE-Z-05","group":"S",
+        "text":"Synthetic text.","strength":"should","scope":"all",
+        "goes_live":"on_switch","decisions":["F-069.3\u{e0041}"]}}]);
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, "k-rule-card").unwrap();
+    let id = tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "rule").unwrap();
+        flynnos_items::ids::display(it.id)
+    });
+    let ItemAnswer::Found(page) = StoreItem::new(tron.reader()).item(&id) else {
+        panic!("{id} has no page");
+    };
+    let card = &page["proposal"];
+    let fields = card["fields"].as_array().unwrap();
+    for (name, value) in [
+        ("goes_live", "on_switch"),
+        ("decisions", "F-069.3<U+E0041>"),
+    ] {
+        assert!(
+            fields.contains(&json!({"name": name, "value": value})),
+            "{card}"
+        );
+    }
+    assert!(card["blocked"].is_string(), "{card}");
+}
