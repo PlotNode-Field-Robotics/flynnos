@@ -185,6 +185,8 @@ pub struct ApiState {
     pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
     /// Slots for downloads in flight (a download holds one until it ends).
     pub(crate) blob_slots: Arc<Semaphore>,
+    /// Places in the short line for a download slot.
+    pub(crate) blob_waiters: Arc<Semaphore>,
     /// Where `POST /api/v1/upload` stores a file (`None`: 501 after the gate).
     pub(crate) uploads: Option<Arc<dyn crate::upload::UploadSink>>,
     /// Slots for uploads in flight (one is held until the file is stored).
@@ -241,6 +243,7 @@ impl ApiState {
             items: None,
             blobs: None,
             blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
+            blob_waiters: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_WAITERS)),
             uploads: None,
             upload_slots: Arc::new(Semaphore::new(crate::upload::MAX_UPLOADS)),
             review: None,

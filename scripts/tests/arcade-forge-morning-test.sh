@@ -64,7 +64,15 @@ while IFS= read -r line; do
     tools/call)
       name=$(jq -r '.params.name' <<< "$line")
       args=$(jq -c '.params.arguments' <<< "$line")
+      echo "$name $(jq -r '.session // "-"' <<< "$args")" >> "$FAKE_DB/tool_calls"
+      # the freshness gate refusing once: nothing is applied
+      if [ "$name" = apply ] && [ -f "$FAKE_DB/stale_once" ]; then
+        rm "$FAKE_DB/stale_once"
+        jq -nc --argjson id "$id" '{jsonrpc: "2.0", id: $id, result: {isError: true, structuredContent: {error: {code: "orient_required"}}, content: [{type: "text", text: "Call brief first"}]}}'
+        continue
+      fi
       case "$name" in
+        brief) reply "$id" '{"session":"s-1-test"}' ;;
         find)
           if [ "$(jq -r '.queries[0].kinds[0] // ""' <<< "$args")" = status_update ]; then
             t=$(jq -r '.queries[0].text' <<< "$args")
@@ -179,6 +187,16 @@ find_of() { # key kind [count of flaky]
     count: $c, of: $o, first_round: "r202612190000-1111111", last_round: "r202612190000-1111111", flaky: $fl}'
 }
 
+# refused as not oriented: one more brief, then the same call, and it is written
+mkdir -p "$w/db" && : > "$w/db/stale_once"
+note 2026-12-18 '["stale-key"]' "[$(find_of stale-key new)]"
+out=$(run 2>&1) || no "a run refused once as not oriented should succeed: $out"
+grep -q 'apply: orient_required; calling brief again' <<< "$out" || no "the refusal was not said"
+[ "$(grep -c '^brief ' "$w/db/tool_calls")" -eq 2 ] || no "brief was not called once more"
+[ "$(tickets)" -eq 1 ] || no "the retried write did not go in (have $(tickets))"
+rm -rf "$w/db" "$w/state" "$w/calls"
+mkdir -p "$w/state" "$w/db"
+
 # night 1: two new finds (a regression and a plain one), three open keys
 a=$(find_of alpha-key regression)
 b=$(find_of bravo-key new)
@@ -199,7 +217,10 @@ jq -e '.kind == "task"' "$(grep -l 'bravo-key' "$w/db"/tickets/*.json | head -n 
 ! jq -s -e 'any(.[]; .body | split("\n") | index("forge-key: evil-key") != null)' "$w/db"/tickets/*.json > /dev/null 2>&1 || no "outside text forged a forge-key line"
 # the door is the narrow one, as the agent forge, joining a running service
 grep -q -- '--agent forge' "$w/db/args" || no "the door is not the forge agent"
-grep -q -- '--allow-tools find,plan,apply --allow-ops create,comment --join' "$w/db/args" || no "the door is not narrow"
+# one brief, and its session on every call after it
+[ "$(head -n 1 "$w/db/tool_calls")" = "brief -" ] || no "brief was not the first call"
+! tail -n +2 "$w/db/tool_calls" | grep -qv ' s-1-test$' || no "a call went without the session"
+grep -q -- '--allow-tools brief,find,plan,apply --allow-ops create,comment --join' "$w/db/args" || no "the door is not narrow"
 # a long job waits for a service that restarts (FT-1630)
 grep -q -- '--join --join-wait 300$' "$w/db/args" || no "the door does not wait for a restart"
 ! grep -q 'owner\|--human' "$w/db/args" || no "the door must never be the owner"

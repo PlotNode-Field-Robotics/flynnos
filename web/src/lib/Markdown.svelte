@@ -116,7 +116,8 @@
       <!-- the text names a file that is not attached: said plainly, never a stand-in picture -->
       <span class="nofile">No picture named <span class="mono">{f.file}</span> is attached</span>
     {/if}
-    {#if f.caption}<figcaption>{f.caption}</figcaption>{/if}
+    <!-- a caption that only repeats the file's name says nothing -->
+    {#if f.caption && f.caption.toLowerCase() !== f.file.toLowerCase()}<figcaption>{f.caption}</figcaption>{/if}
   </figure>
 {/snippet}
 
