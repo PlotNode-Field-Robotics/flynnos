@@ -205,10 +205,9 @@ fn a_ledger_in_a_running_flynnosd_data_dir_is_refused() {
     let ledger = dir.join("disc.seg");
     // the client waits a few seconds for flynnosd's socket (it may be
     // starting), then says why it gave up
-    let o = finish_within(
-        cmd(&["--data", ledger.to_str().unwrap(), "--agent", "a"]),
-        std::time::Duration::from_secs(30),
-    );
+    let mut client = cmd(&["--data", ledger.to_str().unwrap(), "--agent", "a"]);
+    client.env("FLYNNOS_TEST_BUSY_PATIENCE_MS", "1000");
+    let o = finish_within(client, std::time::Duration::from_secs(30));
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "{err}");
     assert!(err.contains("flynnosd data dir"), "{err}");

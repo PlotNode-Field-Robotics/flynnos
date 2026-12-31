@@ -67,6 +67,19 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SOCKET_PATH: usize = 103;
 /// How long a client waits on a ledger that is locked with nobody serving it.
 const BUSY_PATIENCE: Duration = Duration::from_secs(5);
+
+/// [`BUSY_PATIENCE`]; a debug build lets a test shorten it, a release build
+/// reads nothing.
+fn busy_patience() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("FLYNNOS_TEST_BUSY_PATIENCE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    BUSY_PATIENCE
+}
 /// How often a client starts another hub while the ledger is held.
 const RESPAWN: Duration = Duration::from_secs(1);
 /// How long a client waits for the hub's answer to its hello (the hub
@@ -844,7 +857,7 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
                 }
             }
         }
-        let held = busy.is_some_and(|t| t.elapsed() >= BUSY_PATIENCE);
+        let held = busy.is_some_and(|t| t.elapsed() >= busy_patience());
         if Instant::now() >= deadline && for_flynnosd {
             return Err(format!(
                 "flynnosd did not answer on {} (it serves this data dir); check `systemctl status flynnosd`",
