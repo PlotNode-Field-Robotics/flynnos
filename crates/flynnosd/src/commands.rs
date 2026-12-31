@@ -14,6 +14,7 @@ use flynnos_platform::{DataLock, LockError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Everything resolved from flags, environment and the config file.
 pub struct Ctx {
@@ -174,6 +175,7 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
         }
         Command::Run => {
             let ctx = context(cli)?;
+            trim_memory(&ctx.config.memory);
             daemon::run(&ctx)?;
             Ok(0)
         }
@@ -213,6 +215,35 @@ fn dispatch(cli: &Cli) -> Result<u8, String> {
             crate::owner::run(&context_with_home(cli, crate::owner::sudo_home())?, o)
         }
     }
+}
+
+/// The service lives long: give freed memory back now and then (FT-1913).
+/// The first trim is a minute away, so `run` has set up the log by then.
+fn trim_memory(memory: &config::Memory) {
+    if !memory.trim {
+        return;
+    }
+    let every = Duration::from_secs(u64::from(memory.trim_every_s));
+    if let Err(e) = recognizer::alloc::trim_periodically(every, log_trim) {
+        logging::error(
+            "no memory trim thread, freed memory stays resident",
+            &[("reason", &e.to_string())],
+        );
+    }
+}
+
+fn log_trim(t: &recognizer::alloc::Trim) {
+    let mib = |b: Option<u64>| b.map_or("unknown".to_string(), |b| (b >> 20).to_string());
+    logging::info(
+        "memory trimmed",
+        &[
+            ("resident_before_mib", &mib(t.before.map(|r| r.total))),
+            ("resident_after_mib", &mib(t.after.map(|r| r.total))),
+            ("anon_before_mib", &mib(t.before.and_then(|r| r.anon))),
+            ("anon_after_mib", &mib(t.after.and_then(|r| r.anon))),
+            ("ms", &t.ms.to_string()),
+        ],
+    );
 }
 
 fn install(ctx: &Ctx, user: Option<&str>, start: bool) -> Result<u8, String> {

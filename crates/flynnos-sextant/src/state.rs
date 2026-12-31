@@ -117,6 +117,9 @@ struct State {
     /// When gate recording began (the `h` line); see [`Line::GateOn`].
     gate_since: Option<i64>,
     degraded: bool,
+    /// Why the last housekeeping run could not expire old day files; kept
+    /// until a run succeeds (a good append says nothing about this).
+    upkeep_error: Option<String>,
     /// Sessions already told they named no model (RL-77), since their last
     /// brief. Memory only: a restart says it once more.
     told_no_model: BTreeSet<String>,
@@ -402,18 +405,19 @@ impl Inner {
         if self.store.sync().is_err() {
             self.st.degraded = true;
         }
+        // a move that fails part way still moved some: counted in the archive
+        let held = self.archive.then(|| self.store.archive_totals().0);
         let expired = if self.archive {
             self.store.archive(now, self.retention_days)
         } else {
             self.store.prune(now, self.retention_days)
         };
-        let pruned = match expired {
-            Ok(n) => n,
-            Err(_) => {
-                self.st.degraded = true;
-                0
-            }
-        };
+        self.st.upkeep_error = expired.as_ref().err().map(ToString::to_string);
+        let pruned = expired.unwrap_or_else(|_| {
+            held.map_or(0, |n| {
+                self.store.archive_totals().0.saturating_sub(n) as usize
+            })
+        });
         self.drop_stale(now);
         self.carry_forward(now);
         self.carry_gate_on(now);
@@ -1062,9 +1066,16 @@ impl Sextant {
         u
     }
 
-    /// True while the last append failed (`health.why` store_degraded).
+    /// True while the last append failed, or old day files could not be
+    /// expired (`health.why` store_degraded).
     pub fn degraded(&self) -> bool {
-        self.lock().st.degraded
+        let g = self.lock();
+        g.st.degraded || g.st.upkeep_error.is_some()
+    }
+
+    /// Why old day files could not be expired, until a later run succeeds.
+    pub fn upkeep_error(&self) -> Option<String> {
+        self.lock().st.upkeep_error.clone()
     }
 
     /// What the orientation windows can be trusted for.

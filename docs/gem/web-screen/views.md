@@ -13,6 +13,7 @@ Tickets is where you see all your tickets at once. Kind here lists ticket kinds 
 
 ## What you can do
 
+- **Open it.** Choose Tickets in the side menu, or use the shortcut `g t`.
 - **See who made it.** Each row of the list, and the Made by column of the table, says who made the ticket, you or the agent's name.
 - **Find tickets.** Type in Search (press `/` to jump there). Every word must match the id, title, status or tags. The number beside the title is how many tickets are shown.
 - **Pick a lane.** The pills under the title are quick filters with counts: All, Needs you, Blocked or waiting, In progress, Ready and Backlog. Press one to keep only those tickets, and press it again to clear it. Needs you stays grey until the server says which tickets need you.

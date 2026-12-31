@@ -196,7 +196,14 @@ impl Collector {
             // the Knowledge Store is not built yet (F-034): say so, not null
             "knowledge": {"built": false},
             "collected_ms": self.collected_ms.iter().map(|(m, t)| (m.name().to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),
-            "service_limits": s.service_limits.as_ref().map(|l| l.json()),
+            "service_limits": s.service_limits.as_ref().map(|l| {
+                let mut v = l.json();
+                // the service's last periodic trim, once there was one
+                if let Some(t) = crate::alloc::last_trim() {
+                    v["memory"]["last_trim"] = t.json();
+                }
+                v
+            }),
             // what could not be read here is named, not made up
             "not_collected": NOT_COLLECTED.iter().copied()
                 .chain(s.service_limits.is_none().then_some("service_limits"))

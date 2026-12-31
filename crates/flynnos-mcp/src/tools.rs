@@ -279,13 +279,14 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "home_assistant",
             title: "Home Assistant",
-            description: "Everything in Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (with name: its arguments). do tool: run one. do ws: any WebSocket command, like trace/list, supervisor/api. do rest: \"GET /api/states\"; save an automation: \"POST /api/config/automation/config/<id>\". do card: add/replace/remove one dashboard card, name its url_path: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Example: {\"do\":\"ws\",\"name\":\"call_service\",\"args\":{\"domain\":\"light\",\"service\":\"turn_on\",\"target\":{\"entity_id\":\"light.porch\"}},\"why\":\"asked\"}. Saving overwrites: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
+            description: "Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (name: args). do tool: run one. do ws: trace/list, call_service (domain, service turn_on, target). do rest: \"GET /api/states\"; save: \"POST /api/config/automation/config/<id>\". do patch (that path, script, scene): change values: {\"edits\":[{\"at\":\"/actions/0/delay\",\"value\":5}]}; dry_run false saves. do card: add/replace/remove a card (name: url_path). Example: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Saves overwrite: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
             schema: obj(json!({
-                "do":{"enum":["tools","tool","ws","rest","card"]},
+                "do":{"enum":["tools","tool","ws","rest","card","patch"]},
                 "name":{"type":"string","maxLength":2000},
                 "args":{"type":"object"},
                 "why":{"type":"string","maxLength":200,"description":"Needed for changes."},
-                "match":{"type":"string","maxLength":120,"description":"Keep only list entries holding this text."},
+                "match":{"type":"string","maxLength":120,"description":"Keep entries with this text."},
+                "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Keep: /flow_id"},
                 "max_bytes":{"type":"integer"}
             }), vec!["do"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: true,

@@ -910,6 +910,10 @@ plugin = "linux-host"
 
 [device.ssh]
 host = "box.example"
+
+[memory]
+trim = false
+trim_every_s = 600
 "#;
 
 /// Every top-level key or table in `ALL_TABLES`.
@@ -930,6 +934,7 @@ const ALL_TOP: &[&str] = &[
     "sextant",
     "records",
     "custody",
+    "memory",
     "notify",
     "up",
     "target",
@@ -939,6 +944,7 @@ const ALL_TOP: &[&str] = &[
 /// What the migrated file must show for each table (also the dry run).
 const SHOWN: &[&str] = &[
     "[service.log]",
+    "[service.memory]",
     "[service.health]",
     "[service.store]",
     "[service.remote]",
