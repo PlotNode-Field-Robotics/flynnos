@@ -21,6 +21,7 @@ use flynnos_items::model::{ItemState, View};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::{KindSpec, is_sensitive};
 use flynnos_items::store::ItemReader;
+use flynnos_mcp::recall::mask_hidden_ids as mask;
 use flynnos_portal_api::{CommandReply, IndexPage, IndexQuery, IndexRow, ItemIndex, StatusCode};
 use flynnos_tickets::computed::lane_of;
 use flynnos_tickets::kinds::{CATEGORY_KIND, parent_code};
@@ -96,6 +97,8 @@ pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
         HIDDEN_KINDS.join(","),
         UNLISTED_KINDS.join(",")
     );
+    // rows cached before hidden ids were masked are listed again
+    t.push_str("|masked");
     for k in schema.kinds() {
         t.push_str(&format!("|{}", k.name));
         for f in TITLE_FIELDS.iter().chain(&[
@@ -204,7 +207,7 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
     row.title = TITLE_FIELDS
         .iter()
         .find_map(|f| plain_str(spec, it, f))
-        .map(|t| clip(t, MAX_TITLE_CHARS));
+        .map(|t| clip(&mask(t), MAX_TITLE_CHARS));
     row.status = plain_str(spec, it, "status").map(|s| clip(s, MAX_TAG_CHARS));
     let date = |f: &str| plain_str(spec, it, f).map(|s| clip(s, MAX_DATE_CHARS));
     // absent means unconfirmed, as `find` reads it
@@ -223,6 +226,8 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         row.tags = tags
             .iter()
             .filter_map(Value::as_str)
+            // a tag that is a hidden record's id is not sent at all
+            .filter(|t| mask(t) == *t)
             .take(MAX_TAGS)
             .map(|t| clip(t, MAX_TAG_CHARS))
             .collect();

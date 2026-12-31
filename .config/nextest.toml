@@ -6,3 +6,8 @@
 fail-fast = false
 retries = 0
 slow-timeout = { period = "60s" }
+
+# The search index's measured size is read from the log of this test.
+[[profile.ci.overrides]]
+filter = "test(index_at_todays_scale)"
+success-output = "immediate"
