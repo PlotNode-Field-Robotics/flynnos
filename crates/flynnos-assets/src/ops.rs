@@ -15,7 +15,10 @@
 //!   when a non-owner may confirm);
 //! - `import_asset {source, external_id, fields}` -> `create` of an
 //!   unconfirmed asset, or, when one came from the same source and id
-//!   before, `update` of its `import.seen_at` (no duplicate).
+//!   before, `update` of its `import.seen_at` (no duplicate);
+//! - `add_asset {fields, ids, place, meters, photos, links}` -> the one op
+//!   that stands for several: the asset's `create` and the meters, readings,
+//!   location, files and links that go with it. It never confirms.
 
 use crate::computed::{
     OffsetFn, asset_readings, reading_at, ref_id, text, utc, when_ms_in, when_text,
@@ -899,9 +902,208 @@ fn import_asset(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     Ok(json!({"op": "create", "kind": ASSET, "fields": f}))
 }
 
+/// Fields `add_asset` may not set: it adds the asset unreviewed, and a
+/// confirm comes after (the owner, or another agent under AS-002).
+const ADD_RESERVED: &[&str] = &["confirm", "review", "checked", "import"];
+
+/// The entries of the list `key` of an `add_asset`, each an object.
+fn entries(
+    o: &mut Map<String, Value>,
+    key: &str,
+    path: &str,
+    errs: &mut Vec<Problem>,
+) -> Vec<(usize, Map<String, Value>)> {
+    let list = match o.remove(key) {
+        None => return Vec::new(),
+        Some(Value::Array(l)) => l,
+        Some(_) => {
+            errs.push(bad(format!("{path}/{key}"), format!("{key} is a list")));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for (k, x) in list.into_iter().enumerate() {
+        match x {
+            Value::Object(m) => out.push((k, m)),
+            _ => errs.push(bad(
+                format!("{path}/{key}/{k}"),
+                format!("an entry of {key} is an object"),
+            )),
+        }
+    }
+    out
+}
+
+/// One call that adds an asset with what belongs to it. It only spells out
+/// the ops an agent would send one by one, so each is checked exactly as if
+/// it had been: the paths it pairs with them name the field as sent.
+fn add_asset(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
+    let path = ctx.path;
+    let mut o = op.as_object().cloned().unwrap_or_default();
+    o.remove("op");
+    o.remove("kind");
+    let mut errs = Vec::new();
+    let handle = match o.remove("as") {
+        None => format!("$addasset{}", path.rsplit('/').next().unwrap_or("0")),
+        Some(Value::String(s)) if s.starts_with('$') => s,
+        Some(_) => {
+            errs.push(bad(format!("{path}/as"), "as is a handle like \"$tv\""));
+            "$addasset".into()
+        }
+    };
+    let mut fields = match o.remove("fields") {
+        None => Map::new(),
+        Some(Value::Object(f)) => f,
+        Some(_) => {
+            errs.push(bad(format!("{path}/fields"), "fields is an object"));
+            Map::new()
+        }
+    };
+    for k in ADD_RESERVED {
+        let at = if fields.contains_key(*k) {
+            format!("{path}/fields/{k}")
+        } else if o.contains_key(*k) {
+            format!("{path}/{k}")
+        } else {
+            continue;
+        };
+        errs.push(
+            Problem::new(
+                at,
+                "not_permitted",
+                format!(
+                    "add_asset cannot set {k}: it adds the asset unreviewed, to be confirmed afterwards"
+                ),
+            )
+            .fix(format!("drop {k}")),
+        );
+    }
+    // `ids` is `external_ids` by a shorter name; both may be sent
+    match o.remove("ids") {
+        None => {}
+        Some(Value::Object(ids)) => {
+            let mut all = match fields.remove("external_ids") {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            for (k, v) in ids {
+                if all.get(&k).is_some_and(|had| *had != v) {
+                    errs.push(bad(
+                        format!("{path}/ids/{k}"),
+                        format!("fields.external_ids already says another {k}"),
+                    ));
+                }
+                all.insert(k, v);
+            }
+            fields.insert("external_ids".into(), Value::Object(all));
+        }
+        Some(_) => errs.push(bad(
+            format!("{path}/ids"),
+            "ids is an object like {\"mac\": \"...\"}",
+        )),
+    }
+    let place = o.remove("place");
+    let meters = entries(&mut o, "meters", path, &mut errs);
+    let links = entries(&mut o, "links", path, &mut errs);
+    let photos = match o.remove("photos") {
+        None => Vec::new(),
+        Some(Value::Array(l)) => l,
+        Some(_) => {
+            errs.push(bad(format!("{path}/photos"), "photos is a list"));
+            Vec::new()
+        }
+    };
+
+    // whatever else was sent goes to the create, which takes a field given
+    // beside `fields` and refuses what it does not know
+    let mut create = o;
+    for k in ADD_RESERVED {
+        create.remove(*k);
+    }
+    create.insert("op".into(), json!("create"));
+    create.insert("kind".into(), json!(ASSET));
+    create.insert("as".into(), json!(handle));
+    fields.insert("confirm".into(), json!("unconfirmed"));
+    create.insert("fields".into(), Value::Object(fields));
+    let mut out: Vec<Value> = vec![json!(["", create])];
+
+    for (k, mut m) in meters {
+        let at = format!("/meters/{k}");
+        // `at` and `note` belong to a reading: without a value they stay on
+        // the meter, which refuses them
+        let mut reading = Map::new();
+        if m.contains_key("value") {
+            for key in ["value", "at", "note"] {
+                if let Some(v) = m.remove(key) {
+                    reading.insert(key.into(), v);
+                }
+            }
+        }
+        let name = m.get("name").or_else(|| m.get("meter")).cloned();
+        m.insert("op".into(), json!("add_meter"));
+        m.insert("id".into(), json!(handle));
+        out.push(json!([at, m]));
+        if !reading.is_empty() {
+            reading.insert("op".into(), json!("record_meter"));
+            reading.insert("asset".into(), json!(handle));
+            if let Some(n) = name {
+                reading.insert("meter".into(), n);
+            }
+            out.push(json!([at, reading]));
+        }
+    }
+    if let Some(p) = place {
+        out.push(json!(["", {"op": "locate", "asset": handle, "place": p}]));
+    }
+    for (k, x) in photos.into_iter().enumerate() {
+        let at = format!("/photos/{k}");
+        let mut m = match x {
+            Value::String(blob) => Map::from_iter([("blob".to_owned(), json!(blob))]),
+            Value::Object(m) => m,
+            _ => {
+                errs.push(bad(
+                    format!("{path}{at}"),
+                    "a photo is a blob id from upload, or {blob, filename, caption}",
+                ));
+                continue;
+            }
+        };
+        m.insert("op".into(), json!("attach"));
+        m.insert("id".into(), json!(handle));
+        out.push(json!([at, m]));
+    }
+    for (k, mut m) in links {
+        // the new asset is the end the entry leaves out
+        let end = match (m.contains_key("from"), m.contains_key("to")) {
+            (false, true) => "from",
+            (true, false) => "to",
+            _ => {
+                errs.push(bad(
+                    format!("{path}/links/{k}"),
+                    "a link names one other end, to or from; the new asset is the other",
+                ));
+                continue;
+            }
+        };
+        m.insert(end.into(), json!(handle));
+        m.insert("op".into(), json!("link"));
+        out.push(json!([format!("/links/{k}"), m]));
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+    Ok(json!({"op": flynnos_tron::plugin::EXPAND, "ops": out}))
+}
+
 /// The plugin's op specs.
 pub fn specs() -> Vec<OpSpec> {
     vec![
+        OpSpec {
+            op: "add_asset",
+            kinds: &[ASSET],
+            roles: &[Role::Owner, Role::Agent],
+            handler: add_asset,
+        },
         OpSpec {
             op: "add_meter",
             kinds: &[ASSET],

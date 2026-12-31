@@ -2,7 +2,7 @@
 id: plan
 kind: mcp-tool
 summary: Plan a batch of changes (preview, nothing is written)
-spec_hash: d69e4a1b8fb97cfb
+spec_hash: dfb2dad26d6efb56
 ---
 
 # plan
@@ -23,6 +23,8 @@ Versions: `update`, `move`, `close`, `reopen`, `void` and `unlink` need `expecte
 `create` and `capture` take an item's fields at the top level or in a `fields` object; a common status word (`doing`, `done`, `blocked`) maps to the kind's own, and the preview row shows it under `mapped`. A `priority` or `severity` of `medium` is taken as `normal` and shown the same way. Each field's type, limits and enum values are in `get @kinds`.
 
 To link things made in one plan, name a create with `as` (`"$a"`: a `$`, a letter, then letters, digits or `_`). That handle is then a child's `parent` or a link's `from` or `to`: `{"op":"create","kind":"epic","as":"$e","subject":"..."}`, `{"op":"create","kind":"task","parent":"$e","as":"$t","subject":"..."}`, `{"op":"link","from":"$t","type":"relates","to":"FT-5"}`.
+
+A new asset is one op, [add_asset](../plan-op/add_asset.md), which `apply` also takes with no plan; a plain `create` of an asset warns an agent of it.
 
 A device op, `{"op":"device",...}`, goes alone in its plan, see [device](../plan-op/device.md).
 
