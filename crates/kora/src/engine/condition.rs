@@ -619,7 +619,6 @@ impl Engine {
                 last_ms: e.time_ms,
                 count: 1,
                 message,
-                unit: e.unit.clone(),
             }],
             playbooks: matching,
             // kept only while it flaps, so the list does not grow for ever
@@ -638,6 +637,7 @@ impl Engine {
                 .map(|r| r.returned_ms.clone())
                 .unwrap_or_default(),
             unheard: Unheard::default(),
+            units: Default::default(),
         };
         if old.is_some() {
             rec.came_back(now_ms);

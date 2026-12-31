@@ -122,8 +122,10 @@ pub trait PhoneSink {
 
 /// Is this line about one of [`WAKING_UNITS`]? By the line's unit, not its
 /// words: the Tentacle's own loop line does not name the unit.
-fn of_waking_unit(e: &IncidentEvent) -> bool {
-    e.unit.as_deref().is_some_and(|u| WAKING_UNITS.contains(&u))
+fn of_waking_unit(r: &IncidentRecord, e: &IncidentEvent) -> bool {
+    r.units
+        .get(&e.fingerprint)
+        .is_some_and(|u| WAKING_UNITS.contains(&u.as_str()))
 }
 
 fn says(e: &IncidentEvent, words: &[&str]) -> bool {
@@ -134,7 +136,7 @@ fn says(e: &IncidentEvent, words: &[&str]) -> bool {
 /// A waking unit that the map expects is not running.
 fn waking_down(r: &IncidentRecord) -> bool {
     r.playbooks.iter().any(|p| p == kora_core::expect::PLAYBOOK)
-        && r.events.iter().any(of_waking_unit)
+        && r.events.iter().any(|e| of_waking_unit(r, e))
 }
 
 /// A waking unit is in a restart loop.
@@ -142,14 +144,14 @@ fn waking_loop(r: &IncidentRecord) -> bool {
     r.playbooks.iter().any(|p| p == "restart_loop")
         && r.events
             .iter()
-            .any(|e| of_waking_unit(e) && says(e, &LOOP_WORDS))
+            .any(|e| of_waking_unit(r, e) && says(e, &LOOP_WORDS))
 }
 
 /// Has the loop stopped? Only where its lines repeated and then went quiet.
 /// One line alone (the Tentacle's poll says a loop once) tells nothing, and a
 /// unit systemd gave up on is down however quiet it is.
 fn loop_recovered(r: &IncidentRecord, now_ms: i64) -> bool {
-    let lines = || r.events.iter().filter(|e| of_waking_unit(e));
+    let lines = || r.events.iter().filter(|e| of_waking_unit(r, e));
     !lines().any(|e| says(e, &GAVE_UP_WORDS))
         && lines().map(|e| e.count).sum::<u64>() >= 2
         && lines()

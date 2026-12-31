@@ -465,7 +465,6 @@ fn ie_of(e: &Event, node: Option<String>) -> IncidentEvent {
         last_ms: e.time_ms,
         count: e.count,
         message: e.message.clone(),
-        unit: e.unit.clone(),
     }
 }
 

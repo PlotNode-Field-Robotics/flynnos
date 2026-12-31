@@ -143,7 +143,6 @@ impl AppErrors {
                 last_ms: s.last_ms,
                 count: s.count(),
                 message: s.message.clone(),
-                unit: None,
             })
             .collect()
     }
@@ -409,6 +408,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         a.incident = Some(id.clone());
         self.incidents.insert(id.clone(), rec);
