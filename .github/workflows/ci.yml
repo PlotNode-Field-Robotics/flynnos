@@ -202,6 +202,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The Tentacle version guard below needs history back to the merge base.
+          fetch-depth: 0
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -232,7 +234,7 @@ jobs:
           NO_RELEASE: ${{ contains(github.event.pull_request.labels.*.name, 'no-tentacle-release') && '1' || '0' }}
         run: |
           bash scripts/tests/tentacle-version-guard-test.sh
-          git fetch --no-tags --depth=1 origin "$BASE"
+          git fetch --no-tags origin "$BASE"
           bash scripts/check-tentacle-version-bump.sh "$BASE"
 
       # FT-46: a test that runs a program the virtual ARCADE twins lack would

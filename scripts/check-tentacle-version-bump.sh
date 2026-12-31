@@ -6,7 +6,11 @@
 #
 #   scripts/check-tentacle-version-bump.sh BASE_SHA
 #
-# Compares HEAD with BASE_SHA. Code the Tentacle ships: crates/tentacle,
+# The changed files are those since the merge base of BASE_SHA and HEAD, so
+# what landed on the base after the branch left it is not counted against the
+# branch. The versions are compared with BASE_SHA itself: a bump the base has
+# already released is no bump. Needs history back to the merge base.
+# Code the Tentacle ships: crates/tentacle,
 # crates/tentacle-act and crates/kora-core (compiled into the binary), minus
 # tests, docs and the dist/nixos sample. A PR that really needs no release
 # (a kora-core change only the Kora server uses) carries the label
@@ -18,7 +22,11 @@ base=${1:-}
 
 version_of() { sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1; }
 
-changed=$(git diff --no-renames --name-only "$base" HEAD)
+fork=$(git merge-base "$base" HEAD) || {
+  echo "::error::no merge base of $base and HEAD: fetch the full history (fetch-depth: 0)" >&2
+  exit 2
+}
+changed=$(git diff --no-renames --name-only "$fork" HEAD)
 code=$(grep -E '^crates/(tentacle|tentacle-act|kora-core)/' <<< "$changed" \
   | grep -vE '^crates/[^/]+/(tests/|README\.md$|.*\.md$)' \
   | grep -vE '^crates/tentacle/dist/nixos/' || true)
@@ -56,7 +64,7 @@ if [ "${NO_RELEASE:-0}" = 1 ]; then
 fi
 
 {
-  echo "::error::Tentacle code changed but crates/tentacle/Cargo.toml is still version $old."
+  echo "::error::Tentacle code changed but crates/tentacle/Cargo.toml is version $new, not above the base's $old."
   echo "A release is cut only when that version goes up, so this change would reach no device."
   echo "Bump the version in crates/tentacle/Cargo.toml and the VERSION pin in crates/tentacle/dist/install.sh and verify-release.sh (and Cargo.lock),"
   echo "or, if no release is needed, add the label no-tentacle-release to the PR and re-run this check."

@@ -72,5 +72,35 @@ sed -i.bak 's/"0.1.10"/"0.1.6"/' addons/tentacle/config.yaml && rm addons/tentac
 git commit -qam app-down
 bash "$S" "$baseapp" > /dev/null 2>&1 && no "a lower app version must fail"
 
+# 8. a branch that is only behind the base is judged on its own changes
+# side NAME: a new branch at the first commit; ahead: move the base on
+side() { git checkout -q -B "$1" "$base"; }
+ahead() {
+  side main2
+  echo m > crates/tentacle/src/main.rs
+  sed -i.bak 's/1.2.3/1.2.4/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak
+  git commit -qam released && tip=$(git rev-parse HEAD)
+}
+ahead
+side behind
+echo b > crates/other/x.rs && git commit -qam other
+bash "$S" "$tip" > /dev/null 2>&1 || no "a branch behind a Tentacle release, with no Tentacle change, must pass"
+echo c > crates/kora-core/src/lib.rs && git commit -qam core
+bash "$S" "$tip" > /dev/null 2>&1 && no "code without a bump on a behind branch must fail"
+
+# 9. the base already released this number: the same bump is not a new one
+side same
+echo c > crates/kora-core/src/lib.rs
+sed -i.bak 's/1.2.3/1.2.4/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak
+git commit -qam same-bump
+bash "$S" "$tip" > /dev/null 2>&1 && no "a bump to the version the base already has must fail"
+sed -i.bak 's/1.2.4/1.2.5/' crates/tentacle/Cargo.toml && rm crates/tentacle/Cargo.toml.bak
+git commit -qam higher
+bash "$S" "$tip" > /dev/null 2>&1 || no "a behind branch with a higher version than the base must pass"
+
+# 10. no common history is an error, never a pass
+git checkout -q --orphan lone && git commit -qm lone
+bash "$S" "$tip" > /dev/null 2>&1 && no "no merge base must fail"
+
 [ "$fail" -eq 0 ] && echo "tentacle-version-guard-test: ok"
 exit "$fail"
