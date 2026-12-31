@@ -785,7 +785,12 @@
   let copied = $state(false);
 
   /** Who made it, in the strip: "Flynn", "Agent · claude", "Outside · conn". */
-  const whoText = (p: { prov: keyof typeof PROV; by: string }) => (p.prov === 'flynn' ? PROV.flynn.word : `${PROV[p.prov].word} · ${p.by}`);
+  const whoText = (p: { prov: keyof typeof PROV; by: string }) => {
+    if (p.prov === 'flynn') return PROV.flynn.word;
+    // the watcher's own name, "up", says nothing by itself (FT-2010)
+    if (p.prov === 'outside' && p.by === 'up') return 'Added by the up/down watch';
+    return `${PROV[p.prov].word} · ${p.by}`;
+  };
 
   /** A long value (Markdown, a checklist, a long line) takes the grid's full width. */
   const wide = (f: ItemField) => ['markdown', 'checklist', 'object'].includes(f.type) || fieldText(f).length > 48 || fieldText(f).includes('\n');

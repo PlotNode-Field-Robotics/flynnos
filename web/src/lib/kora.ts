@@ -34,6 +34,8 @@ export interface WouldHave {
   issue: string;
   time_ms: number;
   incident?: string | null;
+  /** What she would have done: `record:…` only reports. */
+  actions?: string[];
   /** Which return of the problem this row is in; absent is the first. */
   occurrence?: number;
   score?: { verdict: string; who: 'flynn' | 'agent' } | null;
@@ -100,13 +102,20 @@ export function alertLabels(
   when: (ms: number) => string,
 ): { key: string; label: string; row: WouldHave }[] {
   const once = new Map(rows.map((r) => [`${r.id}#${r.occurrence ?? 0}`, r]));
+  // one problem may hold both what she would report and the ticket she would
+  // open: the same words, two alerts, so each says which it is (FT-2010)
+  const ticket = /^(Warn mode: )?Kora would have opened a ticket: /;
+  const tickets = [...once.values()].filter((r) => ticket.test(r.issue)).length;
+  const both = tickets > 0 && tickets < once.size;
   const list = [...once].map(([key, row]) => {
     const words = row.issue
       .replace(/^Warn mode: /, '')
       .replace(/^Kora would have opened a ticket: /, '')
       .replace(/^Kora: /, '')
       .replace(/^DV-\d+: /, '');
-    const what = names ? `${names[row.device] ?? row.device}: ${words}` : words;
+    const named = names ? `${names[row.device] ?? row.device}: ${words}` : words;
+    const other = (row.actions ?? []).every((a) => a.startsWith('record:')) ? 'Would report' : 'Would act';
+    const what = both ? `${ticket.test(row.issue) ? 'Would open a ticket' : other}: ${named}` : named;
     return { key, row, label: `${what} (${when(row.time_ms)})` };
   });
   const count = (label: string) => list.filter((x) => x.label === label).length;

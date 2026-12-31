@@ -286,7 +286,7 @@ test('a chosen filter is asked of the server and survives a reload', async ({ pa
   await box.fill('gasket');
   await page.locator('[data-find-type="assets"]').click();
   await page.locator('[data-find-state="open"]').click();
-  await expect(page).toHaveURL(/\/search\?in=assets&state=open$/);
+  await expect(page).toHaveURL(/\/search\?q=gasket&in=assets&state=open$/);
   await expect.poll(() => asked.at(-1)).toBe('?q=gasket&types=assets&state=open');
   await page.reload();
   await expect(page.locator('[data-find-type="assets"]')).toHaveAttribute('aria-pressed', 'true');
@@ -335,4 +335,29 @@ test('a search that finds nothing says so above Capture this', async ({ page }) 
   await expect(dlg.locator('[data-find-capture]')).toBeVisible();
   const above = await dlg.getByTestId('find-nothing').evaluate((e) => e.nextElementSibling?.hasAttribute('data-find-capture'));
   expect(above).toBe(true);
+});
+
+test('regression_2010_search_address: /search?q= runs, and typing keeps the address in step without new steps', async ({ page }) => {
+  await openShell(page, '/');
+  await page.route('**/api/v1/search?*', (r) => {
+    const hit = { id: 'CDX-9', kind: 'article', title: 'Synthetic `stat` page', status: null, open: true, where: 'Caveats:', snippet: 'Synthetic words.', marks: [] };
+    return r.fulfill({ json: { jump: null, groups: [{ type: 'codex', count: 1, hits: [hit] }] } });
+  });
+  await page.goto('/search?q=generator%20oil');
+  const box = page.getByRole('searchbox', { name: 'Search' });
+  await expect(box).toHaveValue('generator oil');
+  await expect(page.locator('[data-find-card]')).toHaveAttribute('data-find-card', 'FT-1');
+  const hit = page.locator('[data-find-hit="CDX-9"]');
+  // regression_2010_snippet_leftovers: one colon, no backticks
+  await expect(hit).toContainText('Synthetic stat page');
+  await expect(hit).toContainText('Caveats: Synthetic words.');
+  await expect(hit).not.toContainText('::');
+  const steps = await page.evaluate(() => history.length);
+  await box.fill('gasket');
+  await expect(page).toHaveURL(/\/search\?q=gasket$/);
+  await box.fill('');
+  await expect(page).toHaveURL(/\/search$/);
+  expect(await page.evaluate(() => history.length)).toBe(steps);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/$/);
 });

@@ -40,12 +40,33 @@ fn field<'a>(it: &'a ItemState, name: &str) -> Option<&'a str> {
 /// Markdown as the words it shows: a snippet draws no marks. Line by line,
 /// before the lines are joined.
 fn plain(src: &str) -> String {
+    // a table's rule line says nothing
+    let rule = |l: &str| l.len() >= 3 && l.contains("--") && l.chars().all(|c| "|:- ".contains(c));
+    let cells_of = |l: &str| -> Vec<String> {
+        // one pipe a side, so an empty first cell stays; `\|` is in a cell
+        let l = l.strip_prefix('|').unwrap_or(l);
+        let l = l.strip_suffix('|').unwrap_or(l).replace("\\|", "\u{1}");
+        let inner = l.split('|');
+        inner.map(|c| c.trim().replace('\u{1}', "|")).collect()
+    };
     let mut out = Vec::new();
-    for line in src.lines() {
-        let mut l = line.trim();
-        // a table's rule line says nothing
-        if l.len() >= 3 && l.contains("--") && l.chars().all(|c| "|:- ".contains(c)) {
+    // the column names of the table being read, said again with each cell
+    let mut head: Vec<String> = Vec::new();
+    let mut lines = src.lines().map(str::trim).peekable();
+    while let Some(mut l) = lines.next() {
+        if rule(l) {
             continue;
+        }
+        if !l.starts_with('|') {
+            head.clear();
+        } else if lines.peek().is_some_and(|n| rule(n)) {
+            head = cells_of(l);
+            lines.next();
+            // a table with no row still says its names
+            if lines.peek().is_some_and(|n| n.starts_with('|')) {
+                continue;
+            }
+            head.clear();
         }
         let marker = l.trim_start_matches('#');
         if marker.len() < l.len() && marker.starts_with(' ') {
@@ -59,13 +80,17 @@ fn plain(src: &str) -> String {
         }
         let cells = if l.starts_with('|') {
             // a row ends with a mark, or it runs into the next one
-            let row = l
-                .trim_matches('|')
-                .split('|')
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(" \u{b7} ");
-            row + ";"
+            let row = cells_of(l);
+            let named: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(i, c)| match head.get(i).filter(|h| !h.is_empty()) {
+                    Some(h) => format!("{h}: {c}"),
+                    None => c.clone(),
+                })
+                .collect();
+            let between = if head.is_empty() { " \u{b7} " } else { ", " };
+            named.join(between) + ";"
         } else {
             l.replace(" | ", " \u{b7} ")
         };
@@ -445,10 +470,7 @@ mod tests {
         let found = |t: &str| t == "gasket";
         let md = "## Pump\n\n| Part | Size |\n|---|:--:|\n| **gasket** | `10 mm` |\n- [the maker](https://example.org/x) says so";
         let (s, marks) = snippet(md, "title", &found);
-        assert_eq!(
-            s,
-            "Pump Part \u{b7} Size; gasket \u{b7} 10 mm; the maker says so"
-        );
+        assert_eq!(s, "Pump Part: gasket, Size: 10 mm; the maker says so");
         let units: Vec<u16> = s.encode_utf16().collect();
         let [from, to] = marks[0];
         assert_eq!(String::from_utf16_lossy(&units[from..to]), "gasket");
@@ -457,10 +479,20 @@ mod tests {
     #[test]
     fn regression_2022_cells_and_colons_do_not_run_together() {
         let none = |_: &str| false;
-        let md = "Caveats::\n| Tab | Path |\n| Now | /now |\nstd::fs stays";
+        let md = "Caveats::\n| Tab | Path |\n|---|---|\n| Now | /now |\nstd::fs stays";
         assert_eq!(
             snippet(md, "title", &none).0,
-            "Caveats: Tab \u{b7} Path; Now \u{b7} /now; std::fs stays"
+            "Caveats: Tab: Now, Path: /now; std::fs stays"
+        );
+    }
+
+    #[test]
+    fn regression_2010_an_empty_or_piped_cell_keeps_its_column() {
+        let none = |_: &str| false;
+        let md = "| Part | Size | Use |\n|---|---|---|\n|| 5 | a \\| b |";
+        assert_eq!(
+            snippet(md, "title", &none).0,
+            "Part: , Size: 5, Use: a | b;"
         );
     }
 

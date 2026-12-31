@@ -900,6 +900,30 @@ impl View {
         (on.as_str() == Some("flynn")).then_some(no)
     }
 
+    /// What a notice of `item` shows of its wait: the newest open question
+    /// nobody asked that was put in front of it (its link's number, in the
+    /// high half) and the claim released to Flynn (the low half). A JSON
+    /// number holds it exactly. The halves rise and fall apart, so marks are
+    /// compared and merged with [`WaitMark`], never as one number.
+    pub fn wait_no(&self, item: u64) -> u64 {
+        let claim = self.released_for_flynn(item).unwrap_or(0);
+        let unasked = |from: &flynnos_links::Ref| {
+            id_of_ref(from)
+                .filter(|q| self.is_open(*q))
+                .and_then(|q| self.items.get(&q))
+                .filter(|q| q.kind == "question")
+                .is_some_and(|q| q.fields.get("status").and_then(Value::as_str) != Some("asked"))
+        };
+        let link = self
+            .backlinks(item)
+            .into_iter()
+            .filter(|l| l.ty == "blocks" && unasked(&l.from))
+            .map(|l| l.no)
+            .max()
+            .unwrap_or(0);
+        (link << 32) | claim
+    }
+
     pub fn open_blockers(&self, id: u64) -> Vec<u64> {
         self.inbound
             .get(&id)
@@ -910,6 +934,51 @@ impl View {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+/// A [`View::wait_no`] as its two numbers. A question closing takes the link
+/// back to 0 while a later claim raises the other, so each is its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitMark {
+    pub link: u64,
+    pub claim: u64,
+}
+
+impl From<u64> for WaitMark {
+    /// A mark stored before there were two is a claim number: link 0.
+    fn from(n: u64) -> Self {
+        WaitMark {
+            link: n >> 32,
+            claim: n & u64::from(u32::MAX),
+        }
+    }
+}
+
+impl WaitMark {
+    pub fn number(self) -> u64 {
+        (self.link << 32) | self.claim
+    }
+
+    /// Has a mark seen all that `now` shows?
+    pub fn covers(self, now: Self) -> bool {
+        self.link >= now.link && self.claim >= now.claim
+    }
+
+    /// No more of each than `other`: a mark never covers what is not there.
+    pub fn min(self, other: Self) -> Self {
+        WaitMark {
+            link: self.link.min(other.link),
+            claim: self.claim.min(other.claim),
+        }
+    }
+
+    /// The most of each: what two marks have seen between them.
+    pub fn max(self, other: Self) -> Self {
+        WaitMark {
+            link: self.link.max(other.link),
+            claim: self.claim.max(other.claim),
+        }
     }
 }
 

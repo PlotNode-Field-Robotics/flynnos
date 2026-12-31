@@ -140,3 +140,12 @@ test('Now opens from All screens', async ({ page }) => {
   await expect(page).toHaveURL(/\/now$/);
   await expect(page.getByRole('heading', { name: 'Now', exact: true })).toBeVisible();
 });
+
+test('regression_2010_no_filler: a row that names no role or model says no "A session"', async ({ page }) => {
+  const b = board();
+  for (const r of b.rows) Object.assign(r, { role: null, model: null, state: null, wait: null, red: true, last_write_ms: null, holds: [], session: null });
+  await openNow(page, b);
+  const main = page.getByRole('main');
+  await expect(main.locator('[data-row]')).toHaveCount(2);
+  await expect(main).not.toContainText('A session');
+});

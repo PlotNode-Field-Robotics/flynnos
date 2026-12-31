@@ -73,6 +73,8 @@
     flex-direction: column;
     gap: var(--sp-2);
     min-width: 0;
+    /* a link here lands with the heading below the sticky top bar (FT-2010) */
+    scroll-margin-top: calc(var(--safe-t) + var(--top-h) + var(--sp-2));
   }
 
   .row {

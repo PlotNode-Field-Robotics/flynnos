@@ -2,16 +2,18 @@
 //! `needs_flynn`, the bell and Home Assistant's count (FT-2022).
 //!
 //! A ticket waits when it is in the tickets' `needs_flynn` lane, or was
-//! released with a typed wait on him (3A) that the lane does not show. An item
+//! released with a typed wait on him (3A) that the lane does not show, or is
+//! blocked by a question nobody asked. An item
 //! of another kind waits when it names him or was released so. "Not now" (a
 //! later `start`) and a parked idea are not waits.
 //!
 //! A notice he cleared still waits: only the bell and the notifications page
 //! leave it out ([`Marks`]).
 
-use crate::wait::typed_on_flynn;
+pub use crate::wait::standing_ask;
+use crate::wait::{typed_on_flynn, unasked_on_flynn};
 use flynnos_items::ids::display;
-use flynnos_items::model::{HIDDEN_KINDS, ItemState, View};
+use flynnos_items::model::{HIDDEN_KINDS, ItemState, View, WaitMark};
 use flynnos_items::schema::{Schema, is_sensitive};
 use flynnos_tickets::computed::waits_on_owner;
 use flynnos_tickets::kinds::is_ticket;
@@ -46,17 +48,17 @@ impl Marks {
     }
 
     /// Did he clear `it` as it is now: this version, this comment, and this
-    /// release to him? A release changes neither of the first two.
+    /// [`View::wait_no`]? A release or a link changes neither of the first two.
     pub fn cleared(&self, v: &View, it: &ItemState) -> bool {
         let talk = v
             .comments
             .get(&it.id)
             .and_then(|c| c.last())
             .map_or(0, |c| c.no);
-        let asked = v.released_for_flynn(it.id).unwrap_or(0);
+        let asked = WaitMark::from(v.wait_no(it.id));
         self.versions.get(&it.id).is_some_and(|m| *m >= it.version)
             && self.comments.get(&it.id).copied().unwrap_or(0) >= talk
-            && self.waits.get(&it.id).copied().unwrap_or(0) >= asked
+            && WaitMark::from(self.waits.get(&it.id).copied().unwrap_or(0)).covers(asked)
     }
 }
 
@@ -78,8 +80,8 @@ fn waits(v: &View, schema: &dyn Schema, it: &ItemState, now: i64) -> bool {
         return waits_on_owner(it) || typed_on_flynn(v, it.id);
     }
     in_lane(v, schema, it, now)
-        || (typed_on_flynn(v, it.id) && {
-            // the lane's own rules (put off, parked) for a typed wait too
+        || ((typed_on_flynn(v, it.id) || unasked_on_flynn(v, it.id)) && {
+            // the lane's own rules (put off, parked) for these too
             let mut as_if = it.clone();
             as_if.fields.insert("waiting_on".into(), json!("owner"));
             in_lane(v, schema, &as_if, now)
@@ -88,13 +90,31 @@ fn waits(v: &View, schema: &dyn Schema, it: &ItemState, now: i64) -> bool {
 
 /// Everything that waits on him, as item numbers in id order.
 pub fn on_flynn(v: &View, schema: &dyn Schema, now: i64) -> Vec<u64> {
+    listed(v, schema, now, false)
+}
+
+/// [`on_flynn`] with every "Not now" set aside: for rows kept on a device,
+/// which judges the day itself. A day arriving changes no item, so nothing
+/// would send the row again.
+pub fn on_flynn_any_day(v: &View, schema: &dyn Schema, now: i64) -> Vec<u64> {
+    listed(v, schema, now, true)
+}
+
+fn listed(v: &View, schema: &dyn Schema, now: i64, any_day: bool) -> Vec<u64> {
     v.items
         .values()
         .filter(|it| !it.voided && it.closed.is_none())
         .filter(|it| {
             !HIDDEN_KINDS.contains(&it.kind.as_str()) && schema.hidden_unless(it).is_none()
         })
-        .filter(|it| waits(v, schema, it, now))
+        .filter(|it| match it.fields.contains_key("start") && any_day {
+            true => {
+                let mut as_if = (*it).clone();
+                as_if.fields.remove("start");
+                waits(v, schema, &as_if, now)
+            }
+            false => waits(v, schema, it, now),
+        })
         .map(|it| it.id)
         .collect()
 }
