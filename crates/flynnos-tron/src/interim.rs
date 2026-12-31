@@ -1871,6 +1871,12 @@ where
                     ..Default::default()
                 })
             })?;
+        // a design answer already recorded writes comments only (the key is
+        // hashed the same way both ways, so a retry still replays)
+        if expanded.as_array().is_some_and(Vec::is_empty) && !comments.is_empty() {
+            drop(im);
+            return self.inline_comments(who, list, key, hash_of);
+        }
         let back = |r: Refused| match &paths {
             Some(m) => crate::undo::remap_refused(r, m),
             None => r,
