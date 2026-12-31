@@ -12,7 +12,7 @@ use crate::Tron;
 use crate::principal::Principal;
 use flynnos_devices::reach::{Failed, JobReport, JobState, Machine, Reach, Trouble};
 use flynnos_items::canon::{hash_value, sha256_hex};
-use flynnos_items::model::{DeviceActionRec, View};
+use flynnos_items::model::{DeviceActionRec, DeviceActionState, View};
 use serde_json::{Value, json};
 
 /// The action name of a command.
@@ -382,6 +382,21 @@ const ENDED_WITH: &str = "ended with code ";
 
 /// What `v` and its ledger know about job `no`; `None` if it is none.
 pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
+    job_from(v, Some(ledger), no)
+}
+
+/// [`job_in`] for a caller with no ledger at hand (an op handler). A job too
+/// old to be kept whole (`DEVICE_FULL`) has no command, why, summary or limit
+/// here; its state is the same.
+pub fn job_in_view(v: &View, no: u64) -> Option<JobOf> {
+    job_from(v, None, no)
+}
+
+fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
+    let whole = |d: &DeviceActionState| match ledger {
+        Some(l) => d.full_rec(l).into_owned(),
+        None => d.rec.clone(),
+    };
     let d = v.device_actions.get(&no)?;
     if d.rec.action != RUN || d.rec.phase != "intent" {
         return None;
@@ -391,8 +406,8 @@ pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
         .range(no + 1..)
         .rev()
         .find(|(_, o)| o.rec.intent == Some(no))
-        .map(|(_, o)| o.full_rec(ledger));
-    let rec = d.full_rec(ledger);
+        .map(|(_, o)| whole(o));
+    let rec = whole(d);
     let state = last
         .as_ref()
         .and_then(|r| r.code.clone())

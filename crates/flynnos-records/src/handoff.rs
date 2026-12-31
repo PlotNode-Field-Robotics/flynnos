@@ -15,7 +15,7 @@ use crate::ops::{bad, note_arg, only_keys, target, text, update};
 use flynnos_items::ids::display;
 use flynnos_items::model::View;
 use flynnos_items::schema::Problem;
-use flynnos_tron::interim::reach::{JOB_KEPT_MS, RECENT_MS, job_in};
+use flynnos_tron::interim::reach::{JOB_KEPT_MS, RECENT_MS, job_in_view};
 use flynnos_tron::{OpCtx, Role};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -52,7 +52,7 @@ fn still_working(v: &View, old: &str, now: i64) -> Option<&'static str> {
         .filter(|(_, d)| d.meta.t >= now.saturating_sub(JOB_KEPT_MS))
         .filter(|(_, d)| short_name(&d.meta.agent, &d.meta.session) == old)
         .any(|(no, d)| {
-            job_in(v, *no).is_some_and(|j| {
+            job_in_view(v, *no).is_some_and(|j| {
                 // with no outcome recorded at all, only a recent one counts
                 let heard = d.meta.t >= now.saturating_sub(RECENT_MS)
                     || v.device_actions
