@@ -497,8 +497,8 @@ fn an_old_violation_does_not_block_an_unrelated_edit() {
     // the seal of the last batch carries the set's fingerprint
     let st = disc::load(&file(), &disc_sha256::Sha256Digest).unwrap();
     let seal = st
-        .records()
-        .iter()
+        .to_records()
+        .into_iter()
         .rev()
         .find(|r| r.header.kind == disc::SEAL_KIND)
         .unwrap();

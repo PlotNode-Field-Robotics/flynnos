@@ -12,6 +12,7 @@
 //!
 //! `append_in_place` extends a `State` without copying it and undoes a refused
 //! batch exactly; `append` is the pure form (clone, then in place). The state
+//! holds headers in compact rows (and gives them back as [`Header`]) and
 //! keeps indexes by `seq`, chain hash, kind, stream and sealed payload hash,
 //! updated per record, so a lookup never scans the ledger.
 //!
@@ -35,8 +36,11 @@
 extern crate alloc;
 
 mod append;
+#[cfg(test)]
+mod compact_tests;
 mod digest;
 mod header;
+mod index;
 mod seal;
 mod state;
 mod store;
