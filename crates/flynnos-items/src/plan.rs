@@ -45,11 +45,23 @@ fn named_text_links(
     ks: &KindSpec,
     fields: &FieldMap,
 ) -> (Vec<(&'static str, u64)>, usize) {
+    named_among(schema, ks, fields, |n| {
+        view.items.get(&n).is_some_and(|it| !it.voided)
+    })
+}
+
+/// [`named_text_links`], with the caller saying which items are there.
+fn named_among(
+    schema: &dyn Schema,
+    ks: &KindSpec,
+    fields: &FieldMap,
+    there: impl Fn(u64) -> bool,
+) -> (Vec<(&'static str, u64)>, usize) {
     let mut out: Vec<(&'static str, u64)> = schema
         .derived_links(ks, fields)
         .into_iter()
         .filter_map(|(ty, to)| Some((ty, parse_id(schema, &to).ok()?)))
-        .filter(|(_, n)| view.items.get(n).is_some_and(|it| !it.voided))
+        .filter(|(_, n)| there(*n))
         .collect();
     let named = out.len();
     out.truncate(MAX_TEXT_LINKS);
@@ -3778,7 +3790,9 @@ impl<'a> Sim<'a> {
             );
             return false;
         };
-        if it.voided {
+        // one an earlier op of this plan brought back is there again, so
+        // that the undo of a void can put its links back
+        if it.voided && !self.cur.get(&id).is_some_and(|c| !c.voided) {
             // voided, not undone: its history still reads (FT-1003)
             self.errp(
                 Problem::new(
@@ -5722,7 +5736,7 @@ impl<'a> Sim<'a> {
         fields: &FieldMap,
         path: &str,
     ) -> Vec<(&'static str, u64)> {
-        let (out, named) = named_text_links(self.schema, self.view, ks, fields);
+        let (out, named) = named_among(self.schema, ks, fields, |n| self.there(n));
         if named > out.len() {
             self.warnings.push(Warning {
                 path: path.to_owned(),
@@ -5736,6 +5750,14 @@ impl<'a> Sim<'a> {
             });
         }
         out
+    }
+
+    /// Is item `id` not voided, as the plan has it so far?
+    fn there(&self, id: u64) -> bool {
+        self.cur
+            .get(&id)
+            .or_else(|| self.view.items.get(&id))
+            .is_some_and(|x| !x.voided)
     }
 
     /// Whether the text of the existing item `from` names `to` as a link of
@@ -5752,10 +5774,19 @@ impl<'a> Sim<'a> {
         let Some(ks) = self.schema.kind(&it.kind) else {
             return false;
         };
-        named_text_links(self.schema, self.view, ks, &it.fields)
-            .0
-            .iter()
-            .any(|(y, n)| *y == ty && *n == t)
+        if self.there(t) {
+            return named_among(self.schema, ks, &it.fields, |n| self.there(n))
+                .0
+                .iter()
+                .any(|(y, n)| *y == ty && *n == t);
+        }
+        // a voided item the text names: an undo puts such a link back
+        self.view.items.contains_key(&t)
+            && self
+                .schema
+                .derived_links(ks, &it.fields)
+                .iter()
+                .any(|(y, to)| *y == ty && parse_id(self.schema, to).is_ok_and(|n| n == t))
     }
 
     fn add_text_link(&mut self, path: &str, from: Tgt, ty: &str, to: Tgt) {
@@ -5804,7 +5835,7 @@ impl<'a> Sim<'a> {
             return;
         }
         let want = self.text_links(ks, &fields, path);
-        let had = named_text_links(self.schema, self.view, ks, before).0;
+        let had = named_among(self.schema, ks, before, |n| self.there(n)).0;
         let removed: BTreeSet<(String, u64)> = ref_of_id(id)
             .map(|r| {
                 self.view
@@ -5821,7 +5852,7 @@ impl<'a> Sim<'a> {
         let voided: Vec<(&str, u64)> = written
             .iter()
             .filter_map(|(ty, to)| Some((*ty, parse_id(self.schema, to).ok()?)))
-            .filter(|(_, n)| self.view.items.get(n).is_some_and(|x| x.voided))
+            .filter(|(_, n)| self.view.items.contains_key(n) && !self.there(*n))
             .collect();
         let stale: Vec<(u64, String, u64)> = ref_of_id(id)
             .map(|r| {
@@ -6600,8 +6631,21 @@ impl<'a> Sim<'a> {
             }
             Ref::Handle(_) => self.resolve(from, &format!("{path}/from"), i),
         };
+        // the text-link mark is not an attachment's meta: it is taken only
+        // for a link the source's own text names
+        let marked = extra
+            .meta
+            .as_ref()
+            .is_some_and(flynnos_links::index::is_text_link_meta);
         // the target of a link is referenced, not changed: its version is not read
         let t = match to {
+            // an undo puts a text link back on an item voided since; what
+            // the text names is checked below
+            LinkEnd::Ref(Ref::Id(n))
+                if marked && self.view.items.contains_key(n) && !self.there(*n) =>
+            {
+                Some(Tgt::Item(*n))
+            }
             LinkEnd::Ref(r) => self.resolve_r(r, &format!("{path}/to"), i, false),
             // outside the store: nothing to resolve; the source stands in
             LinkEnd::Ext(_) => f,
@@ -6631,12 +6675,6 @@ impl<'a> Sim<'a> {
                 None => return,
             },
         };
-        // the text-link mark is not an attachment's meta: it is taken only
-        // for a link the source's own text names
-        let marked = extra
-            .meta
-            .as_ref()
-            .is_some_and(flynnos_links::index::is_text_link_meta);
         if marked && (ext.is_some() || !self.text_names(f, ty, t)) {
             self.err(
                 format!("{path}/meta"),

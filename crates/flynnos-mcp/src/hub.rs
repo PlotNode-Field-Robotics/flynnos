@@ -615,6 +615,16 @@ where
     Ok(())
 }
 
+/// Close the device line for good: every command still in it is written down
+/// as never sent (FT-2016). Only for a service that is shutting down, never
+/// for one server of several that ended. Call it before [`drain`].
+pub async fn close_line<S: disc::Store>(core: &Core<S>) {
+    // it writes the ledger, so not on an async worker
+    if let Some(reach) = core.reach.clone() {
+        let _ = tokio::task::spawn_blocking(move || reach.line.close()).await;
+    }
+}
+
 /// Wait (up to `cap`) for the tool calls in flight to finish, so a service
 /// that is stopping never exits in the middle of a write. Call it after
 /// [`serve`] returned (no new calls start then). Whether all finished.

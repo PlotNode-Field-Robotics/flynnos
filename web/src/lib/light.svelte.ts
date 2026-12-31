@@ -106,9 +106,9 @@ export function startLight(): () => void {
 }
 
 /** Put the state on the tab: title, icon, status-bar tint. Returns the undo. */
-export function paintChrome(l: Light, place = ''): () => void {
+export function paintChrome(l: Light, place = '', count?: number): () => void {
   const c = CHROME[l.state];
-  document.title = tabTitle(l, place);
+  document.title = tabTitle(l, place, count);
   const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (icon) icon.setAttribute('href', c.icon);
   const tint = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');

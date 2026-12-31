@@ -72,7 +72,7 @@ Work has stopped because of something outside. Say what in `waiting_on`: `owner`
 {"op":"update","id":"FT-12","expected_version":"v:3","set":{"status":"waiting","waiting_on":"part"}}
 ```
 
-`waiting_on: owner` puts the bug in the group that needs Flynn. A bug that only waits for another ticket does not need this status: add a `blocks` link from that ticket, and the bug shows as blocked until that ticket is closed.
+`waiting_on: owner` puts the bug in the group that needs Flynn, unless its `start` is still ahead (he put it off until then), or it only waits on an asked question, which is then the thing listed. A bug that only waits for another ticket does not need this status: add a `blocks` link from that ticket, and the bug shows as blocked until that ticket is closed.
 
 ### fixed
 <!-- gem: status/bug.fixed | 301f12ce999fa88d -->

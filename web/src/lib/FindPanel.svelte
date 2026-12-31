@@ -1,26 +1,44 @@
 <script lang="ts">
-  // Find: one box that answers from the index kept on this device, with answer
-  // cards, and offers to capture what was typed. Used inside the palette (with
+  // Find: one box that answers at once from the index kept on this device
+  // (ids, titles, tags), then from the server's search of bodies and comments,
+  // and offers to capture what was typed. Used inside the palette (with
   // commands) and as the Search screen (without). Nothing here invents a row:
-  // every card is a row of the local index, and its footer says how fresh the
-  // copy is.
+  // every row is from the local index or the server's answer, and the footer
+  // says how fresh the copy is.
+  import { onMount } from 'svelte';
+  import { isPlace, reveal } from './anchor';
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
   import { ApiFailure, confirmed, postJson } from './api';
   import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
   import { day, parseQuery, searchItems } from './find';
-  import { itemHref, openItem } from './router.svelte';
+  import { itemHref, navigateHref, openItem } from './router.svelte';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
+  import {
+    groupLabel,
+    MAX_SEARCH,
+    narrowFrom,
+    narrowHref,
+    pieces,
+    searchServer,
+    TYPES,
+    type Narrow,
+    type SearchAnswer,
+    type SearchHit,
+  } from './searchApi';
 
   let {
     commands = false,
     onrun,
     inputLabel = 'Find or capture',
+    keep = false,
   }: {
     /** Also list matching commands (the palette does; the Search screen does not). */
     commands?: boolean;
     /** Called just before a command runs (the palette closes itself). */
     onrun?: () => void;
     inputLabel?: string;
+    /** Keep the chosen filters in the address, so a reload keeps them. */
+    keep?: boolean;
   } = $props();
 
   let input: HTMLInputElement | undefined = $state();
@@ -41,12 +59,76 @@
   });
 
   const parsed = $derived(parseQuery(query));
+  let narrow = $state<Narrow>({ type: '', state: '' });
+  onMount(() => {
+    if (keep) narrow = narrowFrom(location.search);
+  });
+  function choose(next: Partial<Narrow>) {
+    narrow = { ...narrow, ...next };
+    if (keep) history.replaceState(history.state, '', narrowHref(location.pathname, narrow));
+  }
+
+  // ---- the server's search ----
+  let found = $state<{ key: string; answer: SearchAnswer } | null>(null);
+  let searchState = $state<'idle' | 'searching' | 'offline' | 'failed'>('idle');
+
+  const ask = $derived(parsed.scope === 'commands' || parsed.text.length < 2 || parsed.text.length > MAX_SEARCH ? '' : parsed.text);
+  // a typed prefix (t:, n:) says more than the chip
+  const types = $derived(parsed.scope === 'tickets' ? 'tickets' : parsed.scope === 'notes' ? 'codex' : narrow.type);
+  const asked = $derived(`${types} ${narrow.state} ${ask}`);
+  // The copy on this device cannot be narrowed, so a narrowed search shows the
+  // server's rows only; with no answer to be had, the copy's rows come back.
+  const narrowed = $derived(!!(narrow.type || narrow.state) && !!ask && searchState !== 'offline' && searchState !== 'failed');
   const hits = $derived.by(() => {
     void localIndex.version;
-    return searchItems(allItems(), parsed);
+    return narrowed ? [] : searchItems(allItems(), parsed);
   });
   const card = $derived<IndexItem | null>(hits[0] ?? null);
   const others = $derived(hits.slice(1));
+
+  $effect(() => {
+    const q = ask;
+    const only = types;
+    const state = narrow.state;
+    const key = asked;
+    if (!q) {
+      found = null;
+      searchState = 'idle';
+      return;
+    }
+    const ctl = new AbortController();
+    // a pause in typing, not a request per key
+    const wait = setTimeout(async () => {
+      searchState = 'searching';
+      try {
+        const answer = await searchServer(q, only ? [only] : [], state, ctl.signal);
+        if (ctl.signal.aborted) return;
+        found = { key, answer };
+        searchState = 'idle';
+      } catch (e) {
+        if (ctl.signal.aborted) return;
+        found = null;
+        // 404 and 501: this server has no search yet; 401: signing out
+        if (e instanceof ApiFailure) searchState = [401, 404, 501].includes(e.status) ? 'idle' : 'failed';
+        else searchState = 'offline';
+      }
+    }, 200);
+    return () => {
+      clearTimeout(wait);
+      ctl.abort();
+    };
+  });
+
+  // what the copy on this device already shows is not listed twice
+  const groups = $derived.by(() => {
+    if (!found || found.key !== asked) return [];
+    const shown = new Set(hits.map((h) => h.id));
+    return found.answer.groups
+      .map((g) => ({ ...g, hits: g.hits.filter((h) => !shown.has(h.id)) }))
+      .filter((g) => g.hits.length > 0);
+  });
+  // an id typed for an item the copy does not hold
+  const jump = $derived(found && found.key === asked && !card ? found.answer.jump : null);
 
   const cmds = $derived.by((): ActionSpec[] => {
     if (!commands || (parsed.scope !== 'all' && parsed.scope !== 'commands')) return [];
@@ -133,6 +215,23 @@
     }
   }
 
+  /** The part of its item a hit is in; a device's address takes none. */
+  const placeOf = (h: SearchHit) => (!h.href && !h.id.startsWith('DV-') && isPlace(h.anchor) ? h.anchor : null);
+  const hrefOf = (h: SearchHit) => {
+    const place = placeOf(h);
+    return h.href ?? (place ? `${itemHref(h.id)}#${place}` : itemHref(h.id));
+  };
+
+  // a help page opens at its own address, and a hit inside an item at that part
+  function openHit(e: MouseEvent, h: SearchHit) {
+    const place = placeOf(h);
+    if (!h.href && !place) return openItem(e, h.id);
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    navigateHref(hrefOf(h));
+    if (place) reveal(place);
+  }
+
   function run(a: ActionSpec) {
     onrun?.();
     void a.run();
@@ -179,6 +278,18 @@
     />
   </label>
 
+  {#if ask || narrow.type || narrow.state}
+    <div class="narrow" role="group" aria-label="Narrow the search">
+      <button type="button" aria-pressed={!narrow.type} onclick={() => choose({ type: '' })}>All</button>
+      {#each TYPES as t (t)}
+        <button type="button" data-find-type={t} aria-pressed={narrow.type === t} onclick={() => choose({ type: narrow.type === t ? '' : t })}>{groupLabel(t)}</button>
+      {/each}
+      {#each ['open', 'closed'] as const as s (s)}
+        <button type="button" data-find-state={s} aria-pressed={narrow.state === s} onclick={() => choose({ state: narrow.state === s ? '' : s })}>{s === 'open' ? 'Open' : 'Closed'}</button>
+      {/each}
+    </div>
+  {/if}
+
   <div class="results">
     {#if card}
       <section class="card" aria-label="Best match" data-find-card={card.id}>
@@ -207,6 +318,21 @@
       </section>
     {/if}
 
+    {#if jump}
+      <ul class="rows" aria-label="The item with this id">
+        <li>
+          <a href={itemHref(jump.id)} data-find-row data-find-open data-find-jump={jump.id} onclick={(e) => {
+            onrun?.();
+            openItem(e, jump.id);
+          }}>
+            <span class="id mono">{jump.id}</span>
+            <span class="t">{jump.title || jump.id}</span>
+            {#if jump.status}<span class="chip">{jump.status}</span>{/if}
+          </a>
+        </li>
+      </ul>
+    {/if}
+
     {#if others.length || cmds.length}
       <ul class="rows">
         {#each others as h (h.id)}
@@ -230,10 +356,48 @@
           </li>
         {/each}
       </ul>
-    {:else if !card && parsed.text && !canCapture}
+    {:else if !card && !groups.length && !jump && parsed.text && !canCapture}
       <p class="none">Nothing matches.</p>
     {:else if !card && !parsed.text && parsed.scope !== 'all'}
       <p class="none">Type after the prefix.</p>
+    {/if}
+
+    {#each groups as g (g.type)}
+      <section aria-label={`${groupLabel(g.type)} with these words`} data-find-group={g.type}>
+        <h3>{groupLabel(g.type)} <span class="count">{g.count}</span></h3>
+        <ul class="rows">
+          {#each g.hits as h (h.id)}
+            <li>
+              <a class="hit" href={hrefOf(h)} data-find-row data-find-hit={h.id} onclick={(e) => {
+                onrun?.();
+                openHit(e, h);
+              }}>
+                <span class="line">
+                  {#if !h.href}<span class="id mono">{h.id}</span>{/if}
+                  <span class="t">{h.title || h.id}</span>
+                  {#if h.status}<span class="chip">{h.status}</span>{/if}
+                  {#if h.unconfirmed}<span class="chip">unconfirmed</span>{/if}
+                </span>
+                {#if h.snippet}
+                  <span class="snippet">{#if h.where}<span class="where">{`${h.where}: `}</span>{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
+                {/if}
+              </a>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/each}
+
+    {#if found && found.key === asked && found.answer.titles_only}
+      <p class="none">Only titles were searched: the server's search reached its memory limit.</p>
+    {/if}
+
+    {#if ask && searchState === 'offline'}
+      <p class="none">Offline: only ids, titles and tags on this device are searched.</p>
+    {:else if ask && searchState === 'failed'}
+      <p class="none">The search of bodies and comments did not answer.</p>
+    {:else if ask && searchState === 'searching'}
+      <p class="none">Searching bodies and comments</p>
     {/if}
 
     {#if canCapture}
@@ -276,6 +440,29 @@
 
   .field {
     display: block;
+  }
+
+  /* one line that scrolls sideways, so a phone keeps its rows */
+  .narrow {
+    display: flex;
+    flex-shrink: 0;
+    gap: var(--sp-2);
+    overflow-x: auto;
+  }
+
+  .narrow button {
+    flex-shrink: 0;
+    min-height: 44px;
+    padding: 0 var(--sp-3);
+    border-radius: var(--radius-s);
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    color: var(--text-dim);
+  }
+
+  .narrow button[aria-pressed='true'] {
+    border-color: var(--live);
+    color: var(--text);
   }
 
   input {
@@ -421,6 +608,47 @@
   .rows button:hover,
   .rows button:focus-visible {
     background: var(--ink-3);
+  }
+
+  h3 {
+    margin: 0 0 var(--sp-2);
+    font-size: var(--fs-s, 0.85em);
+    color: var(--text-dim);
+  }
+
+  .count {
+    font-weight: normal;
+  }
+
+  .rows a.hit {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .hit .line {
+    flex-wrap: nowrap;
+    gap: var(--sp-3);
+  }
+
+  .hit .t {
+    min-width: 0;
+  }
+
+  .snippet {
+    color: var(--text-dim);
+    font-size: var(--fs-s, 0.85em);
+    overflow-wrap: anywhere;
+  }
+
+  .where {
+    font-style: italic;
+  }
+
+  mark {
+    background: transparent;
+    color: var(--live);
+    font-weight: 600;
   }
 
   .rows button:has(kbd) {

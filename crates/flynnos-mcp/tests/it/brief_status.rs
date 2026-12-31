@@ -5,8 +5,11 @@
 use crate::common;
 use disc_store_file::MemStore;
 use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::brief::BriefCfg;
 use flynnos_mcp::{Config, Core};
 use flynnos_platform::HomeZone;
+use flynnos_sextant::gate::GateMode;
+use flynnos_sextant::{MemOpStore, Sextant, SextantConfig};
 use flynnos_tron::{Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -94,6 +97,133 @@ fn an_inline_status_update_links_a_claimed_ticket_and_says_what_it_capped() {
     assert_eq!(links.len(), 40, "{got}");
     assert_eq!(links[0]["to"], "FT-1");
     assert_eq!(version(), before, "a mention is not a change of the ticket");
+    // the answer counts the mentions and names the first few
+    let data = &answer["data"];
+    assert_eq!(data["text_links"]["added"], 40, "{answer}");
+    assert_eq!(data["text_links"]["added_ids"].as_array().unwrap().len(), 5);
+    assert!(data.get("links_added").is_none(), "{answer}");
+}
+
+/// A mention says it is one, and never crowds a recorded link out of
+/// `linked_from`.
+#[test]
+fn linked_from_marks_mentions_and_lists_only_the_newest() {
+    let r = rig();
+    for n in 1..=2 {
+        r.call(
+            "apply",
+            json!({"ops": [{"op": "capture", "subject": format!("Synthetic job {n}")}],
+                "idempotency_key": format!("k-status-job-{n:04}")}),
+        );
+    }
+    for n in 1..=25 {
+        r.update(n, json!({"title": "Synthetic", "body": "FT-1"}));
+    }
+    r.call(
+        "apply",
+        json!({"ops": [{"op": "link", "from": "FT-2", "type": "blocks", "to": "FT-1"}],
+            "idempotency_key": "k-status-hand"}),
+    );
+    let got = r.call("get", json!({"ids": ["FT-1"], "view": "work"}));
+    let item = &got["items"][0];
+    let back = item["linked_from"].as_array().unwrap();
+    assert_eq!(back.len(), 21, "{got}");
+    assert_eq!(back[0]["from"], "FT-2");
+    assert!(back[0].get("meta").is_none(), "{got}");
+    assert_eq!(back[1]["from"], "SU-25");
+    assert_eq!(back[1]["meta"], json!({"made_from": "text"}));
+    assert_eq!(item["linked_from_text"]["total"], 25, "{got}");
+
+    for (from_text, total) in [(true, 25), (false, 0)] {
+        let found = r.call(
+            "find",
+            json!({"queries": [{"kinds": ["status_update"], "count_only": true, "state": "any",
+                "filter": {"link": {"to": "FT-1", "from_text": from_text}}}]}),
+        );
+        assert_eq!(found["results"][0]["counts"]["total"], total, "{found}");
+    }
+}
+
+/// A status update's own links do not make another session's view stale;
+/// links somebody asked for still do.
+#[test]
+fn mentions_do_not_count_toward_stale_drift() {
+    let clock = Arc::new(ManualClock::new(1_796_472_000_000));
+    let zone = HomeZone::default();
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
+        TronConfig::default(),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let sextant = Sextant::open(
+        Box::new(MemOpStore::new(clock.clone())),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+        SextantConfig::default(),
+    )
+    .unwrap();
+    let mut cfg = BriefCfg::default();
+    cfg.gate = GateMode::Enforce;
+    cfg.stale_after_events = 5;
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_sextant(Arc::new(sextant))
+    .with_brief_cfg(cfg);
+    let call = |who: &str, name: &str, args: Value| {
+        core.call(name, args.as_object().cloned(), &common::agent(who))
+    };
+    let brief = |who: &str| {
+        let r = call(who, "brief", json!({}));
+        r.structured_content.unwrap()["session"].clone()
+    };
+    let ok = |who: &str, name: &str, args: Value| {
+        let r = call(who, name, args);
+        assert!(!r.is_error.unwrap_or(false), "{name} failed: {r:?}");
+    };
+
+    let writer = brief("desk-b");
+    for n in 1..=11 {
+        ok(
+            "desk-b",
+            "apply",
+            json!({"ops": [{"op": "capture", "subject": format!("Synthetic job {n}")}],
+                "session": writer, "idempotency_key": format!("k-drift-job-{n:04}")}),
+        );
+    }
+    let reader = brief("desk-a");
+    let note = |key: &str| json!({"id": "FT-1", "body": "seen", "session": reader, "idempotency_key": key});
+    let body: Vec<String> = (1..=10).map(|n| format!("FT-{n}")).collect();
+    ok(
+        "desk-b",
+        "apply",
+        json!({"ops": [{"op": "create", "kind": "status_update",
+                "fields": {"title": "Synthetic", "body": body.join(" ")}}],
+            "session": writer, "idempotency_key": "k-drift-update"}),
+    );
+    ok("desk-a", "comment", note("k-drift-note-1"));
+    let by_hand: Vec<Value> = (1..=10)
+        .map(|n| json!({"op": "link", "from": format!("FT-{n}"), "type": "relates", "to": format!("FT-{}", n + 1)}))
+        .collect();
+    ok(
+        "desk-b",
+        "apply",
+        json!({"ops": by_hand, "session": writer, "idempotency_key": "k-drift-links"}),
+    );
+    let refused = call("desk-a", "comment", note("k-drift-note-2"));
+    assert!(
+        format!("{refused:?}").contains("stale_drift"),
+        "{refused:?}"
+    );
 }
 
 #[test]

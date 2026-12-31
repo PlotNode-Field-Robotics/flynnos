@@ -61,6 +61,8 @@ export interface ItemLink {
   dir: 'out' | 'in';
   /** The link in words, seen from this item: "blocks", "blocked by". */
   says?: string;
+  /** Made from a mention in some item's text, not linked by anyone. */
+  from_text?: boolean;
   /** A plain unlink takes it away (false: the server wrote it). */
   removable?: boolean;
   /** An item at the other end. */

@@ -1,6 +1,6 @@
 {
   "estimated": true,
-  "hash": "91ee73dd2f4a1c78ca1526a7e059ed435d5654cabe0800b1ee94dc2acdf76b1d",
+  "hash": "d45b4ca1c48a031e3e2c58d4ad1b0534055577b91e451f9155df3e71e72eb487",
   "instructions_tokens": 226,
   "method": "estimate: characters / 1.96, rounded up (calibrated on the 2026-12-06 and 2026-12-09 count_tokens refreshes so the estimate is at least the exact count); refresh with `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh`",
   "tools": [
@@ -50,7 +50,7 @@
     },
     {
       "name": "device",
-      "tokens": 646
+      "tokens": 644
     },
     {
       "name": "device_copy",

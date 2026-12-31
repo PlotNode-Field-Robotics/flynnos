@@ -126,6 +126,9 @@ mod routes;
 mod said;
 #[cfg(test)]
 mod said_tests;
+mod search;
+#[cfg(test)]
+mod search_tests;
 mod serve;
 mod setup;
 #[cfg(test)]
@@ -189,6 +192,7 @@ pub use review::{
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
 pub use said::SaidSource;
+pub use search::SearchSource;
 pub use serve::{Limits, serve};
 pub use setup::SetupDesk;
 pub use show::ShowRequest;

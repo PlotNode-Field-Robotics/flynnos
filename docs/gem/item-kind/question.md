@@ -73,7 +73,7 @@ Written down, and not yet put to anyone. A new question starts here, and a reope
 ### asked
 <!-- gem: status/question.asked | 878ead7c73fb51d1 -->
 
-The question is with Flynn, and nothing can move until he answers. Use `ask`, which also marks the tickets it is about as waiting on him. An asked question shows in the lane that needs Flynn. Unlike other waiting statuses, it needs no `waiting_on`: it waits on the owner by what it is.
+The question is with Flynn, and nothing can move until he answers. Use `ask`, which also marks the tickets it is about as waiting on him. An asked question shows in the lane that needs Flynn, unless its `start` is still ahead (he put it off until then). Unlike other waiting statuses, it needs no `waiting_on`: it waits on the owner by what it is.
 
 ### answered
 <!-- gem: status/question.answered | 6cab1d52052f070d -->

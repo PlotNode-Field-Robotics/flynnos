@@ -21,6 +21,7 @@ use flynnos_items::model::{ItemState, View};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::{KindSpec, is_sensitive};
 use flynnos_items::store::ItemReader;
+use flynnos_mcp::recall::mask_hidden_ids as mask;
 use flynnos_portal_api::{CommandReply, IndexPage, IndexQuery, IndexRow, ItemIndex, StatusCode};
 use flynnos_tickets::computed::lane_of;
 use flynnos_tickets::kinds::{CATEGORY_KIND, parent_code};
@@ -91,6 +92,8 @@ pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
         schema.name(),
         HIDDEN_KINDS.join(",")
     );
+    // rows cached before hidden ids were masked are listed again
+    t.push_str("|masked|no-ignored");
     for k in schema.kinds() {
         t.push_str(&format!("|{}", k.name));
         for f in TITLE_FIELDS.iter().chain(&[
@@ -175,10 +178,18 @@ fn gone_row(n: u64) -> IndexRow {
     }
 }
 
+/// An asset set aside as ignored is left out of the copy, as it is out of the
+/// search (FT-2011).
+fn ignored(spec: Option<&KindSpec>, it: &ItemState) -> bool {
+    it.kind == flynnos_assets::kinds::ASSET
+        && spec.is_some_and(|s| plain_str(s, it, "confirm") == Some("ignored"))
+}
+
 /// One index row for an item, by the allowlist. `spec` is the item's kind in
 /// the schema; without it only the id and the kind are given.
 pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
-    if it.voided {
+    // an ignored one is `gone` too, so a copy that has it drops it
+    if it.voided || ignored(spec, it) {
         return gone_row(n);
     }
     let id = flynnos_items::ids::display(n);
@@ -213,16 +224,13 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
     row.title = TITLE_FIELDS
         .iter()
         .find_map(|f| plain_str(spec, it, f))
-        .map(|t| clip(t, MAX_TITLE_CHARS));
+        .map(|t| clip(&mask(t), MAX_TITLE_CHARS));
     row.status = plain_str(spec, it, "status").map(|s| clip(s, MAX_TAG_CHARS));
     let date = |f: &str| plain_str(spec, it, f).map(|s| clip(s, MAX_DATE_CHARS));
     // absent means unconfirmed, as @places reads it
     row.unconfirmed = it.kind == flynnos_assets::kinds::ASSET
         && spec.field("confirm").is_some_and(|f| !is_sensitive(&f.ty))
-        && !matches!(
-            plain_str(spec, it, "confirm"),
-            Some("confirmed" | "ignored")
-        );
+        && plain_str(spec, it, "confirm") != Some("confirmed");
     row.due = date("due");
     row.start = date("start");
     row.planned = date("planned");
@@ -232,6 +240,8 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         row.tags = tags
             .iter()
             .filter_map(Value::as_str)
+            // a tag that is a hidden record's id is not sent at all
+            .filter(|t| mask(t) == *t)
             .take(MAX_TAGS)
             .map(|t| clip(t, MAX_TAG_CHARS))
             .collect();
@@ -451,7 +461,7 @@ where
                         changed_at(it) > s
                             || (!it.voided && (touched.contains(n) || in_codes(it, &relabeled)))
                     }
-                    None => !it.voided,
+                    None => !it.voided && !ignored(schema.kind(&it.kind), it),
                 };
                 if !wanted {
                     continue;

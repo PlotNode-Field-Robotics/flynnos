@@ -1,0 +1,396 @@
+//! The waiting line for device commands (FT-2016): a burst from many
+//! callers is sent a few at a time. Synthetic data only.
+
+use crate::common;
+use disc_store_file::MemStore;
+use flynnos_devices::reach::{Carry, Raw, Reach};
+use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::{Config, Core, hub};
+use flynnos_platform::HomeZone;
+use flynnos_tron::{Tron, TronConfig};
+use serde_json::{Value, json};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const LONG: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct State {
+    /// `ssh` calls running now, and the most at once.
+    running: usize,
+    most: usize,
+    /// The commands started, in order.
+    started: Vec<String>,
+    /// Looks and stops sent.
+    others: usize,
+    /// Starts that may end.
+    let_go: usize,
+    /// The device knows of no job.
+    forgot: bool,
+    /// The connection fails under a start: the job is there all the same.
+    cut: bool,
+}
+
+/// A device whose commands end only when the test says.
+#[derive(Default)]
+struct Slow {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Slow {
+    fn until(&self, what: &str, done: impl Fn(&State) -> bool) {
+        let s = self.state.lock().unwrap();
+        let (s, wait) = self
+            .changed
+            .wait_timeout_while(s, LONG, |s| !done(s))
+            .unwrap();
+        drop(s);
+        assert!(!wait.timed_out(), "{what}");
+    }
+    fn release(&self, n: usize) {
+        self.state.lock().unwrap().let_go += n;
+        self.changed.notify_all();
+    }
+    fn started(&self) -> Vec<String> {
+        self.state.lock().unwrap().started.clone()
+    }
+}
+
+impl Carry for Slow {
+    fn answers(&self, _: &str, _: u16) -> bool {
+        true
+    }
+    fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
+        let verb = args.last().unwrap().rsplit("hydrap0id ").next().unwrap();
+        let mut s = self.state.lock().unwrap();
+        if s.cut && verb.starts_with("start ") {
+            return Ok(Raw {
+                status: 255,
+                stdout: Vec::new(),
+                stderr: "Read from remote host: Connection timed out".into(),
+            });
+        }
+        let says = if verb.starts_with("start ") {
+            s.running += 1;
+            s.most = s.most.max(s.running);
+            s.started.push(String::from_utf8_lossy(stdin).into_owned());
+            self.changed.notify_all();
+            while s.let_go == 0 {
+                let (next, wait) = self.changed.wait_timeout(s, LONG).unwrap();
+                s = next;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+            s.let_go = s.let_go.saturating_sub(1);
+            s.running -= 1;
+            "hydrap0id done 0 0 0 0 0\n"
+        } else {
+            s.others += 1;
+            if s.forgot {
+                "hydrap0id gone\n"
+            } else {
+                "hydrap0id running - 0 0 0 0\n"
+            }
+        };
+        self.changed.notify_all();
+        Ok(Raw {
+            status: 0,
+            stdout: says.as_bytes().to_vec(),
+            stderr: String::new(),
+        })
+    }
+}
+
+struct Rig {
+    core: Core<MemStore>,
+    fake: Arc<Slow>,
+}
+
+fn rig(at_once: usize) -> Rig {
+    let zone = HomeZone::default();
+    let tron = Tron::boot(
+        MemStore::new(),
+        flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
+        TronConfig::default(),
+        Arc::new(ManualClock::new(1_796_472_000_000)),
+        Arc::new(CounterRng::default()),
+    )
+    .unwrap();
+    let fake = Arc::new(Slow::default());
+    let reach =
+        Reach::with_carry(std::path::Path::new("/nowhere"), fake.clone()).with_at_once(at_once);
+    let core = Core::new(
+        Arc::new(tron),
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_reach(Some(Arc::new(reach)));
+    let r = Rig { core, fake };
+    let p = r.ok(
+        "plan",
+        json!({"ops": [{"op": "create", "kind": "device", "fields": {"name": "bench",
+            "job": "test bench", "system": "Synthetic Linux", "addresses": ["bench.example"]}}]}),
+    );
+    r.ok(
+        "apply",
+        json!({"plan_id": p["plan_id"], "idempotency_key": "k-create-bench"}),
+    );
+    r.ok("device", json!({"do": "accept", "device": "DV-1"}));
+    r
+}
+
+impl Rig {
+    fn call(&self, name: &str, args: Value) -> (Value, bool) {
+        let r = self
+            .core
+            .call(name, args.as_object().cloned(), &common::agent("desk-a"));
+        (
+            r.structured_content.clone().unwrap_or(Value::Null),
+            r.is_error.unwrap_or(false),
+        )
+    }
+    fn ok(&self, name: &str, args: Value) -> Value {
+        let (v, err) = self.call(name, args);
+        assert!(!err, "{name}: {v}");
+        v
+    }
+    /// A `run` that does not wait for its turn.
+    fn send(&self, command: &str) -> Value {
+        self.ok(
+            "device",
+            json!({"do": "run", "device": "bench", "command": command,
+                "why": "synthetic check", "wait_s": 0}),
+        )
+    }
+    /// Two commands on the device and `waiting` behind them, at once 2.
+    fn busy<'s, 'e>(&'e self, s: &'s std::thread::Scope<'s, 'e>, waiting: usize) {
+        for n in 0..2 {
+            s.spawn(move || self.send(&format!("held {n}")));
+            self.fake
+                .until("a held command starts", |st| st.running == n + 1);
+        }
+        for n in 0..waiting {
+            let v = self.send(&format!("echo {n}"));
+            assert_eq!(
+                (&v["state"], &v["place"]),
+                (&json!("queued"), &json!(n + 1)),
+                "{v}"
+            );
+        }
+    }
+    fn state_of(&self, job: u64) -> String {
+        self.core.tron.device_job(job).unwrap().state
+    }
+    fn wait_for(&self, job: u64, state: &str) {
+        let end = Instant::now() + LONG;
+        while self.state_of(job) != state {
+            assert!(Instant::now() < end, "J-{job}: {}", self.state_of(job));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn ft2016_a_burst_of_50_is_sent_two_at_a_time_and_all_finish() {
+    let r = rig(2);
+    std::thread::scope(|s| {
+        r.busy(s, 46);
+        assert_eq!(r.fake.started().len(), 2, "the rest wait");
+        r.fake.release(48);
+    });
+    // the last two found two places or a short line
+    for job in 1..=48 {
+        r.wait_for(job, "done");
+    }
+    for n in 48..50 {
+        r.fake.release(1);
+        let v = r.send(&format!("echo {n}"));
+        assert_eq!(v["state"], "done", "{v}");
+    }
+    assert_eq!(r.fake.state.lock().unwrap().most, 2);
+    assert_eq!(r.fake.started().len(), 50);
+}
+
+#[test]
+fn ft2016_the_line_is_first_come_first_sent() {
+    let r = rig(1);
+    std::thread::scope(|s| {
+        s.spawn(|| r.send("held"));
+        r.fake.until("it starts", |st| st.running == 1);
+        for n in 0..20 {
+            assert_eq!(r.send(&format!("echo {n}"))["place"], n + 1);
+        }
+        r.fake.release(21);
+    });
+    r.wait_for(21, "done");
+    let got = r.fake.started();
+    let want: Vec<String> = (0..20).map(|n| format!("echo {n}")).collect();
+    assert_eq!(got[1..], want);
+}
+
+#[test]
+fn ft2016_check_and_stop_do_not_wait_in_line() {
+    let r = rig(2);
+    std::thread::scope(|s| {
+        r.busy(s, 2);
+        let v = r.ok("device", json!({"do": "check", "job": "J-4", "wait_s": 30}));
+        assert_eq!(
+            (&v["state"], &v["place"]),
+            (&json!("queued"), &json!(2)),
+            "{v}"
+        );
+        let l = r.ok("device", json!({"do": "list"}));
+        assert!(l["running_jobs"].to_string().contains("queued"), "{l}");
+        let v = r.ok("device", json!({"do": "stop", "job": "J-3"}));
+        assert_eq!(v["state"], "not_started", "{v}");
+        // and it stays said, with the device never asked
+        let v = r.ok("device", json!({"do": "check", "job": "J-3"}));
+        assert_eq!(v["state"], "not_started", "{v}");
+        assert_eq!(r.fake.state.lock().unwrap().others, 0);
+        // a look at a job that runs goes past the line
+        let v = r.ok("device", json!({"do": "check", "job": "J-1", "wait_s": 0}));
+        assert_eq!(v["state"], "running", "{v}");
+        assert_eq!(r.fake.state.lock().unwrap().others, 1);
+        r.fake.release(3);
+    });
+    r.wait_for(4, "done");
+    assert!(!r.fake.started().contains(&"echo 0".to_owned()));
+}
+
+#[test]
+fn ft2016_a_stopping_service_records_what_it_never_sent() {
+    let r = rig(2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    std::thread::scope(|s| {
+        r.busy(s, 3);
+        r.fake.release(2);
+        r.wait_for(1, "done");
+        r.wait_for(2, "done");
+        // whatever of the three still waits is recorded, not dropped
+        runtime.block_on(hub::close_line(&r.core));
+        runtime.block_on(hub::drain(&r.core, Duration::ZERO));
+        r.fake.release(3);
+    });
+    for job in 3..=5 {
+        let end = Instant::now() + LONG;
+        while !["done", "not_started"].contains(&r.state_of(job).as_str()) {
+            assert!(Instant::now() < end, "J-{job} was lost");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let (v, err) = r.call(
+        "device",
+        json!({"do": "run", "device": "bench", "command": "uptime", "why": "synthetic check"}),
+    );
+    assert!(err && v["error"]["trouble"] == "not_now", "{v}");
+}
+
+#[test]
+fn ft2016_a_full_line_says_when_to_try_again_and_records_nothing() {
+    let r = rig(2);
+    std::thread::scope(|s| {
+        r.busy(s, 48);
+        let (v, err) = r.call(
+            "device",
+            json!({"do": "run", "device": "bench", "command": "uptime", "why": "synthetic check"}),
+        );
+        assert!(err && v["error"]["code"] == "unavailable", "{v}");
+        assert_eq!(v["error"]["retry_after_s"], 30, "{v}");
+        assert!(r.core.tron.device_job(51).is_none(), "nothing was recorded");
+        runtime_close(&r);
+        r.fake.release(2);
+    });
+}
+
+fn runtime_close(r: &Rig) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(hub::close_line(&r.core));
+}
+
+#[test]
+fn ft2016_a_job_a_crash_took_out_of_the_line_is_said_never_started() {
+    let r = rig(2);
+    // recorded, and then nothing: what a crash leaves behind
+    let m = flynnos_devices::reach::Machine {
+        id: "DV-1".into(),
+        name: "bench".into(),
+        addresses: vec!["bench.example".into()],
+        port: 22,
+        login: "claude".into(),
+        host_keys: vec![],
+    };
+    let who = flynnos_tron::principal::Principal::mcp_accept("desk-a", "s-1");
+    let no = r
+        .core
+        .tron
+        .device_record_run(
+            &who,
+            r.core.reach.as_deref().unwrap(),
+            &m,
+            &flynnos_tron::interim::reach::Command {
+                text: "uptime",
+                label: None,
+                why: "synthetic check",
+                wait_s: 0,
+                limit_s: 60,
+                bytes: 1000,
+            },
+        )
+        .unwrap();
+    r.fake.state.lock().unwrap().forgot = true;
+    let v = r.ok("device", json!({"do": "check", "job": format!("J-{no}")}));
+    assert_eq!(v["state"], "not_started", "{v}");
+    assert!(v["summary"].as_str().unwrap().contains("no trace"), "{v}");
+}
+
+#[test]
+fn ft2016_a_connection_cut_mid_run_is_not_taken_as_never_started() {
+    let r = rig(2);
+    r.fake.state.lock().unwrap().cut = true;
+    let (v, err) = r.call(
+        "device",
+        json!({"do": "run", "device": "bench", "command": "uptime", "why": "synthetic check"}),
+    );
+    assert!(err, "{v}");
+    assert!(v.to_string().contains("may be running"), "{v}");
+    // a stop reaches the device
+    let v = r.ok("device", json!({"do": "stop", "job": "J-1"}));
+    assert_eq!(r.fake.state.lock().unwrap().others, 1, "{v}");
+    // and a check of such a record asks too, and corrects it
+    let (v, err) = r.call(
+        "device",
+        json!({"do": "run", "device": "bench", "command": "uptime", "why": "synthetic check"}),
+    );
+    assert!(err, "{v}");
+    let job = v["error"]["job"].as_str().unwrap().to_owned();
+    let v = r.ok("device", json!({"do": "check", "job": job, "wait_s": 0}));
+    assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(r.fake.state.lock().unwrap().others, 2);
+    let l = r.ok("device", json!({"do": "list"}));
+    assert!(l["running_jobs"].to_string().contains(&job), "{l}");
+}
+
+#[test]
+fn ft2016_a_server_that_ends_leaves_the_line_open() {
+    let r = rig(2);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(hub::drain(&r.core, Duration::ZERO));
+    r.fake.release(1);
+    let v = r.send("uptime");
+    assert_eq!(v["state"], "done", "{v}");
+}

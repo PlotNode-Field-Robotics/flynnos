@@ -896,7 +896,7 @@ where
     ) -> Result<Done<crate::settings::SeenOut>, Failure> {
         let actor = who.actor();
         let hash = crate::step_up::request_hash(json!({"op": "apply", "ops": ops}), who);
-        let marks = self.inline_marks(ops)?;
+        let (marks, shown) = self.inline_marks(ops)?;
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
@@ -918,7 +918,8 @@ where
         }
         // One batch for the whole request, so it is all or nothing and the
         // key binds to the one receipt that holds every mark.
-        let out = self.mark_seen_with(who, &marks, crate::settings::MAX_SEEN_BATCH, extra)?;
+        let cap = crate::settings::MAX_SEEN_BATCH;
+        let out = self.mark_seen_with(who, &marks, &shown, cap, extra)?;
         if let Some(rc) = out.receipt {
             im.bind(&actor.agent, key, &hash, rc);
         }
@@ -947,7 +948,7 @@ where
         key: &str,
         rc: u64,
     ) -> Result<crate::settings::SeenOut, Failure> {
-        let marks = self.inline_marks(ops)?;
+        let (marks, _) = self.inline_marks(ops)?;
         let agent = who.agent().to_owned();
         let moved = self.reader.read(|v, _| {
             v.journal
@@ -971,10 +972,17 @@ where
     }
 
     /// The marks an inline batch asks for, or why it cannot be inline.
-    fn inline_marks(&self, ops: &Value) -> Result<Vec<(u64, Option<u32>)>, Failure> {
+    /// With `items`, `comments` may say the newest comment number the caller
+    /// was shown for an item (`{"FT-3": 12}`).
+    #[allow(clippy::type_complexity)]
+    fn inline_marks(
+        &self,
+        ops: &Value,
+    ) -> Result<(Vec<(u64, Option<u32>)>, BTreeMap<u64, u64>), Failure> {
         let schema = &**self.plugins.schema();
         let mut problems = Vec::new();
         let mut marks = Vec::new();
+        let mut shown = BTreeMap::new();
         let list = ops.as_array().filter(|l| !l.is_empty() && l.len() <= 200);
         let Some(list) = list else {
             return Err(Failure {
@@ -1000,7 +1008,7 @@ where
             let o = op.as_object().cloned().unwrap_or_default();
             if let Some(k) = o
                 .keys()
-                .find(|k| !["op", "ids", "items", "all"].contains(&k.as_str()))
+                .find(|k| !["op", "ids", "items", "all", "comments"].contains(&k.as_str()))
             {
                 problems.push(Problem::new(
                     format!("{path}/{k}"),
@@ -1023,6 +1031,20 @@ where
                     .fix("{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}"),
                 );
                 continue;
+            }
+            if let Some(c) = o.get("comments") {
+                for (k, v) in c.as_object().into_iter().flatten() {
+                    match (flynnos_items::plan::parse_id(schema, k), v.as_u64()) {
+                        (Ok(n), Some(no)) => {
+                            shown.insert(n, no);
+                        }
+                        _ => problems.push(Problem::new(
+                            format!("{path}/comments/{k}"),
+                            "invalid_argument",
+                            "comments is an object of id to comment number, like {\"FT-3\":12}",
+                        )),
+                    }
+                }
             }
             if let Some(a) = o.get("all") {
                 if a == &json!(true) {
@@ -1087,7 +1109,7 @@ where
             }
         }
         if problems.is_empty() {
-            Ok(marks)
+            Ok((marks, shown))
         } else {
             Err(Failure {
                 code: problems[0].code,

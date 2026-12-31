@@ -9,6 +9,7 @@
 import { approvalHref } from './approvals';
 import { light } from './light.svelte';
 import { needs } from './needs.svelte';
+import { isCleared } from './noticeClear.svelte';
 import { hrefFor, itemHref } from './router.svelte';
 import type { NeedsRow } from './types';
 
@@ -94,10 +95,16 @@ export function noRowsText(): string {
   return 'Nothing waiting.';
 }
 
-/** How many things wait: every row, counting the ones the digest names but does not list. */
+/**
+ * The number on the bell and in the tab title: the rows not cleared, counting
+ * the ones the digest names but does not list unless "more" was cleared. What
+ * waits on him is counted elsewhere (Home, the ticket list) and is not touched.
+ */
 export function noticeCount(): number {
   const waiting = light.digest?.needs_flynn;
-  const listed = notices().filter((n) => n.key !== 'item:more').length;
-  const unlisted = Math.max(0, (waiting?.total ?? 0) - (waiting?.rows.length ?? 0));
+  const rows = notices().filter((n) => !isCleared(n));
+  const listed = rows.filter((n) => n.key !== 'item:more').length;
+  const more = rows.length > listed;
+  const unlisted = more ? Math.max(0, (waiting?.total ?? 0) - (waiting?.rows.length ?? 0)) : 0;
   return listed + unlisted;
 }

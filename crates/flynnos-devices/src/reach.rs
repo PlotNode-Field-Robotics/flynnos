@@ -46,8 +46,11 @@ const LOOK_BACK: usize = 16 * 1024;
 pub const OUTPUT_FILE_MAX: u64 = 200_000_000;
 /// The most one `ssh` may answer: a screen's pictures are the biggest.
 pub(crate) const ANSWER_MAX: usize = 2_000_000;
-/// How many calls reach devices at once.
-const IN_FLIGHT_MAX: usize = 8;
+/// How many calls reach devices at once before new work is refused: the
+/// backstop under the waiting line ([`crate::line`]). A check or a stop of a
+/// job counts towards it and is never refused by it.
+const IN_FLIGHT_MAX: usize = 12;
+const _: () = assert!(crate::line::TOTAL_AT_ONCE + crate::line::LOOKS_TOTAL < IN_FLIGHT_MAX);
 /// How long one address gets to answer.
 const CONNECT: Duration = Duration::from_secs(3);
 
@@ -457,6 +460,8 @@ pub struct Reach {
     /// The watched addresses that are a device's, by target id.
     heard: Mutex<BTreeMap<String, Heard>>,
     in_flight: Mutex<usize>,
+    /// The waiting line for device commands (FT-2016).
+    pub line: Arc<crate::line::Line>,
     /// The most bytes one output file of a job may hold.
     file_max: u64,
     /// Who works which screen, and the pictures their points belong to.
@@ -507,6 +512,7 @@ impl Reach {
             silent: Mutex::default(),
             heard: Mutex::default(),
             in_flight: Mutex::new(0),
+            line: crate::line::Line::new(crate::line::AT_ONCE_DEFAULT),
             file_max: OUTPUT_FILE_MAX,
             screens: Default::default(),
         }
@@ -515,6 +521,12 @@ impl Reach {
     /// Hide these secret values from every result.
     pub fn with_secrets(mut self, secrets: Arc<dyn Credentials>) -> Reach {
         self.secrets = secrets;
+        self
+    }
+
+    /// Send this many commands to one device at once (`[ssh] device_at_once`).
+    pub fn with_at_once(mut self, at_once: usize) -> Reach {
+        self.line = crate::line::Line::new(at_once);
         self
     }
 
@@ -795,10 +807,11 @@ impl Reach {
         command: String,
         stdin: &[u8],
         timeout: Duration,
+        capped: bool,
     ) -> Result<Raw, Failed> {
         let _slot = {
             let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if *n >= IN_FLIGHT_MAX {
+            if capped && *n >= IN_FLIGHT_MAX {
                 return failed(
                     Trouble::NotNow,
                     format!(
@@ -867,6 +880,7 @@ impl Reach {
             ),
             &[program.as_bytes(), input].concat(),
             timeout,
+            true,
         )?;
         if out.status == 0 {
             Ok(out.stdout)
@@ -892,6 +906,9 @@ impl Reach {
             format!("sh -c 'T={stamp}\n{SCRIPT}' hydrap0id {}", verb.join(" ")),
             stdin,
             Duration::from_secs(u64::from(wait_s) + 8),
+            // a check or a stop always gets through: looks have their own
+            // limit ([`crate::line`]), and a stop must never be refused
+            verb[0] == "start",
         )?;
         match parse(&out.stdout) {
             Some(Ok(mut r)) => {
@@ -1740,7 +1757,12 @@ boot() {"#;
     fn ft2016_one_call_over_the_cap_is_refused_and_a_timeout_frees_its_place() {
         let carry = Arc::new(Stuck::default());
         let r = Reach::with_carry(&std::env::temp_dir(), carry.clone());
-        let ask = || r.check(&machine(), 0, "J-1", 0, 1000).unwrap_err().trouble;
+        let m = machine();
+        let ask = || {
+            r.start(&m, 0, "J-1", "true", 0, 60, 1000)
+                .unwrap_err()
+                .trouble
+        };
         std::thread::scope(|s| {
             let held: Vec<_> = (0..IN_FLIGHT_MAX).map(|_| s.spawn(ask)).collect();
             let (full, wait) = carry
@@ -1752,6 +1774,17 @@ boot() {"#;
             let timed_out = wait.timed_out();
             drop(full);
             let extra = s.spawn(ask);
+            // at the limit a check and a stop still reach the device
+            let check = s.spawn(|| r.check(&m, 0, "J-1", 0, 1000).unwrap_err().trouble);
+            let stop = s.spawn(|| r.stop(&m, 0, "J-1", 1000).unwrap_err().trouble);
+            let (through, short) = carry
+                .changed
+                .wait_timeout_while(carry.state.lock().unwrap(), Duration::from_secs(30), |s| {
+                    s.0 < IN_FLIGHT_MAX + 2
+                })
+                .unwrap();
+            let not_through = short.timed_out();
+            drop(through);
             let refused_by = Instant::now() + Duration::from_secs(30);
             while !extra.is_finished() && Instant::now() < refused_by {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1760,6 +1793,9 @@ boot() {"#;
             carry.state.lock().unwrap().2 = true;
             carry.changed.notify_all();
             assert!(!timed_out, "the calls did not all start");
+            assert!(!not_through, "a check or a stop was refused");
+            assert_eq!(check.join().unwrap(), Trouble::Broke);
+            assert_eq!(stop.join().unwrap(), Trouble::Broke);
             assert_eq!(extra.join().unwrap(), Trouble::NotNow);
             for h in held {
                 assert_eq!(h.join().unwrap(), Trouble::Broke);
@@ -1767,7 +1803,7 @@ boot() {"#;
         });
         // every place is free again: the next call reaches the device
         assert_eq!(ask(), Trouble::Broke);
-        assert_eq!(carry.state.lock().unwrap().1, IN_FLIGHT_MAX);
+        assert_eq!(carry.state.lock().unwrap().1, IN_FLIGHT_MAX + 2);
     }
 
     /// Refuses the `n`th thread and every one after it.

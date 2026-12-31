@@ -11,6 +11,7 @@ import type { CommandEnvelope } from './types';
 import type { IndexItem } from './localIndex.svelte';
 import { BLOCKED_BY, linkOp } from './links';
 import { idCompare } from './registry';
+import { homeDay } from './zone';
 
 /**
  * The statuses that mean a ticket is finished (the Done and Canceled groups of
@@ -280,15 +281,25 @@ export function waitingOf(i: IndexItem): string | null {
 }
 
 /**
+ * Put off (FT-2022, "Not now"): the row's `start` is still to come, a day
+ * being counted in the home zone. Judged where it is shown: the synced row
+ * does not change when that day comes.
+ */
+export function putOff(i: IndexItem, now = Date.now()): boolean {
+  if (!i.start) return false;
+  return i.start.length === 10 ? i.start > homeDay(now) : Date.parse(i.start.replace(/\[.*$/, '')) > now;
+}
+
+/**
  * Does the ticket need Flynn? Only from what the server says: it says
  * `needs_you` (waiting on the owner), or its lane is `needs_flynn` (an asked
- * question too). Null when the server sent neither (an older server):
- * nothing is guessed.
+ * question too). A ticket put off to later does not. Null when the server
+ * sent neither (an older server): nothing is guessed.
  */
 export function needsYou(i: IndexItem): boolean | null {
   const n = (i as unknown as Record<string, unknown>).needsYou;
   const lane = laneField(i);
-  if (n === true || lane === 'needs_flynn') return true;
+  if (n === true || lane === 'needs_flynn') return !putOff(i);
   if (typeof n === 'boolean' || lane !== null) return false;
   return null;
 }
@@ -320,7 +331,10 @@ export function laneOf(i: IndexItem): LaneId | null {
   if (needsYou(i) === true) return 'needs';
   switch (laneField(i)) {
     case 'needs_flynn':
-      return 'needs';
+      // here only when put off: then the server's other lanes apply, a
+      // blocked ticket waiting and any other going by its status, below
+      if (i.blockedBy.length > 0 || i.otherBlockers > 0) return 'waiting';
+      break;
     case 'blocked_waiting':
       return 'waiting';
     case 'in_progress':
