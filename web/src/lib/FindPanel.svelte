@@ -67,8 +67,6 @@
     narrow = { ...narrow, ...next };
     if (keep) history.replaceState(history.state, '', narrowHref(location.pathname, narrow));
   }
-  const card = $derived<IndexItem | null>(hits[0] ?? null);
-  const others = $derived(hits.slice(1));
 
   // ---- the server's search ----
   let found = $state<{ key: string; answer: SearchAnswer } | null>(null);
@@ -85,6 +83,8 @@
     void localIndex.version;
     return narrowed ? [] : searchItems(allItems(), parsed);
   });
+  const card = $derived<IndexItem | null>(hits[0] ?? null);
+  const others = $derived(hits.slice(1));
 
   $effect(() => {
     const q = ask;
@@ -379,7 +379,7 @@
                   {#if h.unconfirmed}<span class="chip">unconfirmed</span>{/if}
                 </span>
                 {#if h.snippet}
-                  <span class="snippet">{#if h.where}<span class="where">{h.where}: </span>{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
+                  <span class="snippet">{#if h.where}<span class="where">{h.where}:</span>{' '}{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
                 {/if}
               </a>
             </li>
