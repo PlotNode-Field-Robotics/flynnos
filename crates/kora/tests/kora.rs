@@ -2313,6 +2313,7 @@ fn old_open_incidents_without_a_playbook_move_into_the_digest_once() {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         store
             .append_incident(&rec("inc-a", "fa", 5, Severity::Error))

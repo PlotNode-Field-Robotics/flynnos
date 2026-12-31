@@ -26,13 +26,20 @@ const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 #[derive(Clone, Debug)]
 pub struct SextantConfig {
-    /// `[sextant].retention_days`, default 90.
+    /// `[sextant].retention_days`, default 90: how long a day file stays in
+    /// the live set (replayed at start, its sessions kept in memory).
     pub retention_days: u32,
+    /// `[sextant].archive`, default true: an older day file is moved to the
+    /// archive instead of being deleted.
+    pub archive: bool,
 }
 
 impl Default for SextantConfig {
     fn default() -> Self {
-        SextantConfig { retention_days: 90 }
+        SextantConfig {
+            retention_days: 90,
+            archive: true,
+        }
     }
 }
 
@@ -65,7 +72,11 @@ pub struct ReplayStats {
     pub lines: u64,
     pub skipped: u64,
     pub ms: u64,
+    /// Day files that left the live set at start (archived or deleted).
     pub pruned_files: usize,
+    /// What the archive holds, after that.
+    pub archived_files: u64,
+    pub archived_bytes: u64,
 }
 
 /// A copy of the persisted state, for tests and the `@sessions` registry.
@@ -106,6 +117,9 @@ struct State {
     /// When gate recording began (the `h` line); see [`Line::GateOn`].
     gate_since: Option<i64>,
     degraded: bool,
+    /// Sessions already told they named no model (RL-77), since their last
+    /// brief. Memory only: a restart says it once more.
+    told_no_model: BTreeSet<String>,
 }
 
 struct Inner {
@@ -114,6 +128,7 @@ struct Inner {
     last_touch_logged: BTreeMap<String, i64>,
     last_day: i64,
     retention_days: u32,
+    archive: bool,
 }
 
 /// One per TRON holder; share it through an `Arc`.
@@ -182,6 +197,7 @@ fn apply_line(st: &mut State, line: Line) {
                     focus_ms: None,
                     wake: None,
                     key_fp: kf,
+                    model: None,
                     briefs: 0,
                     calls: 0,
                     writes: 0,
@@ -196,6 +212,7 @@ fn apply_line(st: &mut State, line: Line) {
             w,
             gate,
         } => {
+            st.told_no_model.remove(&s);
             if let Some(x) = st.sessions.get_mut(&s) {
                 if !gate && x.briefs >= 1 {
                     st.events.push(t, EvKind::Rebrief);
@@ -310,11 +327,18 @@ fn apply_line(st: &mut State, line: Line) {
                     focus_ms: x.focus_ms,
                     wake: x.wake,
                     key_fp: x.key_fp,
+                    // said again by the `m` line that follows a snapshot
+                    model: None,
                     briefs: x.briefs,
                     calls: x.calls,
                     writes: x.writes,
                 },
             );
+        }
+        Line::Model { s, md } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                x.model = Some(md);
+            }
         }
         Line::Fail { a, y, t, .. } => {
             if let Some(why) = FailWhy::parse(&y) {
@@ -367,7 +391,7 @@ impl Inner {
         apply_line(&mut self.st, line);
     }
 
-    /// Day roll and start-up housekeeping: fsync, prune, carry live
+    /// Day roll and start-up housekeeping: fsync, expire old day files, carry live
     /// sessions forward, drop sessions that were never used again.
     fn maintain(&mut self, now: i64, force: bool) -> usize {
         let day = day_of(now);
@@ -378,7 +402,12 @@ impl Inner {
         if self.store.sync().is_err() {
             self.st.degraded = true;
         }
-        let pruned = match self.store.prune(now, self.retention_days) {
+        let expired = if self.archive {
+            self.store.archive(now, self.retention_days)
+        } else {
+            self.store.prune(now, self.retention_days)
+        };
+        let pruned = match expired {
             Ok(n) => n,
             Err(_) => {
                 self.st.degraded = true;
@@ -392,7 +421,7 @@ impl Inner {
     }
 
     /// A session minted before the retention cutoff has lost its mint line
-    /// to the prune. While it is still in use, re-state it (whole-session
+    /// from the live set. While it is still in use, re-state it (whole-session
     /// `n` line, its read log and open retractions) in today's file. All of
     /// these lines are idempotent on replay.
     fn carry_forward(&mut self, now: i64) {
@@ -427,6 +456,12 @@ impl Inner {
                 calls: x.calls,
                 writes: x.writes,
             })));
+            if let Some(md) = &x.model {
+                lines.push(Line::Model {
+                    s: id.clone(),
+                    md: md.clone(),
+                });
+            }
             for (i, sh) in self.st.shown.get(&id).into_iter().flatten() {
                 lines.push(Line::Shown {
                     s: id.clone(),
@@ -471,7 +506,7 @@ impl Inner {
         }
     }
 
-    /// The `h` line must outlive the prune: once the day it sits in is past
+    /// The `h` line must stay in the live set: once the day it sits in is past
     /// retention, say it again in today's file (idempotent on replay).
     fn carry_gate_on(&mut self, now: i64) {
         let cutoff = day_of(now) - i64::from(self.retention_days);
@@ -504,6 +539,7 @@ impl Inner {
             self.st.shown.remove(id);
             self.st.retractions.remove(id);
             self.st.gate_sessions.remove(id);
+            self.st.told_no_model.remove(id);
             self.last_touch_logged.remove(id);
         }
         // Closed-out retractions are history, not state.
@@ -546,11 +582,13 @@ impl Sextant {
             last_touch_logged: BTreeMap::new(),
             last_day: day_of(now),
             retention_days: cfg.retention_days,
+            archive: cfg.archive,
         };
         if inner.st.gate_since.is_none() {
             inner.commit(Line::GateOn { t: now });
         }
         stats.pruned_files = inner.maintain(now, true);
+        (stats.archived_files, stats.archived_bytes) = inner.store.archive_totals();
         stats.ms = started.elapsed().as_millis() as u64;
         Ok(Sextant {
             inner: Mutex::new(inner),
@@ -668,6 +706,30 @@ impl Sextant {
             }
         }
         true
+    }
+
+    /// The session says which model it is (RL-77). Written only when it
+    /// differs from what is on record. False for an unknown handle.
+    pub fn set_model(&self, handle: &str, model: &str) -> bool {
+        let (mut g, _) = self.enter();
+        let Some(s) = g.st.sessions.get(handle) else {
+            return false;
+        };
+        if s.model.as_deref() != Some(model) {
+            g.commit(Line::Model {
+                s: handle.to_string(),
+                md: model.to_string(),
+            });
+        }
+        true
+    }
+
+    /// True when this session has no model on record and has not been told
+    /// so since its last brief (or this start); it now has.
+    pub fn tell_no_model(&self, handle: &str) -> bool {
+        let mut g = self.lock();
+        let unnamed = g.st.sessions.get(handle).is_some_and(|s| s.model.is_none());
+        unnamed && g.st.told_no_model.insert(handle.to_owned())
     }
 
     /// A brief was DELIVERED to this session: cursor, `last_brief_ms`,
@@ -1064,7 +1126,8 @@ impl Sextant {
         self.lock().store.sync()
     }
 
-    /// Explicit housekeeping (the daemon's daily tick). Returns files pruned.
+    /// Explicit housekeeping (the daemon's daily tick). Returns how many day
+    /// files left the live set.
     pub fn maintain(&self) -> usize {
         let now = self.clock.now_ms();
         self.lock().maintain(now, true)
