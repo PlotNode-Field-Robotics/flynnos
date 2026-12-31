@@ -298,7 +298,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "sextant.retention_days",
-        "1..3650, default 90: day files of the operational store older than this are pruned",
+        "1..3650, default 90: day files of the operational store older than this leave the live set (replayed at start)",
+    ),
+    (
+        "sextant.archive",
+        "bool, default true: keep the day files that leave the live set in sextant/archive/; false deletes them",
     ),
     (
         "sextant.budget_default",
