@@ -116,10 +116,15 @@ impl T {
 
     /// Creates one item; returns its id as written.
     fn make(&self, session: &str, kind: &str, fields: Value, key: &str) -> String {
-        let p = self.ok(
-            "plan",
-            json!({"ops":[{"op":"create","kind":kind,"fields":fields}],"session":session}),
-        );
+        self.create(
+            session,
+            json!({"op":"create","kind":kind,"fields":fields}),
+            key,
+        )
+    }
+
+    fn create(&self, session: &str, op: Value, key: &str) -> String {
+        let p = self.ok("plan", json!({"ops":[op],"session":session}));
         let r = self.ok(
             "apply",
             json!({"plan_id":p["plan_id"],"idempotency_key":key,"session":session}),
@@ -171,9 +176,12 @@ fn world() -> World {
     let sid = t.session();
     let helper = t.session();
     let parent = t.make(&sid, "epic", task("synthetic push"), "k-2a-0001");
-    let mut f = task("synthetic ticket");
-    f["parent"] = json!(parent);
-    let ticket = t.make(&sid, "task", f, "k-2a-0002");
+    // an item's parent is named on the op, not in its fields
+    let ticket = t.create(
+        &sid,
+        json!({"op":"create","kind":"task","parent":parent,"fields":task("synthetic ticket")}),
+        "k-2a-0002",
+    );
     let out = t.make(&sid, "task", task("linked from the ticket"), "k-2a-0003");
     let back = t.make(&sid, "task", task("links to the ticket"), "k-2a-0004");
     let other = t.make(&sid, "task", task("unrelated"), "k-2a-0005");
