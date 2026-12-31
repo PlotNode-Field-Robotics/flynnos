@@ -111,7 +111,7 @@ impl T {
             lead,
             json!({"op":"create","kind":"handoff","fields":{"objective":"synthetic objective",
                 "remaining":["x"],"receiver":"builder","item":ft,"role":"builder",
-                "model":model,"parent":lead}}),
+                "model":model}}),
             &format!("k-sc-order-{n}"),
         );
         let number = cp.strip_prefix("CP-").unwrap().parse().unwrap();
@@ -162,7 +162,7 @@ fn the_card_is_written_once_and_a_refused_write_does_not_use_it_up() {
     let lead = t.session(json!({}));
     let (ft, work) = t.order(&lead, "test-model-1", 2);
     let helper = t.session(json!({"model":"test-model-2"}));
-    assert!(t.sx.bind(&helper, Some(work), None, None));
+    assert!(t.sx.bind(&helper, Some(work), Some(&lead), None));
     let (sc, err) = t.comment(&helper, "FT-999999", "k-sc-refused-2");
     assert!(err, "{sc}");
     let (sc, err) = t.comment(&helper, &ft, "k-sc-first-2");
