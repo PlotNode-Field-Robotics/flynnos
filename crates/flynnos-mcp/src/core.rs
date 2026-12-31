@@ -1280,6 +1280,16 @@ where
             }
             // the shared viewer (F-024): `@view/sha256:<hex>[/page/N|/text]`
             _ if id.starts_with("@view/") => self.view_registry(id, max_bytes),
+            // what Flynn said, kept beside comments (FT-1913)
+            _ if id == crate::said::REGISTRY || id.starts_with("@said/") => {
+                let mut f = self.store.read(|v, _| {
+                    crate::said::read(v, id, max_bytes, |i| id_str(self, v, i), |t| self.local(t))
+                })?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // procedures (Stage 4): `@skill`, `@skill/<name>[@sha256:<hex>]`
             _ if id == crate::skills::REGISTRY || id.starts_with("@skill/") => {
                 let mut f = self.skill_registry(id, who, max_bytes)?;

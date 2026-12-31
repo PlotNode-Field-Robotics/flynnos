@@ -28,7 +28,7 @@ use crate::Tron;
 use crate::principal::Principal;
 use flynnos_devices::{Call, Grant, Risk};
 use flynnos_items::canon::hash_value;
-use flynnos_items::model::{DeviceActionRec, View};
+use flynnos_items::model::{DeviceActionRec, DeviceActionState, View};
 use flynnos_items::plan::Refused;
 use flynnos_items::schema::Problem;
 use serde_json::{Value, json};
@@ -991,7 +991,7 @@ fn outcome_in(v: &View, ledger: &disc::State, rc: u64) -> Option<DeviceOutcome> 
             continue;
         };
         let index = b["step"].as_u64().unwrap_or(steps.len() as u64);
-        steps.push(recorded_step(&a.full_rec(ledger), index, *no));
+        steps.push(recorded_step(a, ledger, index, *no));
     }
     let failed = steps.last().is_some_and(|s| s["outcome"] != "applied");
     // the ops before the bound one all ran (reads among them leave no
@@ -1010,7 +1010,8 @@ fn outcome_in(v: &View, ledger: &disc::State, rc: u64) -> Option<DeviceOutcome> 
 }
 
 /// [`StepResult::to_json`] of a write, from its outcome record.
-fn recorded_step(r: &DeviceActionRec, index: u64, rc: u64) -> Value {
+fn recorded_step(a: &DeviceActionState, ledger: &disc::State, index: u64, rc: u64) -> Value {
+    let r = &a.rec;
     let ok = r.ok == Some(true);
     let mut s = json!({
         "index": index, "device": r.device, "action": r.action, "risk": r.risk,
@@ -1020,7 +1021,11 @@ fn recorded_step(r: &DeviceActionRec, index: u64, rc: u64) -> Value {
     if let Some(c) = &r.code {
         s["code"] = json!(c);
     }
-    if let Some(t) = &r.summary {
+    let text = match a.full_rec(ledger) {
+        Ok(full) => full.summary,
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(t) = text {
         s[if ok { "summary" } else { "message" }] = json!(t);
     }
     s
@@ -1059,7 +1064,7 @@ fn started_in(v: &View, ledger: &disc::State, agent: &str, n: u64) -> Option<Dev
                 .and_then(|j| j.blob["step"].as_u64())
                 .unwrap_or(i as u64);
             match outcomes.get(&a.no) {
-                Some(o) => recorded_step(&o.full_rec(ledger), index, o.meta.rc),
+                Some(o) => recorded_step(o, ledger, index, o.meta.rc),
                 None => json!({
                     "index": index, "device": a.rec.device, "action": a.rec.action,
                     "risk": a.rec.risk, "outcome": "unknown",

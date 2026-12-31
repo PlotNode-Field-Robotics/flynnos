@@ -75,9 +75,10 @@ test('no assets yet, and a capped list, are said', async ({ page }) => {
   await page.route('**/api/v1/assets', (route) => route.fulfill({ json: body }));
   await page.goto('/assets');
   await expect(page.getByTestId('no-assets')).toHaveText('There are no assets yet.');
-  body = { ...answer, total: 60 };
+  body = { ...answer, total: 60, places_total: 7 };
   await page.reload();
   await expect(page.getByTestId('cut')).toContainText('Showing the newest 50 of 60');
+  await expect(page.getByTestId('places-cut')).toContainText('Only 2 of 7 places');
 });
 
 test('offline marks the open list out of date, and coming back reads it again', async ({ page, context }) => {

@@ -27,7 +27,7 @@ You open Assets to look for a charger, type `charger`, and press its row.
 
 - **The list cannot be read:** the screen says so and offers Try again.
 - **Offline:** the list is not kept on the device. A list already on the open screen stays, marked out of date, and is read again when the connection is back. Otherwise the screen says "Cannot load your assets. Nothing is shown because nothing has been read." Nothing here changes anything, so nothing is queued to send later.
-- **Very many assets:** at most 2000 are sent, the newest, and the screen says "Showing the newest 2000 of N". Search and filters only cover those.
+- **Very many assets:** at most 2000 are sent, the newest, and the screen says "Showing the newest 2000 of N". Search and filters only cover those. At most 500 places are listed, and the screen says when there are more.
 
 ## See also
 

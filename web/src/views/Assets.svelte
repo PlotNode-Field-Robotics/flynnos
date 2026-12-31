@@ -112,6 +112,11 @@
     {#if data.total > data.assets.length}
       <p class="hint" data-testid="cut">Showing the newest {data.assets.length} of {data.total}. Search and filters cover only those.</p>
     {/if}
+    {#if (data.places_total ?? 0) > data.places.length}
+      <p class="hint" data-testid="places-cut">
+        Only {data.places.length} of {data.places_total} places are listed. The others show as their id and cannot be picked here.
+      </p>
+    {/if}
     <p class="hint" role="status" data-testid="count">
       {rows.length} of {data.total} asset{data.total === 1 ? '' : 's'}
     </p>
