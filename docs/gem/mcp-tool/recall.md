@@ -46,7 +46,7 @@ A `said` entry is matched by its shape, so it can be missed: the comment has `Fl
 
 ### One part of each update
 
-Add `part:done`, `part:decided`, `part:next`, `part:blocked` or `part:loops` to the query to get only the status updates, each with the text under that heading. `had: false` means the update has no such heading, which does not mean there was nothing: read it. Headings are read as written (`**Done since 13:40**`, `**Blocked**`, `## Next`, `Loops: ...`); other headings, such as "Sent back", are not parts.
+Add `part:done`, `part:decided`, `part:next`, `part:blocked` or `part:loops` to the query to get only the status updates, each with the text under that heading. `had: false` means the update has no such heading, which does not mean there was nothing: read it. A heading is a line that starts in bold, a Markdown heading, or the part's word and a colon, such as "Done since 13:40", "Next" or "Loops:"; other headings, such as "Sent back", are not parts.
 
 ```
 recall {"query": "part:blocked", "intent": "timeline", "since": "2026-12-28", "until": "2026-12-30"}
