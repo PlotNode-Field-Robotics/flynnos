@@ -276,16 +276,8 @@ mod tests {
         let mut v = View::default();
         let mut put = |no: u64, rec: DeviceActionRec| {
             let meta = meta.clone();
-            v.device_actions.insert(
-                no,
-                DeviceActionState {
-                    no,
-                    seq: no,
-                    meta,
-                    rec,
-                    trimmed: false,
-                },
-            );
+            v.device_actions
+                .insert(no, DeviceActionState::new(no, no, meta, &rec));
         };
         put(1, rec.clone());
         if let Some(c) = code {
@@ -320,13 +312,13 @@ mod tests {
     fn an_old_job_with_no_end_is_not_work() {
         let mut v = view("s1", None);
         for d in v.device_actions.values_mut() {
-            d.rec.args = None; // no limit recorded
+            d.rec.limit_s = None; // no limit recorded
         }
         assert!(still_working(&v, "s1", T0 + RECENT_MS).is_some());
         assert_eq!(still_working(&v, "s1", T0 + RECENT_MS + 1), None);
         let mut v = view("s1", Some("running"));
         for d in v.device_actions.values_mut() {
-            d.rec.args = None;
+            d.rec.limit_s = None;
         }
         assert!(still_working(&v, "s1", T0 + JOB_KEPT_MS).is_some());
         assert_eq!(still_working(&v, "s1", T0 + JOB_KEPT_MS + 1), None);

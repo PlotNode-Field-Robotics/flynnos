@@ -675,16 +675,8 @@ mod tests {
             session: "s".into(),
             wv: 0,
         };
-        v.device_actions.insert(
-            no,
-            DeviceActionState {
-                no,
-                seq: no,
-                meta,
-                rec,
-                trimmed: false,
-            },
-        );
+        v.device_actions
+            .insert(no, DeviceActionState::new(no, no, meta, &rec));
     }
 
     #[test]

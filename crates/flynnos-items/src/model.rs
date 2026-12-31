@@ -426,7 +426,8 @@ impl std::fmt::Display for Unreadable {
 impl std::error::Error for Unreadable {}
 
 impl DeviceActionState {
-    fn new(no: u64, seq: u64, meta: Meta, rec: &DeviceActionRec) -> DeviceActionState {
+    /// As it is folded from the ledger, with its texts.
+    pub fn new(no: u64, seq: u64, meta: Meta, rec: &DeviceActionRec) -> DeviceActionState {
         let r = rec.clone();
         DeviceActionState {
             no,
