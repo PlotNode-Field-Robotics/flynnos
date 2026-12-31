@@ -11,35 +11,20 @@
 //! itself into `accepted_by`, so a restart loses nothing but the "told once"
 //! memory.
 
-use crate::core::{Core, Ident, id_str};
+use crate::core::{Core, id_str};
 use crate::gate::CallNote;
 use flynnos_items::model::{Actor, Event, ItemState, View};
 use flynnos_items::plan::parse_id;
 use flynnos_tron::Done;
-use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, Weak};
 
 /// The lease of a claim taken for an order: the `claim` tool's default.
 const CLAIM_TTL_MS: i64 = 900_000;
-
-/// Asked of every tool call before the freshness gate. Never refuses.
-pub(crate) fn refuse<S: disc::Store>(
-    _core: &Core<S>,
-    _name: &str,
-    _args: &Value,
-    _who: &Ident,
-    _note: &CallNote,
-) -> Option<CallToolResult> {
-    None
-}
 
 /// The line to add to the answer of a write (`apply`, `claim`, `upload`)
 /// that names an unclaimed ticket whose order this session no longer holds.
 /// Each session is told once per ticket: the caller must show what it gets.
 /// Comments are never warned about.
-// needs W0b: gate.rs keeps this on the CallNote and the footer shows it.
-#[allow(dead_code)]
 pub(crate) fn warning<S: disc::Store>(
     core: &Core<S>,
     name: &str,
@@ -60,7 +45,7 @@ where
                 return None;
             }
             let (order, holder) = superseded(core, v, ticket, sid)?;
-            first_time(core, sid, ticket).then(|| {
+            core.first_time(sid, &format!("takeover-{ticket}")).then(|| {
                 (
                     id_str(core, v, ticket),
                     id_str(core, v, order),
@@ -80,8 +65,6 @@ where
 /// accepted or retook gets its ticket claimed for that session. The claim (or
 /// why there is none) is added to the answer's `data.order_claims`. The
 /// accept itself stands either way. Called with no store lock held.
-// needs W0b: writes.rs calls this wherever it calls `work_order::answer`.
-#[allow(dead_code)]
 pub(crate) fn after_apply<S: disc::Store>(core: &Core<S>, rc: u64, data: &mut Value)
 where
     S::Error: std::fmt::Debug,
@@ -241,23 +224,4 @@ fn walk<S: disc::Store>(core: &Core<S>, v: &Value, out: &mut Vec<u64>) {
         Value::Array(a) => a.iter().for_each(|x| walk(core, x, out)),
         _ => {}
     }
-}
-
-/// Which (core, session, ticket) have been told. In memory only: after a
-/// restart a session is told once more.
-// needs W0b: a field on `Core` would replace this static
-static TOLD: Mutex<Vec<(Weak<lightcycle::Feed>, String, u64)>> = Mutex::new(Vec::new());
-
-fn first_time<S: disc::Store>(core: &Core<S>, sid: &str, ticket: u64) -> bool {
-    // the core's own feed names it; the weak handle keeps the address its own
-    let here = Arc::downgrade(&core.activity);
-    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    told.retain(|(c, _, _)| c.strong_count() > 0);
-    let seen = told
-        .iter()
-        .any(|(c, s, t)| c.ptr_eq(&here) && s == sid && *t == ticket);
-    if !seen {
-        told.push((here, sid.to_owned(), ticket));
-    }
-    !seen
 }
