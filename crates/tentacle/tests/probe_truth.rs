@@ -151,7 +151,7 @@ fn info_lines_after_a_time_are_not_errors() {
 
 #[test]
 fn error_stream_lines_with_no_level_word_are_info_unless_they_name_a_failure() {
-    let e = parse(docker_line("pack_3917 volt=[3.31, 3.30, 3.32] soc=88", "3"));
+    let e = parse(docker_line("pack_0000 volt=[3.31, 3.30, 3.32] soc=88", "3"));
     assert_eq!(e.severity, Severity::Info);
     assert_eq!(
         e.fields.get("level_guess").map(String::as_str),
@@ -191,7 +191,7 @@ fn failure_words_are_matched_without_regard_to_case_or_colour() {
     assert!(journal::names_a_failure(
         "\u{1b}[31mCONNECTION REFUSED\u{1b}[0m"
     ));
-    assert!(!journal::names_a_failure("pack_3917 volt=[3.31]"));
+    assert!(!journal::names_a_failure("pack_0000 volt=[3.31]"));
 }
 
 // ---------- FT-1109: a stalled collector only records ----------
@@ -588,7 +588,7 @@ fn real_failure_wording_keeps_a_level_less_error_line_an_error() {
         "status=0/SUCCESS",
         "the room is ready, zoom level 3",
         "she studied the remedied terminate_cb deathly",
-        "pack_3917 volt=[3.31] soc=88",
+        "pack_0000 volt=[3.31] soc=88",
     ] {
         let e = parse(docker_line(m, "3"));
         assert_eq!(e.severity, Severity::Info, "{m}");
@@ -604,7 +604,7 @@ fn a_guessed_line_from_a_warn_only_app_is_not_dropped() {
     assert!(q.drops(&info));
     // No level word and no failure: the level was only a guess, so the
     // line is forwarded rather than lost without trace.
-    let guessed = parse(docker_line("pack_3917 volt=[3.31, 3.30]", "3"));
+    let guessed = parse(docker_line("pack_0000 volt=[3.31, 3.30]", "3"));
     assert!(guessed.fields.contains_key("level_guess"));
     assert!(!q.drops(&guessed));
 }
