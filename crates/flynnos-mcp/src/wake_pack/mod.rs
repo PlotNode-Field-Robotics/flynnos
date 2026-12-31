@@ -5,12 +5,17 @@
 //! `lost_context`, or when its session is already bound to an order. Every
 //! other call is left to the plain brief, untouched.
 //!
-//! Top-level order: `v`, `session`, `marker`, `health` (the footer reads
-//! `session` and `health.safe`), then `card`, `rules`, `rules_scope`, `work`,
+//! The pack's keys, in order: `v`, `session`, `marker`, `health` (the footer
+//! reads `session` and `health.safe`), `card`, `rules`, `rules_scope`, `work`,
 //! `desk`, `yours`, `said`, `withdrawn`, `since`, `waiting_on_flynn`, `next`,
-//! `as_of`. A part with nothing to say is left out. `retractions` and
-//! `reconcile` follow only when there is something to read, and `cut` only
-//! when something was cut.
+//! `as_of`. A part with nothing to say is left out. After them, each only when
+//! present, so that no safety acknowledgement is lost:
+//!
+//! - `retractions` and `retractions_total`: open retractions, with the ids
+//!   `reconcile.ack` takes;
+//! - `reconcile`: the answer to the call's `reconcile`;
+//! - `cut`: each part that lost rows or was dropped, and the call that reads it;
+//! - `over_budget`: what is never cut is bigger than the budget.
 //!
 //! # Cutting order
 //!
@@ -20,6 +25,9 @@
 //! the parts in [`DROP`] go whole, in the same order. What is read elsewhere
 //! goes first: the rules of the scope arrive again at `plan`, changes are in
 //! `history`, and the board, the sheet and his words each have a `get`.
+//!
+//! A safety row is never cut: not a row marked `safety`, nor the `safety`
+//! list of `rules_scope`. A dropped part that holds some keeps just those.
 //!
 //! Never cut: `v`, `session`, `marker`, `health`, `card`, `rules` (the safety
 //! rules, in full), `work` (the job and its done-lines), `next`, `as_of`,
@@ -310,6 +318,14 @@ fn prior_of(
             .filter(|a| *a != me)
             .and_then(|a| sx.session(a))
     })?;
+    Some(Prior {
+        silent: silent(v, now, &s),
+        session: s.id,
+    })
+}
+
+/// Silent: no call for a claim lease, no live claim and no running job.
+fn silent(v: &View, now: i64, s: &Session) -> bool {
     let holds = v
         .claims
         .values()
@@ -317,77 +333,115 @@ fn prior_of(
     let runs = flynnos_tron::interim::reach::jobs_by(v, &s.agent, now, JOB_ROWS)
         .iter()
         .any(|(_, j)| j.session == s.id && j.state == "running" && !j.past_limit(now));
-    Some(Prior {
-        silent: now - s.last_call_ms >= SILENT_MS && !holds && !runs,
-        session: s.id,
-    })
+    now - s.last_call_ms >= SILENT_MS && !holds && !runs
 }
 
-/// The one thing to do next, from the order's state.
+/// The one thing to do next, from the order's state. `accept_handoff` takes
+/// `understood`, and retakes an order whose session has gone silent.
 fn next_step<S: disc::Store>(
     core: &Core<S>,
     v: &View,
     now: i64,
     order: &ItemState,
     me: &Session,
-    takeover: bool,
+    sx: &Sextant,
 ) -> Value
 where
     S::Error: std::fmt::Debug,
 {
     let id = id_str(core, v, order.id);
-    let accept = json!({"do": "apply", "ops": [{"op": "accept_handoff", "id": id,
-        "expected_version": vtok(order.version)}],
-        "add": "understood: one line on what you will do"});
+    let op = |name: &str| json!([{"op": name, "id": id, "expected_version": vtok(order.version)}]);
+    let accept = || {
+        json!({"do": "plan", "ops": op("accept_handoff"),
+            "add": "understood: one line, at most 300 characters, on what you will do; then apply"})
+    };
+    let ticket = field(order, "item");
     match field(order, "state").unwrap_or("open") {
-        "open" => accept,
+        "open" => accept(),
         "accepted" if field(order, "accepted_by") == Some(me.id.as_str()) => {
-            let ticket = field(order, "item");
             let held = v
                 .claims
                 .values()
                 .any(|c| c.live(now) && c.holder.agent == me.agent && c.holder.session == me.id);
             match ticket {
                 Some(t) if !held => json!({"do": "claim", "ids": [t]}),
-                _ => json!({"do": "return_work", "id": id,
-                    "when": "the work ends; answer every done-line"}),
+                _ => json!({"do": "plan", "ops": op("return_work"),
+                    "when": "the work ends",
+                    "add": "result: done, partial or none; lines: {n, met, why when not met} for every done-line; then apply"}),
             }
         }
-        "accepted" if takeover => {
-            let mut accept = accept;
-            accept["then"] = json!("claim the ticket");
-            accept
+        "accepted" => {
+            let by = field(order, "accepted_by").unwrap_or("another session");
+            // a session the sextant no longer knows has long been silent
+            if ticket.is_some() && sx.session(by).is_none_or(|s| silent(v, now, &s)) {
+                let mut retake = accept();
+                retake["then"] = json!("claim the ticket");
+                retake
+            } else {
+                json!({"do": "wait", "why": format!("{by} has this order")})
+            }
         }
-        "accepted" => json!({"do": "wait",
-            "why": format!("{} has this order", field(order, "accepted_by").unwrap_or("another session"))}),
         state => json!({"do": "nothing", "why": format!("this order is {state}")}),
     }
 }
 
-/// Drop the last row of the longest list in `x` that has more than one.
+/// A row its part marked as a safety one.
+fn is_safety(row: &Value) -> bool {
+    row["safety"] == true
+}
+
+/// Drop the last row of the longest list in `x` that has more than one. A
+/// safety row, anything inside one, and a `safety` list are left alone.
 fn pop_row(x: &mut Value) -> bool {
+    fn spare(list: &[Value]) -> usize {
+        match list.last() {
+            Some(last) if list.len() > 1 && !is_safety(last) => list.len(),
+            _ => 0,
+        }
+    }
     fn longest(x: &Value) -> usize {
         match x {
-            Value::Array(a) => a
+            _ if is_safety(x) => 0,
+            Value::Array(a) => a.iter().map(longest).max().unwrap_or(0).max(spare(a)),
+            Value::Object(o) => o
                 .iter()
-                .map(longest)
+                .filter(|(k, _)| *k != "safety")
+                .map(|(_, x)| longest(x))
                 .max()
-                .unwrap_or(0)
-                .max(if a.len() > 1 { a.len() } else { 0 }),
-            Value::Object(o) => o.values().map(longest).max().unwrap_or(0),
+                .unwrap_or(0),
             _ => 0,
         }
     }
     fn pop(x: &mut Value, len: usize) -> bool {
+        if is_safety(x) {
+            return false;
+        }
         match x {
-            Value::Array(a) if a.len() == len => a.pop().is_some(),
+            Value::Array(a) if spare(a) == len => a.pop().is_some(),
             Value::Array(a) => a.iter_mut().any(|x| pop(x, len)),
-            Value::Object(o) => o.values_mut().any(|x| pop(x, len)),
+            Value::Object(o) => o
+                .iter_mut()
+                .filter(|(k, _)| *k != "safety")
+                .any(|(_, x)| pop(x, len)),
             _ => false,
         }
     }
     let len = longest(x);
-    len > 1 && pop(x, len)
+    len > 0 && pop(x, len)
+}
+
+/// What of a part stays when it is dropped: its safety rows, if it has any.
+fn safety_of(part: &Value) -> Option<Value> {
+    if let Some(list) = part.get("safety").filter(|x| x.is_array()) {
+        return Some(json!({"safety": list}));
+    }
+    let rows: Vec<&Value> = part
+        .get("rows")?
+        .as_array()?
+        .iter()
+        .filter(|r| is_safety(r))
+        .collect();
+    (!rows.is_empty()).then(|| json!({"rows": rows}))
 }
 
 /// The call that reads what was cut of a part.
@@ -433,9 +487,22 @@ fn cut(o: &mut Ordered, budget: usize, sid: &str, since: Option<u64>) {
         }
     }
     for part in DROP {
-        if over(o) && o.remove(part).is_some() {
-            cut.insert(part.to_owned(), json!(read_for(part, sid, since)));
+        if !over(o) {
+            break;
         }
+        let Some(x) = o.get(part) else {
+            continue;
+        };
+        match safety_of(x) {
+            Some(kept) if kept == *x => continue,
+            Some(kept) => {
+                o.push(part, kept);
+            }
+            None => {
+                o.remove(part);
+            }
+        }
+        cut.insert(part.to_owned(), json!(read_for(part, sid, since)));
     }
     if !cut.is_empty() {
         o.push("cut", Value::Object(cut));
@@ -480,6 +547,7 @@ where
     let lost = args.get("lost_context").and_then(Value::as_bool) == Some(true);
 
     // ---- the session
+    let existed = found.is_some();
     let mut why: BTreeSet<&'static str> = BTreeSet::new();
     let before = match found {
         Some(s) => s,
@@ -561,10 +629,15 @@ where
         let focus = asked_focus
             .and_then(|f| core.focus_hit(v, f))
             .map(|it| id_str(core, v, it.id));
-        let rules = core.rules_for(v, Some(agent), focus.as_deref());
+        // the parts see the same focus, so none leaves a safety rule to
+        // `rules` that `rules` does not carry
+        let mut session = session.clone();
+        session.focus = focus.clone().or(session.focus);
+        let rules = core.rules_for(v, Some(agent), session.focus.as_deref());
         let prior = prior_of(v, now, sx, &registry, order, order_no, &sid);
         let takeover = newly && prior.as_ref().is_some_and(|p| p.silent);
-        let resumed = lost || takeover || (!newly && before.last_brief_ms.is_some());
+        // briefed before, or a session the harness lost its context of
+        let resumed = takeover || existed && (lost || before.last_brief_ms.is_some());
         let scope = scope_of(v, now, &session, &shown);
         let cx = PackCx {
             v,
@@ -603,7 +676,7 @@ where
             Some(p) if newly && !p.silent => card["also_on_it"] = json!(p.session),
             _ => {}
         }
-        let next = next_step(core, v, now, order, &session, takeover);
+        let next = next_step(core, v, now, order, &session, sx);
         let versions: BTreeMap<u64, u32> = v.items.iter().map(|(i, it)| (*i, it.version)).collect();
         let order_v = vtok(order.version);
         Some((card, rules, parts, next, versions, order_v, focus))
@@ -762,6 +835,25 @@ mod tests {
         let w = o.get("withdrawn").unwrap();
         assert_eq!(len(&w["said"]), 3, "{w}");
         assert!((1..40).contains(&len(&w["reached"])), "{w}");
+    }
+
+    #[test]
+    fn a_safety_row_outlasts_the_part_it_is_in() {
+        let long = "synthetic words ".repeat(20);
+        let held = json!({"id": "RL-9", "safety": true, "changed": ["text", "tags"]});
+        let mut since = vec![held.clone()];
+        since.extend((0..30).map(|i| json!({"id": format!("FT-{i}"), "note": long})));
+        let mut o = Ordered::new();
+        o.push("rules_scope", json!({"safety": rows(30), "rows": rows(30)}));
+        o.push("since", json!({"after": "m:1", "rows": since}));
+        cut(&mut o, BUDGET_MIN, "s-1-aaaa", Some(1));
+        assert_eq!(
+            o.get("since"),
+            Some(&json!({"rows": [held]})),
+            "{}",
+            o.to_text()
+        );
+        assert_eq!(o.get("rules_scope"), Some(&json!({"safety": rows(30)})));
     }
 
     #[test]

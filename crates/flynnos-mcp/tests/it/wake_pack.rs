@@ -255,3 +255,222 @@ fn reconcile_is_answered_in_the_pack() {
     assert_eq!(v["reconcile"]["wake"], "ok", "{v}");
     assert_eq!(v["reconcile"]["current"][0], "FT-1@v:1", "{v}");
 }
+
+// ---- every part of the pack, through `brief`, with the parts built
+
+/// One safety rule and `0` more, synthetic text.
+struct ManyRules(usize);
+
+impl RuleSource for ManyRules {
+    fn rules(&self, _view: &View) -> Vec<RuleRow> {
+        let owner = Provenance::Owner(OwnerToken::mint());
+        let mk = |id: String, s: RuleStrength, text: &str| {
+            RuleRow::from_owner(&owner, &id, s, "all", text, "F-1").expect("an owner rule builds")
+        };
+        let safety = mk(
+            "RL-1".into(),
+            RuleStrength::Safety,
+            "Never touch the test pump.",
+        );
+        let others = (0..self.0).map(|i| {
+            let text = "Keep every synthetic name short and plain in this test ledger.";
+            mk(format!("RL-{}", i + 2), RuleStrength::Should, text)
+        });
+        std::iter::once(safety).chain(others).collect()
+    }
+}
+
+/// The parts, in pack order.
+const PARTS: [&str; 8] = [
+    "rules_scope",
+    "work",
+    "desk",
+    "yours",
+    "said",
+    "withdrawn",
+    "since",
+    "waiting_on_flynn",
+];
+
+/// A lead with its own order, and others writing around it.
+struct Push {
+    core: Core<MemStore>,
+    sx: Arc<Sextant>,
+    lead: String,
+    keys: u32,
+}
+
+impl Push {
+    fn call(&self, tool: &str, args: Value) -> Value {
+        let r = self.core.call(tool, args.as_object().cloned(), &who());
+        let out = r.structured_content.clone().unwrap_or(Value::Null);
+        assert_ne!(r.is_error, Some(true), "{tool}: {out}");
+        out
+    }
+
+    /// Ops written by another agent, straight to the kernel.
+    fn other(&mut self, ops: Value) {
+        self.keys += 1;
+        let p = Principal::mcp("other", "s-other");
+        let plan = self.core.tron.plan(&p, &ops, None).expect("plan");
+        let key = format!("k-push-{:04}", self.keys);
+        let Ok(Done::Applied(_)) = self.core.tron.apply(&p, plan.n, &key) else {
+            panic!("not applied: {ops}");
+        };
+    }
+
+    fn version(&self, id: &str) -> String {
+        let n = flynnos_items::plan::parse_id(&**self.core.store.schema(), id).unwrap();
+        self.core
+            .store
+            .read(|v, _| format!("v:{}", v.items[&n].version))
+    }
+}
+
+/// `n` of everything a part lists: orders out, superseded tickets, tickets
+/// waiting on the owner and writes of the lead's own.
+fn push_of(n: usize, rules: usize) -> Push {
+    let clock = Arc::new(ManualClock::new(1_796_472_000_000));
+    let zone = HomeZone::default();
+    let tron = Arc::new(
+        Tron::boot(
+            MemStore::new(),
+            flynnos_mcp::default_plugins(&zone).unwrap(),
+            TronConfig::default(),
+            clock.clone(),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap(),
+    );
+    let sx = Arc::new(
+        Sextant::open(
+            Box::new(MemOpStore::new(clock.clone())),
+            clock,
+            Arc::new(CounterRng::default()),
+            SextantConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mut cfg = BriefCfg::default();
+    cfg.rules = Arc::new(ManyRules(rules));
+    let core = Core::new(
+        tron,
+        Config {
+            read_only: false,
+            human: false,
+            default_actor: None,
+            time_zone: zone,
+        },
+    )
+    .with_sextant(sx.clone())
+    .with_brief_cfg(cfg);
+    let mut p = Push {
+        core,
+        sx,
+        lead: String::new(),
+        keys: 0,
+    };
+
+    // FT-1 is the lead's ticket; FT-2 to FT-(n+1) are superseded later
+    let task = |title: String| json!({"op":"create","kind":"task","fields":{"subject":title,"status":"todo"}});
+    let mut ops = vec![task("synthetic push".into())];
+    ops.extend((0..n).map(|i| task(format!("synthetic old way {i}"))));
+    ops.push(
+        json!({"op":"create","kind":"handoff","fields":{"objective":"run the synthetic push",
+        "remaining":["all lines answered"],"receiver":"any","item":"FT-1","role":"pm"}}),
+    );
+    p.other(Value::Array(ops));
+    // linked to the lead's ticket, so inside its scope
+    for i in 0..n {
+        p.other(json!([{"op":"link","from":"FT-1","type":"relates",
+            "to":format!("FT-{}", i + 2)}]));
+    }
+    let first = p.call("brief", json!({"work":"CP-1","budget":50000}));
+    p.lead = first["session"].as_str().unwrap().to_owned();
+
+    for i in 0..n {
+        // an order the lead has out
+        p.other(
+            json!([{"op":"create","kind":"handoff","fields":{"objective":"synthetic help",
+            "remaining":["one line"],"receiver":"any","item":"FT-1","role":"builder",
+            "parent":p.lead}}]),
+        );
+        // a ticket that waits on the owner
+        p.other(json!([{"op":"create","kind":"task","fields":{
+            "subject":format!("synthetic question {i}"),"status":"todo","waiting_on":"flynn"}}]));
+        // the old way is superseded
+        let new = format!("synthetic new way {i}");
+        p.other(
+            json!([{"op":"create","kind":"task","fields":{"subject":new,"status":"todo"},
+            "links":[{"type":"supersedes","to":format!("FT-{}", i + 2)}]}]),
+        );
+        // and it changed, by another session
+        let id = format!("FT-{}", i + 2);
+        p.other(
+            json!([{"op":"update","id":id,"expected_version":p.version(&id),
+            "set":{"status":"doing"},"reason":"synthetic"}]),
+        );
+        // the lead writes down what the owner said
+        p.call(
+            "comment",
+            json!({"session":p.lead,"id":"FT-1",
+                "body":format!("Flynn 2026-03-09 17:{i:02}: \"paint synthetic gate {i} green\""),
+                "idempotency_key":format!("k-said-{i:04}")}),
+        );
+    }
+    p
+}
+
+#[test]
+fn every_part_appears_in_pack_order() {
+    let p = push_of(2, 2);
+    let r = p.core.call(
+        "brief",
+        json!({"session":p.lead,"budget":50000})
+            .as_object()
+            .cloned(),
+        &who(),
+    );
+    let text = r.content[0].as_text().unwrap().text.clone();
+    // each key with the bracket that opens its value, so that a field of the
+    // same name inside another part is not taken for it
+    let mut keys = vec![("card", '{'), ("rules", '[')];
+    keys.extend(PARTS.map(|k| (k, '{')));
+    keys.extend([("next", '{'), ("as_of", '{')]);
+    let at: Vec<usize> = keys
+        .iter()
+        .map(|(k, open)| {
+            text.find(&format!(",\"{k}\":{open}"))
+                .unwrap_or_else(|| panic!("{k} is missing: {text}"))
+        })
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{text}");
+    let v = r.structured_content.unwrap();
+    assert!(v.get("cut").is_none(), "{v}");
+    assert_eq!(v["rules"][0]["id"], "RL-1", "{v}");
+    // the session is told what it was served, for the footer
+    let s = p.sx.session(&p.lead).unwrap();
+    assert_eq!(s.rules_v.as_deref(), v["card"]["rules_v"].as_str());
+}
+
+#[test]
+fn a_small_budget_cuts_every_part_but_the_job_and_the_withdrawn() {
+    let p = push_of(8, 20);
+    let v = p.call("brief", json!({"session":p.lead,"budget":500}));
+    for part in [
+        "rules_scope",
+        "desk",
+        "yours",
+        "said",
+        "since",
+        "waiting_on_flynn",
+    ] {
+        assert!(v.get(part).is_none(), "{part}: {v}");
+        assert!(v["cut"][part].is_string(), "{part}: {v}");
+    }
+    assert!(v["work"].is_object(), "{v}");
+    assert_eq!(v["withdrawn"]["rows"].as_array().unwrap().len(), 1, "{v}");
+    assert!(v["cut"]["withdrawn"].is_string(), "{v}");
+    assert_eq!(v["rules"][0]["text"], "Never touch the test pump.", "{v}");
+    assert!(v["next"].is_object(), "{v}");
+}

@@ -47,13 +47,18 @@ First `v`, `session`, `marker` and `health`. Then, in this order, and only those
 - `next`: the one thing to do, from the order's state.
 - `as_of`: the ledger position and order version the pack was made at.
 
-After these come `retractions` and `retractions_total` when any are open, and `reconcile` when you sent one. They read as in the plain brief.
+Four more keys are part of the pack, each only when present, so that no safety acknowledgement is lost:
 
-A takeover does not move the claim: accept the order, then claim the ticket. Silent means no call for 15 minutes, no live claim and no running job. Two sessions on one order are named, never refused.
+- `retractions` and `retractions_total`: the open retractions, as in the plain brief.
+- `reconcile`: the answer to the `reconcile` you sent, as in the plain brief.
+- `cut`: each part that lost rows or was dropped, and the call that reads it.
+- `over_budget`: what is never cut is bigger than the budget.
 
-Cutting: over the budget, `rules_scope`, `since`, `waiting_on_flynn`, `yours`, `said`, `desk` and `withdrawn` lose rows from the end, in that order (in `withdrawn`, the list of work reached goes first); then the same parts are dropped whole, except `withdrawn`. `cut` names each and the call that reads it. The safety rules, `card`, `work`, `next`, `as_of`, `retractions` and `reconcile` are never cut; `over_budget` says when those alone are bigger than the budget.
+A takeover does not move the claim: `next` says to accept the order with `understood`, then claim the ticket. Silent means no call for 15 minutes, no live claim and no running job. Two sessions on one order are named, never refused.
 
-A pack moves your cursor like any brief. `since`, `focus`, `model`, `budget` and `reconcile` work with it; `mode` does not go with `work`, `client_session` or `lost_context`. `client_session` and `lost_context` on a session with no order give the plain brief.
+Cutting: over the budget, `rules_scope`, `since`, `waiting_on_flynn`, `yours`, `said`, `desk` and `withdrawn` lose rows from the end, in that order (in `withdrawn`, the list of work reached goes first); then the same parts are dropped whole, except `withdrawn`. Rows marked `safety`, and the safety list of `rules_scope`, are never cut. The safety rules, `card`, `work`, `next`, `as_of`, `retractions` and `reconcile` are never cut.
+
+A refused write that carries a brief carries the plain one, not the pack. A pack moves your cursor like any brief. `since`, `focus`, `model`, `budget` and `reconcile` work with it; `mode` does not go with `work`, `client_session` or `lost_context`. `client_session` and `lost_context` on a session with no order give the plain brief.
 
 ## A session-only brief
 

@@ -1150,6 +1150,8 @@ where
             limit: 10,
             by_gate: true,
         };
+        // the plain brief on purpose, also for a session bound to a work
+        // order: its wake pack comes from its own `brief` call
         self.build_brief(who, &req)
     }
 
