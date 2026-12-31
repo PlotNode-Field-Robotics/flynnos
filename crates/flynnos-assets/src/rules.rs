@@ -57,11 +57,13 @@ fn handle_unique(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// AS-002 (F-008, F-012 #4): only the owner confirms an asset unless its
 /// assessment says at least [`AUTO_CONFIRM_MIN`] and was written by the
 /// owner, an agent or a person (never a connector). Who wrote `review` is
-/// the role TRON stamped on that write, not the text in `review.by`.
+/// the role TRON stamped on that write, not the text in `review.by`. An
+/// asset Flynn adds himself in the Portal is confirmed as it is made (his
+/// decision on FT-2012): a person on a Portal session, a new item, no import.
 pub const AS_002: Rule = Rule {
     id: "AS-002",
-    rev: 2,
-    says: "Only the owner confirms an asset that an agent has not assessed at 0.9 confidence or more",
+    rev: 3,
+    says: "Only the owner confirms an asset that an agent has not assessed at 0.9 confidence or more; one Flynn adds himself in the Portal is confirmed as it is made",
     fix: "assess it first (confidence and reason); below 0.9 leave it in brief.review for the owner",
     gem: "rules/AS-002",
     code: RuleCode::NotPermitted,
@@ -94,6 +96,14 @@ fn confirm_needs_confidence(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         return None;
     }
     if text(it, "confirm") != Some("confirmed") {
+        return None;
+    }
+    // Flynn's own add: only the Portal's sign-in makes a `portal:` session
+    if l.role() == Role::Human
+        && l.session().starts_with("portal:")
+        && l.before(id).is_none()
+        && !it.fields.contains_key("import")
+    {
         return None;
     }
     let review = it.fields.get("review");
@@ -456,12 +466,32 @@ fn no_self_vouching(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     (confirms && !by_person).then(|| Witness::at("confirm"))
 }
 
+/// AS-012 (FT-2012): `checked` is the owner's passkey confirm of the asset as
+/// it was. Which serial, plate or VIN is unconfirmed is worked out from it, so
+/// nobody else writes or clears it.
+pub const AS_012: Rule = Rule {
+    id: "AS-012",
+    rev: 1,
+    says: "Only the owner records that an asset was checked",
+    fix: "leave checked alone; the owner confirms the asset in the Portal",
+    gem: "rules/AS-012",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(&[ASSET], &["checked"]),
+    check: Check::Change(only_owner_records_a_check),
+};
+
+fn only_owner_records_a_check(c: &Change<'_>) -> Option<Witness> {
+    (c.role != Role::Owner).then(|| Witness::at("checked"))
+}
+
 /// The pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "assets",
         rules: vec![
             AS_001, AS_002, AS_003, AS_004, AS_005, AS_006, AS_007, AS_008, AS_009, AS_010, AS_011,
+            AS_012,
         ],
     }
 }

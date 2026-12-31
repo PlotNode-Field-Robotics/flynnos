@@ -30,6 +30,12 @@ fn parse_prefixed(s: &str, prefix: &str) -> Option<u64> {
     s.strip_prefix(prefix)?.parse().ok()
 }
 
+/// A handle `add_asset` made up for itself: the caller never named it, so the
+/// answer leaves it out (`created_ids` still has the id).
+fn unnamed(handle: &str) -> bool {
+    handle.starts_with("$addasset")
+}
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
@@ -317,6 +323,29 @@ where
         at: &mut Vec<String>,
         leaky: &mut bool,
     ) {
+        // add_asset's `ids` is `external_ids`, masked whole: left unfilled,
+        // the text is refused as no object rather than stored
+        if op["op"] == "add_asset"
+            && let Some(ids) = op.get_mut("ids")
+        {
+            *ids = json!(SENSITIVE_PLACEHOLDER);
+            let mut parts = base.to_vec();
+            parts.push("ids".into());
+            at.push(pointer(&parts));
+        }
+        // a field add_asset was given beside `fields`, like a create's
+        if op["op"] == "add_asset"
+            && let Some(m) = op.as_object_mut()
+        {
+            for (k, v) in m.iter_mut() {
+                if k != "ids" && self.is_sensitive_name(k) {
+                    *v = json!(SENSITIVE_PLACEHOLDER);
+                    let mut parts = base.to_vec();
+                    parts.push(k.clone());
+                    at.push(pointer(&parts));
+                }
+            }
+        }
         for key in ["set", "fields"] {
             let Some(m) = op.get_mut(key).and_then(Value::as_object_mut) else {
                 continue;
@@ -1338,6 +1367,7 @@ where
                 .and_then(Value::as_object)
                 .map(|m| {
                     m.iter()
+                        .filter(|(h, _)| !unnamed(h))
                         .filter_map(|(h, i)| Some((h.clone(), json!(created_ids.get(usize::try_from(i.as_u64()?).ok()?)?))))
                         .collect()
                 })
@@ -1997,6 +2027,35 @@ where
             "why": "the same ops with each item's current v filled in; look at current_state first, you still send the version yourself"}))
     }
 
+    /// One note for each asset this write added: it is unreviewed until it
+    /// is confirmed (by Flynn, or by another agent under AS-002), and where
+    /// its page is when the Portal has an address.
+    fn waiting_assets(&self, ids_created: &[String]) -> Vec<Value> {
+        let waiting: Vec<&String> = self.store.read(|v, _| {
+            ids_created
+                .iter()
+                .filter(|id| {
+                    v.items.values().any(|it| {
+                        it.kind == flynnos_assets::kinds::ASSET
+                            && it.fields.get("confirm") != Some(&json!("confirmed"))
+                            && id_str(self, v, it.id) == **id
+                    })
+                })
+                .collect()
+        });
+        waiting
+            .into_iter()
+            .map(|id| {
+                let mut w = json!({"path": "/ops", "code": "waits_for_confirm",
+                    "message": format!("{id} is added and unreviewed until Flynn (Face ID or Touch ID) or another agent under AS-002 confirms it")});
+                if let Some(u) = self.portal_url(id) {
+                    w["url"] = json!(u);
+                }
+                w
+            })
+            .collect()
+    }
+
     /// The exact `plan` call for ops `apply` refused to take without a plan
     /// (secrets masked as a re-plan masks them; none when a template would
     /// leak one).
@@ -2399,7 +2458,7 @@ where
                 let c = done.committed;
                 let (items, created, labels) = self.store.read(|v, _| {
                     let items: Vec<Value> = c.touched.iter().map(|(i, ver)| json!({"id": id_str(self, v, *i), "version": vtok(*ver), "outcome": "applied"})).collect();
-                    let created: serde_json::Map<String, Value> = c.handles.iter().map(|(h, i)| (h.clone(), json!(id_str(self, v, *i)))).collect();
+                    let created: serde_json::Map<String, Value> = c.handles.iter().filter(|(h, _)| !unnamed(h)).map(|(h, i)| (h.clone(), json!(id_str(self, v, *i)))).collect();
                     let labels: Vec<String> = c.touched.keys().map(|i| id_str(self, v, *i)).collect();
                     (items, created, labels)
                 });
@@ -2581,8 +2640,15 @@ where
                     data["comments"] = json!(comment_ids);
                     data["comment_items"] = json!(comment_pairs);
                 }
-                if !done.warnings.is_empty() {
-                    data["warnings"] = json!(done.warnings);
+                let waiting = self.waiting_assets(&ids_created);
+                let mut warnings = done.warnings;
+                if !waiting.is_empty() {
+                    // the plan's note, said again with the id and the page
+                    warnings.retain(|w| w["code"] != json!("waits_for_confirm"));
+                    warnings.extend(waiting);
+                }
+                if !warnings.is_empty() {
+                    data["warnings"] = json!(warnings);
                 }
                 if !c.replanned.is_empty() {
                     data["replanned"] =

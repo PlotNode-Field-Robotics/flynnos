@@ -20,7 +20,7 @@ Confirms a thing that was only suggested. Two plugins register this name, so wha
 
 An `update`:
 
-- **Asset:** `confirm` becomes `confirmed`, so it shows in plain reads. Owner or agent. An agent may confirm only an asset whose assessment is 0.9 or more, written by the owner, an agent or a person (`AS-002`); a connector never can (`AS-007`).
+- **Asset:** `confirm` becomes `confirmed`, so it shows in plain reads. Owner or agent. An agent may confirm only an asset whose assessment is 0.9 or more, written by the owner, an agent or a person (`AS-002`); a connector never can (`AS-007`). An asset added in the Portal by the signed-in person is confirmed as it is made and needs no `confirm`.
 - **Rule or instruction:** owner only. A proposed record becomes `live` (`confirmed` when it goes live at the switch), gets `confirmed_hash` of its content and the label `owner_confirmed` (`owner` if it had that label). `note` is kept as `confirm_note`.
 - **Procedure:** owner only. A proposed version becomes `live` with `confirmed_hash` set to its digest and `confirmed_by` set to who confirmed. The digest covers name, version, focus and files. A live version never changes (`RC-032`): a change is a new version.
 
@@ -31,6 +31,10 @@ An `update`:
 - `invalid_argument`: `digest` sent for a rule or instruction, or a bad `note`, or an unknown property. For a procedure with no `digest`, the reply says to read it first.
 - `conflict`: the `digest` named is not the procedure's digest, or the `expected_version` sent for a rule or instruction is not its current one (any change since, even a tag). Read the record again.
 - `not_found`: `id` is not a live asset, rule, instruction or procedure. An id made in the same plan (`$handle`) is refused for records.
+
+## In the Portal, with your passkey
+
+`confirm` is one of the few ops a passkey check runs as you. One check runs one op, with one exception (your yes, 2026-12-30): a list of 2 to 25 `confirm` ops on assets, each naming the version shown in `expected_version`, each asset once. A list with anything else in it, or a 26th op, is refused before the passkey prompt. Assets that changed before the check are left out and named. If one changes between the check and the write, the whole list is refused and nothing is written.
 
 ## Example
 

@@ -35,6 +35,21 @@ fn session_of(who: &Stamp) -> String {
 }
 
 impl Commands for Runner {
+    fn reveal(
+        &self,
+        _who: &Stamp,
+        proof: flynnos_auth::portal_session::StepUp,
+        assets: &[crate::RevealAsset],
+        _auth_now: i64,
+    ) -> CommandReply {
+        let want = crate::reveal_action(proof.session_id(), assets);
+        assert_eq!(proof.action(), want);
+        CommandReply {
+            status: StatusCode::OK,
+            body: json!({"ok": true, "read": assets.len()}),
+        }
+    }
+
     fn run(&self, who: &Stamp, _env: CommandEnvelope) -> CommandReply {
         self.0.lock().unwrap().runs.push(who.role());
         CommandReply {
@@ -390,4 +405,32 @@ async fn accepting_a_device_needs_this_sessions_fresh_passkey_and_no_agent_token
     let r = s.finish(&body).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
     assert_eq!(s.applied(), 0);
+}
+
+/// A reveal begins for a set, and the answer reads that set and no other.
+#[tokio::test]
+async fn a_passkey_check_reveals_only_the_set_it_was_asked_for() {
+    let mut s = setup().await;
+    let set = json!([{"id": "AS-1", "version": "v:2"}]);
+    let other = json!([{"id": "AS-2", "version": "v:2"}]);
+    let path = "/api/v1/owner/reveal/begin";
+    let begin = |assets: &Value| post(path, &json!({"assets": assets}), Some(&s.cookie));
+    let a = send(&s.app, begin(&set)).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let b = send(&s.app, begin(&set)).await;
+    let answer = |opts: &Value, assets: &Value, phone: &mut Authenticator, rig: &Rig| {
+        let mut body = finish_body("pl-0", opts, phone, rig);
+        json!({"assets": assets, "assertion": body["assertion"].take()})
+    };
+    let wrong = answer(&a.json(), &other, &mut s.phone, &s.rig);
+    let path = "/api/v1/owner/reveal/finish";
+    let r = send(&s.app, post(path, &wrong, Some(&s.cookie))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
+    let right = answer(&b.json(), &set, &mut s.phone, &s.rig);
+    let r = send(&s.app, post(path, &right, Some(&s.cookie))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["read"], 1);
+    // once
+    let r = send(&s.app, post(path, &right, Some(&s.cookie))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.body);
 }

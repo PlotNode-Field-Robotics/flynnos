@@ -89,6 +89,15 @@ where
                             a.iter().filter_map(Value::as_str).for_each(&mut one)
                         }
                         ("targets", Value::Object(t)) => t.keys().for_each(|s| one(s)),
+                        // add_asset's links name their other end without an op
+                        ("links", Value::Array(a))
+                            if m.get("op").and_then(Value::as_str) == Some("add_asset") =>
+                        {
+                            a.iter()
+                                .flat_map(|l| [&l["from"], &l["to"]])
+                                .filter_map(Value::as_str)
+                                .for_each(&mut one)
+                        }
                         ("from" | "to", Value::String(s))
                             if m.get("op").and_then(Value::as_str) == Some("link") =>
                         {

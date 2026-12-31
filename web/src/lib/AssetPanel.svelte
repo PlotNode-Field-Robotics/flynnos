@@ -3,6 +3,9 @@
   // is, its meters and devices, a form for every field, and a button that adds
   // photos (on a phone it offers the camera).
   import { tick } from 'svelte';
+  import AssetMeters from './AssetMeters.svelte';
+  import AssetMove from './AssetMove.svelte';
+  import AssetSecrets from './AssetSecrets.svelte';
   import { assetWord, TYPE_HINTS, asks, amountOf } from './assets';
   import { assetUpdate, dropped, formOf, rebase, type AssetForm } from './assetEdit';
   import { blobHref, type ItemAttachment, type ItemResponse } from './item';
@@ -125,6 +128,12 @@
     return true;
   }
 
+  /** After a move or a reading: read the item again and move an open form onto it. */
+  async function changed() {
+    await onchanged();
+    await keepUp();
+  }
+
   async function run() {
     busy = true;
     await addAll(item.id, files, 'on the asset page');
@@ -217,10 +226,6 @@
         No place yet
       {/if}
     </dd>
-    {#each view.meters as m (m.name)}
-      <dt>{m.name}</dt>
-      <dd>{m.value ?? 'Not read yet'}{m.value != null && m.unit !== 'text' ? ` ${m.unit}` : ''}{m.at ? ` · ${m.at.slice(0, 10)}` : ''}</dd>
-    {/each}
     {#if view.devices.length > 0}
       <dt>Device</dt>
       <dd>
@@ -228,6 +233,19 @@
       </dd>
     {/if}
   </dl>
+
+  {#if view.confirmed}
+    <p data-testid="asset-confirmed-by">
+      {view.confirmed.you ? 'Confirmed by you.' : `Confirmed by an agent (${view.confirmed.agent}), not by you.`}
+    </p>
+  {/if}
+
+  <AssetMove {item} ondone={changed} />
+  <AssetMeters {item} ondone={changed} />
+  <AssetSecrets {item} onwrong={() => !form && edit()} onconfirmed={async () => {
+    await onchanged();
+    await keepUp();
+  }} />
 
   {#if form}
     <form bind:this={formEl} class="form" aria-label="Edit asset" onsubmit={save}>
@@ -261,6 +279,13 @@
         <label class="field">
           <span>New licence plate</span>
           <input type="text" maxlength="20" autocomplete="off" autocapitalize="characters" bind:value={form.plate} />
+          <small>A stored one is kept hidden. Leave empty to keep it.</small>
+        </label>
+      {/if}
+      {#if asks('vin', form.type)}
+        <label class="field">
+          <span>New VIN</span>
+          <input type="text" maxlength="200" autocomplete="off" autocapitalize="characters" bind:value={form.vin} />
           <small>A stored one is kept hidden. Leave empty to keep it.</small>
         </label>
       {/if}

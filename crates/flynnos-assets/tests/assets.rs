@@ -684,6 +684,30 @@ fn imports_arrive_unconfirmed_and_reimports_do_not_duplicate() {
 }
 
 #[test]
+fn an_asset_flynn_adds_in_the_portal_is_confirmed_as_it_is_made() {
+    let t = boot();
+    let flynn = Principal::web_human("flynn", "portal:s-1");
+    let new = |name: &str| json!([{"op":"create","kind":"asset","fields":{"name":name,"confirm":"confirmed"}}]);
+    // an agent writes first, so the ledger has a record a person's write rests on
+    let c = t.run(
+        &agent(),
+        json!([{"op":"create","kind":"asset","fields":{"name":"Synthetic pump"}}]),
+    );
+    let b = t.created(&c);
+    let c = t.run(&flynn, new("Synthetic drill"));
+    let a = t.created(&c);
+    assert_eq!(t.item(&a).fields["confirm"], json!("confirmed"));
+    // nobody else gets the exception
+    for who in [agent(), Principal::human("flynn", "s-form")] {
+        let r = t.refused(&who, new("Synthetic saw"));
+        assert!(mentions(&r, "AS-002"), "{r:?}");
+    }
+    // and only for a new asset: confirming one that exists still needs the owner
+    let r = t.refused(&flynn, json!([{"op":"confirm","id":b}]));
+    assert!(mentions(&r, "AS-002"), "{r:?}");
+}
+
+#[test]
 fn a_non_owner_confirms_only_at_confidence_090_or_more() {
     let t = boot();
     // a connector's import: the agent did not suggest it (AS-011)

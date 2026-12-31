@@ -261,6 +261,12 @@ export interface AssetView {
   log: ItemPeer[];
   /** The device records that are this asset. */
   devices: ItemPeer[];
+  /** It waits for the owner's confirm (FT-2012). Absent from an older server. */
+  waiting?: boolean;
+  /** Which of serial, plate and vin he has not confirmed. */
+  unchecked?: string[];
+  /** Who confirmed it: Flynn, or the agent named. Null while unconfirmed. */
+  confirmed?: { you: boolean; agent: string | null } | null;
 }
 
 /** GET /api/v1/items/{id} */

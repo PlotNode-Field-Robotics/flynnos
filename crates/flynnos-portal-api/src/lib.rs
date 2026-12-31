@@ -108,6 +108,7 @@ mod notes;
 #[cfg(test)]
 mod notes_tests;
 mod owner;
+mod owner_reveal;
 #[cfg(test)]
 mod owner_tests;
 mod read_me;
@@ -178,6 +179,7 @@ pub use kora::KoraSource;
 pub use loops::LoopsSource;
 pub use marks::{MAX_MARKS, MarkQuery, MarkSource};
 pub use notes::{MAX_NOTES, NoteQuery, NoteSource};
+pub use owner_reveal::{MAX_REVEAL, RevealAsset, reveal_action};
 pub use registry::RegistrySource;
 pub use review::{
     ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,
