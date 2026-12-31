@@ -229,3 +229,123 @@ fn a_second_order_names_the_ticket_and_files_it_shares() {
     let f = t.fields(w["id"].as_str().unwrap());
     assert!(f["constraints"].to_string().contains("shares files"), "{f}");
 }
+
+fn lines(n: usize) -> Value {
+    json!(
+        (1..=n)
+            .map(|i| json!({"text": format!("synthetic line {i}"), "done": false}))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// Review of item 1, must-fix 1: a card never loses a done-line.
+#[test]
+fn a_ticket_with_more_lines_than_a_card_holds_gets_no_card() {
+    let t = t();
+    let ft = t.ticket("k-wo-tick-6");
+    let call = json!({"ops": order(&ft, &[]), "idempotency_key":"k-wo-order-6"});
+    t.ok("apply", call.clone());
+    let v = t.ok("get", json!({"ids":[ft]}))["items"][0]["v"].clone();
+    t.write(
+        json!([{"op":"update","id":ft,"expected_version":v,"set":{"acceptance":lines(25)}}]),
+        "k-wo-change-6",
+    );
+    let (sc, err) = t.call(
+        "apply",
+        json!({"ops": order(&ft, &[]), "idempotency_key":"k-wo-order-7"}),
+    );
+    assert!(err, "{sc}");
+    assert!(sc.to_string().contains("25 acceptance lines"), "{sc}");
+    let (sc, err) = t.call("plan", json!({"ops": order(&ft, &[])}));
+    assert!(err, "{sc}");
+    // the first call still replays
+    let again = t.ok("apply", call);
+    assert_eq!(again["mws"]["replayed"], json!(true), "{again}");
+    // the issuer's own lines are taken
+    let mut ops = order(&ft, &[]);
+    ops[0]["remaining"] = json!(["all the lines of the ticket"]);
+    t.ok(
+        "apply",
+        json!({"ops": ops, "idempotency_key":"k-wo-order-8"}),
+    );
+}
+
+/// Review of item 1, must-fix 2: the issuer cannot write who issued a card or
+/// how it ended.
+#[test]
+fn the_issuer_sets_only_the_issuing_fields() {
+    let t = t();
+    let ft = t.ticket("k-wo-tick-9");
+    let forged = [
+        ("parent", json!("s-9-zzzz")),
+        ("state", json!("returned")),
+        ("accepted_by", json!("s-9-zzzz")),
+        ("understood", json!("synthetic")),
+        ("result", json!("done")),
+        ("returned", json!([{"n":1,"met":true,"how":"confirmed"}])),
+        ("cursor", json!(1)),
+    ];
+    for (i, (name, value)) in forged.iter().enumerate() {
+        let mut inner = order(&ft, &[]);
+        inner[0]["fields"] = json!({ *name: value });
+        let mut tries = vec![inner];
+        // at the top level `parent` is the parent item, not the field
+        if *name != "parent" {
+            let mut top = order(&ft, &[]);
+            top[0][*name] = value.clone();
+            tries.push(top);
+        }
+        let template = json!({"op":"create","kind":"handoff","fields":{"item":ft,
+            "objective":"synthetic","remaining":["x"],"receiver":"any", *name: value}});
+        tries.push(json!([{"op":"for_each","values":[1],"template":template}]));
+        for (j, ops) in tries.into_iter().enumerate() {
+            let (sc, err) = t.call("plan", json!({"ops": ops}));
+            assert!(err, "{name} {j}: {sc}");
+            assert!(
+                sc.to_string().contains("not set by the issuer"),
+                "{name} {j}: {sc}"
+            );
+            if j == 0 {
+                let key = format!("k-wo-forge-{i}");
+                let (sc, err) = t.call("apply", json!({"ops": ops, "idempotency_key": key}));
+                assert!(err, "{name}: {sc}");
+            }
+        }
+    }
+}
+
+/// One source for who writes what: every field of a card is either the
+/// issuer's, listed here, or refused to it. A new field fails until it is put
+/// on one side.
+#[test]
+fn every_card_field_is_the_issuers_or_refused_to_it() {
+    use flynnos_items::schema::Schema;
+    let issuers = [
+        "item",
+        "role",
+        "objective",
+        "model",
+        "paths",
+        "devices",
+        "orders",
+        "remaining",
+        "established",
+        "constraints",
+        "receiver",
+        "worktree",
+        "branch",
+    ];
+    let t = t();
+    let ft = t.ticket("k-wo-tick-10");
+    let schema = flynnos_records::RecordSchema::default();
+    for f in &schema.kind("handoff").unwrap().fields {
+        let name = f.name.as_str();
+        let mut ops = order(&ft, &[]);
+        if name != "item" {
+            ops[0]["fields"] = json!({ name: "synthetic" });
+        }
+        let (sc, _) = t.call("plan", json!({"ops": ops}));
+        let refused = sc.to_string().contains("not set by the issuer");
+        assert_ne!(issuers.contains(&name), refused, "{name}: {sc}");
+    }
+}

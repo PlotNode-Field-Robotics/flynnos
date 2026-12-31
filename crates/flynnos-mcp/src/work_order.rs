@@ -5,6 +5,9 @@
 //! answers with the order's id, what it overlaps and the prompt to hand on.
 //! A handoff with no `item` passes through unchanged.
 //!
+//! The issuer of a work order sets every field but [`CARD_STEP_OWNED`]: who
+//! issued it and how it ended are written by the steps that own them.
+//!
 //! The kernel hashes the ops it is given, which here are the filled ones, and
 //! what is filled moves with the ledger. So the receipt also keeps the hash
 //! of the ops as sent (`wo_sent`), and a key used before is settled on that
@@ -12,10 +15,11 @@
 
 use crate::brief::read_periscope_state;
 use crate::core::{Core, id_str, vtok};
+use crate::result::write_refused;
 use crate::scope::paths_overlap;
 use flynnos_items::model::{Actor, ItemState, View};
 use flynnos_items::plan::parse_id;
-use flynnos_tron::Principal;
+use flynnos_tron::{CARD_STEP_OWNED, Principal};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -25,6 +29,44 @@ const SENT: &str = "wo_sent";
 const LINE: usize = 200;
 /// The most entries of those lists.
 const LINES: usize = 20;
+
+/// The first field of a work order that its issuer may not set, with the path
+/// of its op. A `for_each` template is read too, and one whose op or kind is
+/// a placeholder counts, since it can become a work order.
+fn forged(list: &[Value]) -> Option<(String, String)> {
+    list.iter().enumerate().find_map(|(i, op)| {
+        let (op, at) = match op["op"].as_str() {
+            Some("for_each") => (&op["template"], format!("/ops/{i}/template")),
+            _ => (op, format!("/ops/{i}")),
+        };
+        let may_be =
+            |k: &str, want: &str| op[k].as_str().is_some_and(|s| s == want || s.contains('{'));
+        if !may_be("op", "create")
+            || !may_be("kind", "handoff")
+            || field(op, "item").is_none_or(Value::is_null)
+        {
+            return None;
+        }
+        // at the top level `parent` is the op's own key, the parent item
+        let top = op.as_object()?.keys().filter(|k| *k != "parent");
+        let inner = op["fields"].as_object().into_iter().flat_map(|f| f.keys());
+        let bad = top
+            .chain(inner)
+            .find(|k| CARD_STEP_OWNED.contains(&k.as_str()))?;
+        Some((format!("{at}/{bad}"), bad.clone()))
+    })
+}
+
+fn refused(key: Option<&str>, path: &str, message: String) -> Box<CallToolResult> {
+    let op = if key.is_some() { "apply" } else { "plan" };
+    Box::new(write_refused(
+        op,
+        "invalid_argument",
+        message.clone(),
+        json!({"problems": [{"path": path, "code": "invalid_argument", "message": message}]}),
+        json!({}),
+    ))
+}
 
 /// Is `op` a `create` of a handoff that names its ticket?
 fn is_order(op: &Value) -> bool {
@@ -46,12 +88,17 @@ fn sent_hash(ops: &Value) -> String {
         .collect()
 }
 
-/// One line of a list field: no control characters, cut to [`LINE`].
+/// One line of a list field: no control characters, cut to [`LINE`], and a
+/// cut one says so.
 fn line(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(LINE)
-        .collect()
+        .collect();
+    if out.chars().count() > LINE {
+        out = out.chars().take(LINE - 1).chain(['…']).collect();
+    }
+    out
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
@@ -268,6 +315,22 @@ where
         out
     }
 
+    /// A ticket with more acceptance lines than a card holds, when the card
+    /// would copy them: the ticket and its count.
+    fn too_many_lines(&self, v: &View, op: &Value) -> Option<(String, usize)> {
+        if field(op, "remaining").is_some() {
+            return None;
+        }
+        let schema = self.store.schema().clone();
+        let id = parse_id(&*schema, field(op, "item")?.as_str()?).ok()?;
+        let it = v
+            .items
+            .get(&id)
+            .filter(|it| !it.voided && schema.hidden_unless(it).is_none())?;
+        let lines = it.fields.get("acceptance").and_then(Value::as_array)?.len();
+        (lines > LINES).then(|| (id_str(self, v, id), lines))
+    }
+
     /// Fill the empty fields of one work order. Unchanged when the ticket it
     /// names does not exist: the planner says what is wrong with it.
     fn fill_order(&self, v: &View, now: i64, actor: &Actor, op: &mut Value) -> bool {
@@ -354,11 +417,14 @@ where
             .into_iter()
             .flatten()
             .filter_map(|a| a["text"].as_str())
-            .take(LINES)
             .map(line)
             .collect();
         if remaining.is_empty() {
-            remaining.push("Done as the objective says (no acceptance lines to copy)".to_owned());
+            remaining.push(if open {
+                "Done as the objective says (the ticket has no acceptance lines)".to_owned()
+            } else {
+                format!("The acceptance lines of {ticket} are hidden here: read them there")
+            });
         }
 
         let list =
@@ -407,9 +473,19 @@ pub(crate) fn fill<S: disc::Store>(
 where
     S::Error: std::fmt::Debug,
 {
-    let Some(list) = ops.as_array().filter(|l| l.iter().any(is_order)) else {
+    let Some(list) = ops.as_array() else {
         return Ok(None);
     };
+    if let Some((path, name)) = forged(list) {
+        let message = format!(
+            "{name} is not set by the issuer of a work order: its steps write {}",
+            CARD_STEP_OWNED.join(", ")
+        );
+        return Err(refused(key, &path, message));
+    }
+    if !list.iter().any(is_order) {
+        return Ok(None);
+    }
     let sent = sent_hash(ops);
     if let Some(key) = key
         && let Some(rc) = core.tron.key_used(&actor.agent, key)
@@ -427,6 +503,21 @@ where
             // the first call filled nothing: the kernel compares the ops
             None => Ok(None),
         };
+    }
+    // after the replay check: a ticket that grew since must still replay
+    let long = core.store.read(|v, _| {
+        list.iter().enumerate().find_map(|(i, op)| {
+            is_order(op)
+                .then(|| core.too_many_lines(v, op))
+                .flatten()
+                .map(|x| (i, x))
+        })
+    });
+    if let Some((i, (ticket, lines))) = long {
+        let message = format!(
+            "{ticket} has {lines} acceptance lines and a work order holds {LINES}, so none was issued: send remaining yourself, or split the ticket"
+        );
+        return Err(refused(key, &format!("/ops/{i}/item"), message));
     }
     let mut out = list.clone();
     let changed = core.store.read(|v, now| {
