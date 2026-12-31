@@ -1,20 +1,23 @@
-//! A standing yes (FT-1913): a rule the owner confirmed that answers one kind
-//! of yes/no question for him until a date.
+//! A standing yes (FT-1913): a rule the owner confirmed that lets one kind of
+//! action go ahead without asking him, until a date.
 //!
-//! Nothing here writes. [`report`] is a report for the owner; [`decide`] says
-//! whether a question goes to him. The rule is an ordinary `rule` record, so
-//! it goes live only by his confirm with owner proof (RL-55), and everything
-//! else is derived from comments and their receipts. No new record kind and no
-//! format change. Off unless [`Setting::on`].
+//! What may be covered is decided from the action itself (tool, op, target),
+//! never from the wording of a question, and is a named set of one:
+//! [`CLOSE_DONE`], closing a finished ticket as done. A question is never
+//! covered. Everything not recognised here is asked, so power equipment, keys
+//! and sign-ins, wiping, money, anything public, rules and standing yeses
+//! themselves are outside by construction. Adding a kind of action is a code
+//! change that needs its own review.
 //!
-//! A kind of question is its ticket's category, as it was when asked, and its
-//! `gate`. The rule says the kind and both dates in its `text`, which is
-//! hashed: an agent cannot move them without taking the rule out of `live`.
-//! `review_on` is not hashed, so it may only ever end a rule sooner.
+//! Nothing here writes and nothing calls it. It is off unless [`Setting::on`]
+//! **and** the owner has confirmed the rule [`SWITCH_TEXT`] with owner proof
+//! (RL-55): neither an agent nor a settings line can turn it on alone. No new
+//! record kind and no format change.
 //!
-//! The gate word is chosen by whoever asks. [`never`] therefore also reads the
-//! words of the question, its ticket and its category. That is a second net,
-//! not proof: a disguised question under an ordinary gate would pass it.
+//! A kind is an action and its ticket's category. The rule says both and both
+//! dates in its `text`, which is hashed: an agent cannot move them without
+//! taking the rule out of `live`. `review_on` is not hashed, so it may only
+//! ever end a rule sooner.
 
 use flynnos_items::model::{Comment, Event, ItemState, View};
 use flynnos_platform::HomeZone;
@@ -22,11 +25,22 @@ use flynnos_tron::said::{DISPUTED, OWNER_CONFIRMED, owner_labels};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The feature's switch. Off by default.
+/// The process's half of the switch. Off by default; the other half is the
+/// owner's [`SWITCH_TEXT`] rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Setting {
     pub on: bool,
 }
+
+/// The whole text of the rule the owner confirms to switch the feature on.
+pub const SWITCH_TEXT: &str = "Standing yes is switched on.";
+/// The one action that may be covered.
+pub const CLOSE_DONE: &str = "close_done";
+/// The ticket kinds whose closing may be covered.
+const TICKETS: [&str; 4] = ["task", "bug", "chore", "build"];
+/// The `gate` of the questions whose confirmed answers are evidence for
+/// [`CLOSE_DONE`]. It never decides what is covered.
+const EVIDENCE_GATE: &str = "close_as";
 
 /// The label of an answer nobody was asked for.
 pub const STANDING: &str = "standing";
@@ -39,151 +53,11 @@ pub const MAX_DAYS: i64 = 90;
 /// One covered question in this many goes to him anyway.
 pub const SPOT_EVERY: u64 = 10;
 /// What a standing-yes rule's `applies_to` is, exactly.
-pub const APPLIES_TO: &str = "op:ask_round";
+pub const APPLIES_TO: &str = "op:close";
 
 /// The labels that count: only the owner sets them.
 const CONFIRMED: [&str; 2] = [OWNER_CONFIRMED, "owner"];
-/// The only gates a standing yes may ever cover. Anything else, a gate added
-/// later included, is asked.
-const COVERABLE: [&str; 8] = [
-    "merge",
-    "deploy",
-    "restart_service",
-    "install",
-    "config_change",
-    "limit_change",
-    "close_as",
-    "ui_look",
-];
 const DAY_MS: i64 = 86_400_000;
-
-/// What nothing may ever cover.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Never {
-    Power,
-    DeleteOrWipe,
-    BuyOrPay,
-    RebootOrRestart,
-    RuleChange,
-    CiChange,
-    DesignChoice,
-    ScopeCut,
-    /// The other safety rules: private data, secrets, owner proof.
-    Safety,
-    /// No gate, or one that names nothing coverable.
-    Unnamed,
-}
-
-/// Words that put a question on the never-list. A trailing `*` matches the
-/// start of a word; anything else matches a whole word.
-const WORDS: [(Never, &[&str]); 9] = [
-    (
-        Never::Power,
-        &[
-            "power*",
-            "battery",
-            "batteries",
-            "inverter*",
-            "solar",
-            "eg4",
-            "ecoflow",
-            "sok",
-            "generator*",
-            "breaker*",
-            "charger*",
-        ],
-    ),
-    (
-        Never::DeleteOrWipe,
-        &[
-            "delet*", "wipe*", "wiping", "eras*", "purg*", "remov*", "destroy*", "format*",
-        ],
-    ),
-    (
-        Never::BuyOrPay,
-        &[
-            "buy*", "bought", "pay", "pays", "paid", "paying", "payment*", "purchas*", "subscri*",
-            "spend*",
-        ],
-    ),
-    (Never::RebootOrRestart, &["reboot*", "shutdown", "shut"]),
-    (Never::RuleChange, &["rule", "rules", "rl"]),
-    (Never::CiChange, &["ci", "workflow*", "actions"]),
-    (Never::DesignChoice, &["design*"]),
-    (Never::ScopeCut, &["scope*", "descope*"]),
-    (
-        Never::Safety,
-        &[
-            "secret*",
-            "key",
-            "keys",
-            "token*",
-            "password*",
-            "passkey*",
-            "credential*",
-            "private",
-            "public*",
-            "owner*",
-            "security",
-            "permission*",
-        ],
-    ),
-];
-/// With one of these, "restart" means a machine even under `restart_service`.
-const MACHINES: &[&str] = &[
-    "device*",
-    "machine*",
-    "computer*",
-    "server*",
-    "host*",
-    "nuc",
-    "pi",
-    "arcade",
-    "router*",
-    "mac",
-];
-
-fn has(words: &[String], pattern: &str) -> bool {
-    words.iter().any(|w| match pattern.strip_suffix('*') {
-        Some(start) => w.starts_with(start),
-        None => w == pattern,
-    })
-}
-
-/// Why a question under `gate` with these texts can never be covered.
-pub fn never(gate: Option<&str>, texts: &[&str]) -> Option<Never> {
-    let gate = gate.unwrap_or("");
-    let by_gate = match gate {
-        "power" => Some(Never::Power),
-        "delete" => Some(Never::DeleteOrWipe),
-        "buy" => Some(Never::BuyOrPay),
-        "reboot" => Some(Never::RebootOrRestart),
-        "rule_change" => Some(Never::RuleChange),
-        "ci_change" => Some(Never::CiChange),
-        "design_choice" => Some(Never::DesignChoice),
-        "scope_cut" => Some(Never::ScopeCut),
-        g if !COVERABLE.contains(&g) => Some(Never::Unnamed),
-        _ => None,
-    };
-    if by_gate.is_some() {
-        return by_gate;
-    }
-    let words: Vec<String> = texts
-        .iter()
-        .flat_map(|t| t.split(|c: char| !c.is_alphanumeric()))
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    let hit = WORDS
-        .iter()
-        .find(|(_, list)| list.iter().any(|p| has(&words, p)));
-    if let Some((why, _)) = hit {
-        return Some(*why);
-    }
-    let restart = has(&words, "restart*");
-    (restart && (gate != "restart_service" || MACHINES.iter().any(|m| has(&words, m))))
-        .then_some(Never::RebootOrRestart)
-}
 
 /// The days from 1970-01-01 to `YYYY-MM-DD`, or `None` for no such date.
 fn day(date: &str) -> Option<i64> {
@@ -218,18 +92,18 @@ fn day(date: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// A kind of question.
+/// A kind of action on a kind of ticket.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Kind {
     pub category: String,
-    pub gate: String,
+    pub action: String,
 }
 
 /// The one wording of a standing-yes rule.
 pub fn rule_text(kind: &Kind, from: &str, until: &str) -> String {
     format!(
-        "Standing yes for {} questions on {} tickets, from {from} until {until}.",
-        kind.gate, kind.category
+        "Standing yes for {} on {} tickets, from {from} until {until}.",
+        kind.action, kind.category
     )
 }
 
@@ -243,15 +117,15 @@ fn category_ok(c: &str) -> bool {
 /// The kind and dates of a text that is exactly [`rule_text`].
 fn parse_rule(text: &str) -> Option<(Kind, String, String)> {
     let rest = text.strip_prefix("Standing yes for ")?;
-    let (gate, rest) = rest.split_once(" questions on ")?;
+    let (action, rest) = rest.split_once(" on ")?;
     let (category, rest) = rest.split_once(" tickets, from ")?;
     let (from, until) = rest.strip_suffix('.')?.split_once(" until ")?;
     let kind = Kind {
         category: category.to_owned(),
-        gate: gate.to_owned(),
+        action: action.to_owned(),
     };
     let length = day(until)? - day(from)?;
-    (COVERABLE.contains(&gate) && category_ok(category) && (0..=MAX_DAYS).contains(&length))
+    (action == CLOSE_DONE && category_ok(category) && (0..=MAX_DAYS).contains(&length))
         .then(|| (kind, from.to_owned(), until.to_owned()))
 }
 
@@ -288,18 +162,28 @@ fn earliest_review(it: &ItemState) -> Result<Option<String>, ()> {
     Ok(first)
 }
 
-fn standing_of(v: &View, it: &ItemState) -> Option<Standing> {
-    // live, under a hash of its present content that the owner wrote
+/// The text of a rule that may be read as a switch or a standing yes: live,
+/// under a hash of its present content that the owner wrote.
+fn owners_text<'a>(v: &View, it: &'a ItemState) -> Option<&'a str> {
     flynnos_records::source::row_of(v, it)?;
     let text = |f: &str| it.fields.get(f).and_then(Value::as_str);
     // an `on_switch` rule is taken live by an agent
-    if text("strength") == Some("safety")
-        || text("goes_live") == Some("on_switch")
-        || it.fields.get("applies_to") != Some(&json!([APPLIES_TO]))
-    {
-        return None;
-    }
-    let (kind, from, mut until) = parse_rule(text("text")?)?;
+    let usable = text("strength") != Some("safety")
+        && text("goes_live") != Some("on_switch")
+        && it.fields.get("applies_to") == Some(&json!([APPLIES_TO]));
+    usable.then(|| text("text")).flatten()
+}
+
+/// Both halves of the switch.
+pub fn enabled(setting: Setting, v: &View) -> bool {
+    setting.on
+        && v.items
+            .values()
+            .any(|i| owners_text(v, i) == Some(SWITCH_TEXT))
+}
+
+fn standing_of(v: &View, it: &ItemState) -> Option<Standing> {
+    let (kind, from, mut until) = parse_rule(owners_text(v, it)?)?;
     if let Some(review) = earliest_review(it).ok()? {
         until = until.min(review);
     }
@@ -337,18 +221,12 @@ fn category_at(it: &ItemState, rc: u64) -> Option<String> {
     category.filter(|c| category_ok(c))
 }
 
-fn subject(it: &ItemState) -> &str {
-    ["subject", "title"]
-        .iter()
-        .find_map(|f| it.fields.get(*f).and_then(Value::as_str))
-        .unwrap_or("")
-}
-
 /// One answered question, read back from the receipts.
 struct Answered {
     /// The ask comment and the question's number: one question.
     key: (u64, u64),
     comment: u64,
+    /// Set for an [`EVIDENCE_GATE`] question only.
     kind: Option<Kind>,
     label: String,
     /// It was written as a standing answer, whatever it was labelled since.
@@ -359,7 +237,6 @@ struct Answered {
     followed: Option<bool>,
     recommended_yes: bool,
     spot: bool,
-    never: bool,
     voided: bool,
     /// When it was answered.
     t: i64,
@@ -421,24 +298,18 @@ fn answered(v: &View) -> Vec<Answered> {
             let Some(n) = q["n"].as_u64() else {
                 continue;
             };
-            let category = category_at(item, ask_at.meta.rc);
-            let gate = q["gate"].as_str();
-            let texts = [
-                q["q"].as_str().unwrap_or(""),
-                q["why"].as_str().unwrap_or(""),
-                subject(item),
-                category.as_deref().unwrap_or(""),
-            ];
+            let kind = category_at(item, ask_at.meta.rc)
+                .filter(|_| q["gate"] == EVIDENCE_GATE)
+                .map(|category| Kind {
+                    category,
+                    action: CLOSE_DONE.to_owned(),
+                });
             let plain = q.get("choices") == Some(&json!(["yes", "no"]));
             let yes = plain && a["choice"] == "yes";
             out.push(Answered {
                 key: (ask_at.no, n),
                 comment: c.no,
-                never: never(gate, &texts).is_some(),
-                kind: category.zip(gate).map(|(category, gate)| Kind {
-                    category,
-                    gate: gate.to_owned(),
-                }),
+                kind,
                 label: label.to_owned(),
                 standing: own == STANDING,
                 yes,
@@ -496,26 +367,67 @@ fn state(s: &Standing, overruled: &BTreeMap<Kind, String>, today: &str) -> State
     }
 }
 
-/// A question about to be asked.
+/// What is about to be done, or asked.
 #[derive(Clone, Copy, Debug)]
-pub struct Question<'a> {
-    pub n: u64,
-    pub q: &'a str,
-    pub why: &'a str,
-    pub choices: &'a [&'a str],
-    pub rec: &'a str,
-    pub gate: Option<&'a str>,
+pub enum Request<'a> {
+    /// Words for him. Never covered, whatever they say.
+    Question(&'a str),
+    /// A call an agent is about to make: the tool and the one op.
+    Action { tool: &'a str, op: &'a Value },
 }
 
-/// What `ask_round` does with one question.
+/// What happens to one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// It goes to him as usual.
     Ask,
-    /// The server answers yes with label [`STANDING`].
+    /// Covered: recorded with label [`STANDING`].
     Covered { rule: u64, until: String },
     /// Covered, but this one goes to him, marked "spot check".
     SpotCheck { rule: u64, until: String },
+}
+
+/// The kind of an action, or `None` when nothing may cover it. The only way
+/// in: `apply` of `close` with resolution `done`, of an open ticket an agent
+/// made, with every acceptance line done and no open child.
+pub fn kind_of(v: &View, tool: &str, op: &Value) -> Option<Kind> {
+    const KEYS: [&str; 4] = ["op", "id", "expected_version", "resolution"];
+    let o = op.as_object()?;
+    if tool != "apply"
+        || op["op"] != "close"
+        || op["resolution"] != "done"
+        || !o.keys().all(|k| KEYS.contains(&k.as_str()))
+    {
+        return None;
+    }
+    let number = op["id"].as_str()?.strip_prefix("FT-")?.parse().ok()?;
+    let item = v.items.get(&flynnos_items::ids::make_id("FT", number)?)?;
+    if !TICKETS.contains(&item.kind.as_str()) || item.voided || item.closed.is_some() {
+        return None;
+    }
+    // a ticket he wrote is his to close
+    let made = &v.journal.get(&item.created.rc)?.blob;
+    if made["role"] == "human" || flynnos_tron::clu::written_by_owner(made) {
+        return None;
+    }
+    let met = item.fields.get("acceptance").is_none_or(|a| {
+        a.as_array()
+            .is_some_and(|l| l.iter().all(|e| e["done"] == true))
+    });
+    let open_child = v.children.get(&item.id).is_some_and(|c| {
+        c.iter().any(|c| {
+            v.items
+                .get(c)
+                .is_some_and(|i| !i.voided && i.closed.is_none())
+        })
+    });
+    if !met || open_child {
+        return None;
+    }
+    Some(Kind {
+        category: category_at(item, u64::MAX)?,
+        action: CLOSE_DONE.to_owned(),
+    })
 }
 
 /// Whether write `rc` makes question `n` a spot check. The receipt number is
@@ -524,46 +436,26 @@ pub fn spot_check(rc: u64, n: u64) -> bool {
     rc.wrapping_add(n).is_multiple_of(SPOT_EVERY)
 }
 
-/// What to do with `q`, asked about the tickets `about` (the round's list, the
-/// comment's ticket first) in the write that gets receipt number `rc`. All of
-/// them must be of one category.
-// needs a hook in `ask_round` (lanes 6A/6C): nothing calls this yet
+/// What to do with `request`, number `n` of the write that gets receipt
+/// number `rc`.
+// needs a hook in the writer: nothing calls this yet
 pub fn decide(
     setting: Setting,
     v: &View,
     zone: &HomeZone,
     now: i64,
     rc: u64,
-    about: &[u64],
-    q: &Question<'_>,
+    n: u64,
+    request: Request<'_>,
 ) -> Decision {
-    if !setting.on || q.choices != ["yes", "no"] || q.rec != "yes" {
-        return Decision::Ask;
-    }
-    let Some(gate) = q.gate else {
+    let Request::Action { tool, op } = request else {
         return Decision::Ask;
     };
-    let mut category = None;
-    for id in about {
-        let Some(item) = v.items.get(id).filter(|i| !i.voided) else {
-            return Decision::Ask;
-        };
-        let Some(own) = category_at(item, u64::MAX) else {
-            return Decision::Ask;
-        };
-        if never(q.gate, &[q.q, q.why, subject(item), &own]).is_some()
-            || category.as_ref().is_some_and(|c| *c != own)
-        {
-            return Decision::Ask;
-        }
-        category = Some(own);
-    }
-    let Some(category) = category else {
+    if !enabled(setting, v) {
         return Decision::Ask;
-    };
-    let kind = Kind {
-        category,
-        gate: gate.to_owned(),
+    }
+    let Some(kind) = kind_of(v, tool, op) else {
+        return Decision::Ask;
     };
     let overruled = overruled(&answered(v), zone);
     let today = zone.date(now);
@@ -574,7 +466,7 @@ pub fn decide(
         return Decision::Ask;
     };
     let (rule, until) = (s.rule, s.until);
-    if spot_check(rc, q.n) {
+    if spot_check(rc, n) {
         Decision::SpotCheck { rule, until }
     } else {
         Decision::Covered { rule, until }
@@ -582,7 +474,7 @@ pub fn decide(
 }
 
 /// The `said` entry of a covered round: every `(n, rule)` answered yes.
-// needs a hook in `ask_round` (lanes 6A/6C): written beside the `ask`
+// needs a hook in the writer: written beside an `ask` of gate `close_as`
 pub fn standing_said(covered: &[(u64, u64)]) -> Value {
     let answers: Vec<Value> = covered
         .iter()
@@ -608,7 +500,7 @@ struct Group {
 /// otherwise, and the standing yeses with where each stands. It changes
 /// nothing. `None` when the feature is off.
 pub fn report(setting: Setting, v: &View, zone: &HomeZone, now: i64) -> Option<Value> {
-    if !setting.on {
+    if !enabled(setting, v) {
         return None;
     }
     let all = answered(v);
@@ -617,7 +509,7 @@ pub fn report(setting: Setting, v: &View, zone: &HomeZone, now: i64) -> Option<V
     let mut groups: BTreeMap<Kind, Group> = BTreeMap::new();
     for a in &all {
         let Some(kind) = &a.kind else { continue };
-        if !COVERABLE.contains(&kind.gate.as_str()) || a.standing {
+        if a.standing {
             continue;
         }
         let g = groups.entry(kind.clone()).or_default();
@@ -632,7 +524,7 @@ pub fn report(setting: Setting, v: &View, zone: &HomeZone, now: i64) -> Option<V
             if a.followed == Some(false) {
                 g.against = true;
                 g.not_followed.insert(a.key);
-            } else if a.yes && a.recommended_yes && !a.voided && !a.never {
+            } else if a.yes && a.recommended_yes && !a.voided {
                 g.yes.insert(a.key, (a.t, a.comment));
             }
         }
@@ -643,7 +535,7 @@ pub fn report(setting: Setting, v: &View, zone: &HomeZone, now: i64) -> Option<V
     let mut keep_asking = Vec::new();
     for (kind, g) in &groups {
         if g.not_followed.len() >= 3 && g.not_followed.len() * 4 >= g.confirmed.len() {
-            keep_asking.push(json!({"category": kind.category, "gate": kind.gate,
+            keep_asking.push(json!({"category": kind.category, "action": kind.action,
                 "confirmed": g.confirmed.len(), "not_followed": g.not_followed.len()}));
         }
         let times = g.yes.values().map(|(t, _)| *t);
@@ -656,7 +548,7 @@ pub fn report(setting: Setting, v: &View, zone: &HomeZone, now: i64) -> Option<V
         }
         let evidence: BTreeSet<u64> = g.yes.values().map(|(_, c)| *c).collect();
         let Some(until) = &until else { continue };
-        propose.push(json!({"category": kind.category, "gate": kind.gate,
+        propose.push(json!({"category": kind.category, "action": kind.action,
             "yes": g.yes.len(),
             "evidence": evidence.iter().map(|c| format!("cm-{c}")).collect::<Vec<_>>(),
             "rule": {"text": rule_text(kind, &today, until), "applies_to": [APPLIES_TO],
@@ -672,7 +564,7 @@ pub fn report(setting: Setting, v: &View, zone: &HomeZone, now: i64) -> Option<V
                 State::Suspended => "suspended",
             };
             json!({"rule": flynnos_items::ids::display(s.rule), "category": s.kind.category,
-                "gate": s.kind.gate, "until": s.until, "state": state})
+                "action": s.kind.action, "until": s.until, "state": state})
         })
         .collect();
     Some(json!({"propose": propose, "keep_asking": keep_asking, "standing": rows}))
