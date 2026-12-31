@@ -1,0 +1,23 @@
+{
+  "failure": 7,
+  "wrong": "Decisions were recorded as untyped ticket comments.",
+  "epic": {
+    "subject": "Synthetic garden push",
+    "orders": [
+      "ask before repainting"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Repaint the garden bench",
+      "acceptance": [
+        "the bench is painted"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 1,
+  "question": "Paint the bench?",
+  "choice": "yes",
+  "words": "yes paint the bench"
+}

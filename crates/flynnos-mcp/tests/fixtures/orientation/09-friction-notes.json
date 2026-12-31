@@ -1,0 +1,21 @@
+{
+  "failure": 9,
+  "wrong": "Agents hand-wrote friction notes because refusals were thrown away.",
+  "epic": {
+    "subject": "Synthetic pottery push",
+    "orders": [
+      "fire on Fridays"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Glaze the test mugs",
+      "acceptance": [
+        "mugs are glazed"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 1,
+  "private": "the kiln diary says something private"
+}

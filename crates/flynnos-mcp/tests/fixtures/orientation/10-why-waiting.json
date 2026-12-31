@@ -1,0 +1,35 @@
+{
+  "failure": 10,
+  "wrong": "The owner had to ask why work was waiting.",
+  "epic": {
+    "subject": "Synthetic bicycle push",
+    "orders": [
+      "no silent stops"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "True the front wheel",
+      "acceptance": [
+        "the wheel runs true"
+      ],
+      "paths": []
+    },
+    {
+      "subject": "Choose the frame colour",
+      "acceptance": [
+        "a colour is chosen"
+      ],
+      "paths": []
+    },
+    {
+      "subject": "Oil the chain",
+      "acceptance": [
+        "the chain is oiled"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 3,
+  "ask": "the frame colour"
+}
