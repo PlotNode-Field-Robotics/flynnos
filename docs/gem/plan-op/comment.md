@@ -35,6 +35,8 @@ Each comment gets an id like `cm-7` and the call a receipt. Read the comments wi
 
 Say what was wrong in the body and name it in `reverses`. FlynnOS can then tell whoever holds the affected work what to check: work written by a session that had been shown the wrong statement, and items linked to the one it sits on. Text that only names it is listed apart and labelled a guess. The list may be incomplete: the read log knows which items a session was shown, not which comments, so check it and do not take what is missing as untouched. For a whole item that was wrong, link the right one to it with `corrects`.
 
+Only Flynn withdraws his own words, a live rule or a decided decision. Anyone else's `reverses` or `corrects` on those is listed as `questioned by an agent, still stands`, with who and why.
+
 ## When it fails
 
 - `invalid_argument`: an unknown key (a comment is `op`, `id`, `body`, `reverses`), an id that is not an item, a blank or too long body, an item that takes no comments, or a `reverses` that is not `cm-n` or `rc-n` or is a second target in the call. One bad comment refuses the whole batch and names each.

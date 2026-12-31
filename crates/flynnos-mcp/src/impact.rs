@@ -6,6 +6,10 @@
 //! mixed: `recorded` (a session shown the wrong fact wrote afterwards, or an
 //! item links to the one it sits on) and `guess` (text that only names it).
 //!
+//! Only he withdraws his own words, a live rule or a decided decision. From
+//! anyone else that is a dispute: listed under `disputed` with who and why,
+//! and the thing stays in force.
+//!
 //! The list is never complete, and says so. The read log knows items, not
 //! comments (a reader of one comment looks like a reader of its item), and
 //! does not log a re-read at an unchanged version, so readers are missed.
@@ -16,8 +20,8 @@ use crate::core::{Core, first_unseen};
 // needs lane 8B: the mention index
 use crate::mentions::Mentions;
 use crate::wake_pack::PackCx;
-use flynnos_items::ids::display;
-use flynnos_items::model::{View, id_of_ref};
+use flynnos_items::ids::{display, make_id};
+use flynnos_items::model::{Comment, JournalRec, View, id_of_ref};
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +34,9 @@ const LISTED: usize = 5;
 const ROWS: usize = 8;
 /// What every list says of itself.
 const NOTE: &str = "may be incomplete";
+/// What a dispute is called, and the most of its reason that is shown.
+const STANDS: &str = "questioned by an agent, still stands";
+const WHY_CHARS: usize = 200;
 
 struct Withdrawn {
     /// `cm-7`, `rc-7` or an item
@@ -46,6 +53,94 @@ struct Withdrawn {
     skip: Vec<u64>,
     /// the correcting item, never listed as reached
     corrector: Option<u64>,
+    /// ledger seq of the take-back, and who wrote it and why
+    agent: String,
+    session: String,
+    why: String,
+}
+
+/// Written by him: as the owner, or signed in on the Portal. Every other
+/// writer is not him.
+fn by_him(blob: &Value) -> bool {
+    blob["role"] == "owner" || (blob["role"] == "human" && blob["channel"] == "web")
+}
+
+/// Is comment `c` his words: written by him, or kept as what he said (a
+/// receipt with `said`, or the older `Flynn <date>: "..."` habit).
+fn his_words(v: &View, c: &Comment) -> bool {
+    let Some(j) = v.journal.get(&c.meta.rc) else {
+        return c.body.starts_with("Flynn 2");
+    };
+    let all = v.comments.values().flatten();
+    let first = all.filter(|x| x.meta.rc == c.meta.rc).map(|x| x.no).min();
+    let at = c.no - first.unwrap_or(c.no);
+    let said = j.blob["said"].as_array();
+    by_him(&j.blob)
+        || said.is_some_and(|l| l.iter().any(|e| e["at"].as_u64() == Some(at)))
+        || c.body.starts_with("Flynn 2")
+}
+
+/// Is the item his: a live or confirmed rule, a decided decision, something
+/// he answered, or something he wrote.
+fn his_item(v: &View, id: u64) -> bool {
+    let Some(it) = v.items.get(&id) else {
+        return false;
+    };
+    let field = |k: &str| it.fields.get(k).and_then(Value::as_str);
+    let binding = match it.kind.as_str() {
+        "rule" | "instruction" | "procedure" => {
+            matches!(field("state"), Some("live" | "confirmed"))
+        }
+        "decision" => field("status") == Some("decided"),
+        "legacy_decision" => true,
+        _ => false,
+    };
+    binding
+        || it.fields.contains_key("answer")
+        || v.journal
+            .get(&it.created.rc)
+            .is_some_and(|j| by_him(&j.blob))
+}
+
+/// Is `what` (`cm-7`, `rc-7` or an item) something only he can withdraw?
+fn only_his(v: &View, what: &str) -> bool {
+    let comment = |n: u64| v.comments.values().flatten().find(|c| c.no == n);
+    match what.split_once('-') {
+        Some(("cm", n)) => n
+            .parse()
+            .ok()
+            .and_then(comment)
+            .is_some_and(|c| his_words(v, c)),
+        Some(("rc", n)) => n.parse::<u64>().ok().is_some_and(|n| {
+            v.journal.get(&n).is_some_and(|j| {
+                by_him(&j.blob)
+                    || j.blob.get("said").is_some()
+                    || j.touched.keys().any(|i| his_item(v, *i))
+            })
+        }),
+        Some((prefix, n)) => n
+            .parse()
+            .ok()
+            .and_then(|n| make_id(prefix, n))
+            .is_some_and(|i| his_item(v, i)),
+        None => false,
+    }
+}
+
+/// The write holding ledger seq `seq`.
+fn write_at(v: &View, seq: u64) -> Option<&JournalRec> {
+    v.journal
+        .values()
+        .find(|j| j.first_seq <= seq && seq < j.first_seq + u64::from(j.count))
+}
+
+/// Does `what` stay in force although the write at `by_seq` takes it back
+/// (a `reverses` receipt, or a `corrects` or `supersedes` link)? For every
+/// reader that would otherwise call it withdrawn.
+// needs lanes 2D and 4A: `withdrawn.rs` and `status_draw.rs` call it
+#[allow(dead_code)]
+pub(crate) fn stands(v: &View, what: &str, by_seq: u64) -> bool {
+    only_his(v, what) && !write_at(v, by_seq).is_some_and(|j| by_him(&j.blob))
 }
 
 fn withdrawn(v: &View) -> Vec<Withdrawn> {
@@ -55,12 +150,9 @@ fn withdrawn(v: &View) -> Vec<Withdrawn> {
         let Some(what) = j.blob.get("reverses").and_then(Value::as_str) else {
             continue;
         };
-        let by = v
-            .comments
-            .values()
-            .flatten()
-            .find(|c| c.meta.rc == j.no)
-            .map_or_else(|| format!("rc-{}", j.no), |c| format!("cm-{}", c.no));
+        let note = v.comments.values().flatten().find(|c| c.meta.rc == j.no);
+        let by = note.map_or_else(|| format!("rc-{}", j.no), |c| format!("cm-{}", c.no));
+        let why = note.map(|c| c.body.as_str());
         let target = what
             .split_once('-')
             .and_then(|(k, n)| Some((k, n.parse::<u64>().ok()?)));
@@ -101,6 +193,9 @@ fn withdrawn(v: &View) -> Vec<Withdrawn> {
             said_by: Some(said_by),
             skip: vec![rc, j.no],
             corrector: None,
+            agent: j.meta.agent.clone(),
+            session: j.meta.session.clone(),
+            why: reason(why),
         });
     }
     for l in v.links.live().filter(|l| l.ty == CORRECTS) {
@@ -116,10 +211,24 @@ fn withdrawn(v: &View) -> Vec<Withdrawn> {
             said_by: None,
             skip: Vec::new(),
             corrector: Some(from),
+            agent: l.by.clone(),
+            session: l.session.clone(),
+            why: reason(l.note.as_deref()),
         });
     }
     out.sort_by_key(|w| std::cmp::Reverse(w.gone));
     out
+}
+
+/// The reason given, cut with a mark when long.
+fn reason(text: Option<&str>) -> String {
+    let Some(text) = text else {
+        return "no reason given".into();
+    };
+    match text.char_indices().nth(WHY_CHARS) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
 }
 
 /// Which writes of a session count: seqs from `lo` to before `end`, after
@@ -150,6 +259,7 @@ fn written_after(
     v: &View,
     w: &Withdrawn,
     seen: &dyn Fn(&str, u64) -> Option<u64>,
+    noted: &BTreeMap<u64, Vec<u64>>,
 ) -> BTreeMap<u64, Written> {
     let mut spans: BTreeMap<&str, Option<Span>> = BTreeMap::new();
     let mut out: BTreeMap<u64, Written> = BTreeMap::new();
@@ -187,12 +297,8 @@ fn written_after(
                 w.what
             ),
         };
-        let noted = v
-            .comments
-            .iter()
-            .filter(|(_, l)| l.iter().any(|c| c.meta.rc == j.no))
-            .map(|(i, _)| *i);
-        for i in j.touched.keys().copied().chain(noted) {
+        let commented = noted.get(&j.no).into_iter().flatten().copied();
+        for i in j.touched.keys().copied().chain(commented) {
             let row = out.entry(i).or_default();
             // a reader's doubt outranks the author's own writes
             if row.why.is_empty() || span.shown.is_some() {
@@ -212,14 +318,38 @@ fn reach(
     seen: &dyn Fn(&str, u64) -> Option<u64>,
     mentions: &dyn Fn(&str) -> Vec<u64>,
 ) -> Option<Value> {
+    let (mut real, mut disputed, mut more_disputed) = (Vec::new(), Vec::new(), 0);
+    for w in withdrawn(v) {
+        let him = write_at(v, w.gone).is_some_and(|j| by_him(&j.blob));
+        if him || !only_his(v, &w.what) {
+            real.push((w, him));
+        } else if w.on.iter().chain(&w.corrector).any(|i| holds(*i)) {
+            if disputed.len() == LISTED {
+                more_disputed += 1;
+                continue;
+            }
+            disputed.push(json!({"disputed": w.what, "how": STANDS, "by": w.by,
+                "who": w.agent, "session": w.session, "why": w.why}));
+        }
+    }
+    // those on the reader's own items first, then his, then the newest
+    real.sort_by_key(|(w, him)| (!w.on.iter().any(|i| holds(*i)), !*him));
+    let mut noted: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (i, l) in &v.comments {
+        for c in l {
+            noted.entry(c.meta.rc).or_default().push(*i);
+        }
+    }
+    let (total, mut checked) = (real.len(), 0);
     let mut out = Vec::new();
-    for w in withdrawn(v).into_iter().take(LOOKED) {
+    for (w, _) in real.into_iter().take(LOOKED) {
+        checked += 1;
         let listed = |i: u64| {
             holds(i) && Some(i) != w.corrector && !v.items.get(&i).is_some_and(|it| it.voided)
         };
         let mut recorded: BTreeMap<u64, Value> = BTreeMap::new();
         let mut guess: BTreeMap<u64, Value> = BTreeMap::new();
-        for (i, got) in written_after(v, &w, seen) {
+        for (i, got) in written_after(v, &w, seen, &noted) {
             if listed(i) {
                 recorded.insert(
                     i,
@@ -275,7 +405,23 @@ fn reach(
             break;
         }
     }
-    (!out.is_empty()).then(|| json!({"note": NOTE, "list": out}))
+    let not_checked = total - checked;
+    if out.is_empty() && disputed.is_empty() && not_checked == 0 {
+        return None;
+    }
+    let mut got = Map::new();
+    got.insert("note".into(), json!(NOTE));
+    got.insert("list".into(), Value::Array(out));
+    if !disputed.is_empty() {
+        got.insert("disputed".into(), Value::Array(disputed));
+    }
+    if more_disputed > 0 {
+        got.insert("disputed_more".into(), json!(more_disputed));
+    }
+    if not_checked > 0 {
+        got.insert("not_checked".into(), json!(not_checked));
+    }
+    Some(Value::Object(got))
 }
 
 /// The impact list for the reader of a wake pack: what to check, cut to the
@@ -307,8 +453,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flynnos_items::ids::make_id;
-    use flynnos_items::model::{Comment, JournalRec, Meta, ref_of_id};
+    use flynnos_items::model::{ItemState, Meta, ref_of_id};
 
     fn id(n: u64) -> u64 {
         make_id("FT", n).unwrap()
@@ -430,5 +575,103 @@ mod tests {
             json!({"note":"may be incomplete","list":[{"withdrawn":"FT-1","by":"FT-9","recorded":[
                 {"item":"FT-2","why":"links to FT-1: references"}]}]})
         );
+    }
+
+    fn item(v: &mut View, n: u64, kind: &str, fields: Value) {
+        let Value::Object(fields) = fields else {
+            panic!("fields are an object")
+        };
+        v.items.insert(
+            id(n),
+            ItemState {
+                id: id(n),
+                kind: kind.into(),
+                fields,
+                parent: None,
+                links: Vec::new(),
+                closed: None,
+                voided: false,
+                version: 1,
+                created: meta(0, "author"),
+                updated: meta(0, "author"),
+                history: Vec::new(),
+            },
+        );
+    }
+
+    fn all(v: &View) -> Value {
+        reach(v, &|_| true, &seen, &|_| Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn regression_8d_an_agent_cannot_show_his_answer_as_withdrawn() {
+        let mut v = ledger();
+        v.journal.get_mut(&1).unwrap().blob = json!({"said": [{"at": 0}]});
+        let got = all(&v);
+        assert_eq!(got["list"], json!([]), "{got}");
+        let row = &got["disputed"][0];
+        assert_eq!(row["how"], STANDS, "{got}");
+        assert_eq!(
+            (&row["disputed"], &row["session"]),
+            (&json!("cm-1"), &json!("author"))
+        );
+        assert_eq!(row["why"], "the pump is on the north wall", "{got}");
+        assert!(stands(&v, "cm-1", 50));
+        // his own take-back does withdraw it
+        v.journal.get_mut(&5).unwrap().blob =
+            json!({"reverses": "cm-1", "role": "human", "channel": "web"});
+        assert!(!stands(&v, "cm-1", 50));
+        let got = all(&v);
+        assert_eq!(got["list"][0]["withdrawn"], "cm-1", "{got}");
+        assert!(got.get("disputed").is_none(), "{got}");
+    }
+
+    #[test]
+    fn regression_8d_an_agent_cannot_show_a_live_rule_as_withdrawn() {
+        let mut v = View::default();
+        item(&mut v, 1, "rule", json!({"state": "live"}));
+        assert!(v.links.add(flynnos_links::LinkRecord {
+            no: 1,
+            from: ref_of_id(id(9)).unwrap(),
+            ty: CORRECTS.into(),
+            to: ref_of_id(id(1)).unwrap(),
+            note: Some("it is out of date".into()),
+            anchor: None,
+            meta: None,
+            by: "a".into(),
+            session: "author".into(),
+            at: 0,
+            seq: 10,
+            removed: None,
+            unverified: false,
+        }));
+        let got = all(&v);
+        assert_eq!(got["list"], json!([]), "{got}");
+        assert_eq!(
+            got["disputed"],
+            json!([{"disputed":"FT-1","how":STANDS,"by":"FT-9","who":"a",
+                    "session":"author","why":"it is out of date"}])
+        );
+    }
+
+    #[test]
+    fn regression_8d_other_withdrawals_never_hide_one_in_scope_and_are_counted() {
+        let mut v = ledger();
+        // newer ones elsewhere, more than are looked at
+        for n in 0..LOOKED as u64 + 3 {
+            let (said, gone) = (100 + 2 * n, 101 + 2 * n);
+            write(&mut v, said, "someone", &[], json!({}));
+            comment(&mut v, 100 + n, said, "someone", 50);
+            write(
+                &mut v,
+                gone,
+                "someone",
+                &[],
+                json!({"reverses": format!("cm-{}", 100 + n)}),
+            );
+        }
+        let got = reach(&v, &|i| i == id(1) || i == id(2), &seen, &|_| Vec::new()).unwrap();
+        assert_eq!(got["list"][0]["withdrawn"], "cm-1", "{got}");
+        assert_eq!(got["not_checked"], json!(4), "{got}");
     }
 }
