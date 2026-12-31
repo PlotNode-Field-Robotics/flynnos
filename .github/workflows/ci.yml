@@ -5,7 +5,7 @@
 # queue run only the aarch64 leg (FT-1616): ARCADE (the home box) is aarch64
 # Debian and installs what main builds, so arm64 is tested before the merge.
 # x86_64 tests run on pushes to main, and a run by hand runs both. A pull
-# request that changes only documentation skips the test legs (`rust-changes`).
+# request that changes only documentation skips the test legs (the `changes` job).
 # Mac tests do not run here (FT-1693): the project lead runs them on a Mac with
 # scripts/mac-tests.sh before each Tentacle release, and `mac-install.yml`
 # runs the Mac checks and the live install on a GitHub Mac once a week.
@@ -44,41 +44,44 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # Not on a push to main: the merge queue ran it on that commit.
-  clippy:
-    if: ${{ github.event_name != 'push' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-x86
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
+  # Which paths changed? One job answers for every gate below (FT-2013: four
+  # jobs waited for four machines to do seconds of work each). One step per
+  # answer, each with its own base and path list; a step that cannot tell says
+  # true, and a step that fails fails the job, which fails `ci`.
+  #
   # Did this change touch anything the Rust tests can see? A pull request that
   # changes only documentation text skips the Rust test legs (`ci` counts that
   # as a pass). Not skipped: docs/gem (compiled into flynnos-mcp and checked by
   # the GEM check), the design seed read by a test, anything under crates/,
   # plugins/ or tools/, and every non-text file. Pushes and manual runs always
   # test.
-  rust-changes:
+  #
+  # Did this change touch the web app or the Caddy template? The web jobs run
+  # only then (the Rust-only PRs do not wait for npm), but when they run they
+  # are part of `ci`, so a CSP violation in the shell tests blocks (RL-44).
+  #
+  # Did the TV app or its build change? Then `firetv` builds it with its API 25
+  # check. Pushes and manual runs say yes (a push to main skips the job: the
+  # firetv workflow's own push trigger builds main).
+  #
+  # Did the self-update scripts, their units or their tests change? Then
+  # `updater-test` runs. The list is what the guards step in arcade-build.yml
+  # reads, plus the two workflows that say what runs.
+  changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      rust: ${{ steps.diff.outputs.rust }}
+      rust: ${{ steps.rust.outputs.rust }}
+      web: ${{ steps.web.outputs.web }}
+      firetv: ${{ steps.firetv.outputs.firetv }}
+      updater: ${{ steps.updater.outputs.updater }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Which paths changed
-        id: diff
+      - name: Which paths changed (rust)
+        id: rust
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
         run: |
@@ -103,10 +106,58 @@ jobs:
           echo "rust changed: $rust"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
+      - name: Which paths changed (web)
+        id: web
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          web=true
+          if [ -n "$BASE" ] && [ "${BASE//0/}" != "" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+            if ! grep -qE '^(web/|deploy/caddy/|\.github/workflows/(web|ci)\.yml$)' <<< "$changed"; then
+              web=false
+            fi
+          fi
+          echo "web changed: $web"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+
+      - name: Which paths changed (firetv)
+        id: firetv
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+        run: |
+          firetv=true
+          if [ -n "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+            if ! grep -qE '^(apps/firetv/|\.github/workflows/(firetv|firetv-build|ci)\.yml$)' <<< "$changed"; then
+              firetv=false
+            fi
+          fi
+          echo "firetv changed: $firetv"
+          echo "firetv=$firetv" >> "$GITHUB_OUTPUT"
+
+      - name: Which paths changed (updater)
+        id: updater
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+        run: |
+          updater=true
+          if [ -n "$BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+            if ! grep -qE '^(scripts/arcade-(update|tv-update|forge-morning)\.sh$|scripts/tests/|deploy/arcade-update/|crates/flynnos-mcp/src/fleet/real\.rs$|\.github/workflows/(arcade-build|ci)\.yml$)' <<< "$changed"; then
+              updater=false
+            fi
+          fi
+          echo "updater changed: $updater"
+          echo "updater=$updater" >> "$GITHUB_OUTPUT"
+
   test:
     name: test (${{ matrix.os }})
-    needs: rust-changes
-    if: ${{ needs.rust-changes.outputs.rust == 'true' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -129,7 +180,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ matrix.os == 'ubuntu-24.04' && 'ci-x86' || 'ci-test' }}
-          # Never the x86_64 leg: ci-x86 also holds clippy's build, which
+          # Never the x86_64 leg: ci-x86 also holds the clippy build of `checks`, which
           # `warm-cache` saves; a save from here first would leave it out.
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.os != 'ubuntu-24.04' }}
       # Real pdfium for the preview worker's PDF tests (Flynn, 2026-12-06):
@@ -220,6 +271,11 @@ jobs:
 
       - name: fmt
         run: cargo fmt --all --check
+
+      # The whole workspace (FT-2013: was its own job, with this same cache).
+      - name: clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # FT-1159: Tentacle code changed without a version bump reaches no
       # device (a release is cut only when the version moves). Its own test
@@ -417,7 +473,7 @@ jobs:
         run: pkill -f "flynnos-mcp .*--http 127.0.0.1:8931" -u "$(id -u)" || true
 
   # Push to main only: pull requests restore the Rust caches that only main
-  # saves: ci-x86 (clippy and checks, x86_64) and ci-test (the aarch64 test
+  # saves: ci-x86 (checks, x86_64) and ci-test (the aarch64 test
   # leg), and a push to main runs none of those jobs. This one builds what they
   # build and saves both caches. It runs no tests, so a failing test on main
   # never leaves a cache unsaved.
@@ -440,7 +496,7 @@ jobs:
         with:
           shared-key: ${{ matrix.os == 'ubuntu-24.04' && 'ci-x86' || 'ci-test' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy (as the clippy job)
+      - name: Clippy (as the clippy step in checks)
         if: ${{ matrix.os == 'ubuntu-24.04' }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build the tests (as the test legs; none run)
@@ -449,67 +505,9 @@ jobs:
         if: ${{ matrix.os == 'ubuntu-24.04' }}
         run: cargo build --locked -p flynnos-mcp
 
-  # Did this change touch the web app or the Caddy template? The web jobs run
-  # only then (the Rust-only PRs do not wait for npm), but when they run they
-  # are part of `ci`, so a CSP violation in the shell tests blocks (RL-44).
-  web-changes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      web: ${{ steps.diff.outputs.web }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Which paths changed
-        id: diff
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
-        run: |
-          web=true
-          if [ -n "$BASE" ] && [ "${BASE//0/}" != "" ]; then
-            git fetch --no-tags --depth=1 origin "$BASE"
-            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
-            if ! grep -qE '^(web/|deploy/caddy/|\.github/workflows/(web|ci)\.yml$)' <<< "$changed"; then
-              web=false
-            fi
-          fi
-          echo "web changed: $web"
-          echo "web=$web" >> "$GITHUB_OUTPUT"
-
-  # Did the TV app or its build change? Then `firetv` builds it with its API 25
-  # check. Pushes and manual runs say yes (a push to main skips the job: the
-  # firetv workflow's own push trigger builds main).
-  firetv-changes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      firetv: ${{ steps.diff.outputs.firetv }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Which paths changed
-        id: diff
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
-        run: |
-          firetv=true
-          if [ -n "$BASE" ]; then
-            git fetch --no-tags --depth=1 origin "$BASE"
-            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
-            if ! grep -qE '^(apps/firetv/|\.github/workflows/(firetv|firetv-build|ci)\.yml$)' <<< "$changed"; then
-              firetv=false
-            fi
-          fi
-          echo "firetv changed: $firetv"
-          echo "firetv=$firetv" >> "$GITHUB_OUTPUT"
-
   firetv:
-    needs: firetv-changes
-    if: ${{ needs.firetv-changes.outputs.firetv == 'true' && github.event_name != 'push' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.firetv == 'true' && github.event_name != 'push' }}
     uses: ./.github/workflows/firetv-build.yml
     permissions:
       contents: read
@@ -520,8 +518,8 @@ jobs:
   # flaky-test reporter in web.yml may use (that job asks for it; the others
   # stay read-only).
   web:
-    needs: web-changes
-    if: ${{ needs.web-changes.outputs.web == 'true' && github.event_name != 'push' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.web == 'true' && github.event_name != 'push' }}
     permissions:
       contents: read
       issues: write
@@ -529,42 +527,13 @@ jobs:
     with:
       full: ${{ github.event_name != 'pull_request' }}
 
-  # Did the self-update scripts, their units or their tests change? Then
-  # `updater-test` runs. The list is what the guards step in arcade-build.yml
-  # reads, plus the two workflows that say what runs.
-  updater-changes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      updater: ${{ steps.diff.outputs.updater }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Which paths changed
-        id: diff
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
-        run: |
-          updater=true
-          if [ -n "$BASE" ]; then
-            git fetch --no-tags --depth=1 origin "$BASE"
-            changed=$(git diff --no-renames --name-only "$BASE" HEAD)
-            if ! grep -qE '^(scripts/arcade-(update|tv-update|forge-morning)\.sh$|scripts/tests/|deploy/arcade-update/|crates/flynnos-mcp/src/fleet/real\.rs$|\.github/workflows/(arcade-build|ci)\.yml$)' <<< "$changed"; then
-              updater=false
-            fi
-          fi
-          echo "updater changed: $updater"
-          echo "updater=$updater" >> "$GITHUB_OUTPUT"
-
   # FT-1807: the updater's tests and unit guards block a merge. arcade-build is
   # not part of `ci`, so this runs its guards step here too: the script is read
   # out of arcade-build.yml, so there is one copy. arm64 as there (the updater
   # refuses any other machine).
   updater-test:
-    needs: updater-changes
-    if: ${{ needs.updater-changes.outputs.updater == 'true' && github.event_name != 'push' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.updater == 'true' && github.event_name != 'push' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     # the forge-morning test needs UTF-8: do not rest on the runner's default
@@ -602,8 +571,8 @@ jobs:
   # binary runs under sudo; the key and the tmpfs are made in the run.
   # aarch64, as the pre-merge test leg is (FT-1616): ARCADE is aarch64.
   act-vm:
-    needs: rust-changes
-    if: ${{ needs.rust-changes.outputs.rust == 'true' && github.event_name != 'push' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' && github.event_name != 'push' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -628,14 +597,13 @@ jobs:
 
   # The one check branch protection requires. It fails if any job above
   # failed, was cancelled or was skipped, except the jobs that are allowed to be
-  # skipped: the web jobs when web-changes says nothing web changed or on a push
-  # to main (the merge queue ran them), clippy and checks on a push to main
-  # (same reason), the Linux test legs when rust-changes says only
-  # documentation changed, warm-cache on anything but a push to main, and
-  # firetv when firetv-changes says the TV app did not change or on a push to
-  # main, and updater-test when updater-changes says nothing of the updater
+  # skipped, as the `changes` outputs say: the web jobs when nothing web changed
+  # or on a push to main (the merge queue ran them), checks on a push to main
+  # (same reason), the Linux test legs when only documentation changed,
+  # warm-cache on anything but a push to main, firetv when the TV app did not
+  # change or on a push to main, and updater-test when nothing of the updater
   # changed or on a push to main. act-vm is skipped as the Linux test legs are,
-  # and on a push to main.
+  # and on a push to main. `changes` itself may never be skipped.
   # A job cancelled with nothing failed (a newer push replaced the run, someone
   # cancelled it, a runner queue timeout or a job timeout-minutes) is reported
   # as "cancelled, nothing failed" (a notice and a step summary line); the check
@@ -643,7 +611,7 @@ jobs:
   # cancelled run (FT-1788): GitHub lets a skipped required check merge.
   ci:
     if: always()
-    needs: [clippy, checks, test, warm-cache, rust-changes, web-changes, web, firetv-changes, firetv, updater-changes, updater-test, act-vm]
+    needs: [changes, checks, test, warm-cache, web, firetv, updater-test, act-vm]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -661,15 +629,15 @@ jobs:
               or ($k == "firetv" and ($firetv == "false" or $ev == "push"))
               or ($k == "updater-test" and ($updater == "false" or $ev == "push"))
               or ($k == "act-vm" and ($rust == "false" or $ev == "push"))
-              or (($k == "clippy" or $k == "checks") and $ev == "push")
+              or ($k == "checks" and $ev == "push")
               or ($k == "test" and $rust == "false")
               or ($k == "warm-cache" and $ev != "push");
           '
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
-              .["web-changes"].outputs.web as $web
-              | .["rust-changes"].outputs.rust as $rust
-              | .["firetv-changes"].outputs.firetv as $firetv
-              | .["updater-changes"].outputs.updater as $updater
+              .["changes"].outputs.web as $web
+              | .["changes"].outputs.rust as $rust
+              | .["changes"].outputs.firetv as $firetv
+              | .["changes"].outputs.updater as $updater
               | all(to_entries[];
                   .value.result == "success"
                   or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $firetv; $updater; $ev)))
@@ -677,10 +645,10 @@ jobs:
             exit 0
           fi
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
-              .["web-changes"].outputs.web as $web
-              | .["rust-changes"].outputs.rust as $rust
-              | .["firetv-changes"].outputs.firetv as $firetv
-              | .["updater-changes"].outputs.updater as $updater
+              .["changes"].outputs.web as $web
+              | .["changes"].outputs.rust as $rust
+              | .["changes"].outputs.firetv as $firetv
+              | .["changes"].outputs.updater as $updater
               | any(to_entries[];
                   .value.result == "failure"
                   or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $firetv; $updater; $ev) | not)))
