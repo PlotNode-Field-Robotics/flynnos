@@ -382,6 +382,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "1..10000000 records, default 1000: a signed checkpoint every this many records, plus one a day regardless",
     ),
     (
+        "memory.trim",
+        "bool, default true: hand freed memory back to the system now and then (Linux with glibc); false never trims",
+    ),
+    (
+        "memory.trim_every_s",
+        "60..3600 seconds, default 300: the time between two trims",
+    ),
+    (
         "device[].id",
         "string, required: the device's id (lower-case words)",
     ),
