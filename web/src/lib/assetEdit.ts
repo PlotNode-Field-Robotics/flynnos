@@ -78,6 +78,8 @@ export function dropped(before: AssetForm, after: AssetForm): string[] {
 /**
  * The update that takes the item from `before` to `after`, pinned to `v`;
  * null when nothing changed. An emptied field is unset (never the name).
+ * `unset` names are sent in alphabetical order, so the same edit is always the
+ * same op, whatever order the form's fields are walked in.
  */
 export function assetUpdate(id: string, v: string, before: AssetForm, after: AssetForm): Record<string, unknown> | null {
   const set: Record<string, unknown> = {};
@@ -107,6 +109,7 @@ export function assetUpdate(id: string, v: string, before: AssetForm, after: Ass
     if (tags.length > 0) set.tags = tags;
     else unset.push('tags');
   }
+  unset.sort();
   if (Object.keys(set).length === 0 && unset.length === 0) return null;
   return { op: 'update', id, expected_version: v, ...(Object.keys(set).length > 0 ? { set } : {}), ...(unset.length > 0 ? { unset } : {}) };
 }
