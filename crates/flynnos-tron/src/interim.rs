@@ -1498,7 +1498,8 @@ where
     ///   schema's capture kind setting only its required fields, with no
     ///   parent, links or handle;
     /// - such a `create` of a kind that stands alone
-    ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update);
+    ///   ([`flynnos_items::Schema::stands_alone`]: a reading, a status update, a
+    ///   handoff);
     /// - `tag` / `untag` of one item by `id`, with no version;
     /// - `link` of `from` to `to` by id, with no version (FT-1654);
     /// - `comment` (`{"op":"comment","id":"FT-3","body":"..."}`); a list of
@@ -1775,7 +1776,7 @@ where
                         format!("/ops/{i}/op"),
                         "not_supported",
                         format!(
-                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, tag, untag and link by id with no version, attach, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
+                            "apply without a plan takes only merge-safe ops (capture, a create of the capture kind with only its required fields, a reading, a status_update, a handoff, tag, untag and link by id with no version, attach, comment) or one update, close or reopen of one item (id, expected_version, and set for an update; optional reason); {name:?} needs plan, then apply"
                         ),
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
@@ -1857,7 +1858,7 @@ where
                             .as_ref()
                             .map_or(so.src.clone(), |m| crate::undo::remap(&so.src, m)),
                         "not_supported",
-                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update), with no parent, links or handle",
+                        "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update, a handoff), with no parent, links or handle",
                     )
                     .fix("send this batch to plan, then apply the plan_id"),
                 );
