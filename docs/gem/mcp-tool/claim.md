@@ -19,7 +19,7 @@ Send exactly one of `ids` or `renew`.
 - `renew`: `{"id":"cl-3","token":"..."}`, a lease you hold, to extend.
 - `ttl_s`: lease length in seconds, 1 to 3600, default 900. A renew counts from now.
 - `note`: up to 200 characters, kept with the lease.
-- `paths` (up to 20) and `devices` (up to 10): what you will touch, with `ids` only. A path is an exact file path, or a folder and all under it (`src/recall/**`), relative to the repository, at most 200 characters: no `..`, no leading `/` or `~`, no drive letter, no backslash, no other pattern. A device is a name of at most 40 characters. A renew keeps what the claim was made with.
+- `paths` (up to 20) and `devices` (up to 10): what you will touch, with `ids` only. A path is an exact file path, or a folder and all under it (the folder, a slash and two stars, as in the example), relative to the repository, at most 200 characters: no `..`, no leading `/` or `~`, no drive letter, no backslash, no other pattern. A device is a name of at most 40 characters. A renew keeps what the claim was made with.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `claim` is gated by the freshness gate.
 
