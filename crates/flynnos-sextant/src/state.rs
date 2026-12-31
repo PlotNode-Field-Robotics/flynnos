@@ -182,6 +182,7 @@ fn apply_line(st: &mut State, line: Line) {
                     focus_ms: None,
                     wake: None,
                     key_fp: kf,
+                    model: None,
                     briefs: 0,
                     calls: 0,
                     writes: 0,
@@ -310,11 +311,18 @@ fn apply_line(st: &mut State, line: Line) {
                     focus_ms: x.focus_ms,
                     wake: x.wake,
                     key_fp: x.key_fp,
+                    // said again by the `m` line that follows a snapshot
+                    model: None,
                     briefs: x.briefs,
                     calls: x.calls,
                     writes: x.writes,
                 },
             );
+        }
+        Line::Model { s, md } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                x.model = Some(md);
+            }
         }
         Line::Fail { a, y, t, .. } => {
             if let Some(why) = FailWhy::parse(&y) {
@@ -427,6 +435,12 @@ impl Inner {
                 calls: x.calls,
                 writes: x.writes,
             })));
+            if let Some(md) = &x.model {
+                lines.push(Line::Model {
+                    s: id.clone(),
+                    md: md.clone(),
+                });
+            }
             for (i, sh) in self.st.shown.get(&id).into_iter().flatten() {
                 lines.push(Line::Shown {
                     s: id.clone(),
@@ -666,6 +680,22 @@ impl Sextant {
             if is_write {
                 s.writes += 1;
             }
+        }
+        true
+    }
+
+    /// The session says which model it is (RL-77). Written only when it
+    /// differs from what is on record. False for an unknown handle.
+    pub fn set_model(&self, handle: &str, model: &str) -> bool {
+        let (mut g, _) = self.enter();
+        let Some(s) = g.st.sessions.get(handle) else {
+            return false;
+        };
+        if s.model.as_deref() != Some(model) {
+            g.commit(Line::Model {
+                s: handle.to_string(),
+                md: model.to_string(),
+            });
         }
         true
     }

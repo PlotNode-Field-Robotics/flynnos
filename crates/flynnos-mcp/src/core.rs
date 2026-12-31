@@ -769,6 +769,12 @@ where
             );
         }
         self.log_reads(name, &ctx, &r);
+        // RL-77: a write by a session that never named its model says so
+        let wrote = match name {
+            "release" | "upload" => true,
+            "apply" | "claim" | "comment" => crate::sessions::gated::<S>(name, &args),
+            _ => false,
+        };
         // FT-994: a handle that is not the caller's is said, not swallowed;
         // a brief replaces it with a new session and says so itself
         let mut r = r;
@@ -777,6 +783,9 @@ where
         {
             let recorded = ctx.who.actor.as_ref().map(|a| a.session.as_str());
             crate::sessions::warn_bad_handle(&mut r, code, h, recorded);
+        }
+        if wrote && let Some(s) = ctx.session.as_deref() {
+            self.warn_no_model(&mut r, s);
         }
         // FT-1062: a claim with no session says so in the answer
         if name == "claim" && self.sextant.is_some() && handle.is_none() && ctx.session.is_none() {

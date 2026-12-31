@@ -73,11 +73,12 @@ where
     /// person: role `human`, still never the owner. The name alone is not
     /// enough: it must also be the configured connection.
     pub(crate) fn principal(&self, a: &Actor) -> Principal {
-        if self.cfg.human && flynnos_auth::client::is_human_name(&a.agent) {
+        let p = if self.cfg.human && flynnos_auth::client::is_human_name(&a.agent) {
             Principal::human(a.agent.clone(), a.session.clone())
         } else {
             Principal::mcp(a.agent.clone(), a.session.clone())
-        }
+        };
+        p.with_model(self.claimed_model(a))
     }
 
     fn ledger(c: &Committed) -> Value {
@@ -2269,6 +2270,7 @@ where
             Some(ops) => self.tron.apply_inline_claimed(
                 &if form_answered {
                     Principal::mcp_form(actor.agent.clone(), actor.session.clone())
+                        .with_model(self.claimed_model(&actor))
                 } else {
                     self.principal(&actor)
                 },
