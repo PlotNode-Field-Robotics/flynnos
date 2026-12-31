@@ -37,6 +37,8 @@ use std::time::Duration;
 pub const AGENT: &str = "kora";
 /// The line of a ticket's body that says which problem it is about.
 const FINGERPRINT_LINE: &str = "kora-fingerprint: ";
+/// The line `kora::ticket_job` ends a ticket's text with.
+const OLD_FINGERPRINT_LINE: &str = "incident fingerprint: ";
 /// How a comment about a problem seen again begins.
 const SEEN: &str = "Seen again";
 /// How often the tick runs.
@@ -187,9 +189,13 @@ where
             let found = marked.or_else(|| {
                 ours.filter(|it| {
                     text(it, "subject") == job.subject
-                        && !text(it, "body")
-                            .lines()
-                            .any(|l| l.starts_with(FINGERPRINT_LINE))
+                        && !text(it, "body").lines().any(|l| {
+                            l.starts_with(FINGERPRINT_LINE)
+                                // older tickets name their fault this way:
+                                // another fault's text is never written over
+                                || l.strip_prefix(OLD_FINGERPRINT_LINE)
+                                    .is_some_and(|f| f != job.fingerprint)
+                        })
                 })
                 .max_by_key(|it| it.id)
             })?;
@@ -782,6 +788,25 @@ mod tests {
         let t = Tickets::new(Arc::clone(&tron));
         t.upsert(None, &job("Kora: synthetic")).expect("written");
         assert_eq!(count(&tron), 2);
+    }
+
+    /// An older ticket that names another fault is never written over,
+    /// even with the same subject; one that names this fault is reused.
+    #[test]
+    fn regression_2007_an_older_ticket_of_another_fault_is_left_alone() {
+        let old = |fp: &str| {
+            json!([{"op": "create", "kind": "bug", "fields": {
+                "subject": "Kora: synthetic",
+                "body": format!("as filed before\n\nincident fingerprint: {fp}\n"),
+                "priority": "normal", "tags": ["kora"]}}])
+        };
+        for (fp, tickets) in [("dev:DV-1:fp-other", 2), ("dev:DV-1:fp-synthetic", 1)] {
+            let tron = boot();
+            let t = Tickets::new(Arc::clone(&tron));
+            t.run(old(fp)).expect("written");
+            t.upsert(None, &job("Kora: synthetic")).expect("written");
+            assert_eq!(count(&tron), tickets, "{fp}");
+        }
     }
 
     /// FT-1471: a busy ingest port holds back the listener only. The tick

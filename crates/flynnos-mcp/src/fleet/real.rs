@@ -3,11 +3,13 @@
 //! The door is `flynnos-mcp --join` with a narrow allowlist, the same way the
 //! Forge morning note reaches FlynnOS: it joins the running service, so no key
 //! is needed here, the kernel records every `device` command, and this agent
-//! can search, read, create, close (a question nobody answered, with a reason), comment and use `device`, nothing else.
+//! can search, read, create, close (a question nobody answered, with a reason), comment and
+//! use `device`, nothing else.
 //! A repeat of a problem with an open ticket is a comment on it (FT-2007).
 
 use super::release::Github;
 use super::rollout::{Clock, Dev, Flynn, Hb, Out, Question, RunErr};
+use flynnos_items::store::MAX_COMMENT_CHARS;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -561,6 +563,9 @@ impl McpFlynn {
         // the ticket itself is the first sighting
         let n = said.len() + 2;
         let text = format!("{SEEN} ({n} times in all). {line}\n\n{subject}\n\n{body}");
+        // a longer comment is refused, and the report would be filed as a
+        // second ticket; the key line is first, so it is never cut off
+        let text: String = text.chars().take(MAX_COMMENT_CHARS).collect();
         self.tool(
             "comment",
             json!({"id": id, "body": text, "idempotency_key": format!("seen-{key}")}),

@@ -264,3 +264,22 @@ fn an_older_ticket_with_the_same_subject_is_not_filed_once_more() {
     report(&mut f, "tentacle-update-ro-0.1.8-DV-1");
     assert_eq!(tickets(&mut f).len(), 2);
 }
+
+/// Long logs do not make a repeat a second ticket: the comment is cut to the
+/// store's limit, on a character boundary.
+#[test]
+fn regression_2007_a_long_repeat_is_still_added_to_the_open_ticket() {
+    let d = scratch("long");
+    let _hubs = crate::hub::Hubs(d.join("disc.seg"));
+    let mut f = open(&d.join("disc.seg"), "tentacle-fleet");
+    report(&mut f, "tentacle-update-fail-0.1.8-DV-1");
+    f.file_ticket(
+        "tentacle-update-fail-0.1.9-DV-1",
+        "synthetic long report",
+        &"é".repeat(5000),
+    )
+    .expect("filed");
+    let all = tickets(&mut f);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(comments(&mut f, &all[0].0).len(), 1);
+}
