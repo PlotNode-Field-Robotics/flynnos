@@ -100,6 +100,7 @@ mod kora_list;
 mod kora_score_ops;
 mod logs;
 mod mcp_reads;
+mod memory_breakdown;
 mod notes_reads;
 mod orientation;
 mod photo_to_fact;
