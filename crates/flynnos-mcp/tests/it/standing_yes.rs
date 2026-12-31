@@ -151,7 +151,8 @@ impl Rig {
         let v = self.call("get", json!({"ids":[id]}))["items"][0]["v"].clone();
         let plan = self.call(
             "plan",
-            json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":set}]}),
+            json!({"ops":[{"op":"update","id":id,"expected_version":v,"set":set,
+                "reason":"a synthetic edit"}]}),
         );
         self.call(
             "apply",
