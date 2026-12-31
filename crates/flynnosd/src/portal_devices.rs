@@ -22,6 +22,8 @@
 //! or device to article); a voided article is left out.
 
 use crate::devices::LOOK_EVERY_S;
+use flynnos_assets::computed::ref_id;
+use flynnos_assets::kinds::{ASSET, ASSET_PREFIX};
 use flynnos_devices::reach::{Reach, Verdict};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
@@ -77,16 +79,16 @@ fn codex_of(v: &flynnos_items::model::View, id: u64) -> Vec<Value> {
 }
 
 /// The asset a device record says it is (its `asset` field, FT-2012), as
-/// `{id, title}`; null when it names none that is there.
-fn asset_of(v: &View, it: &ItemState) -> Value {
+/// `{id, title, closed}`; null when it names none that is there.
+pub(crate) fn asset_of(v: &View, it: &ItemState) -> Value {
     let named = text(it, "asset");
-    v.items
-        .values()
-        .find(|a| a.kind == "asset" && !a.voided && display(a.id) == named)
-        .map_or(
-            Value::Null,
-            |a| json!({"id": named, "title": tame(text(a, "name"), TITLE_SHOWN, false)}),
-        )
+    ref_id(named, ASSET_PREFIX)
+        .and_then(|n| v.items.get(&n))
+        .filter(|a| a.kind == ASSET && !a.voided)
+        .map_or(Value::Null, |a| {
+            json!({"id": named, "title": tame(text(a, "name"), TITLE_SHOWN, false),
+                "closed": a.closed.is_some()})
+        })
 }
 
 pub struct StoreDevices<S: disc::Store>

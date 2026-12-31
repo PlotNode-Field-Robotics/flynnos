@@ -6,9 +6,9 @@
 //! - **rules** ([`rules`]): CLU rules `AS-n`: handles are unique, only the
 //!   owner confirms a low-confidence asset, readings never change, a reading
 //!   fits its asset and meter, a correction names the same meter;
-//! - **ops** ([`ops`]): `add_meter`, `record_meter`, `locate`,
+//! - **ops** ([`ops`]): `add_asset`, `add_meter`, `record_meter`, `locate`,
 //!   `record_location`, `assess`, `confirm`, `ignore`, `import_asset`, each
-//!   turned into one core op;
+//!   turned into one core op (`add_asset` into several);
 //! - **reads**: computed `meters`, `location`, `log` on an asset and
 //!   `corrected_by` on a reading ([`computed`]); registries `@places` and
 //!   `@meters`; the brief's `review` section.
@@ -127,8 +127,8 @@ impl Schema for AssetSchema {
                                 bad(
                                     format!("{path}/{f}"),
                                     format!(
-                                        "{f} is for a {}, and this asset is a {t}",
-                                        types.join(" or a ")
+                                        "{f} needs type {}; this asset is type {t}",
+                                        types.join(" or ")
                                     ),
                                 )
                                 .fix(format!("unset {f}, or set type {}", types[0])),
@@ -302,6 +302,9 @@ impl Schema for AssetSchema {
     fn hidden_unless(&self, it: &ItemState) -> Option<String> {
         (it.kind == ASSET && text(it, "confirm").is_some_and(|c| c != "confirmed"))
             .then(|| "confirm".to_owned())
+    }
+    fn create_alias(&self, kind: &str, name: &str) -> Option<(&'static str, &'static str)> {
+        (kind == ASSET && name == "vin").then_some(("external_ids", "vin"))
     }
     fn append_only(&self, kind: &str) -> bool {
         kind == READING

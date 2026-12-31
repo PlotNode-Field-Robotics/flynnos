@@ -186,6 +186,13 @@ fn guessed(t: &Rig, ext: &str) -> String {
     id
 }
 
+/// A confirm of `id` at the version it is at now.
+fn confirm_op(t: &Rig, id: &str) -> Value {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    let version = t.cmds.core.tron.reader().read(|v, _| v.items[&n].version);
+    json!({"op":"confirm","id":id,"expected_version":format!("v:{version}")})
+}
+
 fn confirm_of(t: &Rig, id: &str) -> Value {
     let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
     t.cmds
@@ -203,7 +210,7 @@ fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
     let human = t.cmds.run_as(
         "flynn",
         &format!("portal:{}", t.me.session_id()),
-        t.env(json!([{"op":"confirm","id":id}])),
+        t.env(json!([confirm_op(&t, &id)])),
     );
     assert_eq!(
         human.status,
@@ -214,11 +221,7 @@ fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
 
     let planned = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":id}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &id)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
     assert_eq!(
@@ -265,11 +268,7 @@ fn a_step_up_applies_when_the_sign_in_clock_is_ahead_of_the_wall_clock() {
     let id = guessed(&t, "cl-1");
     let planned = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":id}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &id)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
     // the wall clock (TRON's) jumped a day ahead and was put right, so the
@@ -305,19 +304,11 @@ fn a_step_up_for_one_plan_does_not_apply_another_and_is_not_kept() {
     let b = guessed(&t, "cl-2");
     let pa = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":a}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &a)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let pb = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":b}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &b)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     assert_ne!(pa.action, pb.action);
     let proof = t.step_up(&pa.action);
@@ -1516,4 +1507,114 @@ fn the_card_of_a_proposed_rule_shows_when_it_goes_live_and_what_is_hidden() {
         );
     }
     assert!(card["blocked"].is_string(), "{card}");
+}
+
+/// FT-2012: in a list of confirms, an asset that changed since it was shown is
+/// left out and named; the rest are confirmed by the one check.
+#[test]
+fn a_changed_asset_is_dropped_from_a_list_and_named() {
+    let mut t = rig();
+    let a = guessed(&t, "cl-a");
+    let b = guessed(&t, "cl-b");
+    let shown = |id: &str, v: &str| json!({"op":"confirm","id":id,"expected_version":v});
+    let ops = json!([shown(&a, &version(&t, &a)), shown(&b, "v:1")]);
+    let passkey = t.cred();
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &passkey, t.env(ops))
+        .unwrap_or_else(|r| panic!("{:?}", r.body));
+    assert_eq!(planned.reply.body["dropped"], json!([b]));
+    let proof = t.step_up(&planned.action);
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let r = t.apply(&proof, &plan_id, "k-list-1");
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(confirm_of(&t, &a), json!("confirmed"));
+    assert_eq!(confirm_of(&t, &b), json!("unconfirmed"));
+}
+
+/// Nothing left to confirm is a conflict, before any passkey prompt.
+#[test]
+fn a_list_of_only_changed_assets_is_refused_before_the_check() {
+    let t = rig();
+    let a = guessed(&t, "cl-a");
+    let b = guessed(&t, "cl-b");
+    let ops = json!([
+        {"op":"confirm","id":a,"expected_version":"v:1"},
+        {"op":"confirm","id":b,"expected_version":"v:1"}
+    ]);
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.body["dropped"], json!([a, b]));
+}
+
+/// FT-2012: the Portal types a VIN alone; the ids an import kept stay, and
+/// none of them comes back in the answer.
+#[test]
+fn a_vin_typed_on_the_portal_keeps_the_other_ids() {
+    let t = rig();
+    let ops = json!([{"op":"create","kind":"asset","fields":{"name":"Synthetic truck",
+        "type":"vehicle","external_ids":{"ha_device":"SYNTH-HA-1"}}}]);
+    as_agent(&t, ops, "k-truck-1");
+    let body = json!({"v": 1, "mode": "apply", "idempotency_key": "k-vin-0001", "ops": [
+        {"op":"update","id":"AS-1","expected_version": version(&t, "AS-1"),
+         "set":{"external_ids":{"vin":"SYNTH-VIN-1"}}}]});
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    let r = t.cmds.run_as("flynn", t.me.session_id(), env);
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(!r.body.to_string().contains("SYNTH-HA-1"), "{:?}", r.body);
+    let ids = t.cmds.core.tron.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "asset").unwrap();
+        it.fields["external_ids"].clone()
+    });
+    assert_eq!(ids, json!({"ha_device":"SYNTH-HA-1","vin":"SYNTH-VIN-1"}));
+}
+
+/// FT-483 with FT-2012: an asset and a rule are each confirmed on a passkey
+/// check, the record's kind picking the check; one list never holds both, not
+/// even when leaving a changed asset out would leave rules alone.
+#[test]
+fn an_asset_and_a_rule_are_confirmed_each_and_never_in_one_list() {
+    let mut t = rig();
+    let asset = guessed(&t, "cl-a");
+    let first = proposed_rule(&t, "RULE-Z-06");
+    let second = proposed_rule(&t, "RULE-Z-07");
+    let third = proposed_rule(&t, "RULE-Z-08");
+    let rule = |t: &Rig, id: &str| confirms(t, &[id.to_owned()])[0].clone();
+    let seen = json!({"op":"confirm","id":asset,"expected_version":version(&t, &asset)});
+    let changed = json!({"op":"confirm","id":asset,"expected_version":"v:9"});
+
+    for list in [
+        json!([seen, rule(&t, &first)]),
+        json!([changed, rule(&t, &first), rule(&t, &second)]),
+        json!([{"op":"confirm","id":asset}]),
+    ] {
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(list.clone()))
+            .err()
+            .expect("refused");
+        assert!(!r.status.is_success(), "{list}: {}", r.body);
+    }
+    assert_eq!(confirm_of(&t, &asset), json!("unconfirmed"));
+
+    for (n, ops) in [json!([seen]), json!([rule(&t, &third)])]
+        .into_iter()
+        .enumerate()
+    {
+        let planned = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+            .unwrap_or_else(|r| panic!("{}", r.body));
+        let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+        let proof = t.step_up(&planned.action);
+        let r = t.apply(&proof, &plan_id, &format!("k-own-each-{n}"));
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    assert_eq!(confirm_of(&t, &asset), json!("confirmed"));
+    assert_eq!(rule_state(&t, &third).0, "live");
+    assert_eq!(rule_state(&t, &first).0, "proposed");
 }

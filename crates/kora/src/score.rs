@@ -425,6 +425,7 @@ fn occurrence_mark(
         at_ms: now_ms,
         note: note.to_string(),
         who: Who::Agent,
+        undo: false,
         door: None,
         session: None,
         device: inc.devices.first().cloned(),
@@ -898,6 +899,43 @@ impl Kora {
         self.mark_at(ns, target, verdict, note, by, Who::Flynn, None, at, now_ms)
     }
 
+    /// The owner takes back his newest mark of a row (the Portal only).
+    /// `occurrence` is the one the page showed.
+    pub fn unmark(
+        &self,
+        ns: &str,
+        target: &str,
+        by: &str,
+        occurrence: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Mark, String> {
+        let mut g = lock(&self.inner);
+        let eng = match ns {
+            crate::model::REAL => &mut g.real,
+            crate::model::LAB => &mut g.lab,
+            _ => return Err("ns is real or lab".into()),
+        };
+        let gs = groups(eng).0;
+        let row = gs
+            .iter()
+            .find(|g| g.ids.contains(&target))
+            .ok_or_else(|| format!("no would-have {target:.64} in {ns}"))?;
+        let of = occurrence.unwrap_or(0);
+        let mut m = row
+            .ids
+            .iter()
+            .flat_map(|id| eng.mark_history(id))
+            .filter(|m| m.who == Who::Flynn && m.of_return_ms.unwrap_or(0) == of)
+            .max_by_key(|m| m.at_ms)
+            .cloned()
+            .ok_or("there is no mark of yours to undo")?;
+        m.undo = true;
+        m.by = crate::enrol_safe(by, MAX_BY);
+        m.at_ms = now_ms;
+        eng.add_mark(m.clone())?;
+        Ok(m)
+    }
+
     /// [`Kora::mark`] with who made it and the door it came through. A mark
     /// on a suggestion is stored on the Kora copy of the event.
     #[allow(clippy::too_many_arguments)]
@@ -952,6 +990,7 @@ impl Kora {
             at_ms: now_ms,
             note: crate::enrol_safe(note, MAX_NOTE),
             who,
+            undo: false,
             door: door.map(|d| crate::enrol_safe(d, 16)),
             session: None,
             device: None,
@@ -2047,6 +2086,7 @@ impl Kora {
             at_ms: now_ms,
             note: what.clone(),
             who: Who::Agent,
+            undo: false,
             door: Some(door.to_string()),
             session: Some(crate::enrol_safe(&caller.session, MAX_BY)),
             device: Some(device.clone()),
@@ -2281,6 +2321,7 @@ impl Kora {
                                 at_ms: now_ms,
                                 note: note.clone(),
                                 who: Who::Agent,
+                                undo: false,
                                 door: None,
                                 session: None,
                                 device: None,

@@ -43,7 +43,7 @@ use flynnos_items::ids::display;
 use flynnos_mcp::{Core, Ident};
 use flynnos_portal_api::{
     ApiState, BuildInfo, CommandEnvelope, CommandReply, Commands, DenyAll, Hub, Limits, Mode,
-    OwnerPlanned, PortalAuth, StatusCode,
+    OwnerPlanned, PortalAuth, RevealAsset, StatusCode, reveal_action,
 };
 use flynnos_tron::Principal;
 use flynnos_tron::interim::{ApplyErr, ApplyOk, Done};
@@ -172,6 +172,25 @@ where
             .or_else(|| tron.forget_action(&me, n))
     }
 
+    fn reveal(
+        &self,
+        who: &Stamp,
+        proof: StepUp,
+        assets: &[RevealAsset],
+        auth_now: i64,
+    ) -> CommandReply {
+        let WhoPrincipal::Portal(p) = who.principal() else {
+            return forbidden();
+        };
+        let approved = proof.session_id() == p.session_id()
+            && proof.fresh(auth_now)
+            && proof.action() == reveal_action(p.session_id(), assets);
+        if !approved {
+            return forbidden();
+        }
+        self.read_hidden(assets)
+    }
+
     fn forget_read(&self, who: &Stamp, blob: &str) -> CommandReply {
         match who.principal() {
             WhoPrincipal::Portal(_) => self.read_file(blob),
@@ -237,6 +256,100 @@ impl<S: disc::Store> TronCommands<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// The hidden values of each asset at the version named; one that moved
+    /// on says `changed` and gives none. Read only, and never logged.
+    fn read_hidden(&self, assets: &[RevealAsset]) -> CommandReply {
+        let tron = &self.core.tron;
+        let schema = tron.reader().schema().clone();
+        let rows: Vec<Value> = tron.reader().read(|v, _| {
+            assets
+                .iter()
+                .map(|a| {
+                    let it = flynnos_items::plan::parse_id(&*schema, &a.id)
+                        .ok()
+                        .and_then(|id| v.items.get(&id))
+                        .filter(|i| i.kind == flynnos_assets::kinds::ASSET && !i.voided);
+                    let Some(it) = it else {
+                        return json!({"id": a.id, "changed": true});
+                    };
+                    if flynnos_items::engine::version_token(it.version) != a.version {
+                        return json!({"id": a.id, "changed": true});
+                    }
+                    let vin = it.fields.get("external_ids").and_then(|e| e.get("vin"));
+                    json!({
+                        "id": a.id,
+                        "version": a.version,
+                        "serial": it.fields.get("serial"),
+                        "plate": it.fields.get("plate"),
+                        "vin": vin,
+                    })
+                })
+                .collect()
+        });
+        CommandReply {
+            status: StatusCode::OK,
+            body: json!({"ok": true, "assets": rows}),
+        }
+    }
+
+    /// In a list of asset confirms (TRON's one list, FT-2012), take out the
+    /// assets that changed since they were shown and name them. Any other
+    /// list, one over the cap, or one with a repeated id is left as it is
+    /// for TRON to refuse whole.
+    fn drop_stale_confirms(&self, list: Vec<Value>) -> (Vec<Value>, Vec<String>) {
+        fn named(o: &Value) -> Option<(&str, &str)> {
+            let shaped = o["op"] == "confirm"
+                && o.as_object().is_some_and(|m| {
+                    m.keys()
+                        .all(|k| matches!(k.as_str(), "op" | "id" | "expected_version" | "reason"))
+                });
+            if !shaped {
+                return None;
+            }
+            Some((o["id"].as_str()?, o["expected_version"].as_str()?))
+        }
+        let max = flynnos_tron::step_up::CONFIRM_BATCH_MAX;
+        let ids: std::collections::BTreeSet<&str> =
+            list.iter().filter_map(|o| Some(named(o)?.0)).collect();
+        // every op a well-shaped confirm of its own id, within the cap
+        if !(2..=max).contains(&list.len()) || ids.len() != list.len() {
+            return (list, Vec::new());
+        }
+        let tron = &self.core.tron;
+        let schema = tron.reader().schema().clone();
+        let stale: Vec<String> = tron.reader().read(|v, _| {
+            let asset = |id: &str| {
+                flynnos_items::plan::parse_id(&*schema, id)
+                    .ok()
+                    .and_then(|n| v.items.get(&n))
+                    .filter(|it| it.kind == flynnos_assets::kinds::ASSET)
+            };
+            // only a list of assets alone ever leaves one out; anything else
+            // stays whole and is refused whole (a stale rule, a mixed list)
+            if !list
+                .iter()
+                .filter_map(named)
+                .all(|(id, _)| asset(id).is_some())
+            {
+                return Vec::new();
+            }
+            list.iter()
+                .filter_map(named)
+                .filter(|(id, version)| {
+                    asset(id).is_some_and(|it| {
+                        it.voided || flynnos_items::engine::version_token(it.version) != *version
+                    })
+                })
+                .map(|(id, _)| id.to_owned())
+                .collect()
+        });
+        let kept = list
+            .into_iter()
+            .filter(|o| !stale.iter().any(|id| o["id"] == id.as_str()))
+            .collect();
+        (kept, stale)
+    }
+
     /// Step-up part 1: plan as the owner on the web (TRON refuses every op
     /// a step-up may not run) and name the action the passkey must approve.
     fn owner_plan_as(
@@ -253,6 +366,14 @@ where
         let mut list = env.ops;
         if list.iter().any(|o| o["op"] == "accept_device") {
             list = self.accept_device_ops(&list)?;
+        }
+        let (list, dropped) = self.drop_stale_confirms(list);
+        if list.is_empty() && !dropped.is_empty() {
+            return Err(CommandReply {
+                status: StatusCode::CONFLICT,
+                body: json!({"error": "conflict", "dropped": dropped,
+                    "message": "every asset changed since it was shown; look again"}),
+            });
         }
         let ops = self.with_reason(list, env.reason.as_deref());
         if flynnos_tron::interim::forget::is_forget_set(&ops) {
@@ -272,10 +393,13 @@ where
             status: StatusCode::INTERNAL_SERVER_ERROR,
             body: json!({"error": "internal"}),
         })?;
-        Ok(OwnerPlanned {
-            action,
-            reply: plan_reply(&out),
-        })
+        let mut reply = plan_reply(&out);
+        if !dropped.is_empty()
+            && let Some(body) = reply.body.as_object_mut()
+        {
+            body.insert("dropped".into(), json!(dropped));
+        }
+        Ok(OwnerPlanned { action, reply })
     }
 
     /// `[{"op":"accept_device","id":"DV-4","expected_version":"v:2"}]`, with
@@ -435,6 +559,54 @@ where
         Value::Array(ops)
     }
 
+    /// The Portal is never sent an asset's `external_ids`, so the VIN it types
+    /// arrives alone, and writing it as sent would drop the ids an import
+    /// keeps there (FT-2012). An update of them therefore keeps every key it
+    /// does not name. The op's `expected_version` still pins what was read.
+    fn keep_other_ids(&self, mut ops: Value) -> Value {
+        let tron = &self.core.tron;
+        let schema = tron.reader().schema().clone();
+        for op in ops.as_array_mut().into_iter().flatten() {
+            if op["op"] != "update" || !op["set"]["external_ids"].is_object() {
+                continue;
+            }
+            let Some(n) = op["id"]
+                .as_str()
+                .and_then(|id| flynnos_items::plan::parse_id(&*schema, id).ok())
+            else {
+                continue;
+            };
+            let kept = tron.reader().read(|v, _| {
+                v.items
+                    .get(&n)
+                    .filter(|it| it.kind == flynnos_assets::kinds::ASSET)
+                    .and_then(|it| it.fields.get("external_ids")?.as_object().cloned())
+            });
+            if let (Some(mut all), Some(given)) = (kept, op["set"]["external_ids"].as_object()) {
+                all.extend(given.clone());
+                op["set"]["external_ids"] = Value::Object(all);
+            }
+        }
+        ops
+    }
+
+    /// An asset the person adds is confirmed as it is made (CLU AS-002, Flynn's
+    /// decision on FT-2012), unless the op says otherwise or carries an import.
+    fn confirm_own_adds(mut ops: Value) -> Value {
+        for op in ops.as_array_mut().into_iter().flatten() {
+            if op["op"] == "create"
+                && op["kind"] == "asset"
+                && let Some(fields) = op.get_mut("fields").and_then(Value::as_object_mut)
+                && !fields.contains_key("import")
+            {
+                fields
+                    .entry("confirm")
+                    .or_insert_with(|| json!("confirmed"));
+            }
+        }
+        ops
+    }
+
     /// The envelope as the signed-in person `writer` on `session`. The name
     /// is `flynn` and the session is the sign-in's own: the same person on
     /// the same session can apply what they planned. The channel is `web`
@@ -443,7 +615,8 @@ where
     fn run_as(&self, writer: &str, session: &str, env: CommandEnvelope) -> CommandReply {
         let me = Principal::web_human(writer, session);
         let tron = &self.core.tron;
-        let ops = self.with_reason(env.ops, env.reason.as_deref());
+        let ops = Self::confirm_own_adds(self.with_reason(env.ops, env.reason.as_deref()));
+        let ops = self.keep_other_ids(ops);
         let key = env.idempotency_key;
         // a plan id applies a plan that was checked when it was made
         if (env.mode == Mode::Plan || env.plan_id.is_none())
@@ -1151,6 +1324,97 @@ mod tests {
         assert_eq!(t.head(), head, "nothing more was written");
     }
 
+    #[test]
+    fn an_asset_page_says_whether_flynn_or_an_agent_confirmed_it() {
+        use flynnos_portal_api::{ItemAnswer, ItemSource};
+        let t = t("who-confirmed");
+        let tron = Arc::clone(&t.cmds.core.tron);
+        let run = |who: &flynnos_tron::Principal, ops: Value, key: &str| {
+            let p = tron.plan(who, &ops, None).unwrap();
+            tron.apply(who, p.n, key).unwrap();
+        };
+        let add = |name: &str| json!([{"op":"create","kind":"asset","fields":{"name":name}}]);
+        let adder = flynnos_tron::Principal::mcp("desk-a", "desk-a-s1");
+        run(&adder, add("Synthetic saw"), "k-who-1");
+        let pages = StoreItem::new(t.cmds.core.tron.reader());
+        let said = |id: &str| match pages.item(id) {
+            ItemAnswer::Found(v) => v["asset"]["confirmed"].clone(),
+            ItemAnswer::NotFound => panic!("{id} has no page"),
+        };
+        assert_eq!(said("AS-1"), Value::Null);
+        run(
+            &flynnos_tron::Principal::mcp("desk-b", "desk-b-s1"),
+            json!([{"op":"assess","id":"AS-1","confidence":0.95,"reason":"seen on a receipt"},
+                   {"op":"confirm","id":"AS-1"}]),
+            "k-who-2",
+        );
+        assert_eq!(said("AS-1"), json!({"you": false, "agent": "desk-b"}));
+        run(&adder, add("Synthetic drill"), "k-who-3");
+        run(
+            &flynnos_tron::Principal::web_owner("flynn", "portal:s-1", "pk-0001"),
+            json!([{"op":"confirm","id":"AS-2","expected_version":"v:1"}]),
+            "k-who-4",
+        );
+        assert_eq!(said("AS-2"), json!({"you": true, "agent": null}));
+    }
+
+    #[test]
+    fn an_asset_relates_to_an_asset_and_to_a_device_from_its_page() {
+        use flynnos_portal_api::{ItemAnswer, ItemSource};
+        let t = t("asset-links");
+        let pages = StoreItem::new(t.cmds.core.tron.reader());
+        let page = |id: &str| match pages.item(id) {
+            ItemAnswer::Found(v) => v,
+            ItemAnswer::NotFound => panic!("{id} has no page"),
+        };
+        let n = std::cell::Cell::new(0);
+        let send = |mode: &str, rest: Value| {
+            n.set(n.get() + 1);
+            let mut body = json!({"v": 1, "mode": mode, "reason": "links on the asset page",
+                "idempotency_key": format!("key-al-{:04}", n.get())});
+            for (k, v) in rest.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+            t.cmds.run_as("flynn", "portal:s-test-1", env)
+        };
+        let save = |op: Value| {
+            let p = send("plan", json!({"ops": [op]}));
+            assert_eq!(p.status, StatusCode::OK, "{op}: {}", p.body);
+            let r = send("apply", json!({"plan_id": p.body["plan_id"]}));
+            assert_eq!(r.status, StatusCode::OK, "{op}: {}", r.body);
+            r.body
+        };
+        let make = |kind: &str, name: &str| {
+            save(json!({"op": "create", "kind": kind, "fields": {"name": name}}))["created"][0]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let truck = make("asset", "Synthetic truck");
+        let trailer = make("asset", "Synthetic trailer");
+        let tracker = make("device", "synthetic-tracker");
+
+        let ends = page(&truck)["link_choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["ty"] == "relates")
+            .map(|c| c["ends"].clone())
+            .expect("an asset page offers relates");
+        assert_eq!(ends, json!(["FT", "CDX", "AS", "DV"]));
+
+        for far in [&trailer, &tracker] {
+            save(json!({"op": "link", "from": truck, "type": "relates", "to": far}));
+            let links = page(&truck)["links"].as_array().unwrap().clone();
+            assert_eq!(links.len(), 1, "{far}: {links:?}");
+            assert_eq!(links[0]["id"], json!(far));
+            assert_eq!(links[0]["removable"], true);
+            save(json!({"op": "unlink", "link": links[0]["link"]}));
+            assert_eq!(page(&truck)["links"], json!([]), "{far}");
+        }
+    }
+
     /// FT-690: everything the ticket page offers to link is accepted by the
     /// real rules, goes away again by its record, and the refusals it shows
     /// carry a plain message.
@@ -1527,6 +1791,83 @@ mod tests {
         let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
         let r = cmds.run_as("flynn", "portal:s-test-1", env);
         assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    }
+
+    #[test]
+    fn hidden_values_are_read_only_at_the_version_that_was_shown() {
+        let t = t("reveal");
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        t.cmds
+            .core
+            .tron
+            .apply_inline(
+                &agent,
+                &json!([{"op": "capture", "subject": "agent first"}]),
+                "key-rv-0001",
+            )
+            .unwrap();
+        let ops = json!([{"op": "create", "kind": "asset", "fields": {"name": "Synthetic truck",
+            "type": "vehicle", "serial": "SYNTH-SERIAL-1", "plate": "SYNTH-PLATE-2",
+            "external_ids": {"vin": "SYNTH-VIN-3"}}}]);
+        let plan = t.cmds.core.tron.plan(&agent, &ops, None).unwrap();
+        t.cmds
+            .core
+            .tron
+            .apply(&agent, plan.n, "key-rv-0002")
+            .unwrap();
+        let at = |version: &str| RevealAsset {
+            id: "AS-1".into(),
+            version: version.into(),
+        };
+        let shown = t.cmds.read_hidden(&[at("v:1")]).body;
+        assert_eq!(shown["assets"][0]["serial"], "SYNTH-SERIAL-1", "{shown}");
+        assert_eq!(shown["assets"][0]["plate"], "SYNTH-PLATE-2");
+        assert_eq!(shown["assets"][0]["vin"], "SYNTH-VIN-3");
+        for gone in [
+            at("v:2"),
+            RevealAsset {
+                id: "AS-9".into(),
+                version: "v:1".into(),
+            },
+        ] {
+            let r = t.cmds.read_hidden(std::slice::from_ref(&gone)).body;
+            assert_eq!(r["assets"][0]["changed"], true, "{r}");
+            assert!(!r.to_string().contains("SYNTH-"), "{r}");
+        }
+    }
+
+    #[test]
+    fn an_asset_added_in_the_portal_is_confirmed_and_an_agents_is_not() {
+        let t = t("own-add");
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        t.cmds
+            .core
+            .tron
+            .apply_inline(
+                &agent,
+                &json!([{"op": "capture", "subject": "agent first"}]),
+                "key-oa-0001",
+            )
+            .unwrap();
+        let planned = t.run(
+            "plan",
+            json!([{"op": "create", "kind": "asset", "fields": {"name": "Synthetic drill"}}]),
+            "key-oa-0002",
+        );
+        assert_eq!(planned.status, StatusCode::OK, "{}", planned.body);
+        let pid = planned.body["plan_id"].as_str().unwrap().to_owned();
+        let body =
+            json!({"v": 1, "mode": "apply", "plan_id": pid, "idempotency_key": "key-oa-0002"});
+        let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+        let r = t.cmds.run_as("flynn", "portal:s-test-1", env);
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let confirm = t.cmds.core.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .find(|i| i.kind == "asset")
+                .and_then(|i| i.fields.get("confirm").cloned())
+        });
+        assert_eq!(confirm, Some(json!("confirmed")));
     }
 
     #[test]

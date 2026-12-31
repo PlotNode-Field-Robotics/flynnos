@@ -18,6 +18,23 @@ export interface Incident {
   shared_notice?: boolean;
   /** When Home Assistant last took a phone notice about it. */
   alerted_ms: number | null;
+  last_ms?: number;
+  /** The kinds of problem Kora matched it to. */
+  playbooks?: string[];
+}
+
+export type Verdict = 'agreed' | 'wrong' | 'noise';
+
+/** One alert: what Kora would have done, as `/kora/would-haves` says it. */
+export interface WouldHave {
+  id: string;
+  device: string;
+  issue: string;
+  time_ms: number;
+  incident?: string | null;
+  /** Which return of the problem this row is in; absent is the first. */
+  occurrence?: number;
+  score?: { verdict: string; who: 'flynn' | 'agent' } | null;
 }
 
 /** A notice that was due and could not be sent. */
@@ -36,25 +53,91 @@ export interface Kora {
   names: Record<string, string>;
   /** Are phone notices switched on? */
   phone: boolean;
+  alerts: WouldHave[];
+  /** The alerts chosen for the person to check, and how many are no longer kept. */
+  forYou: WouldHave[];
+  forYouGone: number;
   undelivered: Undelivered[];
 }
 
 export async function getKora(): Promise<Kora> {
   // the open ones by themselves, so that old open ones are never pushed out
   // by newer closed ones; the others for a link to a problem that is over
-  const [open, recent, health] = await Promise.all([
+  const [open, recent, health, alerts, chosen] = await Promise.all([
     getJson<{ incidents: Incident[]; phone: boolean; undelivered?: Undelivered[] }>('/kora/incidents?open=1&limit=500'),
     getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
     getJson<Health>('/kora/health'),
+    getJson<{ would_haves?: WouldHave[] }>('/kora/would-haves?limit=500'),
+    getJson<{ would_haves?: WouldHave[]; chosen?: number }>('/kora/for-you'),
   ]);
+  const forYou = chosen.would_haves ?? [];
   const names: Record<string, string> = {};
   for (const d of health.devices) if (d.name) names[d.device] = d.name;
   const seen = new Set(open.incidents.map((i) => i.id));
   const incidents = [...open.incidents, ...recent.incidents.filter((i) => !seen.has(i.id))];
-  return { incidents, names, phone: open.phone, undelivered: open.undelivered ?? [] };
+  return {
+    incidents,
+    names,
+    phone: open.phone,
+    undelivered: open.undelivered ?? [],
+    alerts: alerts.would_haves ?? [],
+    forYou,
+    forYouGone: Math.max(0, (chosen.chosen ?? 0) - forYou.length),
+  };
+}
+
+export function markRow(row: WouldHave, verdict: Verdict): Promise<unknown> {
+  return postJson('/kora/score', { target: row.id, verdict, occurrence: row.occurrence ?? 0 });
+}
+
+/** Take back the person's newest mark of this row. */
+export function unmarkRow(row: WouldHave): Promise<unknown> {
+  return postJson('/kora/score', { target: row.id, undo: true, occurrence: row.occurrence ?? 0 });
 }
 
 /** `hours`: null is as long as it lasts (30 days at most), 0 is tell me again. */
 export function snooze(incident: string, hours: number | null): Promise<unknown> {
   return postJson('/kora/snooze', hours === null ? { incident } : { incident, hours });
+}
+
+/** One device as `/kora/health` says it. */
+export interface Device {
+  device: string;
+  name: string | null;
+  state: string;
+  tentacle_version: string | null;
+  heartbeat_age_s: number | null;
+  collectors_failing?: string[];
+  /** Only where the device has a list of what should be running. */
+  expected?: { expected: number; running: number; missing: number; unknown: number };
+}
+
+export interface Unexplained {
+  device: string;
+  lines: number;
+  new_or_rising: number;
+}
+
+/** `recentFull`: the newest-problems answer was full, so older days may be incomplete. */
+export async function getDevices(): Promise<{
+  devices: Device[];
+  incidents: Incident[];
+  unexplained: Unexplained[];
+  recentFull: boolean;
+  oldestRecent: number;
+}> {
+  const [health, open, recent, unexplained] = await Promise.all([
+    getJson<{ devices: Device[] }>('/kora/health'),
+    getJson<{ incidents: Incident[] }>('/kora/incidents?open=1&limit=500'),
+    getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
+    getJson<{ devices: Unexplained[] }>('/kora/unexplained'),
+  ]);
+  const seen = new Set(open.incidents.map((i) => i.id));
+  return {
+    devices: health.devices,
+    incidents: [...open.incidents, ...recent.incidents.filter((i) => !seen.has(i.id))],
+    unexplained: unexplained.devices,
+    recentFull: recent.incidents.length >= 500,
+    oldestRecent: Math.min(...recent.incidents.map((i) => i.last_ms ?? i.opened_ms)),
+  };
 }

@@ -8,6 +8,7 @@
 //! for a Portal session it is `flynn`.
 
 use crate::envelope::CommandEnvelope;
+use crate::owner_reveal::RevealAsset;
 use flynnos_auth::portal_session::{Stamp, StepUp};
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -52,6 +53,18 @@ pub trait Commands: Send + Sync + 'static {
     /// The stored files that are on no item (FT-1554), for a signed-in
     /// person: no bytes. Read only.
     fn unattached_files(&self, _who: &Stamp) -> CommandReply {
+        not_implemented()
+    }
+
+    /// The hidden values (serial, plate, VIN) of `assets`, for the passkey
+    /// `proof` that approved reading exactly that set (FT-2012). Read only.
+    fn reveal(
+        &self,
+        _who: &Stamp,
+        _proof: StepUp,
+        _assets: &[RevealAsset],
+        _auth_now: i64,
+    ) -> CommandReply {
         not_implemented()
     }
 

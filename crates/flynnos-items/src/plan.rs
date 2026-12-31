@@ -1307,7 +1307,10 @@ impl<'a> Parser<'a> {
         };
         let top: Vec<String> = o
             .keys()
-            .filter(|k| !own.contains(&k.as_str()) && ks.field(k).is_some())
+            .filter(|k| {
+                !own.contains(&k.as_str())
+                    && (ks.field(k).is_some() || self.schema.create_alias(kind, k).is_some())
+            })
             .cloned()
             .collect();
         if top.is_empty() {
@@ -1335,6 +1338,49 @@ impl<'a> Parser<'a> {
         }
         out.insert("fields".into(), Value::Object(fields));
         out
+    }
+
+    /// Puts each create alias ([`Schema::create_alias`]) into the object
+    /// field it names, keeping the members already there.
+    fn fold_aliases(&mut self, kind: &str, fields: &mut FieldMap, path: &str) {
+        let found: Vec<(String, &'static str, &'static str)> = fields
+            .keys()
+            .filter_map(|k| {
+                let (into, member) = self.schema.create_alias(kind, k)?;
+                Some((k.clone(), into, member))
+            })
+            .collect();
+        for (name, into, member) in found {
+            let at = format!("{path}/{name}");
+            let Some(v) = fields.remove(&name) else {
+                continue;
+            };
+            if !v.is_string() {
+                self.bad(&at, format!("{name} is a string"));
+                continue;
+            }
+            let object = fields
+                .entry(into.to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            // an `into` that is no object is refused by its own type check
+            let Some(m) = object.as_object_mut() else {
+                continue;
+            };
+            match m.get(member) {
+                Some(had) if *had != v => self.problems.push(
+                    Problem::new(
+                        at,
+                        "invalid_argument",
+                        format!("{name} and {into}.{member} say different things"),
+                    )
+                    .fix(format!("give {name} once")),
+                ),
+                Some(_) => {}
+                None => {
+                    m.insert(member.to_owned(), v);
+                }
+            }
+        }
     }
 
     fn both_places(&mut self, path: &str, k: &str) {
@@ -2030,6 +2076,7 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let mut fields = self.fields_of(o.get("fields"), &format!("{path}/fields"));
+                self.fold_aliases(&kind, &mut fields, &format!("{path}/fields"));
                 // a resolution is not a stored field: it closes the new item
                 // (given beside fields, or inside them when the kind has no
                 // field of that name)

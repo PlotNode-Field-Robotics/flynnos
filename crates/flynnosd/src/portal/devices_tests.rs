@@ -421,10 +421,43 @@ fn a_ready_device_names_the_asset_it_is() {
             "addresses": ["192.0.2.10"], "host_keys": [KEY], "asset": "AS-1"}}),
         "k-dev-asset-2",
     );
+    write(
+        &core,
+        json!({"op": "create", "kind": "device", "fields": {"name": "spare",
+            "addresses": ["192.0.2.11"], "host_keys": [KEY]}}),
+        "k-dev-asset-3",
+    );
     ready(&core, "k-dev-asset-ready");
-    let v = StoreDevices::new(Arc::clone(&tron), Some(reach)).view();
+    let src = StoreDevices::new(Arc::clone(&tron), Some(reach));
+    let v = src.view();
     assert_eq!(
         v["devices"][0]["asset"],
-        json!({"id": "AS-1", "title": "Synthetic bench box"})
+        json!({"id": "AS-1", "title": "Synthetic bench box", "closed": false})
     );
+
+    // a closed asset says so
+    write(
+        &core,
+        json!({"op": "close", "id": "AS-1", "expected_version": "v:1"}),
+        "k-dev-asset-4",
+    );
+    assert_eq!(src.view()["devices"][0]["asset"]["closed"], true);
+
+    // none, one that is not there, and a voided one are all null
+    let reader = tron.reader();
+    let (mut device, spare) = reader.read(|v, _| {
+        let mut ds = v.items.values().filter(|i| i.kind == "device");
+        (ds.next().unwrap().clone(), ds.next().unwrap().clone())
+    });
+    reader.read(|v, _| {
+        assert_eq!(crate::portal_devices::asset_of(v, &spare), Value::Null);
+        device.fields.insert("asset".into(), json!("AS-99"));
+        assert_eq!(crate::portal_devices::asset_of(v, &device), Value::Null);
+        device.fields.insert("asset".into(), json!("AS-1"));
+        let mut gone = v.clone();
+        for it in gone.items.values_mut().filter(|i| i.kind == "asset") {
+            it.voided = true;
+        }
+        assert_eq!(crate::portal_devices::asset_of(&gone, &device), Value::Null);
+    });
 }

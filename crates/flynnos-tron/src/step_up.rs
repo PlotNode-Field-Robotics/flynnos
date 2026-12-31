@@ -7,11 +7,11 @@
 //! (`not_permitted`, nothing planned). One step-up approves exactly one action:
 //! a list of two or more ops is refused, so one touch never approves a batch,
 //! except the two records of one device accept (see [`accept_shape`]) and a
-//! list of rule confirms (below):
+//! list of confirms of one kind (below):
 //!
 //! | op | shape | what it is |
 //! |---|---|---|
-//! | `confirm` | `{"op":"confirm","id":"AS-n"}` (+ `reason`) | confirm a card in the Review stack: an asset, whatever its assessment (CLU AS-002 lets the owner) |
+//! | `confirm` | `{"op":"confirm","id":"AS-n","expected_version":"v:1"}` (+ `reason`) | confirm an asset, whatever its assessment (CLU AS-002 lets the owner), only as it was shown (FT-2012) |
 //! | `undo` | `{"op":"undo","receipt":"rc-n"}` (+ `reason`) | undo a change an agent made (the receipt's stamped role is `agent`), inside the usual undo window |
 //! | `add_category` | `{"op":"add_category","code":"home","label":"Home"}` (+ `reason`) | add a top-level ticket category (an area); CLU TK-010 lets only the owner (FT-685) |
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
@@ -22,13 +22,16 @@
 //! | `void` | `{"op":"void","id":"RL-n","expected_version":"v:n"}` (+ `reason`) | reject a proposed rule or procedure that was never confirmed (FT-483) |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
-//! **Many rules on one check** (FT-483). A list of two to
-//! [`CONFIRM_BATCH_MAX`] ops is taken only when every op is a `confirm` of a
-//! proposed rule that names the version shown, and no rule is named twice.
-//! Anything else in the list refuses the whole list before any passkey
-//! prompt. The action digest names every id and version, and one rule that
-//! changed refuses the whole list: nothing is written. A procedure is
-//! confirmed one at a time, with its files read.
+//! **Many records on one check** (FT-2012, Flynn's yes 2026-12-30; FT-483).
+//! A list of two to [`CONFIRM_BATCH_MAX`] ops is taken only when every op is
+//! a `confirm` that names the version shown (`expected_version`), all of them
+//! assets or all of them proposed rules, and no record is named twice.
+//! Anything else in the list, or one op more, refuses the whole list before
+//! any passkey prompt. The action digest names every id and version. A rule
+//! that changed refuses the whole list: nothing is written. An asset that
+//! changed before the prompt is left out and named by the Portal's route; one
+//! that changed after it refuses the whole list. A procedure is confirmed one
+//! at a time, with its files read.
 //!
 //! The category ops take a top-level code only: a code with a dot
 //! (`home.solar`) is refused here, because a person needs no step-up for a
@@ -70,9 +73,6 @@ pub const STEP_UP_OPS: &[&str] = &[
     "void",
 ];
 
-/// The most rules one passkey check confirms (FT-483).
-pub const CONFIRM_BATCH_MAX: usize = 25;
-
 /// The kinds a step-up may also confirm or reject, each at the version shown.
 const RULE_KIND: &str = "rule";
 const PROCEDURE_KIND: &str = "procedure";
@@ -82,6 +82,11 @@ const PIN_KIND: &str = "article";
 
 /// The kind a step-up `confirm` may target.
 pub const CONFIRM_KIND: &str = "asset";
+
+/// The most assets (FT-2012, Flynn's yes 2026-12-30) or rules (FT-483) one
+/// passkey check confirms. The only lists of ops a step-up runs, besides a
+/// device accept.
+pub const CONFIRM_BATCH_MAX: usize = 25;
 
 /// The status a question has before it is asked (a step-up may answer it
 /// then, or once it is asked, the question kind's `asked` status).
@@ -101,12 +106,13 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
     if name == "update" {
         return pin_target(o);
     }
-    // a rule or procedure is confirmed or rejected only at the version shown
-    if name == "void" || (name == "confirm" && o.contains_key("expected_version")) {
+    // the version that was shown is part of what is approved: without it a
+    // change between the prompt and the finish would be confirmed too
+    // (FT-2012, FT-483). The record's kind picks the check, later
+    if name == "void" || name == "confirm" {
         return versioned_target(o, name);
     }
     let (op, keys): (_, &[&str]) = match name {
-        "confirm" => ("confirm", &["id"]),
         "undo" => ("undo", &["receipt"]),
         "add_category" => ("add_category", &["code", "label"]),
         "archive_category" => ("archive_category", &["code"]),
@@ -336,6 +342,10 @@ pub(crate) fn check(
             }),
         };
     }
+    let mut problems = Vec::new();
+    if list.is_empty() {
+        problems.push(not_permitted("/ops".into(), "a step-up needs an op"));
+    }
     if list.len() > 1
         && let Some(why) = refuse_list(schema, view, list)
     {
@@ -351,17 +361,13 @@ pub(crate) fn check(
             ..Default::default()
         });
     }
-    let mut problems = Vec::new();
-    if list.is_empty() {
-        problems.push(not_permitted("/ops".into(), "a step-up needs an op"));
-    }
     for (i, op) in list.iter().enumerate() {
         let path = format!("/ops/{i}");
         let Some((name, target)) = op_target(op) else {
             problems.push(not_permitted(
                 path,
                 format!(
-                    "a passkey step-up may run only {} in their plain shape (op, its one target, reason; pin and unpin are an update whose set holds pinned alone; a category op takes a top-level code)",
+                    "a passkey step-up may run only {} in their plain shape (op, its one target, reason; a confirm also names expected_version; pin and unpin are an update whose set holds pinned alone; a category op takes a top-level code)",
                     STEP_UP_OPS.join(", ")
                 ),
             ));
@@ -381,7 +387,7 @@ pub(crate) fn check(
 }
 
 /// The conflict of a pin, unpin, answer, confirm or reject whose item is no
-/// longer at the version that was shown. In a list of confirms one such rule
+/// longer at the version that was shown. In a list of confirms one such record
 /// is the conflict of the whole list.
 pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option<Problem> {
     ops.as_array()?
@@ -411,33 +417,45 @@ fn stale_op(schema: &dyn Schema, view: &View, i: usize, op: &Value) -> Option<Pr
 }
 
 /// Why a list of two or more ops may not run on one check, if it may not.
-/// Each target is judged again op by op after this.
+/// It is a list of confirms of one kind, assets or rules, each naming the
+/// version shown and each record once. The targets themselves are judged op by
+/// op after this.
 fn refuse_list(schema: &dyn Schema, view: &View, list: &[Value]) -> Option<String> {
-    // by number, so two spellings of one id are still one rule
-    let ids: Option<Vec<u64>> = list
-        .iter()
-        .map(|op| match op_target(op)? {
-            ("confirm", t) if t.len() == 2 => {
-                let id = flynnos_items::plan::parse_id(schema, t.first()?).ok()?;
-                (view.items.get(&id)?.kind == RULE_KIND).then_some(id)
-            }
-            _ => None,
-        })
-        .collect();
-    let Some(ids) = ids else {
-        return Some(format!(
-            "a passkey step-up approves exactly one op, or a list of rule confirms that each name their version; this list of {} is neither",
+    let neither = || {
+        Some(format!(
+            "a passkey step-up approves exactly one op, or a list of asset confirms or of rule confirms that each name their version; this list of {} is neither",
             list.len()
-        ));
+        ))
     };
+    // by number, so two spellings of one id are still one record
+    let mut ids = std::collections::BTreeSet::new();
+    let mut kinds = std::collections::BTreeSet::new();
+    for op in list {
+        let Some(("confirm", target)) = op_target(op) else {
+            return neither();
+        };
+        let (Some(id), 2) = (target.first(), target.len()) else {
+            return neither();
+        };
+        let Ok(id) = flynnos_items::plan::parse_id(schema, id) else {
+            return neither();
+        };
+        match view.items.get(&id).map(|it| it.kind.as_str()) {
+            Some(kind @ (CONFIRM_KIND | RULE_KIND)) => kinds.insert(kind),
+            _ => return neither(),
+        };
+        ids.insert(id);
+    }
+    if kinds.len() > 1 {
+        return neither();
+    }
     if list.len() > CONFIRM_BATCH_MAX {
         return Some(format!(
-            "one passkey check confirms at most {CONFIRM_BATCH_MAX} rules; this list has {}",
+            "one passkey check confirms at most {CONFIRM_BATCH_MAX} records; this list has {}",
             list.len()
         ));
     }
-    let distinct: std::collections::BTreeSet<&u64> = ids.iter().collect();
-    (distinct.len() != ids.len()).then(|| "a list of confirms names each rule once".into())
+    (ids.len() != list.len()).then(|| "a list of confirms names each record once".into())
 }
 
 /// Why a step-up may not run this device accept, if it may not: the new
@@ -523,21 +541,25 @@ fn refuse_target(
 ) -> Option<Problem> {
     let target = targets.first().map(String::as_str).unwrap_or("");
     match name {
-        "confirm" | "void" if targets.len() > 1 => {
-            refuse_proposal(schema, view, name, targets, path)
-        }
-        "confirm" => {
+        "confirm" | "void" => {
             let kind = flynnos_items::plan::parse_id(schema, target)
                 .ok()
                 .and_then(|id| view.items.get(&id))
                 .filter(|it| !it.voided)
                 .map(|it| it.kind.as_str());
-            (kind != Some(CONFIRM_KIND)).then(|| {
-                not_permitted(
+            match kind {
+                // an asset is confirmed by its id and version alone
+                Some(CONFIRM_KIND) if name == "confirm" && targets.len() == 2 => None,
+                Some(RULE_KIND | PROCEDURE_KIND) => {
+                    refuse_proposal(schema, view, name, targets, path)
+                }
+                _ => Some(not_permitted(
                     format!("{path}/id"),
-                    format!("a passkey step-up confirms only an asset; {target} is not one"),
-                )
-            })
+                    format!(
+                        "a passkey step-up confirms only an asset or a proposed rule or procedure, and rejects only the last two; {target} is not one for this"
+                    ),
+                )),
+            }
         }
         "undo" => {
             let role = crate::undo::parse_receipt(Some(&Value::String(target.to_owned())))
@@ -708,8 +730,10 @@ mod tests {
     #[test]
     fn only_the_plain_shapes_name_a_target() {
         assert_eq!(
-            op_target(&json!({"op": "confirm", "id": "AS-1", "reason": "seen it"})),
-            Some(("confirm", vec!["AS-1".into()]))
+            op_target(
+                &json!({"op": "confirm", "id": "AS-1", "expected_version": "v:1", "reason": "seen it"})
+            ),
+            Some(("confirm", vec!["AS-1".into(), "v:1".into()]))
         );
         assert_eq!(
             op_target(&json!({"op": "undo", "receipt": "rc-4"})),
@@ -735,7 +759,8 @@ mod tests {
             );
         }
         for bad in [
-            json!({"op": "confirm", "id": "AS-1", "where": {"all": true}}),
+            json!({"op": "confirm", "id": "AS-1"}),
+            json!({"op": "confirm", "id": "AS-1", "expected_version": "v:1", "where": {"all": true}}),
             json!({"op": "confirm", "where": {"all": true}}),
             json!({"op": "undo", "receipt": "rc-4", "id": "FT-1"}),
             json!({"op": "update", "id": "AS-1", "set": {"confirm": "confirmed"}}),
@@ -873,16 +898,28 @@ mod tests {
 
     #[test]
     fn the_action_digest_names_the_session_the_targets_and_the_plan() {
-        let a = json!([{"op": "confirm", "id": "AS-1"}]);
+        let a = json!([{"op": "confirm", "id": "AS-1", "expected_version": "v:1"}]);
         let d = action_digest("s1", 1, &a, "p1");
         assert_eq!(d.len(), 64);
         assert_eq!(d, action_digest("s1", 1, &a, "p1"));
         // a reason is not part of what is approved; everything else is
-        let with_reason = json!([{"op": "confirm", "id": "AS-1", "reason": "x"}]);
+        let with_reason =
+            json!([{"op": "confirm", "id": "AS-1", "expected_version": "v:1", "reason": "x"}]);
         assert_eq!(d, action_digest("s1", 1, &with_reason, "p1"));
         for other in [
             action_digest("s2", 1, &a, "p1"),
-            action_digest("s1", 1, &json!([{"op": "confirm", "id": "AS-2"}]), "p1"),
+            action_digest(
+                "s1",
+                1,
+                &json!([{"op": "confirm", "id": "AS-2", "expected_version": "v:1"}]),
+                "p1",
+            ),
+            action_digest(
+                "s1",
+                1,
+                &json!([{"op": "confirm", "id": "AS-1", "expected_version": "v:2"}]),
+                "p1",
+            ),
             action_digest("s1", 1, &json!([{"op": "undo", "receipt": "AS-1"}]), "p1"),
             action_digest("s1", 1, &a, "p2"),
             // the same ops and plan digest under another plan id
