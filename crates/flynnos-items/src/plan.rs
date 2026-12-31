@@ -1262,7 +1262,7 @@ impl<'a> Parser<'a> {
                 continue;
             };
             if !v.is_string() {
-                self.bad(&at, &format!("{name} is a string"));
+                self.bad(&at, format!("{name} is a string"));
                 continue;
             }
             let object = fields
