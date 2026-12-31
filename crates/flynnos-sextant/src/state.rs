@@ -1205,6 +1205,14 @@ impl Sextant {
         u
     }
 
+    /// Where the read log stands: `(day, line)`, as [`OpStore::position`].
+    /// A write's receipt carries it, so what its session had been shown when
+    /// it wrote is the lines up to there. `None` when the store cannot say.
+    pub fn read_position(&self) -> Option<(i64, u64)> {
+        let (mut g, _) = self.enter();
+        g.store.position().ok()
+    }
+
     /// True while the last append failed (`health.why` store_degraded).
     pub fn degraded(&self) -> bool {
         self.lock().st.degraded
@@ -1285,5 +1293,80 @@ fn status(s: &Session, now: i64) -> SessionStatus {
         SessionStatus::Idle
     } else {
         SessionStatus::Ended
+    }
+}
+
+#[cfg(test)]
+mod read_position_tests {
+    use super::*;
+    use crate::store::{FileStore, file_name};
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use std::path::Path;
+
+    const NOON: i64 = 20_000 * MS_PER_DAY + MS_PER_DAY / 2;
+
+    fn open(dir: &Path, clock: &Arc<ManualClock>) -> Sextant {
+        Sextant::open(
+            Box::new(FileStore::open(dir, clock.clone()).unwrap()),
+            clock.clone(),
+            Arc::new(CounterRng::default()),
+            SextantConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn lines_in(dir: &Path, day: i64) -> u64 {
+        std::fs::read_to_string(dir.join(file_name(day)))
+            .unwrap()
+            .lines()
+            .count() as u64
+    }
+
+    #[test]
+    fn the_position_holds_across_a_day_change_and_a_restart() {
+        let dir = std::env::temp_dir().join(format!("sextant-rl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock = Arc::new(ManualClock::new(NOON));
+        let day = day_of(NOON);
+
+        let sx = open(&dir, &clock);
+        let s = sx.mint("desk-a", Door::Ssh, "stdio").id;
+        sx.record_shown(&s, &[(1, 1)], 10);
+        let (d, n) = sx.read_position().unwrap();
+        assert_eq!((d, n), (day, lines_in(&dir, day)));
+        sx.record_shown(&s, &[(2, 1)], 11);
+        assert_eq!(sx.read_position(), Some((day, n + 1)));
+        drop(sx);
+
+        // a restart counts what the file already holds
+        let sx = open(&dir, &clock);
+        assert_eq!(sx.read_position(), Some((day, n + 1)));
+        sx.record_shown(&s, &[(3, 1)], 12);
+        assert_eq!(sx.read_position(), Some((day, n + 2)));
+
+        // the next day counts its own file from the start
+        clock.advance(MS_PER_DAY);
+        let (d, first) = sx.read_position().unwrap();
+        assert_eq!(d, day + 1);
+        assert_eq!(first, lines_in(&dir, day + 1));
+        sx.record_shown(&s, &[(4, 1)], 13);
+        assert_eq!(sx.read_position(), Some((day + 1, first + 1)));
+        assert_eq!(lines_in(&dir, day), n + 2);
+        drop(sx);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_torn_last_line_is_counted_as_a_line() {
+        let dir = std::env::temp_dir().join(format!("sextant-rl-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = day_of(NOON);
+        std::fs::write(dir.join(file_name(day)), "junk\n{\"k\":\"r").unwrap();
+        let mut store = FileStore::open(&dir, Arc::new(ManualClock::new(NOON))).unwrap();
+        assert_eq!(store.position().unwrap(), (day, 2));
+        store.append("next").unwrap();
+        assert_eq!(store.position().unwrap(), (day, 3));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
