@@ -7,7 +7,7 @@ spec_hash: 48ca22f805e50506
 
 # checkpoint
 
-A checkpoint (`CP-n`) is a short note of where a piece of work stands: what is done, what was decided, what comes next and what is stuck. It is written once and never edited, so a new session can pick up from the last one instead of reading everything again. Use a `handoff` to give work to a specific next session, and a `status_update` for a short dated note meant for Flynn. A checkpoint shares its number counter with handoffs.
+A checkpoint (`CP-n`) is a short note of where a piece of work stands: what is done, what was decided, what comes next and what is stuck. It is written once and never edited, so a new session can pick up from the last one instead of reading everything again. Agents do not write checkpoints (RL-93): the ticket holds where work stands. Use a `handoff` to give work to a specific next session, and a `status_update` for a short dated note meant for Flynn. A checkpoint shares its number counter with handoffs.
 
 ## Fields
 

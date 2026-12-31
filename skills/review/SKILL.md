@@ -6,7 +6,7 @@ metadata:
 ---
 # Review
 
-Rests on: RL-15, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-88, R7, P4 (independent review per change), F-054, F-067.4, CLAUDE.md (PR flow, rules 1-4).
+Rests on: RL-15, RL-49, RL-51, RL-52, RL-60, RL-66, RL-67, RL-69, RL-88, RL-97, R7, P4 (independent review per change), F-054, F-067.4, CLAUDE.md (PR flow, rules 1-4).
 DRAFT: Flynn to check this checklist; it is assembled from CLAUDE.md and P4, not copied from one rule.
 
 One independent review per change, then merge: branch, PR, CI green, review, merge (CLAUDE.md).
@@ -36,7 +36,7 @@ Mark each as pass, fail or not applicable, with the file or line. Full list: [re
 
 ## Verdict
 
-Write it where the author and the next reader will see it: on the PR and as a comment on the ticket. State approve, or request changes with each finding. Merge only when all the evidence below is present.
+Write it where the author and the next reader will see it: on the PR and as a comment on the ticket. State approve, or request changes with each finding. A finding fixed in the same push gets no ticket; those left open go in one ticket per theme, each a checklist line, but urgent, safety, data-loss or needs-Flynn findings get their own (RL-97). Merge only when all the evidence below is present.
 
 ## Evidence a merge needs
 
