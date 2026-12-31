@@ -13,7 +13,8 @@ A status drawn from the ledger itself: what was done, what was cut, what was tak
 
 | Call | What it draws |
 |---|---|
-| `get {"ids":["@status"]}` | everything since the newest [status_update](../item-kind/status_update.md) |
+| `get {"ids":["@status"]}` | everything since the newest [status_update](../item-kind/status_update.md); with none yet, the newest 2000 records, and `left_out` says so |
+| `get {"ids":["@status/all"]}` | everything in the ledger |
 | `get {"ids":["@status/SU-1"]}` | everything since `SU-1` |
 | `get {"ids":["@status/SU-1/body"]}` | `SU-1` itself: what its writer said, and its own range drawn |
 

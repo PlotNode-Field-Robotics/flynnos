@@ -5,7 +5,9 @@
 //! fact in it was typed from memory, and every line names the record it came
 //! from. Nothing is stored. A body somebody typed is shown as written.
 //!
-//! - `@status`: what happened since the newest update (a draft for the next);
+//! - `@status`: what happened since the newest update (a draft for the next),
+//!   or in the last [`SPAN`] records when there is none;
+//! - `@status/all`: what happened in the whole ledger;
 //! - `@status/SU-n`: what happened since `SU-n`;
 //! - `@status/SU-n/body`: `SU-n` itself, with its own range drawn.
 //!
@@ -13,7 +15,7 @@
 //! there, so a written update draws the same way later.
 
 use crate::core::{Core, Ident, norm_id};
-use crate::wait::{WaitCx, WaitState, Wake, wait_of};
+use crate::wait::{On, WaitCx, WaitState, Wake, wait_of};
 use flynnos_items::ids::{display, make_id};
 use flynnos_items::model::{Event, HistEntry, ItemState, View, id_of_ref};
 use flynnos_items::plan::parse_id;
@@ -46,6 +48,9 @@ const TEXT: usize = 160;
 const TITLE: usize = 120;
 /// Kept back from `max_bytes` for what stands around the sections.
 const AROUND: usize = 900;
+/// With no earlier update to start from, `@status` draws this many of the
+/// newest records.
+const SPAN: u64 = 2000;
 /// The comments `@said` is read with.
 const SAID_BYTES: usize = 200_000;
 
@@ -59,9 +64,9 @@ pub struct DrawCx<'a> {
     pub now: i64,
     /// An instant (ms) as home-zone text.
     pub local: &'a dyn Fn(i64) -> String,
-    /// What a ticket waits for now, as one line. Asked only when the range
-    /// ends at the head of the ledger.
-    pub wait: &'a dyn Fn(u64) -> Option<String>,
+    /// What a ticket waits for now, as [`wait_of`] says it. Asked only when
+    /// the range ends at the head of the ledger.
+    pub wait: &'a dyn Fn(u64) -> Option<(Wake, WaitState, i64)>,
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -593,10 +598,21 @@ fn standing(v: &View, schema: &dyn Schema, to: u64, cx: &DrawCx<'_>, rows: &mut 
 
         // what Flynn has to answer: a ticket that waits on him, or an open
         // question, which needs no `waiting_on`
+        // at the head, what the board says of it: his answer ends a wait on him
+        let wait = if live { (cx.wait)(it.id) } else { None };
+        let on_him = wait.as_ref().filter(|w| w.0.on == On::Flynn);
+        let answered = it.kind != "question" && on_him.is_some_and(|w| w.1 == WaitState::Met);
         let asks = waiting_on
             .filter(|w| names_owner(w))
             .map(|w| (clip(w, TEXT), "waiting_on"))
-            .or_else(|| (it.kind == "question").then(|| ("an open question".to_owned(), "status")));
+            .or_else(|| (it.kind == "question").then(|| ("an open question".to_owned(), "status")))
+            .or_else(|| {
+                // a wait on him stated on a release or a comment; one that
+                // names a question is listed as that question
+                let (w, _, _) = on_him.filter(|w| !w.0.reff.starts_with("FT-"))?;
+                Some((clip(&format!("waits on Flynn: {}", w.then), TEXT), "status"))
+            })
+            .filter(|_| !answered);
         if let Some((what, field)) = asks {
             let (since, rc) =
                 set_at(it, field, to).map_or((last_t, last_rc), |h| (h.meta.t, h.meta.rc));
@@ -629,7 +645,7 @@ fn standing(v: &View, schema: &dyn Schema, to: u64, cx: &DrawCx<'_>, rows: &mut 
                 None => ("nobody holds it".to_owned(), last_rc),
             };
             let mut text = format!("{status}; {holder}");
-            if live && let Some(w) = (cx.wait)(it.id) {
+            if let Some(w) = wait.as_ref().and_then(|(w, state, _)| wait_line(w, *state)) {
                 text.push_str(&format!("; {w}"));
             }
             rows.add(
@@ -747,6 +763,18 @@ fn after(v: &View, su: &ItemState) -> u64 {
         .map_or(0, |j| j.first_seq + u64::from(j.count))
 }
 
+/// Where a draft with no update to start from begins, and what that leaves
+/// out.
+fn newest_span(head: u64) -> (u64, Option<String>) {
+    let from = head.saturating_sub(SPAN - 1);
+    let note = (from > 0).then(|| {
+        format!(
+            "records before m:{from} are not drawn, as there is no status update to start from; get @status/all draws them"
+        )
+    });
+    (from, note)
+}
+
 /// An update as written: what the writer said, never redrawn.
 fn written(su: &ItemState, local: &dyn Fn(i64) -> String) -> Value {
     let mut out = json!({"id": display(su.id), "at": local(su.created.t), "by": su.created.agent});
@@ -770,8 +798,10 @@ where
     S::Error: std::fmt::Debug,
 {
     let rest = id.strip_prefix("@status")?;
+    let all = rest == "/all";
     let (named, own) = match rest.strip_prefix('/') {
         None if rest.is_empty() => (None, false),
+        Some("all") => (None, false),
         None => return None,
         Some(r) => {
             let (su, own) = match r.strip_suffix("/body") {
@@ -788,8 +818,7 @@ where
     let waits = waits_cx(core, now);
     core.store.read(|v, _| -> Option<Value> {
         let head = if v.any_entry { v.last_seq } else { 0 };
-        let wait =
-            |ticket: u64| wait_of(v, &waits, ticket).and_then(|(w, state, _)| wait_line(&w, state));
+        let wait = |ticket: u64| wait_of(v, &waits, ticket);
         let cx = DrawCx {
             now,
             local: &local,
@@ -797,6 +826,7 @@ where
         };
         let su = match named {
             Some(n) => Some(update(v, n)?),
+            None if all => None,
             None => flynnos_records::status_updates(v, None).next(),
         };
         if own {
@@ -815,8 +845,15 @@ where
             }
             return Some(out);
         }
-        let from = su.map_or(0, |s| after(v, s));
+        let (from, left_out) = match su {
+            Some(s) => (after(v, s), None),
+            None if all => (0, None),
+            None => newest_span(head),
+        };
         let mut out = draw(v, &*schema, from, head, &cx);
+        if let Some(note) = left_out {
+            out["left_out"] = json!(note);
+        }
         if let Some(s) = su {
             out["since"] = written(s, &local);
             out["since"]["own_body"] = json!(format!("get @status/{}/body", display(s.id)));
@@ -840,6 +877,14 @@ mod tests {
     use flynnos_sextant::Door;
     use flynnos_tron::{Tron, TronConfig};
     use std::sync::Arc;
+
+    #[test]
+    fn regression_review_a_first_draft_draws_the_newest_records_and_says_so() {
+        assert_eq!(newest_span(10), (0, None));
+        let (from, note) = newest_span(SPAN + 500);
+        assert_eq!(from, 501);
+        assert!(note.unwrap().contains("get @status/all"));
+    }
 
     #[test]
     fn the_watcher_file_is_read_once_and_before_the_store_lock() {
