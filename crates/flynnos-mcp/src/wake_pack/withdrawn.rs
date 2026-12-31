@@ -107,7 +107,12 @@ fn linked(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
                 else {
                     continue;
                 };
-                let mut row = about(cx, target, how, h);
+                // an agent's take-back of what is his only disputes it (8D)
+                let stands = crate::impact::stands(cx.v, &ids::display(*id), h.seq);
+                let mut row = about(cx, target, if stands { "disputed" } else { how }, h);
+                if stands {
+                    row.fields.insert("in_force".into(), json!(true));
+                }
                 row.fields.insert("by".into(), json!(ids::display(*from)));
                 rows.add(row);
             }
