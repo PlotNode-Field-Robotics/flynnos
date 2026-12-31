@@ -21,7 +21,7 @@ Send it to `apply` in `ops`, or in `plan` beside other ops.
 
 The comment's id (`cm-7`), which is the round's id, and in `warnings` one entry with code `show_him` whose `message` is the text to show him. A retry answers without the warning; read the comment.
 
-`form: true`, which would show him the round as a form, is switched off and answers `not_supported`.
+`form: true` is written but switched off, so it answers `not_supported`. Switched on, it would show him a round of at most 4 questions as a form (only to a session client), and relay his picks labelled `relayed_form_yes`, with no words.
 
 ## When it fails
 
