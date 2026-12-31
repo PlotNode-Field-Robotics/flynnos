@@ -208,8 +208,20 @@ impl Class {
             Class::Service => "A service is down",
             Class::Full => "A disk is nearly full",
             Class::Several => "The same problem on several devices",
-            Class::Core => "FlynnOS is not staying up",
+            Class::Core => "FlynnOS may be out of reach",
             Class::Urgent => "Urgent problem",
+        }
+    }
+
+    /// What to do, as the Portal page says it: the reader is already there,
+    /// so it does not send them to Kora or FlynnOS.
+    fn on_the_page(self) -> &'static str {
+        match self {
+            Class::Disk => "Storage reported a fault. Check the disk and its cable.",
+            Class::Service => "Something that should be running is not.",
+            Class::Several => "Check the router and internet first.",
+            Class::Urgent => "Kora rates this urgent. The line from the device says what it saw.",
+            other => other.what_to_do(),
         }
     }
 
@@ -756,8 +768,12 @@ impl Kora {
 
     /// The fixed words for an incident (the Portal page), for the kinds the
     /// phone is told about: what is wrong and what to do.
-    pub(crate) fn advice(&self, r: &IncidentRecord) -> Option<(&'static str, &'static str)> {
-        Class::of(r, &self.cfg.sleepy_devices).map(|c| (c.what_is_wrong(), c.what_to_do()))
+    pub(crate) fn advice(
+        &self,
+        r: &IncidentRecord,
+        server: bool,
+    ) -> Option<(&'static str, &'static str)> {
+        Class::of(r, &self.cfg.sleepy_devices, server).map(|c| (c.what_is_wrong(), c.on_the_page()))
     }
 
     /// Are phone notices switched on?

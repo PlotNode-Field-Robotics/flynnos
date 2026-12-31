@@ -64,6 +64,7 @@
 
 <div class="page">
   <h1>Kora</h1>
+  <p class="hint" data-testid="problems-only">This page shows problems only, not how every device is doing.</p>
 
   {#if failed}
     <div class="stale" role="alert" data-testid="stale">

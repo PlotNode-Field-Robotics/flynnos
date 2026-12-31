@@ -419,7 +419,8 @@ impl Kora {
                 };
                 let mut row = incident_json(r, now_ms, ex);
                 if ns != LAB {
-                    if let Some((what, todo)) = self.advice(r) {
+                    let server = r.devices.iter().any(|d| eng.may_be_server(d, now_ms));
+                    if let Some((what, todo)) = self.advice(r, server) {
                         row["what"] = json!(what);
                         row["todo"] = json!(todo);
                     }
