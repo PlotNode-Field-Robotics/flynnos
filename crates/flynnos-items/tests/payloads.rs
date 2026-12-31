@@ -99,7 +99,7 @@ fn oldest_reads_back(reader: &flynnos_items::ItemReader<Flaky>, records: usize) 
         assert_eq!(state.len(), records);
         let a = view.device_actions.values().next().unwrap();
         assert!(a.trimmed());
-        assert!(state.records()[a.seq as usize].payload.is_empty());
+        assert!(state.to_records()[a.seq as usize].payload.is_empty());
         assert_eq!(a.full_rec(state).unwrap(), rec(0));
     });
 }

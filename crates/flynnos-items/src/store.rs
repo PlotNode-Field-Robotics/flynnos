@@ -325,8 +325,7 @@ impl LedgerHealth {
     }
 
     fn note(&self, state: &State) {
-        self.records
-            .store(state.records().len() as u64, Ordering::SeqCst);
+        self.records.store(state.len() as u64, Ordering::SeqCst);
         self.head_seq
             .store(state.head().map_or(u64::MAX, |h| h.seq), Ordering::SeqCst);
     }
@@ -718,13 +717,8 @@ fn label_and_basis(state: &State, stamp: &Stamp) -> (u8, Option<[u8; 32]>) {
     if stamp.label.min(stamp.ceiling) < LABEL_DOCUMENT {
         return (stamp.label, None);
     }
-    match state
-        .records()
-        .iter()
-        .rev()
-        .find(|r| r.header.kind != SEAL_KIND)
-    {
-        Some(r) => (stamp.label, Some(r.header.phash)),
+    match state.headers().rev().find(|h| h.kind != SEAL_KIND) {
+        Some(h) => (stamp.label, Some(h.phash)),
         None => (LABEL_AI_GUESS, None),
     }
 }
@@ -1084,15 +1078,15 @@ where
         // every payload while the read model is built (FT-1913)
         // the projection's own start, not a default: numbers begin at 1
         let mut view = <ItemsProjection as trail::Projection>::empty();
-        for r in state.records() {
-            if r.header.kind == disc::SEAL_KIND {
+        for h in state.headers() {
+            if h.kind == disc::SEAL_KIND {
                 continue;
             }
-            stream_ver.insert(r.header.stream, r.header.sver);
+            stream_ver.insert(h.stream, h.sver);
             let payload = state
-                .payload(r.header.seq, &Sha256Digest)
+                .payload(h.seq, &Sha256Digest)
                 .map_err(|e| format!("ledger does not load: {e}"))?;
-            let entry = entry_with(r, payload.into_owned());
+            let entry = entry_with(&h, payload.into_owned());
             trail::fold_into::<ItemsProjection>(&registry, &mut view, &[entry])
                 .map_err(|e| format!("ledger does not read: {e:?}"))?;
         }
@@ -2210,7 +2204,7 @@ where
             }
         }
         let no = g.view.next_jn;
-        let first_seq = g.state.records().len() as u64;
+        let first_seq = g.state.len() as u64;
         let meta = Meta {
             rc: no,
             t: now,
@@ -2356,11 +2350,29 @@ where
                 },
             });
         }
-        let entries: Vec<Entry> = g.state.records()[first_seq as usize..]
-            .iter()
-            .filter(|r| r.header.kind != disc::SEAL_KIND)
-            .map(entry_of)
+        // the batch just written is still in memory
+        let entries: Result<Vec<Entry>, disc::PayloadError> = (first_seq..g.state.len() as u64)
+            .filter_map(|seq| g.state.header(seq))
+            .filter(|h| h.kind != disc::SEAL_KIND)
+            .map(|h| {
+                let payload = g.state.payload(h.seq, &Sha256Digest)?;
+                Ok(entry_with(&h, payload.into_owned()))
+            })
             .collect();
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(e) => {
+                g.poisoned = Some(e.to_string());
+                let _ = self.health.stopped.set(e.to_string());
+                self.health.note(&g.state);
+                return Err(Failure {
+                    code: "internal_error",
+                    message: format!("the write is stored but {e}; restart the server"),
+                    unknown: true,
+                    ..Default::default()
+                });
+            }
+        };
         if let Err(e) = trail::fold_into::<ItemsProjection>(&g.registry, &mut g.view, &entries) {
             g.poisoned = Some(format!("{e:?}"));
             let _ = self.health.stopped.set(format!("{e:?}"));
@@ -2395,17 +2407,12 @@ where
     }
 }
 
-/// The entry of a record that still holds its payload.
-fn entry_of(r: &disc::Record) -> Entry {
-    entry_with(r, r.payload.clone())
-}
-
-fn entry_with(r: &disc::Record, payload: Vec<u8>) -> Entry {
+fn entry_with(h: &disc::Header, payload: Vec<u8>) -> Entry {
     Entry {
-        seq: r.header.seq,
-        kind: r.header.kind,
-        sv: r.header.sv,
-        stream: r.header.stream,
+        seq: h.seq,
+        kind: h.kind,
+        sv: h.sv,
+        stream: h.stream,
         payload,
     }
 }

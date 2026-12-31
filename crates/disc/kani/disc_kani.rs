@@ -440,7 +440,7 @@ mod proofs {
                     "an accepted draft whose label is lowered"
                 );
                 kani::cover!(d.basis.is_some(), "an accepted draft with a basis");
-                let (old, now) = (before.records(), new.records());
+                let (old, now) = (before.to_records(), new.to_records());
                 assert!(now.len() == old.len() + 2);
                 assert!(now[..old.len()] == old[..]);
                 for (k, r) in now.iter().enumerate() {
@@ -475,11 +475,11 @@ mod proofs {
                 j += 1;
             }
             kani::cover!(k == 4, "four batches");
-            assert!(replay(s.records(), &Lin) == Ok(s.clone()));
-            assert!(verify_chain(s.records(), &Lin) == Ok(s.head()));
-            let bytes = encode_all(s.records()).expect("encode");
+            assert!(replay(&s.to_records(), &Lin) == Ok(s.clone()));
+            assert!(verify_chain(&s.to_records(), &Lin) == Ok(s.head()));
+            let bytes = encode_all(&s.to_records()).expect("encode");
             let back = decode_all(&bytes).expect("decode");
-            assert!(back[..] == s.records()[..]);
+            assert!(back[..] == s.to_records()[..]);
             assert!(replay(&back, &Lin) == Ok(s));
         }
 
@@ -509,7 +509,7 @@ mod proofs {
                     d.label > c.ceiling,
                     "an accepted draft whose label is lowered"
                 );
-                let rs = s.records();
+                let rs = s.to_records();
                 assert!(rs.len() == 2);
                 assert!(rs[0].header.seq == 0 && rs[1].header.seq == 1);
                 assert!(rs[0].header.t == c.t_src && rs[1].header.t == c.t_src);
