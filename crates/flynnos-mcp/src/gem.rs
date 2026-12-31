@@ -11,6 +11,7 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@health", 1),
     // `@said` and `@said/cm-<n>` (FT-1913)
     (crate::said::REGISTRY, 1),
+    ("@sessions", 1),
     // the ledger build's registries: `@now`, `@session/<handle>`, `@status`
     // and `@status/<SU-n>`
     ("@now", 1),
