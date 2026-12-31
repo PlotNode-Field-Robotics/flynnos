@@ -30,7 +30,7 @@ A `handoff` that names a ticket in `item` is a work order: one assignment of tha
 - `constraints`: other orders and claims on the same ticket, files or devices, and the ids of the rules for the role.
 - `receiver` (the role), `parent` (the session that issued it) and `cursor` (the ledger position).
 
-The issuer may set only `item`, `role`, `objective`, `model`, `paths`, `devices`, `orders`, `remaining`, `established`, `constraints`, `receiver`, `worktree` and `branch`; any other field, in `fields`, at the top level or in a `for_each` template, is refused (`invalid_argument`).
+The issuer may set every field but the ones the card's steps write: `state`, `accepted_by`, `understood`, `result`, `returned`, `parent`, `claim`, `cursor` and `card_hash`. One of those in `fields`, at the top level or in a `for_each` template is refused (`invalid_argument`).
 
 A field the issuer sent is never changed. A ticket whose text is hidden gives no acceptance lines and no pull requests. A `handoff` with no `item` is not touched.
 

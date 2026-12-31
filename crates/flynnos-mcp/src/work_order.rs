@@ -5,8 +5,8 @@
 //! answers with the order's id, what it overlaps and the prompt to hand on.
 //! A handoff with no `item` passes through unchanged.
 //!
-//! The issuer of a work order sets only the [`ISSUING`] fields: who issued it
-//! and how it ended are written by the steps that own them.
+//! The issuer of a work order sets every field but [`CARD_STEP_OWNED`]: who
+//! issued it and how it ended are written by the steps that own them.
 //!
 //! The kernel hashes the ops it is given, which here are the filled ones, and
 //! what is filled moves with the ledger. So the receipt also keeps the hash
@@ -19,7 +19,7 @@ use crate::result::write_refused;
 use crate::scope::paths_overlap;
 use flynnos_items::model::{Actor, ItemState, View};
 use flynnos_items::plan::parse_id;
-use flynnos_tron::Principal;
+use flynnos_tron::{CARD_STEP_OWNED, Principal};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -29,34 +29,6 @@ const SENT: &str = "wo_sent";
 const LINE: usize = 200;
 /// The most entries of those lists.
 const LINES: usize = 20;
-
-/// The fields the issuer of a work order may set.
-const ISSUING: [&str; 13] = [
-    "item",
-    "role",
-    "objective",
-    "model",
-    "paths",
-    "devices",
-    "orders",
-    "remaining",
-    "established",
-    "constraints",
-    "receiver",
-    "worktree",
-    "branch",
-];
-/// The keys of a create op that are not fields.
-const OP_KEYS: [&str; 8] = [
-    "op",
-    "kind",
-    "fields",
-    "as",
-    "links",
-    "resolution",
-    "reason",
-    "note",
-];
 
 /// The first field of a work order that its issuer may not set, with the path
 /// of its op. A `for_each` template is read too, and one whose op or kind is
@@ -76,12 +48,11 @@ fn forged(list: &[Value]) -> Option<(String, String)> {
             return None;
         }
         // at the top level `parent` is the op's own key, the parent item
-        let top = op
-            .as_object()?
-            .keys()
-            .filter(|k| !OP_KEYS.contains(&k.as_str()) && *k != "parent");
+        let top = op.as_object()?.keys().filter(|k| *k != "parent");
         let inner = op["fields"].as_object().into_iter().flat_map(|f| f.keys());
-        let bad = top.chain(inner).find(|k| !ISSUING.contains(&k.as_str()))?;
+        let bad = top
+            .chain(inner)
+            .find(|k| CARD_STEP_OWNED.contains(&k.as_str()))?;
         Some((format!("{at}/{bad}"), bad.clone()))
     })
 }
@@ -507,8 +478,8 @@ where
     };
     if let Some((path, name)) = forged(list) {
         let message = format!(
-            "{name} is not set by the issuer of a work order; an issuer may set {}",
-            ISSUING.join(", ")
+            "{name} is not set by the issuer of a work order: its steps write {}",
+            CARD_STEP_OWNED.join(", ")
         );
         return Err(refused(key, &path, message));
     }

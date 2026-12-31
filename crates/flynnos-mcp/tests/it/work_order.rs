@@ -313,3 +313,39 @@ fn the_issuer_sets_only_the_issuing_fields() {
         }
     }
 }
+
+/// One source for who writes what: every field of a card is either the
+/// issuer's, listed here, or refused to it. A new field fails until it is put
+/// on one side.
+#[test]
+fn every_card_field_is_the_issuers_or_refused_to_it() {
+    use flynnos_items::schema::Schema;
+    let issuers = [
+        "item",
+        "role",
+        "objective",
+        "model",
+        "paths",
+        "devices",
+        "orders",
+        "remaining",
+        "established",
+        "constraints",
+        "receiver",
+        "worktree",
+        "branch",
+    ];
+    let t = t();
+    let ft = t.ticket("k-wo-tick-10");
+    let schema = flynnos_records::RecordSchema::default();
+    for f in &schema.kind("handoff").unwrap().fields {
+        let name = f.name.as_str();
+        let mut ops = order(&ft, &[]);
+        if name != "item" {
+            ops[0]["fields"] = json!({ name: "synthetic" });
+        }
+        let (sc, _) = t.call("plan", json!({"ops": ops}));
+        let refused = sc.to_string().contains("not set by the issuer");
+        assert_ne!(issuers.contains(&name), refused, "{name}: {sc}");
+    }
+}
