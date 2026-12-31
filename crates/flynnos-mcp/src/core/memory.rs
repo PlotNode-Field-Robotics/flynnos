@@ -5,15 +5,19 @@
 //! counted by walking the ledger and the read model, so that count is kept
 //! and taken again only when it is older than [`SAMPLE_MS`].
 //!
-//! Byte figures of holders are the size of the text they keep, not of the
-//! memory that holds it: a parsed JSON tree takes several times its text.
+//! A holder's `bytes` are the size of the text it keeps. Its `heap_bytes` are
+//! an estimate of the memory that holds it (`heap.rs`): a parsed JSON tree
+//! takes several times its text. Resident memory less all `heap_bytes` is
+//! `unexplained_bytes`.
 
-use flynnos_items::model::View;
+use flynnos_items::model::{Comment, DeviceActionState, ItemState, JournalRec, View};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+
+mod heap;
 
 use super::Core;
 
@@ -59,48 +63,96 @@ macro_rules! json_len {
     }};
 }
 
-fn holder(count: usize, bytes: u64) -> Value {
-    json!({"count": count, "bytes": bytes})
+fn holder(count: usize, bytes: u64, heap: u64) -> Value {
+    json!({"count": count, "bytes": bytes, "heap_bytes": heap})
 }
 
 /// What the ledger and the read model hold. Walks all of them.
-fn holders(v: &View, s: &disc::State) -> Value {
+///
+/// `articles` is a part of `items` and their history; `other_view` is the rest
+/// of the read model. So every `heap_bytes` but that of `articles` adds up.
+pub fn holders(v: &View, s: &disc::State) -> Value {
     let payload: u64 = s.records().iter().map(|r| r.payload.len() as u64).sum();
-    let mut journal = 0;
-    let mut keys = 0;
+
+    let (mut journal, mut journal_heap) = (0, heap::btree::<(u64, JournalRec)>(v.journal.len()));
+    // The idempotency index is private to the kernel: it is worked out from
+    // the journal it is built from, `(agent, key) -> (hash, receipt)`.
+    let (mut keys, mut key_bytes, mut key_heap) = (0, 0, 0);
     for j in v.journal.values() {
         journal += json_len!(&j.blob);
-        keys += usize::from(j.blob.get("key").is_some());
+        journal_heap +=
+            heap::value(&j.blob) + heap::meta(&j.meta) + heap::btree::<(u64, u32)>(j.touched.len());
+        if let Some(key) = j.blob.get("key").and_then(Value::as_str) {
+            let hash = j.blob.get("hash").and_then(Value::as_str).unwrap_or("");
+            keys += 1;
+            for t in [j.meta.agent.as_str(), key, hash] {
+                key_bytes += t.len() as u64;
+                key_heap += heap::owned(t.len());
+            }
+        }
     }
-    let actions: u64 = v.device_actions.values().map(|a| json_len!(&a.rec)).sum();
-    let (mut fields, mut history) = (0, 0);
-    let (mut articles, mut article_bytes) = (0, 0);
+    key_heap += heap::btree::<((String, String), (String, u64))>(keys);
+
+    let (mut actions, mut action_heap) = (
+        0,
+        heap::btree::<(u64, DeviceActionState)>(v.device_actions.len()),
+    );
+    for a in v.device_actions.values() {
+        actions += json_len!(&a.rec);
+        action_heap += heap::device_rec(&a.rec) + heap::meta(&a.meta);
+    }
+
+    let (mut fields, mut item_heap) = (0, heap::btree::<(u64, ItemState)>(v.items.len()));
+    let (mut history, mut history_bytes, mut history_heap) = (0, 0, 0);
+    let (mut articles, mut article_bytes, mut article_heap) = (0, 0, 0);
     for i in v.items.values() {
         let n = json_len!(&i.fields);
+        let own = heap::item(i);
+        let past = heap::history(&i.history);
         fields += n;
+        item_heap += own;
         history += i.history.len();
+        history_bytes += i.history.iter().map(|h| json_len!(&h.ev)).sum::<u64>();
+        history_heap += past;
         if i.kind == "article" {
             articles += 1;
             article_bytes += n;
+            article_heap += own + past;
         }
     }
+
     let comments = v.comments.values().map(Vec::len).sum();
-    let comment_bytes = v
-        .comments
-        .values()
-        .flatten()
-        .map(|c| c.body.len() as u64)
-        .sum();
+    let mut comment_bytes = 0;
+    let mut comment_heap = heap::btree::<(u64, Vec<Comment>)>(v.comments.len());
+    for c in v.comments.values() {
+        comment_heap += heap::owned(c.capacity() * std::mem::size_of::<Comment>());
+        for c in c {
+            comment_bytes += c.body.len() as u64;
+            comment_heap += heap::owned(c.body.capacity()) + heap::meta(&c.meta);
+        }
+    }
+
     json!({
-        "ledger_records": holder(s.records().len(), payload),
-        "journal_entries": holder(v.journal.len(), journal),
-        "device_actions": holder(v.device_actions.len(), actions),
-        "items": holder(v.items.len(), fields),
-        "item_history_entries": {"count": history},
-        "comments": holder(comments, comment_bytes),
-        "articles": holder(articles, article_bytes),
-        "idempotency_keys": {"count": keys},
+        "ledger_records": holder(s.records().len(), payload, s.heap_bytes()),
+        "journal_entries": holder(v.journal.len(), journal, journal_heap),
+        "device_actions": holder(v.device_actions.len(), actions, action_heap),
+        "items": holder(v.items.len(), fields, item_heap),
+        "item_history_entries": holder(history, history_bytes, history_heap),
+        "comments": holder(comments, comment_bytes, comment_heap),
+        "articles": holder(articles, article_bytes, article_heap),
+        "idempotency_keys": holder(keys, key_bytes, key_heap),
+        "other_view": {"heap_bytes": heap::rest_of_view(v)},
     })
+}
+
+/// The heap the holders are estimated to take, `articles` counted once.
+fn accounted(held: &Value) -> u64 {
+    held.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| name.as_str() != "articles")
+        .filter_map(|(_, h)| h["heap_bytes"].as_u64())
+        .sum()
 }
 
 /// Kora's files in `dir`: what she reads into memory when she starts.
@@ -115,7 +167,7 @@ fn kora_files(dir: &Path) -> Value {
             bytes += m.len();
         }
     }
-    holder(n, bytes)
+    json!({"count": n, "bytes": bytes})
 }
 
 /// The search index copies built in this process now.
@@ -157,13 +209,22 @@ where
             }
         };
         drop(last);
+        let process = recognizer::memory::ProcessMemory::of_this_process();
+        let search = search_index();
+        // the index's passages are text the holders do not include
+        let accounted = accounted(&held) + search["text_bytes"].as_u64().unwrap_or(0);
+        let unexplained = process
+            .and_then(|m| m.resident)
+            .map(|r| r as i64 - accounted as i64);
         json!({
-            "process": recognizer::memory::ProcessMemory::of_this_process().map(|m| m.json()),
+            "process": process.map(|m| m.json()),
             "allocator": recognizer::memory::allocator(),
             "holders": held,
             "holders_age_s": at.elapsed().as_secs(),
+            "accounted_heap_bytes": accounted,
+            "unexplained_bytes": unexplained,
             "scrubber": {"cache_sets": kora_core::scrub::cache_sets()},
-            "search_index": search_index(),
+            "search_index": search,
             "kora_files": self
                 .planned_dir
                 .as_deref()
