@@ -1046,6 +1046,8 @@ where
                     json!({"used_bytes": used, "limit_bytes": u.max_total,
                         "pct": (used as f64 / u.max_total.max(1) as f64 * 1000.0).round() / 10.0})
                 });
+                // the search index's memory against its limit (FT-1913)
+                snap["search_index"] = self.search_index_figures();
                 // the Up list (the same as `get @health`); null when this
                 // connection may not read devices, or nothing is watched
                 snap["up"] =

@@ -49,6 +49,8 @@ pub struct Runtime {
     pub tiles: Arc<flynnos_ha_read::Tiles>,
     /// Kora, the device-watch brain (FT-793), when `[kora] enabled`.
     pub kora: Option<Arc<kora::Kora>>,
+    /// The search index, one for every MCP core and the Portal (FT-2011).
+    pub recall: flynnos_mcp::recall::Cache,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -301,6 +303,7 @@ fn serve_mcp_socket(
             time_zone: rt.config.time_zone.clone(),
         },
     )
+    .with_recall_cache(Arc::clone(&rt.recall))
     .with_logs(Arc::clone(&rt.logs))
     .with_show_dir(&rt.dirs.data)
     .with_system(system, true);
@@ -461,6 +464,7 @@ fn serve_remote(
             time_zone: rt.config.time_zone.clone(),
         },
     )
+    .with_recall_cache(Arc::clone(&rt.recall))
     .with_logs(Arc::clone(&rt.logs))
     .with_remote_scoped(cfg.profile == crate::config::RemoteProfile::Scoped)
     .with_show_dir(&rt.dirs.data)
@@ -845,6 +849,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         portal_auth,
         tiles: Arc::new(flynnos_ha_read::Tiles::new(&ctx.config.ha_read)),
         kora,
+        recall: Default::default(),
     };
     let handles = start_components(&rt)?;
     rt.status.set_ready(true);

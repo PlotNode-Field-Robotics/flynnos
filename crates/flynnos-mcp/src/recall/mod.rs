@@ -2,16 +2,19 @@
 //! where an answer lives, in a Codex page, a ticket, a comment, a decision,
 //! a rule or a status update, and says how sure and how current it is.
 //!
-//! **Staying current:** the index is built lazily. A call compares the ledger
-//! position it reads at with the one the cached index was built at, and
-//! when the ledger has moved copies the source text inside that read and
-//! builds after it, so writes never wait for a build (FT-1485). Every answer
-//! is therefore built from the ledger head it read; `coverage` says so. One
+//! **Staying current:** the index is built on the first call. A later call
+//! compares the ledger position with the cached one, and when the ledger has
+//! moved copies the text of what changed inside that read and indexes it
+//! after, so writes never wait for indexing (FT-1485). Every answer is
+//! therefore built from the ledger head it read; `coverage` says so. One
 //! cache is shared by every client of a service.
 
 mod day;
+mod hidden;
 pub mod index;
+pub mod matching;
 mod parts;
+mod portal;
 pub mod text;
 pub mod words;
 
@@ -24,11 +27,45 @@ use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// The shared, lazily rebuilt index.
-pub type Cache = Arc<Mutex<Option<Arc<Index>>>>;
+/// Watch `cache` from its own thread and drop the index once it has been idle
+/// for `idle`. The thread ends with that, or with the core.
+fn free_when_idle(cache: &Cache, look: Duration, idle: Duration) {
+    let cache = Arc::downgrade(cache);
+    // no thread: the index stays, as it always did
+    let _ = std::thread::Builder::new()
+        .name("search-idle".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(look);
+                let Some(cache) = cache.upgrade() else { break };
+                let mut ix = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ix.as_ref().is_none_or(|i| i.used.elapsed() >= idle) {
+                    *ix = None;
+                    // glibc keeps freed pages until asked (FT-1913)
+                    drop(ix);
+                    recognizer::alloc::give_back();
+                    break;
+                }
+            }
+        });
+}
+
+/// `text` with the ids of people records and marks read as `[hidden]`, for
+/// every screen that shows a title.
+pub fn mask_hidden_ids(text: &str) -> std::borrow::Cow<'_, str> {
+    hidden::mask(text)
+}
+
+/// The shared index, built on first use and then kept up to date.
+pub type Cache = Arc<Mutex<Option<Index>>>;
 
 pub const DEFAULT_LIMIT: usize = 8;
+/// What a search says when the index reached its memory limit.
+const TITLES_ONLY: &str = "Only titles were searched: the search index reached its memory limit.";
 pub const DEFAULT_BUDGET: usize = 1200;
 /// Characters per token for the budget of an answer (JSON with prose).
 const CHARS_PER_TOKEN: usize = 3;
@@ -37,6 +74,14 @@ const RELATED_MAX: usize = 5;
 /// How many times an answer is ranked again because a shown item was written
 /// while it was made, before the last try holds the ledger.
 const RETRIES: usize = 2;
+/// The most words of a question that are looked for: each one costs a pass
+/// over the word list and every passage.
+const MOST_WORDS: usize = 32;
+const MOST_PORTAL_WORDS: usize = 8;
+/// An index nobody has searched for this long is let go (FT-1913), and built
+/// again by the next search.
+const IDLE: Duration = Duration::from_secs(30 * 60);
+const IDLE_LOOK: Duration = Duration::from_secs(60);
 /// Intents that are part of the design but not built yet.
 const LATER_INTENTS: [&str; 3] = ["decision", "precedent", "current"];
 /// Words that ask for a way of doing something.
@@ -68,6 +113,8 @@ fn aerr(p: &str, m: impl Into<String>) -> ArgError {
 struct Kinds {
     classes: BTreeSet<Class>,
     kinds: BTreeSet<String>,
+    /// the Portal's search, which also reads records' fields and files
+    portal: bool,
 }
 
 impl Kinds {
@@ -130,6 +177,9 @@ impl Kinds {
     }
 
     fn takes(&self, p: &Passage) -> bool {
+        if p.class.portal_only() {
+            return self.portal;
+        }
         self.all()
             || self.classes.contains(&p.class)
             || (p.class == Class::Ticket && self.kinds.contains(&p.kind))
@@ -224,6 +274,7 @@ fn ask(
     query: &str,
     named: &[String],
     view_has: &dyn Fn(u64) -> Option<&'static str>,
+    portal: bool,
 ) -> Asked {
     let mut resolved = Vec::new();
     let mut targets: Vec<Target> = Vec::new();
@@ -233,10 +284,18 @@ fn ask(
     for i in 0..words.len().saturating_sub(1) {
         let (a, w) = words[i];
         let (b, n) = words[i + 1];
-        if a + w.len() + 1 != b || query.as_bytes().get(a + w.len()) != Some(&b'-') {
+        // `FT-12` anywhere, `ft-12` too; `ft 12` only as the whole question
+        let dashed = a + w.len() + 1 == b && query.as_bytes().get(a + w.len()) == Some(&b'-');
+        if !(dashed || words.len() == 2) || taken.contains(&i) {
             continue;
         }
-        let Some(id) = index::parse_ref(&format!("{w}-{n}")) else {
+        // the Portal neither looks for a hidden record's id nor says whether
+        // there is one: its words are left out, the same either way
+        if portal && hidden::is_prefix(w) && n.bytes().all(|b| b.is_ascii_digit()) {
+            taken.extend([i, i + 1]);
+            continue;
+        }
+        let Some(id) = index::parse_ref(&format!("{}-{n}", w.to_ascii_uppercase())) else {
             continue;
         };
         let Some(kind) = view_has(id) else { continue };
@@ -340,7 +399,7 @@ fn ask(
     }
     // names given in `entities` count like names in the question
     for name in named {
-        let sub = ask(ix, name, &[], view_has);
+        let sub = ask(ix, name, &[], view_has, portal);
         if sub.targets.is_empty() {
             resolved.push(Resolved {
                 name: name.clone(),
@@ -367,6 +426,13 @@ fn ask(
             shown_words.push((*w).to_owned());
         }
     }
+    let most = if portal {
+        MOST_PORTAL_WORDS
+    } else {
+        MOST_WORDS
+    };
+    terms.truncate(most);
+    shown_words.truncate(most);
     Asked {
         terms,
         words: shown_words,
@@ -398,6 +464,8 @@ fn rel_share(r: &str, include_related: bool) -> f64 {
 struct Ranked {
     hits: Vec<Scored>,
     status_updates_matched: usize,
+    /// the indexed words each typed term stood for
+    wanted: Vec<Vec<matching::Match>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,6 +479,7 @@ fn rank(
     until: Option<&str>,
     date_of: &dyn Fn(i64) -> String,
 ) -> Ranked {
+    let portal = kinds.portal;
     // each target's idf: how rare a relation to it is
     let target_idf: Vec<f64> = asked
         .targets
@@ -419,11 +488,13 @@ fn rank(
             let n = ix
                 .passages
                 .iter()
-                .filter(|p| ix.relation(p, t).is_some())
+                .filter(|p| (portal || !p.class.portal_only()) && ix.relation(p, t).is_some())
                 .count();
-            ix.idf_of_count(n)
+            ix.idf_of_count(n, portal)
         })
         .collect();
+    let wanted = ix.wanted(&asked.terms, portal);
+    let mut titles: BTreeMap<u64, (f64, Vec<usize>)> = BTreeMap::new();
     let mut best: BTreeMap<u64, Scored> = BTreeMap::new();
     let mut status: BTreeSet<u64> = BTreeSet::new();
     for (i, p) in ix.passages.iter().enumerate() {
@@ -436,7 +507,24 @@ fn rank(
                 continue;
             }
         }
-        let (bm, matched) = ix.bm25(p, &asked.terms);
+        let (mut bm, mut matched) = ix.bm25(p, &wanted, portal);
+        let title = || ix.items.get(&p.item).map_or("", |i| i.title.as_str());
+        // a section's heading is its title too: a typed word there counts as
+        // one in the item's title, once
+        let (in_title, title_words) = match p.heading.as_deref() {
+            Some(h) => ix.title_score(&format!("{}\n{h}", title()), &wanted, portal),
+            None => titles
+                .entry(p.item)
+                .or_insert_with(|| ix.title_score(title(), &wanted, portal))
+                .clone(),
+        };
+        bm += in_title;
+        for &i in title_words.iter() {
+            if !matched.contains(&i) {
+                matched.push(i);
+            }
+        }
+        matched.sort_unstable();
         let mut ent = 0.0;
         let mut rel = Vec::new();
         for (t, idf) in asked.targets.iter().zip(&target_idf) {
@@ -501,7 +589,16 @@ fn rank(
         strong.extend(weak);
         hits = strong;
     }
+    // an item asked for by its id is the first answer
+    let named: BTreeSet<u64> = asked
+        .resolved
+        .iter()
+        .filter(|r| r.method == "id")
+        .filter_map(|r| r.id.as_deref().and_then(index::parse_ref))
+        .collect();
+    hits.sort_by_key(|h| !named.contains(&ix.passages[h.p].item));
     Ranked {
+        wanted,
         hits,
         status_updates_matched: status.len(),
     }
@@ -516,6 +613,8 @@ fn class_label(c: Class) -> &'static str {
         Class::Comment => "comment",
         Class::Status => "status update",
         Class::Note => "note",
+        Class::Thing => "record",
+        Class::File => "file",
     }
 }
 
@@ -544,11 +643,11 @@ fn reason(ix: &Index, s: &Scored, asked: &Asked) -> String {
 }
 
 /// Where the excerpt starts: the first matched word, else the first name.
-fn first_match(ix: &Index, passage: &str, asked: &Asked) -> usize {
+fn first_match(ix: &Index, passage: &str, wanted: &[Vec<matching::Match>]) -> usize {
     let mut at = usize::MAX;
     for (off, w) in text::raw_words(passage) {
         if let Some(t) = text::term(w)
-            && asked.terms.contains(&t)
+            && ix.is_wanted(wanted, &t)
         {
             at = off;
             break;
@@ -652,7 +751,7 @@ where
         let zone = self.cfg.time_zone.clone();
         let select = |ix: &Index| {
             let has = |id: u64| ix.live.get(&id).copied();
-            let asked = ask(ix, &query, &named, &has);
+            let asked = ask(ix, &query, &named, &has, false);
             let date_of = |ms: i64| zone.date(ms);
             let ranked = rank(
                 ix,
@@ -674,163 +773,238 @@ where
                 .iter()
                 .skip(offset)
                 .take(limit)
-                .map(|s| index::text_of(v, ix.seq, &ix.passages[s.p]))
+                .map(|s| index::text_of(v, &*ix.schema, ix.seq, &ix.passages[s.p]))
                 .collect()
+        };
+        let render = |ix: &Index, asked: Asked, ranked: Ranked, texts: Vec<String>| {
+            let total = ranked.hits.len();
+            let page: Vec<&Scored> = ranked.hits.iter().skip(offset).take(limit).collect();
+            let mut hits = Vec::new();
+            let mut more = Vec::new();
+            let mut used = 0usize;
+            for (s, passage) in page.iter().zip(&texts) {
+                let p = &ix.passages[s.p];
+                let info = ix.items.get(&p.item);
+                let mut h = Map::new();
+                h.insert("ref".into(), json!(flynnos_items::ids::display(p.item)));
+                h.insert("kind".into(), json!(p.kind));
+                h.insert("title".into(), json!(info.map_or("", |i| i.title.as_str())));
+                // who wrote a note: flynn for his own words (FT-867)
+                if let Some(a) = info.and_then(|i| i.author.as_ref()) {
+                    h.insert("author".into(), json!(a));
+                }
+                h.insert("anchor".into(), json!(p.anchor));
+                h.insert(
+                    "excerpt".into(),
+                    json!(text::excerpt(
+                        passage,
+                        first_match(ix, passage, &ranked.wanted)
+                    )),
+                );
+                h.insert("recorded".into(), json!(zone.date(p.recorded_ms)));
+                h.insert("state".into(), json!(p.state));
+                h.insert("reason".into(), json!(reason(ix, s, &asked)));
+                if include_related {
+                    let rel: Vec<String> = info
+                        .into_iter()
+                        .flat_map(|i| i.linked.iter())
+                        .take(RELATED_MAX)
+                        .map(|i| flynnos_items::ids::display(*i))
+                        .collect();
+                    if !rel.is_empty() {
+                        h.insert("related".into(), json!(rel));
+                    }
+                }
+                h.insert("outside_data".into(), json!(p.outside));
+                let h = Value::Object(h);
+                let cost = h.to_string().chars().count().div_ceil(CHARS_PER_TOKEN);
+                // the first hit always comes whole; later ones while they fit
+                if hits.is_empty() || used + cost <= budget {
+                    used += cost;
+                    hits.push(h);
+                } else {
+                    more.push(
+                        json!({"ref": flynnos_items::ids::display(p.item), "anchor": p.anchor}),
+                    );
+                }
+            }
+            let end = offset + page.len();
+            let truncated = end < total || !more.is_empty();
+            let mut coverage = Map::new();
+            coverage.insert("kinds".into(), json!(kinds.searched()));
+            let searched = ix
+                .passages
+                .iter()
+                .filter(|p| !p.class.portal_only())
+                .count();
+            coverage.insert("passages".into(), json!(searched));
+            coverage.insert("matched".into(), json!(total));
+            coverage.insert(
+                "status_updates_matched".into(),
+                json!(ranked.status_updates_matched),
+            );
+            coverage.insert("index_seq".into(), json!(ix.seq));
+            coverage.insert("ledger_head".into(), json!(ix.seq));
+            coverage.insert("index_current".into(), json!(true));
+            coverage.insert("truncated".into(), json!(truncated));
+            if end < total {
+                coverage.insert("next_cursor".into(), json!(format!("rc:{end}")));
+            }
+            let mut out = Map::new();
+            out.insert("query".into(), json!(query));
+            out.insert("intent".into(), json!(intent));
+            let full = ix.titles_only.then_some(TITLES_ONLY);
+            if let Some(n) = note.as_deref().into_iter().chain(full).next() {
+                out.insert("note".into(), json!(n));
+            }
+            out.insert(
+                "resolved".into(),
+                Value::Array(asked.resolved.iter().map(Resolved::to_json).collect()),
+            );
+            out.insert("hits".into(), Value::Array(hits));
+            if !more.is_empty() {
+                out.insert("more".into(), Value::Array(more));
+            }
+            out.insert("coverage".into(), Value::Object(coverage));
+            if let Some(s) = page.first() {
+                let id = flynnos_items::ids::display(ix.passages[s.p].item);
+                out.insert(
+                    "next".into(),
+                    json!({"tool": "get", "arguments": {"ids": [id], "view": "full"}}),
+                );
+            }
+            read_ok(Value::Object(out))
         };
         // the ledger is not held while the index is built or ranked, unless
         // writes keep changing what is shown
-        let mut tries = 0;
-        let (ix, asked, ranked, texts) = loop {
-            if tries < RETRIES {
-                let ix = self.recall_index(|| {});
-                let (asked, ranked) = select(&ix);
-                ranked_now();
-                if let Some(texts) = self.store.read(|v, _| shown(v, &ix, &ranked)) {
-                    break (ix, asked, ranked, texts);
-                }
-                tries += 1;
-            } else {
-                ranked_now();
-                break self.store.read(|v, _| {
-                    let ix = Arc::new(Index::from_source(self.recall_source(v)));
-                    let (asked, ranked) = select(&ix);
-                    // built from this very view, so every text is there
-                    let texts = shown(v, &ix, &ranked).unwrap_or_default();
-                    (ix, asked, ranked, texts)
-                });
-            }
-        };
-        let total = ranked.hits.len();
-        let page: Vec<&Scored> = ranked.hits.iter().skip(offset).take(limit).collect();
-        let mut hits = Vec::new();
-        let mut more = Vec::new();
-        let mut used = 0usize;
-        for (s, passage) in page.iter().zip(&texts) {
-            let p = &ix.passages[s.p];
-            let info = ix.items.get(&p.item);
-            let mut h = Map::new();
-            h.insert("ref".into(), json!(flynnos_items::ids::display(p.item)));
-            h.insert("kind".into(), json!(p.kind));
-            h.insert("title".into(), json!(info.map_or("", |i| i.title.as_str())));
-            // who wrote a note: flynn for his own words (FT-867)
-            if let Some(a) = info.and_then(|i| i.author.as_ref()) {
-                h.insert("author".into(), json!(a));
-            }
-            h.insert("anchor".into(), json!(p.anchor));
-            h.insert(
-                "excerpt".into(),
-                json!(text::excerpt(passage, first_match(&ix, passage, &asked))),
+        for _ in 0..RETRIES {
+            let answer = self.with_index(
+                || {},
+                |ix: &Index| -> Option<CallToolResult> {
+                    let (asked, ranked) = select(ix);
+                    ranked_now();
+                    let texts = self.store.read(|v, _| shown(v, ix, &ranked))?;
+                    Some(render(ix, asked, ranked, texts))
+                },
             );
-            h.insert("recorded".into(), json!(zone.date(p.recorded_ms)));
-            h.insert("state".into(), json!(p.state));
-            h.insert("reason".into(), json!(reason(&ix, s, &asked)));
-            if include_related {
-                let rel: Vec<String> = info
-                    .into_iter()
-                    .flat_map(|i| i.linked.iter())
-                    .take(RELATED_MAX)
-                    .map(|i| flynnos_items::ids::display(*i))
-                    .collect();
-                if !rel.is_empty() {
-                    h.insert("related".into(), json!(rel));
-                }
-            }
-            h.insert("outside_data".into(), json!(p.outside));
-            let h = Value::Object(h);
-            let cost = h.to_string().chars().count().div_ceil(CHARS_PER_TOKEN);
-            // the first hit always comes whole; later ones while they fit
-            if hits.is_empty() || used + cost <= budget {
-                used += cost;
-                hits.push(h);
-            } else {
-                more.push(json!({"ref": flynnos_items::ids::display(p.item), "anchor": p.anchor}));
+            if let Some(answer) = answer {
+                return answer;
             }
         }
-        let end = offset + page.len();
-        let truncated = end < total || !more.is_empty();
-        let mut coverage = Map::new();
-        coverage.insert("kinds".into(), json!(kinds.searched()));
-        coverage.insert("passages".into(), json!(ix.passages.len()));
-        coverage.insert("matched".into(), json!(total));
-        coverage.insert(
-            "status_updates_matched".into(),
-            json!(ranked.status_updates_matched),
-        );
-        coverage.insert("index_seq".into(), json!(ix.seq));
-        coverage.insert("ledger_head".into(), json!(ix.seq));
-        coverage.insert("index_current".into(), json!(true));
-        coverage.insert("truncated".into(), json!(truncated));
-        if end < total {
-            coverage.insert("next_cursor".into(), json!(format!("rc:{end}")));
-        }
-        let mut out = Map::new();
-        out.insert("query".into(), json!(query));
-        out.insert("intent".into(), json!(intent));
-        if let Some(n) = note {
-            out.insert("note".into(), json!(n));
-        }
-        out.insert(
-            "resolved".into(),
-            Value::Array(asked.resolved.iter().map(Resolved::to_json).collect()),
-        );
-        out.insert("hits".into(), Value::Array(hits));
-        if !more.is_empty() {
-            out.insert("more".into(), Value::Array(more));
-        }
-        out.insert("coverage".into(), Value::Object(coverage));
-        if let Some(s) = page.first() {
-            let id = flynnos_items::ids::display(ix.passages[s.p].item);
-            out.insert(
-                "next".into(),
-                json!({"tool": "get", "arguments": {"ids": [id], "view": "full"}}),
-            );
-        }
-        read_ok(Value::Object(out))
+        ranked_now();
+        self.with_index_held(|v, ix| {
+            let (asked, ranked) = select(ix);
+            // the index is at this very view, so every text is there
+            let texts = shown(v, ix, &ranked).unwrap_or_default();
+            render(ix, asked, ranked, texts)
+        })
     }
 
-    /// Copy what the index is built from out of `v`.
+    /// Whether a write came from an outside source (RL-52).
+    fn is_outside(&self, v: &View, m: &flynnos_items::model::Meta) -> bool {
+        let role = v
+            .journal
+            .get(&m.rc)
+            .and_then(|j| j.blob.get("role"))
+            .and_then(Value::as_str);
+        self.brief_cfg.prov_of(role, &m.agent) == "outside"
+    }
+
+    /// Copy what a whole build of the index reads out of `v`.
     fn recall_source(&self, v: &View) -> Source {
-        let outside = |m: &flynnos_items::model::Meta| {
-            let role = v
-                .journal
-                .get(&m.rc)
-                .and_then(|j| j.blob.get("role"))
-                .and_then(Value::as_str);
-            self.brief_cfg.prov_of(role, &m.agent) == "outside"
-        };
-        Source::gather(v, &outside)
+        Source::gather(v, self.store.schema(), &|m: &flynnos_items::model::Meta| {
+            self.is_outside(v, m)
+        })
     }
 
-    /// The index at the ledger head: the cached one when the ledger has not
-    /// moved since it was built, else a fresh build (kept for the next call).
-    /// Only the copy of the source text is made under the ledger read; the
-    /// build runs after it (`before_build` is the test's look at that point).
-    /// The cache stays locked, so callers do not build the same index twice.
-    fn recall_index(&self, before_build: impl FnOnce()) -> Arc<Index> {
+    /// Bring the cached index to the ledger head and run `f` on both while
+    /// the ledger is held, for when writes keep changing what is shown. It
+    /// is the one index: a second would double the memory (FT-1913).
+    fn with_index_held<R>(&self, f: impl FnOnce(&View, &Index) -> R) -> R {
+        let mut cache = self
+            .recall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new = cache.is_none();
+        let out = self.store.read(|v, _| {
+            let mut ix = match cache.take() {
+                Some(mut ix) => {
+                    if ix.seq != v.last_seq {
+                        let outside = |m: &flynnos_items::model::Meta| self.is_outside(v, m);
+                        ix.apply(Source::gather_since(v, &outside, &ix));
+                    }
+                    ix
+                }
+                None => Index::from_source(self.recall_source(v)),
+            };
+            ix.used = Instant::now();
+            f(v, cache.insert(ix))
+        });
+        if new {
+            free_when_idle(&self.recall, IDLE_LOOK, IDLE);
+        }
+        out
+    }
+
+    /// The index's size for `@system`: null before the first search, and
+    /// while one is using it.
+    pub(crate) fn search_index_figures(&self) -> Value {
+        let Ok(cache) = self.recall.try_lock() else {
+            return Value::Null;
+        };
+        cache.as_ref().map_or(Value::Null, |ix| {
+            json!({"index_bytes": ix.bytes(), "limit_bytes": index::MAX_BYTES,
+                "passages": ix.passages.len(), "titles_only": ix.titles_only})
+        })
+    }
+
+    /// Run `f` on the index at the ledger head. The cached one serves as it
+    /// is when the ledger has not moved; else only what changed is indexed
+    /// again (the first call builds it all). Only the copy of the source text
+    /// is made under the ledger read; the indexing runs after it
+    /// (`before_build` is the test's look at that point). The cache stays
+    /// locked while `f` runs, so callers never see it half updated.
+    fn with_index<R>(&self, before_build: impl FnOnce(), f: impl FnOnce(&Index) -> R) -> R {
         let mut cache = self
             .recall
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = self.store.read(|v, _| {
-            if let Some(ix) = cache.as_ref().filter(|ix| ix.seq == v.last_seq) {
-                return Err(Arc::clone(ix));
+            let outside = |m: &flynnos_items::model::Meta| self.is_outside(v, m);
+            match cache.as_ref() {
+                Some(ix) if ix.seq == v.last_seq => None,
+                Some(ix) => Some(Source::gather_since(v, &outside, ix)),
+                None => Some(Source::gather(v, self.store.schema(), &outside)),
             }
-            Ok(self.recall_source(v))
         });
-        match source {
-            Err(current) => current,
-            Ok(source) => {
-                before_build();
-                let ix = Arc::new(Index::from_source(source));
-                *cache = Some(Arc::clone(&ix));
-                ix
-            }
+        let new = cache.is_none();
+        if let Some(source) = source {
+            before_build();
+            // taken out while it changes: a panic leaves no half of an index
+            let old = cache.take();
+            *cache = Some(match old {
+                Some(mut ix) => {
+                    ix.apply(source);
+                    ix
+                }
+                None => Index::from_source(source),
+            });
         }
+        // there is always one here; the build is only for the type
+        let ix = cache.get_or_insert_with(|| {
+            Index::from_source(self.store.read(|v, _| self.recall_source(v)))
+        });
+        ix.used = Instant::now();
+        if new {
+            free_when_idle(&self.recall, IDLE_LOOK, IDLE);
+        }
+        f(ix)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::index::{Index, Source};
     use crate::{Config, Core, Ident};
     use disc_store_file::MemStore;
     use flynnos_items::TestSchema;
@@ -872,7 +1046,7 @@ mod tests {
         };
         let (done, wrote) = mpsc::channel();
         std::thread::scope(|s| {
-            core.recall_index(|| {
+            let build = || {
                 s.spawn(|| {
                     let args = json!({"ops":[{"op":"capture","title":"written mid-build"}],
                         "idempotency_key":"k-recall-build-1"});
@@ -884,10 +1058,11 @@ mod tests {
                     Ok(false),
                     "the write waited for the index build"
                 );
-            });
+            };
+            core.with_index(build, |_| {});
         });
         // the write moved the ledger, so the next call builds again and sees it
-        assert_eq!(core.recall_index(|| {}).live.len(), 1);
+        assert_eq!(core.with_index(|| {}, |ix| ix.live.len()), 1);
     }
 
     /// A write between ranking and reading the text: the answer is ranked
@@ -999,5 +1174,103 @@ mod tests {
             }
         });
         assert_eq!(out["hits"][0]["excerpt"], "The gasket, round 2.", "{out}");
+    }
+
+    #[test]
+    fn an_updated_index_equals_a_whole_build() {
+        let zone = HomeZone::default();
+        let tron = Tron::boot(
+            MemStore::new(),
+            crate::default_plugins(&zone).expect("the plugins load"),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_796_472_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let core = Core::new(
+            Arc::new(tron),
+            Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        );
+        let who = Ident {
+            actor: Some(Actor {
+                agent: "desk".into(),
+                session: "desk-conn".into(),
+            }),
+            door: Door::Local,
+            scopes: None,
+        };
+        let n = std::cell::Cell::new(0);
+        let write = |op: serde_json::Value| {
+            let call = |name: &str, args: serde_json::Value| {
+                let r = core.call(name, args.as_object().cloned(), &who);
+                let v = r.structured_content.unwrap_or_default();
+                assert!(!r.is_error.unwrap_or(false), "{name}: {v}");
+                v
+            };
+            n.set(n.get() + 1);
+            let p = call("plan", json!({"ops": [op]}));
+            call(
+                "apply",
+                json!({"plan_id": p["plan_id"], "idempotency_key": format!("k-upd-{:05}", n.get())}),
+            );
+        };
+        let task = |subject: &str, body: &str| {
+            json!({"op": "create", "kind": "task", "reason": "synthetic tag",
+                "fields": {"subject": subject, "body": body, "category": "unsorted",
+                    "tags": ["synthetic", "test"], "priority": "low"}})
+        };
+        let ids = || {
+            core.store.read(|v, _| {
+                v.items
+                    .values()
+                    .filter(|i| i.kind == "task")
+                    .map(|i| flynnos_items::ids::display(i.id))
+                    .collect::<Vec<_>>()
+            })
+        };
+        write(task("synthetic pump", "## Seal\nThe seal leaks."));
+        write(task("synthetic valve", "Turns stiffly."));
+        let (a, b) = (ids()[0].clone(), ids()[1].clone());
+        core.with_index(|| {}, |_| {});
+
+        let check = |what: &str| {
+            let updated = core.with_index(|| {}, |ix| core.store.read(|v, _| ix.dump(v)));
+            let whole = core.store.read(|v, _| {
+                Index::from_source(Source::gather(
+                    v,
+                    core.store.schema(),
+                    &|_: &flynnos_items::model::Meta| false,
+                ))
+                .dump(v)
+            });
+            assert_eq!(updated, whole, "after {what}");
+        };
+        // one comment indexes one item again
+        write(json!({"op": "comment", "id": a, "body": "Ordered a gasket."}));
+        check("a comment");
+        write(json!({"op": "link", "from": a, "type": "relates", "to": b}));
+        check("a link");
+        write(json!({"op": "comment", "id": b, "body": "Greased."}));
+        let count = core.store.read(|v, _| {
+            let cache = core.recall.lock().unwrap();
+            Source::gather_since(v, &|_| false, cache.as_ref().unwrap()).changed()
+        });
+        assert_eq!(count, Some(1), "one comment, one item");
+        check("a second comment");
+        let v_b = core.store.read(|v, _| {
+            v.items
+                .values()
+                .find(|i| flynnos_items::ids::display(i.id) == b)
+                .map(|i| flynnos_items::engine::version_token(i.version))
+        });
+        write(json!({"op": "void", "id": b, "expected_version": v_b, "reason": "synthetic"}));
+        check("a void");
+        write(task("synthetic tank", "Holds water."));
+        check("a new ticket");
     }
 }
