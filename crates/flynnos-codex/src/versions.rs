@@ -234,10 +234,10 @@ pub fn diff(it: &ItemState, a: u32, b: u32) -> Option<Value> {
     Some(json!({"id": flynnos_items::ids::display(it.id), "from": a, "to": b, "changes": changes}))
 }
 
-/// Fields a rollback never touches: Flynn's own marks on the page (his
-/// review receipt, his pin and his star), not what the page says. Only he
-/// sets them (CDX-002, CDX-015), so a rollback leaves them as they are.
-pub const KEEP_ON_ROLLBACK: &[&str] = &["reviewed", "pinned", "favorite"];
+/// Fields a rollback never touches, because they are not what the page says:
+/// Flynn's own marks (his review receipt, his pin and his star; only he sets
+/// them, CDX-002, CDX-015) and the chosen cover picture.
+pub const KEEP_ON_ROLLBACK: &[&str] = &["reviewed", "pinned", "favorite", "cover"];
 
 /// Is this a `words` article (Flynn's verbatim words, CDX-011)?
 fn is_words(f: &FieldMap) -> bool {
