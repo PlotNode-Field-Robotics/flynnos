@@ -467,6 +467,9 @@ pub enum Line {
     },
     /// `r`: item shown.
     Shown { s: String, i: u64, v: u32, m: Seq },
+    /// `m`: the model the session says it is (RL-77), its own line so that
+    /// older lines and older readers are unaffected (they skip it).
+    Model { s: String, md: String },
     /// `x`: retraction state change.
     Retract {
         s: String,
@@ -515,7 +518,7 @@ impl Line {
             | Line::Fail { t, .. }
             | Line::Gate { t, .. }
             | Line::GateOn { t } => Some(*t),
-            Line::Shown { .. } | Line::Snap(_) => None,
+            Line::Shown { .. } | Line::Snap(_) | Line::Model { .. } => None,
         }
     }
 }
@@ -574,6 +577,11 @@ impl Line {
                 if *gate {
                     put(&mut m, "o", "g");
                 }
+            }
+            Line::Model { s, md } => {
+                put(&mut m, "k", "m");
+                put(&mut m, "s", s.as_str());
+                put(&mut m, "md", md.as_str());
             }
             Line::Shown { s, i, v, m: mk } => {
                 put(&mut m, "k", "r");
@@ -706,6 +714,10 @@ impl Line {
                 f: st("f"),
                 w: st("w"),
                 gate: st("o").as_deref() == Some("g"),
+            }),
+            "m" => Some(Line::Model {
+                s: st("s")?,
+                md: st("md")?,
             }),
             "r" => Some(Line::Shown {
                 s: st("s")?,
