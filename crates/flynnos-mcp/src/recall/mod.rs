@@ -866,7 +866,7 @@ where
             let ix = match cache.take() {
                 Some(mut ix) => {
                     if ix.seq != v.last_seq {
-                        let outside = |m: &flynnos_items::model::Meta| self.from_outside(v, m);
+                        let outside = |m: &flynnos_items::model::Meta| self.is_outside(v, m);
                         ix.apply(Source::gather_since(v, &outside, &ix));
                     }
                     ix
