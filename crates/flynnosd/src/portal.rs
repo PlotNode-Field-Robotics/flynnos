@@ -1124,6 +1124,63 @@ mod tests {
     /// real rules, goes away again by its record, and the refusals it shows
     /// carry a plain message.
     #[test]
+    fn an_asset_relates_to_an_asset_and_to_a_device_from_its_page() {
+        use flynnos_portal_api::{ItemAnswer, ItemSource};
+        let t = t("asset-links");
+        let pages = StoreItem::new(t.cmds.core.tron.reader());
+        let page = |id: &str| match pages.item(id) {
+            ItemAnswer::Found(v) => v,
+            ItemAnswer::NotFound => panic!("{id} has no page"),
+        };
+        let n = std::cell::Cell::new(0);
+        let send = |mode: &str, rest: Value| {
+            n.set(n.get() + 1);
+            let mut body = json!({"v": 1, "mode": mode, "reason": "links on the asset page",
+                "idempotency_key": format!("key-al-{:04}", n.get())});
+            for (k, v) in rest.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+            t.cmds.run_as("flynn", "portal:s-test-1", env)
+        };
+        let save = |op: Value| {
+            let p = send("plan", json!({"ops": [op]}));
+            assert_eq!(p.status, StatusCode::OK, "{op}: {}", p.body);
+            let r = send("apply", json!({"plan_id": p.body["plan_id"]}));
+            assert_eq!(r.status, StatusCode::OK, "{op}: {}", r.body);
+            r.body
+        };
+        let make = |kind: &str, name: &str| {
+            save(json!({"op": "create", "kind": kind, "fields": {"name": name}}))["created"][0]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let truck = make("asset", "Synthetic truck");
+        let trailer = make("asset", "Synthetic trailer");
+        let tracker = make("device", "synthetic-tracker");
+
+        let ends = page(&truck)["link_choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["ty"] == "relates")
+            .map(|c| c["ends"].clone())
+            .expect("an asset page offers relates");
+        assert_eq!(ends, json!(["FT", "CDX", "AS", "DV"]));
+
+        for far in [&trailer, &tracker] {
+            save(json!({"op": "link", "from": truck, "type": "relates", "to": far}));
+            let links = page(&truck)["links"].as_array().unwrap().clone();
+            assert_eq!(links.len(), 1, "{far}: {links:?}");
+            assert_eq!(links[0]["id"], json!(far));
+            assert_eq!(links[0]["removable"], true);
+            save(json!({"op": "unlink", "link": links[0]["link"]}));
+            assert_eq!(page(&truck)["links"], json!([]), "{far}");
+        }
+    }
+
+    #[test]
     fn a_person_adds_and_removes_every_offered_link_and_moves_a_ticket() {
         use flynnos_portal_api::{ItemAnswer, ItemSource};
         let t = t("links");
