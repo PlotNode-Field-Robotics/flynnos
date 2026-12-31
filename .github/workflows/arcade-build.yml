@@ -351,7 +351,7 @@ jobs:
           done
           if grep -q '^WantedBy=' "$u"; then echo "$u must not enable itself" >&2; exit 1; fi
           if grep -qE '^(User=root|ReadWritePaths=)' "$u"; then echo "$u must not run as root or widen its writable paths" >&2; exit 1; fi
-          for d in 'AGENT=forge' '--allow-tools find,plan,apply' '--allow-ops create,comment' '--join'; do
+          for d in 'AGENT=forge' '--allow-tools brief,find,plan,apply' '--allow-ops create,comment' '--join'; do
             n=$(grep -cF -- "$d" scripts/arcade-forge-morning.sh || true)
             if [ "$n" -lt 1 ]; then echo "scripts/arcade-forge-morning.sh lost its narrow door flag '$d'" >&2; exit 1; fi
           done
