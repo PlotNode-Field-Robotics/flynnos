@@ -786,7 +786,7 @@ pub(crate) fn ask(who: &Principal, op: &Value, path: &str) -> Result<Relayed, Ve
         c.problems.push(Problem::new(
             format!("{path}/form"),
             "not_supported",
-            "a form is not offered here: send ask_round without form and relay his answer",
+            "a form is switched off here: send ask_round without form and relay his answer",
         ));
     }
     let about = c.about(o.get("about"));
@@ -1074,7 +1074,6 @@ mod tests {
         let op = json!({"op": CONFIRM_OP, "to": "cm-1"});
         for who in [
             Principal::mcp("a", "s"),
-            Principal::mcp_form("a", "s"),
             Principal::web("a", "s"),
             Principal::human("p", "s"),
             Principal::cli("a", "s").as_owner(),
@@ -1086,15 +1085,5 @@ mod tests {
         // the person gets as far as the comment, which is not there
         let e = label_op(&Principal::web_human("p", "s"), &v, &op, "/ops/0").unwrap_err();
         assert_eq!(e.code, "invalid_argument");
-    }
-
-    #[test]
-    fn only_the_forms_write_gets_the_form_label_and_needs_no_words() {
-        let op = json!({"op": RELAY_OP, "about": "FT-1",
-            "qs": [{"n": 1, "q": "Keep it?", "rec": "yes"}],
-            "answers": [{"n": 1, "choice": "yes"}], "said_at": "2026-03-09T17:29"});
-        let r = relay(&Principal::mcp_form("a", "s"), &op, "/ops/0", |_| None).unwrap();
-        assert_eq!(r[0].said.as_ref().unwrap()["label"], FORM_YES);
-        assert!(relay(&Principal::mcp("a", "s"), &op, "/ops/0", |_| None).is_err());
     }
 }

@@ -33,5 +33,5 @@ A receipt that names the comment and the label. The comment is not edited; [@sai
 
 ## See also
 
-- [dispute_said](dispute_said.md): the other tap
-- [relay_answer](relay_answer.md): how the words got there
+- [dispute_said](../plan-op/dispute_said.md): the other tap
+- [relay_answer](../plan-op/relay_answer.md): how the words got there
