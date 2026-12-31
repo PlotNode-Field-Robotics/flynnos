@@ -12,6 +12,7 @@ The "yes, I said that" button on a line of what agents say he said. It labels on
 ## What it needs
 
 - `to`: the comment that keeps his words, like `cm-7`.
+- `hash`: what the Portal showed, as `GET /api/v1/said` gave it. A tap whose hash does not match the text is refused. The Portal refuses a yes without one.
 
 Send it to `apply` in `ops`, with no plan. Several `confirm_said` and `dispute_said` may go in one call, to settle a day at once; no other op may ride along.
 
