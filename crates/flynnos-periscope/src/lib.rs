@@ -1484,16 +1484,19 @@ struct WfList {
 }
 
 impl WfList {
-    /// The workflow `name`, whose run was created at `ran_ms`, is no longer
-    /// on GitHub: a whole list read since then has no such name, or has it
-    /// only as deleted. A list that may be cut short says nothing.
-    fn gone(&self, name: &str, ran_ms: i64) -> bool {
-        let mut of = self.items.iter().filter(|w| w.name == name).peekable();
+    /// The workflow of a run created at `ran_ms` is no longer on GitHub: a
+    /// whole, non-empty list read since then does not hold it, or holds it
+    /// only as deleted. It is told by its number `id`, because a run's shown
+    /// name may be its `run-name` or a name from before a rename; `name` is
+    /// for a colour saved without a number (0). In doubt: not gone.
+    fn gone(&self, id: u64, name: &str, ran_ms: i64) -> bool {
+        let its = |w: &&Wf| {
+            if id == 0 { w.name == name } else { w.id == id }
+        };
         self.read_ms >= ran_ms
-            && match of.peek() {
-                None => self.complete,
-                Some(_) => of.all(|w| w.state == "deleted"),
-            }
+            && self.complete
+            && !self.items.is_empty()
+            && self.items.iter().filter(its).all(|w| w.state == "deleted")
     }
 
     fn standing(&self, name: &str) -> Standing {
@@ -1740,6 +1743,8 @@ struct Colour {
     /// created.
     run: u64,
     created_ms: i64,
+    /// GitHub's number of the workflow; 0 in a state saved without it.
+    workflow_id: u64,
 }
 
 /// The watcher: projection, events and what it has already reported.
@@ -2117,7 +2122,7 @@ impl Periscope {
         let prefix = format!("{}\u{1f}", cfg.repo);
         self.main.retain(|k, c| {
             k.strip_prefix(&prefix)
-                .is_none_or(|wf| !list.gone(wf, c.created_ms))
+                .is_none_or(|wf| !list.gone(c.workflow_id, wf, c.created_ms))
         });
     }
 
@@ -2392,7 +2397,7 @@ impl Periscope {
             if self
                 .wfs
                 .get(&cfg.repo)
-                .is_some_and(|l| l.gone(wf, run.created_ms))
+                .is_some_and(|l| l.gone(run.workflow_id, wf, run.created_ms))
             {
                 self.main.remove(&k);
                 continue;
@@ -2417,6 +2422,7 @@ impl Periscope {
                     at_ms: now_ms,
                     run: run.id,
                     created_ms: run.created_ms,
+                    workflow_id: run.workflow_id,
                 },
             );
             let kind = match (was.map(|c| c.red), is_red) {
@@ -3101,7 +3107,7 @@ impl Periscope {
             .iter()
             .map(|(k, c)| {
                 let v = json!({"red": c.red, "at": c.at_ms, "run": c.run,
-                               "created": c.created_ms});
+                               "created": c.created_ms, "workflow_id": c.workflow_id});
                 (k.clone(), v)
             })
             .collect();
@@ -3167,6 +3173,7 @@ impl Periscope {
                         at_ms,
                         run: c["run"].as_u64().unwrap_or(0),
                         created_ms: c["created"].as_i64().unwrap_or(0),
+                        workflow_id: c["workflow_id"].as_u64().unwrap_or(0),
                     },
                 );
             }
