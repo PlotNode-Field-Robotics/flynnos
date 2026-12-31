@@ -12,6 +12,9 @@
 //! * `GET /api/v1/kora/unexplained` (FT-1360): per device, the error lines no
 //!   playbook explains (count, first and last seen, a sample, what a full
 //!   table dropped); Critical first. They are not incidents.
+//! * `POST /api/v1/kora/snooze` with `{"incident","hours"}`: stop phone
+//!   notices about an incident's problem for `hours` (0: tell me again;
+//!   absent: until it clears). Nothing on any device changes.
 //! * `POST /api/v1/kora/score` with `{"ns","target","verdict","note","occurrence"}`:
 //!   `occurrence` is the one the page showed (a row's `occurrence`, 0 when it
 //!   has none, or one of its `earlier_scores`; FT-1402); without it, a row
@@ -55,6 +58,11 @@ pub trait KoraSource: Send + Sync + 'static {
         by: &str,
         occurrence: Option<i64>,
     ) -> Result<Value, String>;
+    /// Stop (or with 0 hours, resume) phone notices about an incident's
+    /// problem.
+    fn snooze(&self, _incident: &str, _hours: Option<u32>) -> Result<Value, String> {
+        Err("there are no phone notices here".into())
+    }
 }
 
 const VIEWS: [&str; 6] = [
@@ -225,6 +233,47 @@ pub(crate) async fn score(State(s): State<ApiState>, req: Request) -> Response {
                 .unwrap_or_else(|_| internal())
             }
         }
+    };
+    crate::gate::with_cookie(r, &access)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnoozeBody {
+    incident: String,
+    #[serde(default)]
+    hours: Option<u32>,
+}
+
+/// `POST /api/v1/kora/snooze`.
+pub(crate) async fn snooze(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return crate::routes::gated_unknown(State(s), req).await;
+    }
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(src) = s.kora.clone() else {
+        return crate::gate::with_cookie(not_impl(), &access);
+    };
+    let bad = |m: String| {
+        reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_request", "message": m}),
+        )
+    };
+    let body = axum::body::to_bytes(req.into_body(), MAX_BODY).await;
+    let r = match body.map(|b| serde_json::from_slice::<SnoozeBody>(&b)) {
+        Err(_) => bad("the body is too large".into()),
+        Ok(Err(e)) => bad(format!("not a snooze: {e}")),
+        Ok(Ok(b)) if !value_ok(&b.incident) => bad("incident is an incident id".into()),
+        Ok(Ok(b)) => tokio::task::spawn_blocking(move || match src.snooze(&b.incident, b.hours) {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => bad(e),
+        })
+        .await
+        .unwrap_or_else(|_| internal()),
     };
     crate::gate::with_cookie(r, &access)
 }

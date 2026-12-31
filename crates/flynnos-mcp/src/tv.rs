@@ -93,15 +93,17 @@ fn last_shown(
         .filter(|d| done.contains(&d.no))
         .max_by_key(|d| (d.meta.t, d.no))
         .map(|d| {
-            let what = d
-                .full_rec(ledger)
-                .args
-                .as_ref()
-                .and_then(|a| a["command"].as_str())
-                .unwrap_or(&d.rec.action)
-                .chars()
-                .take(120)
-                .collect();
+            let what = match d.full_rec(ledger) {
+                Ok(r) => r
+                    .args
+                    .as_ref()
+                    .and_then(|a| a["command"].as_str())
+                    .unwrap_or(&d.rec.action)
+                    .chars()
+                    .take(120)
+                    .collect(),
+                Err(e) => e.to_string(),
+            };
             (what, d.meta.t)
         })
 }

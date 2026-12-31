@@ -485,6 +485,11 @@ impl flynnos_portal_api::KoraSource for PortalKora {
             .mark_shown(ns, target, v, note, by, occurrence, now_ms())?;
         serde_json::to_value(m).map_err(|e| e.to_string())
     }
+
+    fn snooze(&self, incident: &str, hours: Option<u32>) -> Result<Value, String> {
+        let until = self.0.phone_snooze(incident, hours, now_ms())?;
+        Ok(json!({"incident": incident, "snoozed_until": (hours != Some(0)).then_some(until)}))
+    }
 }
 
 /// The owner socket's `kora` request: `keys`, `accept`, `refuse`, `revoke`.

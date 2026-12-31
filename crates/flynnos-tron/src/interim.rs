@@ -25,6 +25,7 @@ pub use devices::{DeviceApplyErr, DeviceApplyOk, DeviceOutcome, DevicePlanOut, S
 use crate::Tron;
 use crate::core::{self, Decision, KeyState as Key};
 use crate::principal::{Principal, Role};
+use crate::said::{self, Relayed};
 use flynnos_items::canon::hash_value;
 use flynnos_items::model::{JournalRec, View};
 use flynnos_items::plan::{Op, Planned, Presented, Refused};
@@ -80,6 +81,8 @@ pub(crate) struct PlanRec {
     /// comments written in the same batch (FT-467), and where each sat
     comments: Vec<(u64, String)>,
     comment_paths: Vec<String>,
+    /// the `relay_answer`s among `comments`, by their place there
+    relayed: Vec<(usize, Relayed)>,
     expires_ms: i64,
     /// creation order ([`Interim::next_made`]), what a full table trims by
     made: u64,
@@ -105,6 +108,8 @@ struct Expanded {
     comment_each: bool,
     /// the request ops that stand for several ops (`add_asset`)
     added: Vec<String>,
+    /// the `relay_answer`s among `comments`, by their place there
+    relayed: Vec<(usize, Relayed)>,
 }
 
 pub(crate) enum KeyState {
@@ -557,6 +562,7 @@ where
         // role and channel as an apply records them: the Portal reads who wrote
         // a comment (Flynn, agent, outside) from these, never from the writer
         let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item, "role": who.role().as_str(), "channel": who.channel().as_str()});
+        said::record(&mut blob, who, &[(item, body.to_owned())], &[]);
         crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
@@ -572,7 +578,7 @@ where
         list: &[(u64, String)],
         key: &str,
     ) -> Result<Done<Committed>, Failure> {
-        self.comment_many_h(who, list, key, None)
+        self.comment_many_h(who, list, key, None, &[])
     }
 
     /// `comment_many`; `hash_of` names the whole request when these comments
@@ -583,6 +589,7 @@ where
         list: &[(u64, String)],
         key: &str,
         hash_of: Option<&Value>,
+        relayed: &[(usize, Relayed)],
     ) -> Result<Done<Committed>, Failure> {
         let ids: Vec<u64> = list.iter().map(|(i, _)| *i).collect();
         self.refuse_marks(who, &ids)?;
@@ -596,6 +603,7 @@ where
             return Ok(d);
         }
         let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>(), "role": who.role().as_str(), "channel": who.channel().as_str()});
+        said::record(&mut blob, who, list, relayed);
         crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
@@ -1083,6 +1091,7 @@ where
             comment_paths,
             comment_each,
             added,
+            relayed,
         } = match self.expand(who, ops, &mut left) {
             Ok(x) => x,
             Err(r) => {
@@ -1200,6 +1209,7 @@ where
                     .collect(),
                 comments,
                 comment_paths,
+                relayed,
                 expires_ms: now + PLAN_TTL_MS,
                 made,
             },
@@ -1398,6 +1408,7 @@ where
                     .collect::<Map<_, _>>(),
             );
         }
+        said::record(&mut blob, who, &rec.comments, &rec.relayed);
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let reasons = &rec.reasons;
@@ -1522,9 +1533,7 @@ where
         let Some(list) = ops.as_array() else {
             return false;
         };
-        let mut core = list
-            .iter()
-            .filter(|o| o.get("op").and_then(Value::as_str) != Some("comment"));
+        let mut core = list.iter().filter(|o| !said::is_comment_op(o));
         let (Some(o), None) = (core.next(), core.next()) else {
             return false;
         };
@@ -1600,7 +1609,7 @@ where
                 None => return first,
             }
         }
-        let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
+        let is_comment = said::is_comment_op;
         let kept: Vec<Value> = list
             .iter()
             .enumerate()
@@ -1666,7 +1675,7 @@ where
                 "send the mark_seen ops alone: {\"ops\":[{\"op\":\"mark_seen\",\"ids\":[\"FT-3\"]}]}",
             ));
         }
-        let is_comment = |o: &Value| o.get("op").and_then(Value::as_str) == Some("comment");
+        let is_comment = said::is_comment_op;
         // only comments: their own append-only batch, as before; comments
         // beside merge-safe ops ride in the ops' batch (FT-467)
         if list.iter().all(is_comment) {
@@ -1691,7 +1700,7 @@ where
             let name = o.get("op").and_then(Value::as_str).unwrap_or("");
             let has = |k: &str| o.get(k).is_some();
             let ok = match name {
-                "capture" | "create" | "comment" => true,
+                "capture" | "create" | "comment" | said::RELAY_OP => true,
                 "add_asset" => adding,
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
                 // a link takes no version: it commutes with other writers
@@ -1747,12 +1756,7 @@ where
                     )
                 } else if !has("id") || !has("expected_version") {
                     Some("an inline update, close or reopen needs id and expected_version")
-                } else if list
-                    .iter()
-                    .filter(|x| x.get("op").and_then(Value::as_str) != Some("comment"))
-                    .count()
-                    > 1
-                {
+                } else if list.iter().filter(|x| !is_comment(x)).count() > 1 {
                     Some(
                         "an inline update, close or reopen is the only op of the call (comments may ride along)",
                     )
@@ -1805,6 +1809,7 @@ where
             comments,
             comment_paths,
             added,
+            relayed,
             ..
         } = self
             .expand(who, ops, &mut None)
@@ -1939,6 +1944,7 @@ where
                     .collect::<Map<_, _>>(),
             );
         }
+        said::record(&mut blob, who, &comments, &relayed);
         let rules = self.plugins.rules();
         match self.writer.commit_with_comments(
             &actor,
@@ -1979,8 +1985,20 @@ where
     ) -> Result<Done<ApplyOk>, ApplyErr> {
         let mut problems = Vec::new();
         let mut out: Vec<(u64, String)> = Vec::new();
+        let mut relayed = Vec::new();
         for (i, o) in list.iter().enumerate() {
-            match self.comment_op(o, &format!("/ops/{i}")) {
+            let path = format!("/ops/{i}");
+            if o.get("op").and_then(Value::as_str) == Some(said::RELAY_OP) {
+                match self.relay_op(who, o, &path) {
+                    Ok((c, r)) => {
+                        relayed.push((out.len(), r));
+                        out.push(c);
+                    }
+                    Err(p) => problems.extend(p),
+                }
+                continue;
+            }
+            match self.comment_op(o, &path) {
                 Ok(c) => out.push(c),
                 Err(p) => problems.push(p),
             }
@@ -1991,7 +2009,11 @@ where
                 ..Default::default()
             }));
         }
-        match self.comment_many_h(who, &out, key, hash_of) {
+        // a relay_answer's text does not hold all it was sent, so its key
+        // stands for the ops themselves
+        let ops = Value::Array(list.to_vec());
+        let hash_of = hash_of.or_else(|| (!relayed.is_empty()).then_some(&ops));
+        match self.comment_many_h(who, &out, key, hash_of, &relayed) {
             Ok(Done::Applied(c)) => Ok(Done::Applied(ApplyOk {
                 committed: c,
                 ops: out.len(),
@@ -2014,6 +2036,23 @@ where
                 presented: None,
             }),
         }
+    }
+
+    /// One `relay_answer` at `path`: the comment it is written as, and what
+    /// its receipt keeps.
+    fn relay_op(
+        &self,
+        who: &Principal,
+        o: &Value,
+        path: &str,
+    ) -> Result<((u64, String), Relayed), Vec<Problem>> {
+        let r = said::relay(who, o, path)?;
+        let c = self.comment_op(&r.comment, path).map_err(|mut p| {
+            // the comment's `id` is this op's `about`
+            p.path = p.path.replace("/id", "/about");
+            vec![p]
+        })?;
+        Ok((c, r))
     }
 
     /// One `comment` op (`{op, id, body}`) at `path`: the item it names and
@@ -2276,10 +2315,12 @@ where
                 comment_paths: Vec::new(),
                 comment_each: false,
                 added: Vec::new(),
+                relayed: Vec::new(),
             });
         };
         let mut comments = Vec::new();
         let mut comment_paths = Vec::new();
+        let mut relayed = Vec::new();
         let mut taken_out = false;
         let mut any_comment_each = false;
         let schema = &**self.plugins.schema();
@@ -2415,7 +2456,7 @@ where
                     .and_then(|t| t.get("op"))
                     .and_then(Value::as_str)
                     == Some("comment");
-            if name == "comment" || comment_each {
+            if name == "comment" || name == said::RELAY_OP || comment_each {
                 taken_out = true;
                 any_comment_each |= comment_each;
                 if reasons.remove(&i).is_some() {
@@ -2444,6 +2485,17 @@ where
                 } else {
                     vec![(op, path.clone())]
                 };
+                if name == said::RELAY_OP {
+                    match self.relay_op(who, &copies[0].0, &path) {
+                        Ok((c, r)) => {
+                            relayed.push((comments.len(), r));
+                            comments.push(c);
+                            comment_paths.push(path);
+                        }
+                        Err(p) => problems.extend(p),
+                    }
+                    continue;
+                }
                 for (o, at) in copies {
                     match self.comment_op(&o, &at) {
                         Ok(c) => {
@@ -2703,6 +2755,7 @@ where
                 comments,
                 comment_paths,
                 comment_each: any_comment_each,
+                relayed,
             })
         } else {
             let lead = (!conflicts.is_empty() && problems.iter().all(|p| p.code == "conflict"))
