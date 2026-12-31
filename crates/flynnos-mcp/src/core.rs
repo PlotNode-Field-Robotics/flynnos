@@ -219,6 +219,8 @@ pub struct Core<S: disc::Store> {
     pub(crate) recall: crate::recall::Cache,
     /// Refused plans kept for `fix_draft` (FT-1643); shared like `recall`.
     pub(crate) drafts: crate::drafts::Drafts,
+    /// The day-file journal ([`Core::with_journal`]); keeps nothing unless set.
+    pub journal: Arc<dyn crate::journal::Journal>,
 }
 
 /// Counts one call in flight until dropped.
@@ -362,6 +364,7 @@ where
             show: None,
             recall: Default::default(),
             drafts: Default::default(),
+            journal: Arc::new(crate::journal::NoJournal),
         }
     }
 
@@ -401,7 +404,14 @@ where
             show: self.show.clone(),
             recall: Arc::clone(&self.recall),
             drafts: Arc::clone(&self.drafts),
+            journal: Arc::clone(&self.journal),
         }
+    }
+
+    /// Keep the journal of refusals and advice here.
+    pub fn with_journal(mut self, journal: Arc<dyn crate::journal::Journal>) -> Self {
+        self.journal = journal;
+        self
     }
 
     /// Let `get` with `show: true` leave "Show me" requests in the service's
@@ -592,10 +602,13 @@ where
             .as_ref()
             .map(|m| result::named_ids(m, 5))
             .unwrap_or_default();
+        let started = std::time::Instant::now();
         let r = self.dispatch_inner(name, args, who, &mut note);
         let r = result::refine(name, &named, r);
         let session = note.session.clone().or_else(|| note.handle.clone());
         self.log_refused(name, who, &r, session.as_deref());
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        crate::journal::after_call(self, name, &named, &r, &note, ms);
         (r, note)
     }
 
@@ -1283,6 +1296,27 @@ where
                 let mut f = self.store.read(|v, _| {
                     crate::said::read(v, id, max_bytes, |i| id_str(self, v, i), |t| self.local(t))
                 })?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            "@now" => {
+                let mut f = crate::now::registry(self, who, max_bytes);
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            _ if id == "@session" || id.starts_with("@session/") => {
+                let mut f = crate::session_sheet::registry(self, id, who, max_bytes)?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
+            _ if id == "@status" || id.starts_with("@status/") => {
+                let mut f = crate::status_draw::registry(self, id, max_bytes)?;
                 if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
                     m.retain(|k, _| l.iter().any(|x| x == k));
                 }

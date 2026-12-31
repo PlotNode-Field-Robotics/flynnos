@@ -78,7 +78,7 @@ where
         } else {
             Principal::mcp(a.agent.clone(), a.session.clone())
         };
-        p.with_model(self.claimed_model(a))
+        crate::session_card::dress(self, a, p.with_model(self.claimed_model(a)))
     }
 
     fn ledger(c: &Committed) -> Value {
@@ -837,7 +837,10 @@ where
             },
             None => None,
         };
-        let who = self.principal(&actor);
+        let who = match crate::claim_scope::dress(self, args, self.principal(&actor)) {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
         let note = args.get("note");
         if let Some(n) = renew_no {
             return match self.tron.renew(
@@ -903,6 +906,7 @@ where
                     }
                     (gens, rows, took)
                 });
+                let claimed: Vec<u64> = g.items.iter().map(|(i, _)| *i).collect();
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
@@ -930,11 +934,14 @@ where
                         names.join(", ")
                     )
                 };
+                let scope_text =
+                    crate::claim_scope::answer(self, args, &actor, &claimed, &mut data)
+                        .map_or_else(String::new, |line| format!("\n{line}"));
                 write_done(
                     mws,
                     data,
                     &format!(
-                        "Applied: claimed {} as cl-{} for {} s.{took_text}\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
+                        "Applied: claimed {} as cl-{} for {} s.{took_text}{scope_text}\nKeep the token; the same call with the same idempotency_key returns it again while the lease is live.\nSend the call again only with the same idempotency_key {key:?}.",
                         gens.keys().cloned().collect::<Vec<_>>().join(", "),
                         g.claim,
                         ttl_ms / 1000
@@ -996,8 +1003,14 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
+        let mut args = args.clone();
+        let by = match crate::wait::dress(self, &mut args, self.principal(&actor)) {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
+        let args = &args;
         if args.get("claims").is_some() {
-            return self.release_batch(args, &actor);
+            return self.release_batch(args, &actor, &by);
         }
         if args.get("claim").is_none() {
             return arg_refused(
@@ -1026,13 +1039,10 @@ where
             Ok(r) => r,
             Err(r) => return r,
         };
-        match self.tron.release(
-            &self.principal(&actor),
-            n,
-            args["token"].as_str(),
-            reason.as_deref(),
-            &key,
-        ) {
+        match self
+            .tron
+            .release(&by, n, args["token"].as_str(), reason.as_deref(), &key)
+        {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -1186,7 +1196,7 @@ where
     }
 
     /// Many claims, one DISC batch, one key: all or nothing.
-    fn release_batch(&self, args: &Value, actor: &Actor) -> CallToolResult {
+    fn release_batch(&self, args: &Value, actor: &Actor, by: &Principal) -> CallToolResult {
         let op = "release";
         if args.get("claim").is_some() || args.get("token").is_some() {
             return arg_refused(
@@ -1232,10 +1242,7 @@ where
                 .filter(|n| v.claims.get(n).is_some_and(|c| c.released))
                 .collect()
         });
-        match self
-            .tron
-            .release_many(&self.principal(actor), &list, reason.as_deref(), &key)
-        {
+        match self.tron.release_many(by, &list, reason.as_deref(), &key) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -1448,6 +1455,10 @@ where
         });
         if mws["object"].is_null() {
             mws.as_object_mut().map(|m| m.remove("object"));
+        }
+        let mut data = data;
+        if op == "apply" {
+            crate::work_order::answer(self, rc, &mut data);
         }
         write_done(mws, data, &text, false)
     }
@@ -1823,6 +1834,18 @@ where
             }
             Err(e) => return arg_refused(self.def(op), &e),
         };
+        let mut by = self.principal(&actor);
+        let filled;
+        let args = match crate::work_order::fill(self, &args["ops"], &actor, None, &mut by) {
+            Err(r) => return *r,
+            Ok(None) => args,
+            Ok(Some(ops)) => {
+                let mut a = args.clone();
+                a["ops"] = ops;
+                filled = a;
+                &filled
+            }
+        };
         if flynnos_tron::Tron::<S>::is_device_batch(&args["ops"]) {
             let r = self.plan_device_ops(&args["ops"], who, &self.principal(&actor));
             return self.gate_after_plan(who, note, r, Vec::new());
@@ -1835,10 +1858,7 @@ where
             let r = self.plan_kora_ops(&args["ops"], who, &actor);
             return self.gate_after_plan(who, note, r, Vec::new());
         }
-        match self
-            .tron
-            .plan(&self.principal(&actor), &args["ops"], presented.clone())
-        {
+        match self.tron.plan(&by, &args["ops"], presented.clone()) {
             Err(r) => {
                 let by = self.principal(&actor);
                 let r = self.plan_refused(r, &args["ops"], presented.as_ref(), Some(&actor));
@@ -1885,6 +1905,8 @@ where
                 if omitted > 0 {
                     out["preview_omitted"] = json!({"no_change_rows": omitted, "send": "preview:\"full\" lists every row"});
                 }
+                let session = note.session.as_deref();
+                crate::advice::for_plan(self, who, session, &args["ops"], &targets, &mut out);
                 self.gate_after_plan(who, note, crate::result::read_ok(out), targets)
             }
         }
@@ -2232,6 +2254,21 @@ where
         if inline.is_none() && crate::kora_score::is_plan_id(pid) {
             return self.apply_kora_plan(pid, &key, args["expect_rows"].as_u64(), who, &actor);
         }
+        let mut by = if form_answered {
+            let form = Principal::mcp_form(actor.agent.clone(), actor.session.clone())
+                .with_model(self.claimed_model(&actor));
+            crate::session_card::dress(self, &actor, form)
+        } else {
+            self.principal(&actor)
+        };
+        let filled = match inline {
+            Some(ops) => match crate::work_order::fill(self, ops, &actor, Some(&key), &mut by) {
+                Ok(f) => f,
+                Err(r) => return *r,
+            },
+            None => None,
+        };
+        let inline = filled.as_ref().or(inline);
         let n = if inline.is_some() {
             Some(0)
         } else {
@@ -2267,18 +2304,10 @@ where
             None => self.tron.step_up_ops(&self.principal(&actor), n),
         };
         let result = match inline {
-            Some(ops) => self.tron.apply_inline_claimed(
-                &if form_answered {
-                    Principal::mcp_form(actor.agent.clone(), actor.session.clone())
-                        .with_model(self.claimed_model(&actor))
-                } else {
-                    self.principal(&actor)
-                },
-                ops,
-                &key,
-                inline_claim.clone(),
-            ),
-            None => self.tron.apply(&self.principal(&actor), n, &key),
+            Some(ops) => self
+                .tron
+                .apply_inline_claimed(&by, ops, &key, inline_claim.clone()),
+            None => self.tron.apply(&by, n, &key),
         };
         let done = match result {
             Err(ApplyErr::Refused(r)) => {
@@ -2592,6 +2621,7 @@ where
                     data["undo"] = h;
                 }
                 put_links(&mut data, &linked);
+                crate::work_order::answer(self, c.no, &mut data);
                 // the plan's would_assign ids were advisory: say which moved
                 let moved: Vec<Value> = done
                     .would_assign

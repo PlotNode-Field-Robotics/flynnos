@@ -21,6 +21,7 @@ Send `claim`, or `claims`, not both.
 - `disposition` (required, FT-1129; Bosun, so no work is dropped): how you leave the work, one of `done`, `waiting`, `blocked`, `yielded`. A release without it is refused, and the refusal names the four values and shows an example call. The schema lists the same values the server checks (FT-1205). It is written in front of the reason (`[waiting] ...`) in the history, and the brief shows your own recent releases under `you` as `type: released` rows with `disposition` and `reason`.
 - `reason`: 1 to 500 characters, kept on the ledger with the release and shown with it in each item's [history](../mcp-tool/history.md). With a `disposition` at most 480.
 `waiting` needs a wake note in the `reason`: `WAKE: <condition> -> <next step>`. `blocked` and `yielded` need a `reason` that says what is left and what comes next. The tool's schema lists the four values.
+- `wake`: a typed wait, `{on, ref, then, by}`. Not built yet: a release that sends it is refused as `not_supported` and the lease is kept. Write `WAKE:` in `reason`.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated.
 
@@ -33,6 +34,7 @@ The write result and `receipt` as in [apply](../mcp-tool/apply.md). A batch also
 Nothing is written.
 
 - `claim_not_found`: no such claim.
+- `not_supported`: you sent `wake`, which is not built yet.
 - `not_permitted`: the token is missing or wrong (a problem at `/token`, or at `/claims/<i>` in a batch). If the claim is yours, `legal_next` says how to fix it: send the token again, get a lost token back by sending your claim call again with its key, or let the lease run out. Only the owner can release without it.
 - `illegal_state`: it is already released.
 - `invalid_argument`: no `disposition` (`legal_next` lists done, waiting, blocked and yielded), neither `claim` nor `claims`, both, a claim id that does not look like `cl-3`, a `disposition` that is not one of the four, or a `waiting`, `blocked` or `yielded` release without the reason it needs (`waiting` without `WAKE:`).

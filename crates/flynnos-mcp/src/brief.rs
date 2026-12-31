@@ -862,6 +862,9 @@ where
     }
 
     pub(crate) fn brief(&self, args: &Value, who: &Ident, handle: Option<&str>) -> CallToolResult {
+        if let Some(r) = crate::wake_pack::try_pack(self, args, who, handle) {
+            return r;
+        }
         // FT-1650: `mode` is checked against the schema ("session" only)
         if args.get("mode").is_some() {
             return self.session_brief(args, who, handle);
