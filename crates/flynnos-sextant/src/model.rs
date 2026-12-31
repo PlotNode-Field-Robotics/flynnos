@@ -78,6 +78,9 @@ pub struct Session {
     pub wake: Option<String>,
     /// The SSH key fingerprint it signed in with (Stage 6), when known.
     pub key_fp: Option<String>,
+    /// The model the session's agent says it is (RL-77). Self-reported: a
+    /// claim, never checked.
+    pub model: Option<String>,
     pub briefs: u32,
     pub calls: u32,
     pub writes: u32,
@@ -191,6 +194,8 @@ pub struct Retraction {
     pub acked_ms: Option<i64>,
 }
 
+// `Ok` is 248 bytes, the next variant 24; returned by `resolve` once per call and matched at once, never stored
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolved {
     Ok(Session),

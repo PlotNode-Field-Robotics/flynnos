@@ -53,10 +53,11 @@ where
 
     /// Write how change `no` ended. `ok` is `None` when nobody knows.
     pub fn sent_outcome(&self, who: &Principal, no: u64, ok: Option<bool>, summary: &str) {
-        let Some(mut rec) = self
-            .reader
-            .read(|v, _| v.device_actions.get(&no).map(|d| d.rec.clone()))
-        else {
+        let Some(mut rec) = self.reader.read_chain(|v, s| {
+            v.device_actions
+                .get(&no)
+                .map(|d| d.full_rec(s).into_owned())
+        }) else {
             return;
         };
         rec.phase = "outcome".into();
