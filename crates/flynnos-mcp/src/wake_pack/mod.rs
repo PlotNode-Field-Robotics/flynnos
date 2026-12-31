@@ -33,6 +33,15 @@
 //! rules, in full), `work` (the job and its done-lines), `next`, `as_of`,
 //! `retractions` and `reconcile`. `withdrawn` loses rows but is never
 //! dropped. A pack still over the budget says so in `over_budget`.
+//!
+//! # Coming back
+//!
+//! After `lost_context`, or on taking over, what an earlier brief delivered is
+//! gone from the reader: unless the call names `since`, `since` and
+//! `withdrawn` start again at the order, and `said` at the beginning.
+//!
+//! A voided order is answered with no parts: `card.voided` says who and when,
+//! and `next` says to stop.
 
 mod desk;
 mod rules_scope;
@@ -53,7 +62,7 @@ use crate::scope::{Scope, scope_of};
 use crate::validate::ArgError;
 use flynnos_items::canon::sha256_hex;
 use flynnos_items::ids::{make_id, num_of};
-use flynnos_items::model::{ItemState, View};
+use flynnos_items::model::{Event, ItemState, Meta, View};
 use flynnos_items::plan::parse_id;
 use flynnos_sextant::card::{Card, CardInput, CardSafe};
 use flynnos_sextant::footer::Safe;
@@ -115,8 +124,12 @@ pub struct PackCx<'a> {
 
 /// The parts that have something to say, by their key in the pack, in pack
 /// order. `desk`, `said` and `waiting_on_flynn` are the PM's; `yours` is for
-/// a session that comes back.
-fn gather<S: disc::Store>(core: &Core<S>, cx: &PackCx<'_>) -> Vec<(&'static str, Value)>
+/// a session that comes back. `said_cx` is what `said` reads from.
+fn gather<S: disc::Store>(
+    core: &Core<S>,
+    cx: &PackCx<'_>,
+    said_cx: &PackCx<'_>,
+) -> Vec<(&'static str, Value)>
 where
     S::Error: std::fmt::Debug,
 {
@@ -126,7 +139,7 @@ where
         ("work", work::part(core, cx)),
         ("desk", pm.then(|| desk::part(core, cx)).flatten()),
         ("yours", cx.resumed.then(|| yours::part(core, cx)).flatten()),
-        ("said", pm.then(|| said::part(core, cx)).flatten()),
+        ("said", pm.then(|| said::part(core, said_cx)).flatten()),
         ("withdrawn", withdrawn::part(core, cx)),
         ("since", since::part(core, cx)),
         (
@@ -146,11 +159,23 @@ fn field<'a>(it: &'a ItemState, name: &str) -> Option<&'a str> {
     it.fields.get(name).and_then(Value::as_str)
 }
 
-/// Work order `CP-<n>`, when it is a handoff that still stands.
+/// Work order `CP-<n>`, a handoff, voided or not: a voided one is still
+/// answered, to say stop.
 fn order_of(v: &View, n: u64) -> Option<&ItemState> {
     v.items
         .get(&make_id("CP", n)?)
-        .filter(|it| it.kind == "handoff" && !it.voided)
+        .filter(|it| it.kind == "handoff")
+}
+
+/// Who voided an order and when, for one that is voided now.
+fn voided_by(it: &ItemState) -> Option<(&Meta, i64)> {
+    let t = it.voided_at()?;
+    let last = it.history.iter().rev();
+    let meta = last
+        .filter(|h| matches!(h.ev, Event::Voided {}))
+        .map(|h| &h.meta)
+        .next()?;
+    Some((meta, t))
 }
 
 fn bad(argument: &str, message: impl Into<String>) -> CallToolResult {
@@ -287,6 +312,15 @@ struct Call<'a> {
     found: Option<Session>,
     client: Option<&'a str>,
     order_no: u64,
+}
+
+/// Who wrote an event: the agent, and its session when it has one.
+fn who_wrote(m: &Meta) -> String {
+    if m.session.is_empty() {
+        m.agent.clone()
+    } else {
+        format!("{} (session {})", m.agent, m.session)
+    }
 }
 
 /// The session that had this order before, and whether it has gone silent.
@@ -455,7 +489,12 @@ fn read_for(part: &str, sid: &str, since: Option<u64>) -> String {
         "yours" => format!("get @session/{sid}"),
         "said" => "get @said".into(),
         "desk" | "waiting_on_flynn" => "get @now".into(),
-        _ => format!("brief with budget {BUDGET_MAX}"),
+        // `withdrawn`: the cursor has moved past these, so name where this
+        // pack read from
+        _ => format!(
+            "brief {{\"session\":\"{sid}\",\"since\":\"{}\",\"budget\":{BUDGET_MAX}}}",
+            marker_text(since.unwrap_or(BEFORE_FIRST))
+        ),
     }
 }
 
@@ -569,8 +608,6 @@ where
         sx.set_model(&sid, m);
     }
     let session = sx.session(&sid).unwrap_or_else(|| before.clone());
-    let since = since_arg.or(before.cursor);
-
     // ---- retractions: acknowledge, then deliver what is new
     let rec = args.get("reconcile");
     let ack = strings(rec.and_then(|r| r.get("ack")));
@@ -636,6 +673,14 @@ where
         let rules = core.rules_for(v, Some(agent), session.focus.as_deref());
         let prior = prior_of(v, now, sx, &registry, order, order_no, &sid);
         let takeover = newly && prior.as_ref().is_some_and(|p| p.silent);
+        // what the cursor says was delivered is gone from this reader: start
+        // the job's news again, and his words from the beginning
+        let afresh = since_arg.is_none() && (lost || takeover);
+        let since = match since_arg {
+            Some(m) => Some(m),
+            None if afresh => order.history.first().map(|h| h.seq),
+            None => before.cursor,
+        };
         // briefed before, or a session the harness lost its context of
         let resumed = takeover || existed && (lost || before.last_brief_ms.is_some());
         let scope = scope_of(v, now, &session, &shown);
@@ -650,7 +695,15 @@ where
             resumed,
             budget,
         };
-        let mut parts = gather(core, &cx);
+        let said_cx = PackCx {
+            since: if afresh { None } else { since },
+            ..cx
+        };
+        let voided = voided_by(order);
+        let mut parts = match voided {
+            Some(_) => Vec::new(),
+            None => gather(core, &cx, &said_cx),
+        };
         for (_, x) in &mut parts {
             core.mark_outside(v, x);
         }
@@ -676,12 +729,21 @@ where
             Some(p) if newly && !p.silent => card["also_on_it"] = json!(p.session),
             _ => {}
         }
-        let next = next_step(core, v, now, order, &session, sx);
+        let next = match voided {
+            Some((m, t)) => {
+                let (id, by, at) = (id_str(core, v, order.id), who_wrote(m), core.local(t));
+                card["voided"] = json!({"by": by, "at": at});
+                json!({"do": "stop", "why": format!(
+                    "work order {id} was voided by {by} at {at}: stop this work now"
+                )})
+            }
+            None => next_step(core, v, now, order, &session, sx),
+        };
         let versions: BTreeMap<u64, u32> = v.items.iter().map(|(i, it)| (*i, it.version)).collect();
         let order_v = vtok(order.version);
-        Some((card, rules, parts, next, versions, order_v, focus))
+        Some((card, rules, parts, next, versions, order_v, focus, since))
     });
-    let Some((mut card, rules, parts, next, versions, order_v, focus)) = read else {
+    let Some((mut card, rules, parts, next, versions, order_v, focus, since)) = read else {
         return bad("/work", "the work order is gone: call brief again");
     };
 
