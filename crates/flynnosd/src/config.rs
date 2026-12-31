@@ -51,6 +51,7 @@
 //! drift_quiet = 20
 //! peers_window_min = 30
 //! retention_days = 90
+//! archive = true                    # keep older day files in sextant/archive/; false deletes them
 //! budget_default = 8000
 //! goal = ""                         # owner text on the card, up to 200 characters
 //! principals = ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
@@ -105,8 +106,10 @@ pub struct Sextant {
     pub drift_quiet: u32,
     /// Another session is listed in the brief's `others` only if heard from within this many minutes.
     pub peers_window_min: u32,
-    /// Day files older than this are pruned.
+    /// Day files older than this leave the live set (replayed at start).
     pub retention_days: u32,
+    /// Keep those files in `sextant/archive/`; `false` deletes them.
+    pub archive: bool,
     /// The token budget `brief` uses when it is not given one.
     pub budget_default: u32,
     /// Owner text on the card.
@@ -147,6 +150,7 @@ impl Default for Sextant {
             drift_quiet: 20,
             peers_window_min: 30,
             retention_days: 90,
+            archive: true,
             budget_default: 8000,
             goal: String::new(),
             principals: ["desk-a", "desk-b", "code", "hook", "phone", "runner"]
@@ -170,6 +174,7 @@ impl Sextant {
     pub fn library(&self) -> flynnos_sextant::SextantConfig {
         flynnos_sextant::SextantConfig {
             retention_days: self.retention_days,
+            archive: self.archive,
         }
     }
 }
@@ -350,7 +355,8 @@ verify_on_start = true     # replay the whole hash chain at start
 # stale_after_events = 200
 # drift_quiet = 20
 # peers_window_min = 30
-# retention_days = 90
+# retention_days = 90               # day files replayed at start
+# archive = true                    # keep older ones in sextant/archive/; false deletes them
 # budget_default = 8000
 # goal = \"\"                         # owner text on the card, up to 200 characters
 # principals = [\"desk-a\", \"desk-b\", \"code\", \"hook\", \"phone\", \"runner\"]
@@ -999,6 +1005,9 @@ fn sextant(mut t: toml::Table) -> Result<Sextant, ConfigError> {
         3650,
         c.retention_days,
     )?;
+    if let Some(b) = boolean(&mut t, "archive", "sextant.archive")? {
+        c.archive = b;
+    }
     c.budget_default = ranged(
         &mut t,
         "budget_default",
@@ -1843,6 +1852,14 @@ mod tests {
     }
 
     /// FT-1130: the open-PR cap is off by default and a small number.
+    #[test]
+    fn sextant_archive_is_on_unless_switched_off() {
+        assert!(Config::parse("").unwrap().sextant.library().archive);
+        let c = Config::parse("[sextant]\narchive = false\n").unwrap();
+        assert!(!c.sextant.library().archive);
+        assert!(Config::parse("[sextant]\narchive = 1\n").is_err());
+    }
+
     #[test]
     fn open_pr_cap_is_off_by_default_and_ranged() {
         assert_eq!(Config::parse("").unwrap().sextant.open_pr_cap, 0);
