@@ -151,8 +151,6 @@ impl T {
     }
 
     /// A second `accept_handoff`, by another session.
-    // needs lane 1B: until it is merged, an accepted order is not retaken
-    // (`illegal_state`) and the tests that retake fail here.
     fn retake(&self, sid: &str, order: &str) -> Answer {
         self.accept(sid, order)
     }
