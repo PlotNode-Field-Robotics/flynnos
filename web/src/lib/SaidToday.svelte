@@ -8,6 +8,7 @@
   // wrong is one ordinary command; a try with no clear answer is sent again
   // with the same key, so it is written once. Nothing is shown that the server
   // did not send (RL-16). Text is always text.
+  import { SvelteMap } from 'svelte/reactivity';
   import { onMount } from 'svelte';
   import { ApiFailure, Unconfirmed, confirmed, getJson, postJson } from './api';
   import { status } from './status.svelte';
@@ -48,7 +49,7 @@
   // the newest answer wins: an older, slower one never overwrites it
   let seq = 0;
   /** The key of a send with no clear answer yet, by what it would write. */
-  const keys = new Map<string, string>();
+  const keys = new SvelteMap<string, string>();
 
   async function load() {
     const mine = ++seq;
