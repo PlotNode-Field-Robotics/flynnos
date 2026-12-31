@@ -915,3 +915,30 @@ fn regression_ft_1913_a_running_service_has_the_trim_thread() {
     let _ = d.kill();
     let _ = d.wait();
 }
+
+/// FT-1913: `[memory] trim = false` starts no trim thread.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn regression_ft_1913_trim_false_starts_no_trim_thread() {
+    let b = Box_::new("memoff");
+    b.write_config(free_port());
+    let cfg = b.root.join("config/flynnosd.toml");
+    let text_of = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{text_of}[memory]\ntrim = false\n")).unwrap();
+    fill(&b.data(), 1);
+    let mut d = b.cmd(&["run"]).stderr(Stdio::null()).spawn().unwrap();
+    let pid = d.id();
+    // the thread would be started before the service, so long before it is healthy
+    wait_for(
+        || {
+            let o = b.run(&["status"]);
+            o.status.success() && text(&o).contains("\"status\":\"ok\"")
+        },
+        "healthy status",
+    );
+    let names = thread_names(pid);
+    let _ = d.kill();
+    let _ = d.wait();
+    assert!(!names.is_empty(), "the service's threads were not read");
+    assert!(!names.iter().any(|n| n == "mem-trim"), "{names:?}");
+}
