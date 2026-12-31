@@ -25,12 +25,48 @@ fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_owned())
 }
 
-fn main() {
-    let dry_run = std::env::args().any(|a| a == "--dry-run");
-    if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!("tentacle-fleet [--dry-run]");
-        return;
+const USAGE: &str = "tentacle-fleet [--dry-run]";
+
+#[derive(Debug, PartialEq)]
+enum Asked {
+    Help,
+    Run { dry_run: bool },
+}
+
+/// Reads the command line. A word this program does not know is refused: a
+/// mistyped `--dry-run` must never turn into a real rollout.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Asked, String> {
+    let (mut help, mut dry_run) = (false, false);
+    for a in args {
+        match a.as_str() {
+            "--dry-run" => dry_run = true,
+            "--help" | "-h" => help = true,
+            _ => {
+                return Err(format!(
+                    "unknown argument {a:?}. Nothing was done. Usage: {USAGE}"
+                ));
+            }
+        }
     }
+    Ok(if help {
+        Asked::Help
+    } else {
+        Asked::Run { dry_run }
+    })
+}
+
+fn main() {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned());
+    let dry_run = match parse_args(args) {
+        Ok(Asked::Run { dry_run }) => dry_run,
+        Ok(Asked::Help) => {
+            println!("{USAGE}");
+            return;
+        }
+        Err(e) => die(&e),
+    };
     let state_dir = PathBuf::from(env("TENTACLE_FLEET_STATE", "/var/lib/tentacle-fleet"));
     let state = match State::open(&state_dir) {
         Ok(s) => s,
@@ -118,4 +154,37 @@ fn planned_dir(state_dir: &std::path::Path) -> Option<PathBuf> {
 fn die(m: &str) -> ! {
     eprintln!("tentacle-fleet: {m}");
     std::process::exit(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Asked, parse_args};
+
+    fn parse(words: &[&str]) -> Result<Asked, String> {
+        parse_args(words.iter().map(|w| (*w).to_owned()))
+    }
+
+    #[test]
+    fn only_known_words_are_accepted() {
+        assert_eq!(parse(&[]), Ok(Asked::Run { dry_run: false }));
+        assert_eq!(parse(&["--dry-run"]), Ok(Asked::Run { dry_run: true }));
+        assert_eq!(parse(&["-h"]), Ok(Asked::Help));
+        assert_eq!(parse(&["--dry-run", "--help"]), Ok(Asked::Help));
+    }
+
+    #[test]
+    fn a_mistyped_dry_run_never_runs() {
+        for wrong in [
+            "--dryrun",
+            "--dry_run",
+            "dry-run",
+            "-n",
+            "--dry-run=true",
+            "",
+        ] {
+            let e = parse(&[wrong]).unwrap_err();
+            assert!(e.contains("Nothing was done"), "{wrong}: {e}");
+        }
+        assert!(parse(&["--dry-run", "extra"]).is_err());
+    }
 }
