@@ -664,6 +664,15 @@ mod tests {
         }
     }
 
+    /// The answer without the help pages, which are the program's own text and
+    /// name made-up ids.
+    fn ours(out: &Value) -> Value {
+        let mut out = out.clone();
+        let groups = out["groups"].as_array_mut().expect("groups");
+        groups.retain(|g| g["type"] != "gem");
+        out
+    }
+
     /// The item page lists no file that a person record has too.
     #[test]
     fn a_file_also_on_a_person_is_never_searched() {
@@ -718,11 +727,11 @@ mod tests {
         assert_eq!(hit["anchor"], "ask-hidden", "{out}");
         // an id search says nothing, the same for a record that is not there
         let spaced = person.to_lowercase().replace('-', " ");
-        let none = r.search("PE-999");
+        let none = ours(&r.search("PE-999"));
         assert_eq!(none["groups"], json!([]), "{none}");
         assert_eq!(none["jump"], Value::Null, "{none}");
         for q in [person.as_str(), spaced.as_str()] {
-            assert_eq!(r.search(q), none, "{q}");
+            assert_eq!(ours(&r.search(q)), none, "{q}");
         }
         // written after the index was made
         let (task, _) = r.last("task");
@@ -733,7 +742,7 @@ mod tests {
         let out = r.search("flange");
         assert_eq!(out["groups"][0]["count"], 1, "{out}");
         clean(&out);
-        assert_eq!(r.search(&person), none);
+        assert_eq!(ours(&r.search(&person)), none);
     }
 
     #[test]
@@ -744,9 +753,9 @@ mod tests {
         let (id, v) = r.last("asset");
         r.write(json!({"op": "update", "id": id, "expected_version": v,
             "set": {"confirm": "ignored"}, "reason": "synthetic check"}));
-        let out = r.search("marmalade");
+        let out = ours(&r.search("marmalade"));
         assert_eq!(out["groups"], json!([]), "{out}");
-        let out = r.search(&id);
+        let out = ours(&r.search(&id));
         assert_eq!((&out["groups"], &out["jump"]), (&json!([]), &Value::Null));
     }
 
