@@ -88,3 +88,39 @@ fn later_ops_on_children_and_blockers_count() {
         }
     }
 }
+
+// FT-2006: a child the same plan moves elsewhere is not one the close leaves
+#[test]
+fn a_child_moved_away_before_the_close_is_not_warned_about() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let old = a.make_item(
+        "epic",
+        json!({"title":"old parent","status":"todo"}),
+        "k-wo-0101",
+    );
+    let new = a.make_item(
+        "epic",
+        json!({"title":"new parent","status":"todo"}),
+        "k-wo-0102",
+    );
+    let child = a.make_item("task", json!({"title":"kid","status":"todo"}), "k-wo-0103");
+    let plan = a.ok(
+        "plan",
+        json!({"ops":[{"op":"move","id":child,"expected_version":"v:1","parent":old}]}),
+    );
+    a.ok(
+        "apply",
+        json!({"plan_id":plan["plan_id"],"idempotency_key":"k-wo-0104"}),
+    );
+    let ov = a.ok("get", json!({"ids":[old]}))["items"][0]["v"].clone();
+    let cv = a.ok("get", json!({"ids":[child]}))["items"][0]["v"].clone();
+    let r = a.ok(
+        "plan",
+        json!({"ops":[
+            {"op":"move","id":child,"expected_version":cv,"parent":new},
+            {"op":"close","id":old,"expected_version":ov}
+        ],"preview":"full"}),
+    );
+    assert!(!r.to_string().contains("they stay open"), "{r}");
+}

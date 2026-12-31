@@ -31,6 +31,8 @@
   import FileMore from './FileMore.svelte';
   import ForgetFile from './ForgetFile.svelte';
   import Lightbox from './Lightbox.svelte';
+  import LooseView from './LooseView.svelte';
+  import { viewKind } from './looseKind';
   import PdfViewer from './PdfViewer.svelte';
   import PhotoSheet from './PhotoSheet.svelte';
   import PinArticle from './PinArticle.svelte';
@@ -571,6 +573,13 @@
                     {/if}
                     {#if f.forgotten}<span class="hint">{forgottenText(f.forgotten.at)}</span>{/if}
                     {#if f.caption}<span class="cap">{f.caption}</span>{/if}
+                    {#if hex}
+                      {@const kind = viewKind(f.mime, f.name, f.size)}
+                      {#if kind === 'text' || kind === 'markdown'}
+                        <!-- a new version of the same name is a new viewer: never the old words -->
+                        {#key hex}<LooseView {hex} name={f.name} {kind} attached />{/key}
+                      {/if}
+                    {/if}
                     {#if hex && isPdf(f)}<button type="button" class="linkish read" data-testid="pdf-read" onclick={() => openPdf(f)}>Read it here</button>{/if}
                     <span class="hint">
                       {sizeText(f.size)} ·
@@ -1166,12 +1175,23 @@
     list-style: none;
   }
 
+  /* the text's list indent (.body ul) would else beat the `padding: 0` above */
+  .body .files {
+    padding-left: 0;
+  }
+
   .file {
     display: grid;
     grid-template-columns: 3rem minmax(0, 1fr);
     gap: var(--sp-3);
     padding: var(--sp-2) var(--sp-3);
     max-width: none;
+    min-width: 0;
+  }
+
+  /* an opened file takes the whole row, not one narrow card of it */
+  .file:has(:global([data-testid='loose-view'])) {
+    grid-column: 1 / -1;
   }
 
   /* the phone bar: only on a phone-sized screen, fixed at the bottom */
