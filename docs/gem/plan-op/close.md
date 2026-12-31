@@ -31,7 +31,7 @@ A `done` close of a ticket writes `known`, so a later reader can tell a claim fr
 | `confirmed` | Flynn says so | Flynn: his own done close writes it |
 
 - To name what shows it, set `known` (`{"how":"said","ref":"PR#12"}`) in an [update](../plan-op/update.md) before the close, in the same plan. The `ref` is kept.
-- An agent's update that types another word, on `known` or on an acceptance line, is refused (rule TK-019, approved by Flynn 2026-12-30). On a ticket being created it is only a warning (rule TK-020), and the close writes `said` (`how_is_the_servers`).
+- An agent's update that types another word, on `known` or on an acceptance line, is refused (rule TK-019, approved by Flynn 2026-12-30). On a ticket being created it is only a warning (rule TK-020), and the close writes `said` (`how_is_the_servers`, also when one plan creates and closes it).
 - What FlynnOS wrote is kept by the close. After a reopen it no longer counts: the next close starts again.
 - The same holds for a ticked acceptance line: who ticked it is read from the history, and an agent's tick only says so.
 - A close made before `known` existed reads as `unknown`. Nothing is filled in backwards.

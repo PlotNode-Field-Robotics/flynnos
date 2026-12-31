@@ -208,7 +208,7 @@ fn a_create_and_close_in_one_plan_is_said_too() {
             {"op":"close","id":"$t"}
         ]),
     );
-    assert!(w.contains(&"shadow_rule"), "{w:?}");
+    assert!(w.contains(&"how_is_the_servers"), "{w:?}");
     assert_eq!(t.stored(ids[0]), Some(json!({"how":"said"})));
 }
 
