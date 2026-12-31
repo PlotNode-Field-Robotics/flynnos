@@ -9,6 +9,8 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@devices", 1),
     ("@device", 1),
     ("@health", 1),
+    // `@said` and `@said/cm-<n>` (FT-1913)
+    (crate::said::REGISTRY, 1),
     // `@kora` and `@kora/{incidents,would-haves,health,unexplained,score,scorecard,inc-<id>}`
     // (FT-1002; 2: `health`, FT-1239; 3: `unexplained`, FT-1360; 4: `score`,
     // `scorecard`, FT-1363)

@@ -119,8 +119,8 @@ fn a_write_records_intent_then_outcome_with_the_snapshot_and_a_fence() {
     assert_eq!((acts[0].0.as_str(), acts[0].3), ("intent", None));
     assert_eq!((acts[1].0.as_str(), acts[1].3), ("outcome", Some(true)));
     assert_eq!(acts[0].4, 1);
-    t.reader().read(|v, _| {
-        let o = &v.device_actions[&2].rec;
+    t.reader().read_chain(|v, l| {
+        let o = v.device_actions[&2].full_rec(l).unwrap();
         assert_eq!(o.intent, Some(1));
         assert_eq!(o.snapshot.as_ref().unwrap()["wrote"], "eco");
         assert_eq!(o.args.as_ref().unwrap()["value"], "eco");
@@ -401,20 +401,21 @@ fn a_stored_secret_in_arguments_or_why_never_reaches_disc_or_the_plan() {
     let p = t.plan_devices(&me(), &Grant::all(), &json!([op])).unwrap();
     assert!(!format!("{:?}", p.steps).contains("swordfish"));
     applied(t.apply_devices(&me(), &Grant::all(), p.n, "k1").unwrap());
-    t.reader().read(|v, _| {
+    t.reader().read_chain(|v, l| {
         assert!(!v.device_actions.is_empty());
         for a in v.device_actions.values() {
-            let all = format!("{:?}", a.rec);
+            let rec = a.full_rec(l).unwrap();
+            let all = format!("{rec:?}");
             assert!(!all.contains("swordfish"), "{all}");
             // FT-1510: the hash is of what is written, so the ledger holds no
             // digest of a secret to guess against
-            let written = a.rec.args.as_ref().expect("arguments are recorded");
-            assert_eq!(a.rec.args_hash, flynnos_items::canon::hash_value(written));
+            let written = rec.args.as_ref().expect("arguments are recorded");
+            assert_eq!(rec.args_hash, flynnos_items::canon::hash_value(written));
         }
         let masked = v
             .device_actions
             .values()
-            .any(|a| format!("{:?}", a.rec).contains("[masked]"));
+            .any(|a| format!("{:?}", a.full_rec(l).unwrap()).contains("[masked]"));
         assert!(
             masked,
             "the masked text is recorded, so the record is not empty of it"
