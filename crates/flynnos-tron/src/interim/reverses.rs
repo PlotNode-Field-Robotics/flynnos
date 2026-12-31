@@ -28,7 +28,10 @@ fn parse(s: &str) -> Option<(&str, u64)> {
         .map(|n| (kind, n))
 }
 
-impl Tron {
+impl<S: disc::Store> Tron<S>
+where
+    S::Error: std::fmt::Debug,
+{
     /// The one comment or receipt the request's comments take back. One write
     /// has one receipt, so one value: a second one is refused, never dropped.
     pub(super) fn reverses(&self, ops: &Value) -> Result<Option<String>, Refused> {
