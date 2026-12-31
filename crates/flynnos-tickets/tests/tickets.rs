@@ -547,6 +547,89 @@ fn a_parked_idea_does_not_wait_on_the_owner() {
     assert_eq!(count(), json!(4));
 }
 
+/// FT-2022: one decision, one count. A ticket waiting only on an asked
+/// question is not listed beside the question.
+#[test]
+fn an_ask_counts_once() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(&a, "task", json!({"subject":"fit it","status":"doing"}));
+    let c = t.run(
+        &a,
+        json!([{"op":"ask","on":[task],"subject":"Which screws?","choices":["a","b"]}]),
+    );
+    let q = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(lane(&q), json!("needs_flynn"));
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(1));
+    // a note of its own is something else to do
+    t.run(
+        &a,
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"set":{"waiting_on":"owner: plug it in"}}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+}
+
+/// FT-2022: "Not now". A future `start` puts a ticket off: it does not wait
+/// on the owner until that day, then it does again.
+#[test]
+fn a_ticket_put_off_does_not_wait_on_the_owner_yet() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"plug it in","status":"waiting","waiting_on":"owner","start":"2999-01-01"}),
+    );
+    let due_again = t.create(
+        &a,
+        "task",
+        json!({"subject":"tap allow","status":"waiting","waiting_on":"owner","start":"2000-01-01"}),
+    );
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    assert_eq!(lane(&due_again), json!("needs_flynn"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(1));
+    t.run(
+        &a,
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"unset":["start"]}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+    // the bell's own write, on a ticket and on an asked question: the row and
+    // the count both leave the brief, which the Portal digest reads
+    let o = t.owner();
+    let q = t.create(&a, "question", json!({"subject":"which colour?"}));
+    t.run(
+        &o,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"status":"asked","waiting_on":"owner"}}]),
+    );
+    let total = || {
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))["needs_flynn_total"]
+            .clone()
+    };
+    assert_eq!(total(), json!(3));
+    for id in [&task, &q] {
+        t.run(
+            &o,
+            json!([{"op":"update","id":id,"expected_version":t.v(id),"set":{"start":"2999-01-01"}}]),
+        );
+    }
+    assert_eq!(total(), json!(1));
+}
+
 #[test]
 fn lanes_follow_section_11() {
     let t = boot();
@@ -2962,4 +3045,49 @@ fn ft1940_a_person_on_the_portal_drops_an_asked_question_with_a_reason() {
     t.run(&person, json!([drop]));
     assert_eq!(t.status(&id), "dropped");
     assert!(t.item(&id).closed.is_some());
+}
+
+/// FT-2022: a wait set by hand is not lost under an ask: it is listed again
+/// once the question is answered.
+#[test]
+fn a_hand_set_wait_returns_after_the_answer() {
+    let t = boot();
+    let a = agent();
+    let o = t.owner();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"move it","status":"waiting","waiting_on":"owner"}),
+    );
+    let c = t.run(&a, json!([{"op":"ask","on":[task],"subject":"Which way?"}]));
+    let q = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    t.run(
+        &o,
+        json!([{"op":"answer","id":q,"expected_version":t.v(&q),"answer":"left"}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+}
+
+/// FT-2022: put off means until the day, and on the day it waits again.
+#[test]
+fn a_put_off_ticket_waits_again_on_the_day_itself() {
+    let t = boot();
+    let a = agent();
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"plug it in","status":"waiting","waiting_on":"owner","start":"2027-03-10"}),
+    );
+    let n = flynnos_items::plan::parse_id(&*t.tron.reader().schema().clone(), &task).unwrap();
+    let start = days_from_civil(2027, 3, 10);
+    let on = |day: i64| {
+        t.tron
+            .reader()
+            .read(|v, _| computed::lane_on(v, &v.items[&n], day, day * DAY_MS))
+    };
+    assert_eq!(on(start - 1), Some("blocked_waiting"));
+    assert_eq!(on(start), Some("needs_flynn"));
+    assert_eq!(on(start + 1), Some("needs_flynn"));
 }

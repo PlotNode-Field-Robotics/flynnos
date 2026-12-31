@@ -211,6 +211,71 @@ fn owner_adds_top_level_categories_and_it_is_recorded() {
     assert!(hay.contains("\"solar\""));
 }
 
+/// FT-2023: the backfill over the real socket. Updates written before what
+/// they name exists have no links; counting writes nothing, `apply` goes in
+/// batches of 100, and a second run finds nothing to do.
+#[test]
+fn the_backfill_counts_then_links_in_batches_and_says_what_it_capped() {
+    if running_as_root() {
+        return;
+    }
+    let mut b = Box_::new("backfill");
+    let u = uid();
+    b.start(Some(&u));
+    let ops = b.root.join("ops.json");
+    let apply = |list: Vec<String>| {
+        fs::write(&ops, format!("[{}]", list.join(","))).unwrap();
+        let o = b.owner(&["apply", ops.to_str().unwrap()], Some(&u));
+        assert!(o.status.success(), "{}", text(&o));
+    };
+    // three updates naming 45 tickets there are none of yet: 40 links each
+    let named: Vec<String> = (1..=45).map(|n| format!("FT-{n}")).collect();
+    let named = named.join(" ");
+    apply(
+        (0..3)
+            .map(|n| {
+                format!(
+                    r#"{{"op":"create","kind":"status_update","fields":{{"title":"Synthetic {n}","body":"{named}"}}}}"#
+                )
+            })
+            .collect(),
+    );
+    apply(
+        (1..=45)
+            .map(|n| {
+                format!(
+                    r#"{{"op":"create","kind":"task","fields":{{"subject":"synthetic job {n}"}}}}"#
+                )
+            })
+            .collect(),
+    );
+
+    let run = |args: &[&str]| {
+        let o = b.owner(args, Some(&u));
+        assert!(o.status.success(), "{}", text(&o));
+        text(&o)
+    };
+    let capped = "SU-1 names 45 items; only the first 40 are linked";
+    let count = run(&["backfill-status-links"]);
+    assert!(count.contains(capped), "{count}");
+    assert!(
+        count.contains("120 link(s) missing on 3 item(s)"),
+        "{count}"
+    );
+
+    let made = run(&["backfill-status-links", "apply"]);
+    assert_eq!(made.matches(capped).count(), 1, "{made}");
+    assert!(
+        made.contains("batch 1: 100 link(s) made, 20 to go"),
+        "{made}"
+    );
+    assert!(made.contains("batch 2: 20 link(s) made, 0 to go"), "{made}");
+    assert!(made.contains("done: 120 link(s) made"), "{made}");
+
+    let again = run(&["backfill-status-links", "apply"]);
+    assert!(again.contains("done: 0 link(s) made"), "{again}");
+}
+
 #[test]
 fn a_faked_answer_cannot_put_control_codes_on_the_screen() {
     use std::io::{BufRead, BufReader, Write};

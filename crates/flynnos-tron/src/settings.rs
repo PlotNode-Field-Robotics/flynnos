@@ -55,6 +55,8 @@ pub const MAX_SEEN_BATCH: usize = 100_000;
 pub(crate) struct Settings {
     /// user (agent name) -> item -> the last version that user saw
     seen: BTreeMap<String, BTreeMap<u64, u32>>,
+    /// user -> item -> the newest comment number that user saw
+    talk: BTreeMap<String, BTreeMap<u64, u64>>,
     /// user -> (ledger position, when it was marked) of the Portal's mark
     portal_seen: BTreeMap<String, (u64, i64)>,
 }
@@ -112,6 +114,9 @@ impl Settings {
                 continue;
             };
             marks.push((id, ver));
+            if let Some(no) = m.get(2).and_then(Value::as_u64) {
+                self.merge_talk(user, id, no);
+            }
         }
         self.merge(user, &marks);
     }
@@ -125,6 +130,12 @@ impl Settings {
         if head > e.0 {
             *e = (head, at_ms);
         }
+    }
+
+    fn merge_talk(&mut self, user: &str, id: u64, no: u64) {
+        let m = self.talk.entry(user.to_owned()).or_default();
+        let e = m.entry(id).or_insert(0);
+        *e = (*e).max(no);
     }
 
     fn merge(&mut self, user: &str, marks: &[(u64, u32)]) {
@@ -255,7 +266,8 @@ where
         who: &Principal,
         marks: &[(u64, Option<u32>)],
     ) -> Result<SeenOut, Failure> {
-        self.mark_seen_with(who, marks, MAX_SEEN_MARKS, serde_json::Map::new())
+        let shown = BTreeMap::new();
+        self.mark_seen_with(who, marks, &shown, MAX_SEEN_MARKS, serde_json::Map::new())
     }
 
     /// [`Tron::mark_seen`] with more members for the batch's engine record
@@ -264,6 +276,7 @@ where
         &self,
         who: &Principal,
         marks: &[(u64, Option<u32>)],
+        shown: &BTreeMap<u64, u64>,
         cap: usize,
         extra: serde_json::Map<String, Value>,
     ) -> Result<SeenOut, Failure> {
@@ -282,7 +295,21 @@ where
         // one mark_seen at a time, so the index and the ledger agree
         let mut st = self.settings();
         let mut problems = Vec::new();
+        // per item, the newest comment the mark covers: the one the caller was
+        // shown, else the newest there is now
+        let mut talk: BTreeMap<u64, u64> = BTreeMap::new();
         let wanted: Vec<(u64, u32)> = self.reader.read(|v, _| {
+            for (id, _) in marks {
+                let newest = v
+                    .comments
+                    .get(id)
+                    .and_then(|c| c.last())
+                    .map_or(0, |c| c.no);
+                let no = shown.get(id).map_or(newest, |n| (*n).min(newest));
+                if no > 0 {
+                    talk.insert(*id, no);
+                }
+            }
             let mut out = Vec::new();
             for (i, (id, ver)) in marks.iter().enumerate() {
                 let at = format!("/marks/{i}");
@@ -320,10 +347,12 @@ where
             });
         }
         let have = st.seen.get(&user);
+        let heard = st.talk.get(&user);
         let mut moving: BTreeMap<u64, u32> = BTreeMap::new();
         for (id, ver) in &wanted {
             let cur = have.and_then(|m| m.get(id)).copied().unwrap_or(0);
-            if *ver > cur {
+            let new_talk = talk.get(id) > heard.and_then(|m| m.get(id));
+            if *ver > cur || new_talk {
                 let e = moving.entry(*id).or_insert(0);
                 *e = (*e).max(*ver);
             }
@@ -334,7 +363,13 @@ where
                 "settings": 1,
                 "ns": SEEN_NS,
                 "user": user,
-                "marks": moving.iter().map(|(id, v)| json!([display(*id), v])).collect::<Vec<_>>(),
+                "marks": moving
+                    .iter()
+                    .map(|(id, v)| match talk.get(id) {
+                        Some(no) => json!([display(*id), v, no]),
+                        None => json!([display(*id), v]),
+                    })
+                    .collect::<Vec<_>>(),
             });
             if let Some(b) = blob.as_object_mut() {
                 b.extend(extra);
@@ -344,6 +379,11 @@ where
                 .journal_only(&who.actor(), &self.stamp(who), blob)?;
             receipt = Some(c.no);
             let list: Vec<(u64, u32)> = moving.iter().map(|(a, b)| (*a, *b)).collect();
+            for (id, _) in &list {
+                if let Some(no) = talk.get(id) {
+                    st.merge_talk(&user, *id, *no);
+                }
+            }
             st.merge(&user, &list);
         }
         let now = st.seen.get(&user);
@@ -427,7 +467,14 @@ where
             });
         }
         // one batch, all or nothing
-        self.mark_seen_with(who, &ids, MAX_SEEN_BATCH, serde_json::Map::new())
+        let shown = BTreeMap::new();
+        self.mark_seen_with(who, &ids, &shown, MAX_SEEN_BATCH, serde_json::Map::new())
+    }
+
+    /// The newest comment number `user` has seen, per item (FT-2022: a
+    /// cleared notice returns on a later comment).
+    pub fn seen_comments(&self, user: &str) -> BTreeMap<u64, u64> {
+        self.settings().talk.get(user).cloned().unwrap_or_default()
     }
 
     /// `user`'s seen markers (item -> version).

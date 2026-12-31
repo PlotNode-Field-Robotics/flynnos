@@ -70,6 +70,12 @@ async function ask(): Promise<void> {
   settle();
 }
 
+/** Ask at once, past the spacing: the person acted and must see what is stored now. */
+export function reloadLight(): Promise<void> {
+  lastAsk = 0;
+  return refreshLight();
+}
+
 /** Ask now and then every POLL_MS while visible. Returns the stop. */
 export function startLight(): () => void {
   void refreshLight();
@@ -100,9 +106,9 @@ export function startLight(): () => void {
 }
 
 /** Put the state on the tab: title, icon, status-bar tint. Returns the undo. */
-export function paintChrome(l: Light, place = ''): () => void {
+export function paintChrome(l: Light, place = '', count?: number): () => void {
   const c = CHROME[l.state];
-  document.title = tabTitle(l, place);
+  document.title = tabTitle(l, place, count);
   const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (icon) icon.setAttribute('href', c.icon);
   const tint = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');

@@ -187,6 +187,18 @@ where
                 .values()
                 .flat_map(|it| it.history.iter())
                 .filter(|h| h.seq >= lo && h.meta.session != sid)
+                // links made from an item's text are derived: a status
+                // update counts once, not once a mention (FT-2023)
+                .filter(|h| {
+                    use flynnos_items::model::Event::{LinkAdded, LinkRemoved};
+                    let (LinkAdded { link } | LinkRemoved { link }) = &h.ev else {
+                        return true;
+                    };
+                    !link
+                        .meta
+                        .as_ref()
+                        .is_some_and(flynnos_links::index::is_text_link_meta)
+                })
                 .count();
             let notes = v
                 .comments
@@ -538,6 +550,22 @@ where
             .filter(|_| drift >= self.brief_cfg.drift_quiet)
             .map(|s| self.read_changed(sx, &s.id, effective_cursor(s)));
         let (changed, brief_due) = changed.map_or((None, false), |(c, due)| (Some(c), due));
+        let wrote = wrote(name, r);
+        let means = footer_means(&Means {
+            wrote,
+            handle_sent: note.handle.is_some(),
+            has_session: session.is_some(),
+            session_capable,
+            acks: &ack_open,
+            gate: note.gate.as_ref(),
+            drift: drift >= self.brief_cfg.drift_quiet
+                && session
+                    .as_ref()
+                    .is_some_and(|s| effective_cursor(s).is_some()),
+            changes: drift,
+            changed: changed.as_deref(),
+            brief_due,
+        });
         let text = footer(&FooterIn {
             head,
             has_session: session.is_some(),
@@ -561,6 +589,11 @@ where
             && let Some(Value::Object(m)) = r.structured_content.as_mut()
         {
             m.insert("_footer".into(), json!(text));
+            // not on a brief: it says all this itself, and the words would
+            // push a small budget over (FT-887)
+            if let Some(means) = means.filter(|_| name != "brief") {
+                m.insert("_footer_means".into(), json!(means));
+            }
         }
         r.content.push(ContentBlock::text(text));
     }
@@ -695,6 +728,120 @@ fn effective_cursor(s: &flynnos_sextant::Session) -> Option<u64> {
     s.cursor.or_else(|| s.last_brief_ms.map(|_| BEFORE_FIRST))
 }
 
+/// What the answer says became of a gated call.
+#[derive(Clone, Copy)]
+enum Wrote {
+    /// A plan: a dry run.
+    DryRun,
+    /// The call did not succeed.
+    Failed,
+    /// A write that this call applied.
+    Applied,
+    /// Anything else, such as a replay or a write that changed nothing.
+    Unsaid,
+}
+
+fn wrote(name: &str, r: &CallToolResult) -> Wrote {
+    let mws = r.structured_content.as_ref().and_then(|v| v.get("mws"));
+    let applied =
+        mws.is_some_and(|m| m["outcome"] == "applied" && m["replayed"].as_bool() != Some(true));
+    match (r.is_error == Some(true), name) {
+        (true, _) => Wrote::Failed,
+        (false, "plan") => Wrote::DryRun,
+        (false, _) if applied => Wrote::Applied,
+        _ => Wrote::Unsaid,
+    }
+}
+
+/// What a footer that asks for something was worked out from.
+struct Means<'a> {
+    wrote: Wrote,
+    /// A session handle came with the call, good or not.
+    handle_sent: bool,
+    has_session: bool,
+    session_capable: bool,
+    acks: &'a [Retraction],
+    gate: Option<&'a GateOutcome>,
+    /// The footer shows its drift part.
+    drift: bool,
+    changes: u64,
+    changed: Option<&'a [String]>,
+    brief_due: bool,
+}
+
+/// The footer's short marks in plain words (FT-336): what happened and
+/// whether the caller has to do anything. `None` when nothing is asked.
+fn footer_means(m: &Means<'_>) -> Option<String> {
+    let mut say: Vec<String> = Vec::new();
+    match m.gate.map(|g| (g.verdict, g.reason_names().join(","))) {
+        Some((Verdict::Warn, why)) => {
+            let what = match m.wrote {
+                Wrote::DryRun => {
+                    "a dry run, nothing was written; the server only warns. Call brief before apply."
+                }
+                Wrote::Failed => {
+                    "this call failed: see the error for what was written. Call brief before trying again."
+                }
+                Wrote::Applied => {
+                    "this write went through; the server only warns. Call brief before the next one."
+                }
+                Wrote::Unsaid => {
+                    "the server only warns; the answer says what was written. Call brief before the next write."
+                }
+            };
+            say.push(format!("gate:warn({why}): {what}"));
+        }
+        Some((Verdict::Refuse, why)) => {
+            say.push(format!("gate:refused({why}): nothing was written."));
+        }
+        _ => {}
+    }
+    if !m.has_session {
+        if m.session_capable {
+            say.push(if m.handle_sent {
+                "The session handle sent is unknown or not yours: call brief and pass the session it gives.".into()
+            } else {
+                "No session came with this call: call brief and pass its session.".into()
+            });
+        }
+    } else {
+        let ids: Vec<&str> = m
+            .acks
+            .iter()
+            .filter(|r| r.class.ack_required())
+            .take(3)
+            .map(|r| r.id.as_str())
+            .collect();
+        if !ids.is_empty() {
+            say.push(format!(
+                "Acknowledge {}: call brief with reconcile.ack.",
+                ids.join(", ")
+            ));
+        }
+        if m.drift {
+            match m.changed.and_then(|c| c.split_first()) {
+                Some((id, rest)) => {
+                    let more = match rest.len() {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
+                    say.push(format!(
+                        "{id}{more}, which you read, changed since your last brief: get before relying on it."
+                    ));
+                }
+                None => say.push(format!(
+                    "{} changes by others since your last brief.",
+                    m.changes
+                )),
+            }
+        }
+        if m.brief_due {
+            say.push("A rule, decision or retraction is new: call brief to see it.".into());
+        }
+    }
+    (!say.is_empty()).then(|| say.join(" "))
+}
+
 /// Does a footer say something to act on, beyond the plain counts (FT-977)?
 fn footer_acts(text: &str) -> bool {
     [
@@ -706,4 +853,55 @@ fn footer_acts(text: &str) -> bool {
     ]
     .iter()
     .any(|k| text.contains(k))
+}
+
+#[cfg(test)]
+mod footer_means_tests {
+    use super::{Means, Wrote, footer_means};
+
+    fn base() -> Means<'static> {
+        Means {
+            wrote: Wrote::Unsaid,
+            handle_sent: false,
+            has_session: true,
+            session_capable: true,
+            acks: &[],
+            gate: None,
+            drift: false,
+            changes: 0,
+            changed: None,
+            brief_due: false,
+        }
+    }
+
+    #[test]
+    fn says_nothing_when_nothing_is_asked() {
+        assert_eq!(footer_means(&base()), None);
+    }
+
+    #[test]
+    fn names_what_changed_and_what_to_do() {
+        let ids = vec!["FT-4".to_owned(), "FT-9".to_owned()];
+        let said = footer_means(&Means {
+            drift: true,
+            changes: 30,
+            changed: Some(&ids),
+            ..base()
+        })
+        .unwrap();
+        assert!(
+            said.starts_with("FT-4 and 1 more, which you read"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_call_without_a_session_is_told_to_brief() {
+        let said = footer_means(&Means {
+            has_session: false,
+            ..base()
+        })
+        .unwrap();
+        assert!(said.contains("call brief"), "{said}");
+    }
 }

@@ -729,6 +729,9 @@ where
                     ));
                     data["warnings"] = json!(warnings);
                 }
+                if let Some(n) = self.said_note(&c) {
+                    data["said"] = json!(n);
+                }
                 sentence.push_str(&format!(
                     "\nSend the call again only with the same idempotency_key {key:?}."
                 ));
@@ -736,6 +739,19 @@ where
             }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// What a comment call adds when the server kept Flynn's words from it
+    /// (FT-1913): that it did, and the op that keeps the question too.
+    fn said_note(&self, c: &Committed) -> Option<&'static str> {
+        let kept = self.store.read(|v, _| {
+            v.journal
+                .get(&c.no)
+                .is_some_and(|j| j.blob.get("said").is_some())
+        });
+        kept.then_some(
+            "Kept as his words, relayed (get @said). Next time, apply op relay_answer keeps the question and your recommendation too: get @gem/plan-op/relay_answer.",
+        )
     }
 
     fn comment_done(&self, c: &Committed, item: u64, key: &str, replayed: bool) -> CallToolResult {
@@ -754,9 +770,13 @@ where
         if replayed {
             mws["replayed"] = json!(true);
         }
+        let mut data = json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)});
+        if let Some(n) = self.said_note(c) {
+            data["said"] = json!(n);
+        }
         write_done(
             mws,
-            json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)}),
+            data,
             &format!(
                 "Applied: commented on {label}.\nSend the call again only with the same idempotency_key {key:?}."
             ),
@@ -2606,10 +2626,7 @@ where
                             } else {
                                 format!(", {} comment(s) added", comment_ids.len())
                             },
-                            linked
-                                .iter()
-                                .map(|l| format!(", {}", l.words))
-                                .collect::<String>()
+                            linked_words(&linked)
                         )
                     },
                     false,
@@ -3105,7 +3122,12 @@ struct LinkWritten {
     /// the item that got (or lost) a file, when this is an attachment link
     /// (FT-1063)
     file_on: Option<String>,
+    /// made from an item's text, not asked for (FT-2023)
+    text: bool,
 }
+
+/// How many ids of the links made from text an answer names.
+const TEXT_LINK_IDS: usize = 5;
 
 /// `data.links_added` lists the link records the batch added (`data.links`
 /// says the same for one more release); `links_removed` the ones it took
@@ -3114,24 +3136,51 @@ fn put_links(data: &mut Value, linked: &[LinkWritten]) {
     if linked.is_empty() {
         return;
     }
-    let added: Vec<&str> = linked
-        .iter()
-        .filter(|l| !l.gone)
-        .map(|l| l.label.as_str())
-        .collect();
+    let of = |gone: bool, text: bool| {
+        linked
+            .iter()
+            .filter(|l| l.gone == gone && l.text == text)
+            .map(|l| l.label.as_str())
+            .collect::<Vec<_>>()
+    };
+    let added = of(false, false);
     if !added.is_empty() {
         // `links_added` is the name; `links` stays for one release (FT-1063)
         data["links_added"] = json!(added);
         data["links"] = json!(added);
     }
-    let gone: Vec<&str> = linked
-        .iter()
-        .filter(|l| l.gone)
-        .map(|l| l.label.as_str())
-        .collect();
+    let gone = of(true, false);
     if !gone.is_empty() {
         data["links_removed"] = json!(gone);
     }
+    // links made from text: how many and the first few, apart from those
+    // somebody asked for (FT-2023)
+    for (key, ids_key, ids) in [
+        ("added", "added_ids", of(false, true)),
+        ("removed", "removed_ids", of(true, true)),
+    ] {
+        if !ids.is_empty() {
+            data["text_links"][key] = json!(ids.len());
+            data["text_links"][ids_key] = json!(ids[..ids.len().min(TEXT_LINK_IDS)]);
+        }
+    }
+}
+
+/// The links of a write in the answer's words: each one somebody asked for,
+/// and those made from text as a count.
+fn linked_words(linked: &[LinkWritten]) -> String {
+    let mut out: String = linked
+        .iter()
+        .filter(|l| !l.text)
+        .map(|l| format!(", {}", l.words))
+        .collect();
+    for (gone, what) in [(false, "added"), (true, "removed")] {
+        let n = linked.iter().filter(|l| l.text && l.gone == gone).count();
+        if n > 0 {
+            out.push_str(&format!(", {n} text link(s) {what}"));
+        }
+    }
+    out
 }
 
 /// Records in a batch that wrote nothing but itself: its journal record and
@@ -3151,7 +3200,9 @@ fn changed_nothing(count: u32, no_items: bool, no_links: bool, no_created: bool)
 fn link_answer(mws: &mut Value, mut read_ids: Vec<String>, linked: &[LinkWritten]) {
     let items_empty = mws["items"].as_array().is_none_or(Vec::is_empty);
     for l in linked {
-        for e in &l.ends {
+        // of a text link, only the item whose text it is: not all it names
+        let ends = if l.text { 1 } else { l.ends.len() };
+        for e in l.ends.iter().take(ends) {
             if !read_ids.contains(e) {
                 read_ids.push(e.clone());
             }
@@ -3189,6 +3240,7 @@ fn link_written(r: &flynnos_links::LinkRecord, first: u64, count: u32) -> LinkWr
         words,
         gone,
         file_on,
+        text: r.from_text(),
     }
 }
 

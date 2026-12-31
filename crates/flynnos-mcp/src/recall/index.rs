@@ -7,6 +7,11 @@
 //! each status-update item. Each keeps its parent id, kind, anchor and the
 //! time its text was recorded.
 //!
+//! After the first build only what changed is indexed again
+//! ([`Source::gather_since`], [`Index::apply`]). A change to the entity
+//! directory (a new device or article title) builds the whole index anew,
+//! because every passage's mentions depend on it.
+//!
 //! A passage keeps no copy of its text: the ledger view already holds it, so
 //! [`text_of`] reads it again for the few passages an answer shows. Words are
 //! numbers into one shared list ([`super::words`]).
@@ -21,12 +26,19 @@
 //! (a link to it, then a mention of it), times a weight for the kind of record
 //! (Codex first, status updates last).
 
+use super::hidden;
+use super::matching::{self, Match};
 use super::text::{self, Section};
 use super::words::{Counts, Lexicon};
 use flynnos_items::ids::{display, make_id};
-use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
+use flynnos_items::model::{Event, HIDDEN_KINDS, ItemState, Meta, View, id_of_ref};
+use flynnos_items::schema::{FieldType, Schema};
+use flynnos_links::Ref;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
 
 /// What a passage is, for ranking by authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -39,6 +51,11 @@ pub enum Class {
     Status,
     /// a note (FT-867): Flynn's own words or an agent's, labelled by author
     Note,
+    /// the named fields of an asset, a project, a service and so on: for the
+    /// Portal's search only (FT-2011)
+    Thing,
+    /// an attached file's name and caption: for the Portal's search only
+    File,
 }
 
 impl Class {
@@ -61,7 +78,15 @@ impl Class {
             Class::Comment => "comment",
             Class::Status => "status_update",
             Class::Note => "note",
+            Class::Thing => "thing",
+            Class::File => "file",
         }
+    }
+
+    /// Searched by the Portal and not by `recall`. These are not in
+    /// [`Class::ALL`], the kinds a question may name.
+    pub fn portal_only(self) -> bool {
+        matches!(self, Class::Thing | Class::File)
     }
 
     /// Authority order for `procedure`: Codex, then decisions and rules,
@@ -70,8 +95,8 @@ impl Class {
         match self {
             Class::Codex => 0,
             Class::Decision | Class::Rule => 1,
-            Class::Ticket | Class::Note => 2,
-            Class::Comment => 3,
+            Class::Ticket | Class::Note | Class::Thing => 2,
+            Class::Comment | Class::File => 3,
             Class::Status => 4,
         }
     }
@@ -82,17 +107,25 @@ impl Class {
         match (self, procedure) {
             (Class::Codex, false) => 1.4,
             (Class::Decision | Class::Rule, false) => 1.2,
-            (Class::Ticket | Class::Note, false) => 1.0,
+            (Class::Ticket | Class::Note | Class::Thing, false) => 1.0,
             (Class::Comment, false) => 0.85,
+            (Class::File, false) => 0.7,
             (Class::Status, false) => 0.6,
             (Class::Codex, true) => 2.0,
             (Class::Decision | Class::Rule, true) => 1.5,
-            (Class::Ticket | Class::Note, true) => 1.0,
+            (Class::Ticket | Class::Note | Class::Thing, true) => 1.0,
             (Class::Comment, true) => 0.8,
+            (Class::File, true) => 0.6,
             (Class::Status, true) => 0.5,
         }
     }
 }
+
+/// The most memory the index may take. The service has a hard limit
+/// (FT-1913), so past this it holds titles only and says so.
+pub const MAX_BYTES: usize = 48 << 20;
+/// The word list is compacted once at least this many of its words are dead.
+const COMPACT_AT: usize = 1_000;
 
 /// One searchable unit.
 #[derive(Clone, Debug)]
@@ -114,6 +147,8 @@ pub struct Passage {
     /// written by an outside source (a connector, a device), RL-52
     pub outside: bool,
     terms: Counts,
+    /// only the item's title was indexed: the index reached its limit
+    pub(super) title_only: bool,
     len: u32,
     /// entities named in it (by name or alias, case rules applied)
     mentions: BTreeSet<usize>,
@@ -136,7 +171,7 @@ pub struct ItemInfo {
 }
 
 /// A name an entity answers to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
     pub text: String,
     words: Vec<String>,
@@ -181,7 +216,7 @@ impl Name {
 }
 
 /// A thing a question can name.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entity {
     /// `DV-4`, or `tag:devices`
     pub key: String,
@@ -203,19 +238,39 @@ pub struct Index {
     pub items: BTreeMap<u64, ItemInfo>,
     pub entities: Vec<Entity>,
     words: Lexicon,
-    avg_len: f64,
+    /// the words of all passages together
+    total_len: u64,
+    /// the passages only the Portal searches, and their words together
+    portal_passages: usize,
+    portal_len: u64,
+    /// which fields are sensitive is its to say
+    pub schema: Arc<dyn Schema>,
+    /// when a search last used it: an idle index is let go
+    pub used: Instant,
     /// first lower-case word of a name -> (entity, name)
     by_word: HashMap<String, Vec<(usize, usize)>>,
     /// every item that is not voided, with the kind a question sees it as
     pub live: BTreeMap<u64, &'static str>,
+    /// how many files had been forgotten
+    forgotten: usize,
+    /// about the memory behind the passages and items
+    held: usize,
+    /// the limit, [`MAX_BYTES`] except in tests
+    cap: usize,
+    /// past the limit: titles only
+    pub titles_only: bool,
 }
 
 /// What a build needs from the ledger, copied out so the build itself can
 /// run after the ledger is let go (FT-1485).
 pub struct Source {
+    schema: Arc<dyn Schema>,
     seq: u64,
     entities: Vec<Entity>,
     live: BTreeMap<u64, &'static str>,
+    forgotten: usize,
+    /// the items gathered again; None for a whole build
+    changed: Option<BTreeSet<u64>>,
     items: Vec<SourceItem>,
 }
 
@@ -297,6 +352,32 @@ fn ids_in(s: &str) -> BTreeSet<u64> {
     out
 }
 
+/// Does this type hold anything sensitive, however deep?
+fn holds_sensitive(ty: &FieldType) -> bool {
+    match ty {
+        FieldType::Sensitive(_) => true,
+        FieldType::Object { fields } => fields.iter().any(|f| holds_sensitive(&f.ty)),
+        FieldType::List { item, .. } => holds_sensitive(item),
+        FieldType::OneOf(options) => options.iter().any(holds_sensitive),
+        _ => false,
+    }
+}
+
+/// `it` without the fields its kind marks sensitive: nothing the index reads,
+/// names or shows comes from one.
+pub(super) fn plain<'a>(schema: &dyn Schema, it: &'a ItemState) -> Cow<'a, ItemState> {
+    let Some(spec) = schema.kind(&it.kind) else {
+        return Cow::Borrowed(it);
+    };
+    let hide = |name: &str| spec.field(name).is_some_and(|f| holds_sensitive(&f.ty));
+    if !it.fields.keys().any(|k| hide(k)) {
+        return Cow::Borrowed(it);
+    }
+    let mut out = it.clone();
+    out.fields.retain(|k, _| !hide(k));
+    Cow::Owned(out)
+}
+
 /// The time field `f` of `it` was last written.
 fn written_at(it: &ItemState, f: &str) -> i64 {
     it.history
@@ -324,10 +405,10 @@ fn class_of(kind: &str) -> Option<Class> {
     })
 }
 
-/// Kinds whose comments are never indexed: people (RL-53) and Flynn's
-/// own marks.
-fn private_kind(kind: &str) -> bool {
-    matches!(kind, "person" | "mark")
+/// Kinds recall never reads, their comments included: people (RL-53) and
+/// Flynn's own marks. The search and the day view both ask here.
+pub(super) fn private_kind(kind: &str) -> bool {
+    HIDDEN_KINDS.contains(&kind)
 }
 
 fn state_of(it: &ItemState, class: Class) -> &'static str {
@@ -340,7 +421,11 @@ fn state_of(it: &ItemState, class: Class) -> &'static str {
     }
     let gone = it.closed.is_some()
         || matches!(s(it, "status"), Some("rejected" | "withdrawn"))
-        || s(it, "state") == Some("retired");
+        || s(it, "state") == Some("retired")
+        || (it.kind == "asset"
+            && (matches!(s(it, "lifecycle"), Some("retired" | "sold"))
+                || s(it, "confirm") == Some("ignored")))
+        || (it.kind == "open_loop" && s(it, "state").is_some_and(|x| x != "open"));
     if gone { "closed" } else { "current" }
 }
 
@@ -367,6 +452,123 @@ fn raw_sections(md: &str, first: &str, at: i64) -> Vec<Raw> {
                 recorded_ms: at,
             },
         )
+        .collect()
+}
+
+/// About the memory a passage takes beyond its own slot in the list.
+fn passage_bytes(p: &Passage) -> usize {
+    let text = |s: &str| s.len() + 16;
+    text(&p.kind)
+        + text(&p.anchor)
+        + p.heading.as_deref().map_or(0, text)
+        + p.terms.bytes()
+        + (p.mentions.len() + p.ids.len()) * 16
+}
+
+/// About the memory one item's entry takes.
+fn item_bytes(i: &ItemInfo) -> usize {
+    160 + i.title.len()
+        + i.tags.iter().map(|t| t.len() + 40).sum::<usize>()
+        + (i.linked.len() + i.mentions.len() + i.ids.len()) * 16
+}
+
+/// The fields of a kind that are searched as one passage, by name. Nothing
+/// else of it is read, so a serial, a plate, a VIN, a position, an address or
+/// a price is never in the index. A person has no list here (RL-53).
+fn thing_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "asset" => &[
+            "handle",
+            "type",
+            "make",
+            "model",
+            "lifecycle",
+            "notes",
+            "tire_size",
+            "fuel",
+            "battery_profile",
+            "tags",
+        ],
+        "place" => &["type"],
+        "device" => &["job", "system"],
+        "project" => &["body"],
+        "stage" => &["goal", "exit", "blocked_note"],
+        "step" => &["note"],
+        "service" => &["provider", "plan", "limit_note"],
+        "open_loop" => &["closed_note"],
+        "checkpoint" => &["done", "next"],
+        _ => &[],
+    }
+}
+
+/// The text of an item's [`Class::Thing`] passage, or None when it has none.
+/// Empty when only its name is searched.
+fn thing_text(it: &ItemState) -> Option<String> {
+    let mut lines = Vec::new();
+    match it.kind.as_str() {
+        "article" => {
+            let claims = it.fields.get("claims").and_then(Value::as_array);
+            lines.extend(
+                claims
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .map(str::to_owned),
+            );
+            if lines.is_empty() {
+                return None;
+            }
+        }
+        "asset" | "place" | "device" | "project" | "stage" | "step" | "service" | "procedure"
+        | "open_loop" | "checkpoint" => {
+            for f in thing_fields(&it.kind) {
+                match it.fields.get(*f) {
+                    Some(Value::String(x)) => lines.push(x.clone()),
+                    Some(Value::Array(_)) => lines.extend(strs(it, f)),
+                    _ => {}
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(lines.join("\n"))
+}
+
+fn thing_anchor(it: &ItemState) -> &'static str {
+    if it.kind == "article" {
+        "claims"
+    } else {
+        "about"
+    }
+}
+
+/// One passage for each file on the item, by the number of its link: its name
+/// and caption. A forgotten file is left out.
+fn file_raws(view: &View, it: &ItemState) -> Vec<(u64, Raw)> {
+    view.attachments_of(it.id)
+        .into_iter()
+        .filter(|l| match &l.to {
+            // nor one a hidden record has too: no page lists it
+            Ref::Blob(hash) => !view.forgotten.contains_key(hash) && !hidden::blob(view, hash),
+            _ => false,
+        })
+        .filter_map(|l| {
+            let meta = |k: &str| l.meta.as_ref()?.get(k)?.as_str();
+            let text = [meta("filename"), meta("caption")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!text.is_empty()).then(|| {
+                let raw = Raw {
+                    anchor: format!("file-{}", l.no),
+                    heading: None,
+                    text,
+                    recorded_ms: l.at,
+                };
+                (l.no, raw)
+            })
+        })
         .collect()
 }
 
@@ -457,7 +659,7 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
                 out.push(one("top", String::new(), it.created.t));
             }
         }
-        Class::Comment => {}
+        Class::Comment | Class::Thing | Class::File => {}
     }
     out
 }
@@ -471,8 +673,14 @@ fn item_raws(it: &ItemState, class: Class) -> Vec<Raw> {
 /// caller then indexes again, so an excerpt never comes from a newer text
 /// than the score and the anchor. Comments are only ever added, so a write to
 /// their item does not change them.
-pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
+pub fn text_of(view: &View, schema: &dyn Schema, seq: u64, p: &Passage) -> Option<String> {
     let it = view.items.get(&p.item).filter(|it| !it.voided)?;
+    let it = plain(schema, it);
+    let it = &*it;
+    if p.title_only {
+        let written = it.history.last().is_some_and(|h| h.seq > seq);
+        return (!written).then(|| title_of(it));
+    }
     if p.class == Class::Comment {
         let body = &view
             .comments
@@ -483,8 +691,21 @@ pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
         let shown = if body.trim().is_empty() { "" } else { body };
         return Some(shown.to_owned());
     }
+    if p.class == Class::File {
+        // the link may have been removed, or the file forgotten
+        let raw = file_raws(view, it).into_iter().find(|f| f.0 == p.part)?;
+        return Some(raw.1.text);
+    }
     if it.history.last().is_some_and(|h| h.seq > seq) {
         return None;
+    }
+    if p.class == Class::Thing {
+        let text = thing_text(it)?;
+        return Some(if text.trim().is_empty() {
+            title_of(it)
+        } else {
+            text
+        });
     }
     let n = usize::try_from(p.part).ok()?;
     let text = item_raws(it, p.class).into_iter().nth(n)?.text;
@@ -498,12 +719,19 @@ pub fn text_of(view: &View, seq: u64, p: &Passage) -> Option<String> {
 }
 
 /// The title an item shows under (a note with no title: its first line).
-fn title_of(it: &ItemState) -> String {
+pub(super) fn title_of(it: &ItemState) -> String {
     if it.kind == flynnos_records::kinds::NOTE {
         return flynnos_records::note_title(it, 120);
     }
+    // the kinds whose one line is in another field
+    let own = match it.kind.as_str() {
+        "open_loop" | "step" => Some("text"),
+        "checkpoint" => Some("summary"),
+        _ => None,
+    };
     ["title", "subject", "name", "code"]
-        .iter()
+        .into_iter()
+        .chain(own)
         .find_map(|f| s(it, f))
         .unwrap_or("")
         .to_owned()
@@ -513,11 +741,45 @@ impl Source {
     /// Copy what the index is built from out of `view`. `outside` says
     /// whether a write (an item's creation, a comment) came from an outside
     /// source.
-    pub fn gather(view: &View, outside: &dyn Fn(&Meta) -> bool) -> Source {
+    pub fn gather(
+        view: &View,
+        schema: &Arc<dyn Schema>,
+        outside: &dyn Fn(&Meta) -> bool,
+    ) -> Source {
+        Self::collect(view, schema, outside, entities(view, &**schema), None)
+    }
+
+    /// Copy only what changed since `ix` was built. When the entity directory
+    /// changed, or the ledger went back, this is a whole build again.
+    pub fn gather_since(view: &View, outside: &dyn Fn(&Meta) -> bool, ix: &Index) -> Source {
+        let entities = entities(view, &*ix.schema);
+        // forgetting a file writes no item's history, so it is a whole build
+        let same = view.last_seq >= ix.seq
+            && entities == ix.entities
+            && view.forgotten.len() == ix.forgotten;
+        let changed = same.then(|| changed_since(view, ix));
+        Self::collect(view, &ix.schema, outside, entities, changed)
+    }
+
+    /// How many items are indexed again; None for a whole build.
+    pub fn changed(&self) -> Option<usize> {
+        self.changed.as_ref().map(BTreeSet::len)
+    }
+
+    fn collect(
+        view: &View,
+        schema: &Arc<dyn Schema>,
+        outside: &dyn Fn(&Meta) -> bool,
+        entities: Vec<Entity>,
+        changed: Option<BTreeSet<u64>>,
+    ) -> Source {
         let mut source = Source {
+            schema: Arc::clone(schema),
             seq: view.last_seq,
-            entities: entities(view),
+            entities,
             live: BTreeMap::new(),
+            forgotten: view.forgotten.len(),
+            changed: None,
             items: Vec::new(),
         };
         for it in view.items.values() {
@@ -531,12 +793,19 @@ impl Source {
                 _ => "item",
             };
             source.live.insert(it.id, seen_as);
+            if changed.as_ref().is_some_and(|c| !c.contains(&it.id)) {
+                continue;
+            }
             if private_kind(&it.kind) {
                 continue;
             }
+            let it = plain(&**schema, it);
+            let it = &*it;
             let own = class_of(&it.kind);
             let comments = view.comments.get(&it.id).map_or(&[][..], Vec::as_slice);
-            if own.is_none() && comments.is_empty() {
+            let thing = thing_text(it);
+            let files = file_raws(view, it);
+            if own.is_none() && comments.is_empty() && thing.is_none() && files.is_empty() {
                 continue;
             }
             let title = title_of(it);
@@ -580,10 +849,43 @@ impl Source {
                     });
                 }
             }
-            let state = match own {
-                Some(c) if state_of(it, c) == "closed" => "closed",
+            if let Some(text) = thing {
+                // an article's claims: its title is on its first page passage
+                let head = if own.is_none() {
+                    title.clone()
+                } else {
+                    String::new()
+                };
+                passages.push(SourcePassage {
+                    kind: it.kind.clone(),
+                    class: Class::Thing,
+                    raw: Raw {
+                        anchor: thing_anchor(it).into(),
+                        heading: None,
+                        text,
+                        recorded_ms: it.updated.t,
+                    },
+                    state: state_of(it, Class::Thing),
+                    outside: item_outside,
+                    part: 0,
+                    head,
+                });
+            }
+            let state = match state_of(it, own.unwrap_or(Class::Thing)) {
+                "closed" => "closed",
                 _ => "current",
             };
+            for (part, raw) in files {
+                passages.push(SourcePassage {
+                    kind: it.kind.clone(),
+                    class: Class::File,
+                    raw,
+                    state,
+                    outside: item_outside,
+                    part,
+                    head: String::new(),
+                });
+            }
             for c in comments {
                 passages.push(SourcePassage {
                     kind: "comment".into(),
@@ -606,14 +908,87 @@ impl Source {
                 passages,
             });
         }
+        source.changed = changed;
         source
     }
+}
+
+/// The items whose passages or links may differ from what `ix` holds: those
+/// written or commented on since, both ends of a link added or removed, and,
+/// for an item that was voided or brought back, whatever names or links it.
+fn changed_since(view: &View, ix: &Index) -> BTreeSet<u64> {
+    let since = ix.seq;
+    let mut out: BTreeSet<u64> = view
+        .items
+        .values()
+        .filter(|it| it.history.last().is_some_and(|h| h.seq > since))
+        .map(|it| it.id)
+        .collect();
+    out.extend(
+        view.comments
+            .iter()
+            .filter(|(_, list)| list.last().is_some_and(|c| c.seq > since))
+            .map(|(id, _)| *id),
+    );
+    for r in view.links.records() {
+        if r.seq > since || r.removed.as_ref().is_some_and(|x| x.seq > since) {
+            out.extend([id_of_ref(&r.from), id_of_ref(&r.to)].into_iter().flatten());
+        }
+    }
+    // a file is hidden while a hidden record has it too, so whoever else has
+    // a file of a changed item, or one attached or detached, is read again
+    let mut files: BTreeSet<&str> = BTreeSet::new();
+    for r in view.links.records() {
+        if let Ref::Blob(hash) = &r.to
+            && (r.seq > since
+                || r.removed.as_ref().is_some_and(|x| x.seq > since)
+                || id_of_ref(&r.from).is_some_and(|id| out.contains(&id)))
+        {
+            files.insert(hash);
+        }
+    }
+    for hash in files {
+        out.extend(
+            view.blob_attachments(hash)
+                .into_iter()
+                .filter_map(|r| id_of_ref(&r.from)),
+        );
+    }
+    let came_or_went: BTreeSet<u64> = out
+        .iter()
+        .copied()
+        .filter(|id| view.items.get(id).is_some_and(|it| !it.voided) != ix.live.contains_key(id))
+        .collect();
+    if !came_or_went.is_empty() {
+        for &id in &came_or_went {
+            out.extend(view.links_out(id).iter().filter_map(|l| id_of_ref(&l.to)));
+            out.extend(view.backlinks(id).iter().filter_map(|l| id_of_ref(&l.from)));
+        }
+        // a status update names items without a link
+        out.extend(
+            view.items
+                .values()
+                .filter(|it| {
+                    strs(it, "items")
+                        .iter()
+                        .filter_map(|x| parse_ref(x))
+                        .any(|x| came_or_went.contains(&x))
+                })
+                .map(|it| it.id),
+        );
+    }
+    out
 }
 
 impl Index {
     /// Build the index from what [`Source::gather`] copied.
     pub fn from_source(source: Source) -> Index {
+        Index::capped(source, MAX_BYTES)
+    }
+
+    fn capped(source: Source, cap: usize) -> Index {
         let entities = source.entities;
+        let schema = source.schema;
         let mut by_word: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (e, ent) in entities.iter().enumerate() {
             for (n, name) in ent.names.iter().enumerate() {
@@ -633,19 +1008,199 @@ impl Index {
             items: BTreeMap::new(),
             entities,
             words: Lexicon::default(),
-            avg_len: 1.0,
+            total_len: 0,
+            portal_passages: 0,
+            portal_len: 0,
+            schema,
+            used: Instant::now(),
             by_word,
             live: source.live,
+            forgotten: source.forgotten,
+            held: 0,
+            cap,
+            titles_only: false,
         };
-        for mut item in source.items {
-            for p in item.passages {
-                ix.push(item.id, p, &mut item.info);
-            }
-            ix.items.insert(item.id, item.info);
-        }
-        let total: u64 = ix.passages.iter().map(|p| u64::from(p.len)).sum();
-        ix.avg_len = (total as f64 / ix.passages.len().max(1) as f64).max(1.0);
+        ix.add(source.items);
         ix
+    }
+
+    /// Bring the index to the position of `source`: the changed items' old
+    /// passages go and their new ones come. A whole build replaces it all.
+    pub fn apply(&mut self, source: Source) {
+        let Some(changed) = &source.changed else {
+            // the old one is let go first, so there are never two in memory
+            let cap = self.cap;
+            self.passages = Vec::new();
+            self.words = Lexicon::default();
+            self.items = BTreeMap::new();
+            self.by_word = HashMap::new();
+            *self = Index::capped(source, cap);
+            return;
+        };
+        let (words, total_len) = (&mut self.words, &mut self.total_len);
+        let (portal_passages, portal_len) = (&mut self.portal_passages, &mut self.portal_len);
+        let held = &mut self.held;
+        self.passages.retain(|p| {
+            let gone = changed.contains(&p.item);
+            if gone {
+                let portal = p.class.portal_only();
+                words.remove(&p.terms, portal);
+                if portal {
+                    *portal_passages -= 1;
+                    *portal_len -= u64::from(p.len);
+                }
+                *total_len -= u64::from(p.len);
+                *held = held.saturating_sub(passage_bytes(p));
+            }
+            !gone
+        });
+        self.items.retain(|id, info| {
+            let gone = changed.contains(id);
+            if gone {
+                *held = held.saturating_sub(item_bytes(info));
+            }
+            !gone
+        });
+        self.seq = source.seq;
+        self.live = source.live;
+        self.forgotten = source.forgotten;
+        self.add(source.items);
+        self.compact(COMPACT_AT);
+    }
+
+    /// Let go of the words edits left behind (see [`Lexicon::compact`]).
+    fn compact(&mut self, least: usize) {
+        if let Some(new) = self.words.compact(least) {
+            for p in &mut self.passages {
+                p.terms.renumber(&new);
+            }
+        }
+    }
+
+    fn add(&mut self, items: Vec<SourceItem>) {
+        for mut item in items {
+            if self.titles_only {
+                item.passages.truncate(1);
+                for p in &mut item.passages {
+                    p.head = item.info.title.clone();
+                    p.raw.text = String::new();
+                    p.raw.heading = None;
+                    p.raw.anchor = String::new();
+                }
+            }
+            for p in item.passages {
+                self.push(item.id, p, &mut item.info);
+            }
+            self.held += item_bytes(&item.info);
+            self.items.insert(item.id, item.info);
+            if !self.titles_only && self.bytes() > self.cap {
+                self.keep_titles_only();
+            }
+        }
+        // growing doubles the list; do not keep the spare half
+        if self.passages.capacity() > self.passages.len() + self.passages.len() / 8 {
+            self.passages.shrink_to_fit();
+        }
+    }
+
+    /// About how much memory the index takes: what it holds and the spare
+    /// room of its lists, not what the allocator has set aside.
+    pub fn bytes(&self) -> usize {
+        let names: usize = self
+            .entities
+            .iter()
+            .map(|e| 160 + e.names.iter().map(|n| 2 * n.text.len() + 96).sum::<usize>())
+            .sum();
+        self.passages.capacity() * std::mem::size_of::<Passage>()
+            + self.held
+            + self.words.bytes()
+            + names
+            + self.live.len() * 40
+            + self.items.len() * 32
+    }
+
+    /// Drop everything but each item's title: the index reached its limit.
+    fn keep_titles_only(&mut self) {
+        eprintln!(
+            "flynnos-mcp: the search index passed {} MB; only titles are indexed now",
+            self.cap >> 20
+        );
+        self.titles_only = true;
+        let old = std::mem::take(&mut self.passages);
+        self.words = Lexicon::default();
+        self.total_len = 0;
+        self.portal_passages = 0;
+        self.portal_len = 0;
+        self.held = 0;
+        for info in self.items.values_mut() {
+            info.mentions.clear();
+            info.ids.clear();
+            self.held += item_bytes(info);
+        }
+        let mut seen = BTreeSet::new();
+        for mut p in old {
+            if !seen.insert(p.item) {
+                continue;
+            }
+            let title = self.items.get(&p.item).map_or("", |i| i.title.as_str());
+            let portal = p.class.portal_only();
+            let (terms, len) = self.words.add(text::terms(&hidden::strip(title)), portal);
+            p.terms = terms;
+            p.len = len.max(1);
+            p.title_only = true;
+            p.anchor = String::new();
+            p.heading = None;
+            p.mentions = BTreeSet::new();
+            p.ids = BTreeSet::new();
+            self.total_len += u64::from(p.len);
+            if portal {
+                self.portal_passages += 1;
+                self.portal_len += u64::from(p.len);
+            }
+            self.held += passage_bytes(&p);
+            self.passages.push(p);
+        }
+    }
+
+    /// Everything a question can see, in a fixed order, to compare an updated
+    /// index with a whole build.
+    #[cfg(test)]
+    pub fn dump(&self, view: &View) -> String {
+        let mut p: Vec<String> = self
+            .passages
+            .iter()
+            .map(|p| {
+                format!(
+                    "{:?} {:?}",
+                    (
+                        p.item,
+                        p.class,
+                        p.part,
+                        &p.anchor,
+                        &p.heading,
+                        p.recorded_ms
+                    ),
+                    (
+                        p.state,
+                        p.outside,
+                        p.len,
+                        &p.mentions,
+                        &p.ids,
+                        self.words.spelled(&p.terms),
+                        text_of(view, &*self.schema, self.seq, p)
+                    ),
+                )
+            })
+            .collect();
+        p.sort();
+        format!(
+            "{} {} {:?} {:?}\n{}",
+            self.seq,
+            self.avg_len(true),
+            self.items,
+            self.live,
+            p.join("\n")
+        )
     }
 
     fn push(&mut self, item: u64, passage: SourcePassage, info: &mut ItemInfo) {
@@ -667,13 +1222,26 @@ impl Index {
             indexed.push('\n');
         }
         indexed.push_str(&r.text);
-        let (terms, len) = self.words.add(text::terms(&indexed));
-        let mentions: BTreeSet<usize> = self.names_in(&indexed).into_iter().map(|m| m.0).collect();
+        let portal = class.portal_only();
+        // the words and names leave hidden ids out; `ids` keeps them, for
+        // `recall`, which may be asked about one
+        let found = hidden::strip(&indexed);
+        let (terms, len) = self.words.add(text::terms(&found), portal);
+        self.total_len += u64::from(len.max(1));
+        if portal {
+            self.portal_passages += 1;
+            self.portal_len += u64::from(len.max(1));
+        }
+        let mentions: BTreeSet<usize> = self.names_in(&found).into_iter().map(|m| m.0).collect();
         let mut ids = ids_in(&indexed);
         ids.remove(&item);
-        info.mentions.extend(mentions.iter().copied());
-        info.ids.extend(ids.iter().copied());
-        self.passages.push(Passage {
+        // what the whole item names counts for `recall` too, so only from
+        // what `recall` reads
+        if !portal {
+            info.mentions.extend(mentions.iter().copied());
+            info.ids.extend(ids.iter().copied());
+        }
+        let passage = Passage {
             item,
             kind,
             class,
@@ -684,10 +1252,13 @@ impl Index {
             state,
             outside,
             terms,
+            title_only: self.titles_only,
             len: len.max(1),
             mentions,
             ids,
-        });
+        };
+        self.held += passage_bytes(&passage);
+        self.passages.push(passage);
     }
 
     /// The entity names in `s`: (entity, name, first word, past last word),
@@ -735,37 +1306,104 @@ impl Index {
         out
     }
 
-    fn idf(&self, df: u32) -> f64 {
-        let n = self.passages.len() as f64;
+    /// How many passages a search sees: `recall` does not see the Portal's.
+    pub fn seen(&self, portal: bool) -> usize {
+        self.passages.len() - if portal { 0 } else { self.portal_passages }
+    }
+
+    fn avg_len(&self, portal: bool) -> f64 {
+        let len = self.total_len - if portal { 0 } else { self.portal_len };
+        (len as f64 / self.seen(portal).max(1) as f64).max(1.0)
+    }
+
+    fn idf(&self, df: u32, portal: bool) -> f64 {
+        let n = self.seen(portal) as f64;
         let df = f64::from(df);
         (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
     }
 
-    /// BM25 of passage `p` for `terms`, and which terms matched.
-    pub fn bm25(&self, p: &Passage, terms: &[String]) -> (f64, Vec<usize>) {
+    /// How rare the match `m` is, one of the matches `list` of a typed word:
+    /// never rarer than that word itself, so a rare longer word (`writer`
+    /// for `write`) cannot count for more than the word typed.
+    fn match_idf(&self, list: &[Match], m: &Match, portal: bool) -> f64 {
+        let typed = list
+            .first()
+            .filter(|f| f.worth >= 1.0)
+            .map_or(0, |f| self.words.passages_with(f.word, portal));
+        self.idf(self.words.passages_with(m.word, portal).max(typed), portal)
+    }
+
+    /// The indexed words each typed term stands for.
+    pub fn wanted(&self, terms: &[String], portal: bool) -> Vec<Vec<Match>> {
+        terms
+            .iter()
+            .map(|t| matching::matches(&self.words, t, portal))
+            .collect()
+    }
+
+    /// Is `term` one of the words `wanted` stands for?
+    pub fn is_wanted(&self, wanted: &[Vec<Match>], term: &str) -> bool {
+        self.words
+            .get(term)
+            .is_some_and(|id| wanted.iter().flatten().any(|m| m.word == id))
+    }
+
+    /// What `title` adds to every passage of its item: a typed word in the
+    /// title counts far more than one in the text.
+    pub fn title_score(
+        &self,
+        title: &str,
+        wanted: &[Vec<Match>],
+        portal: bool,
+    ) -> (f64, Vec<usize>) {
+        const TITLE: f64 = 2.5;
+        let held: Vec<u32> = text::terms(&hidden::strip(title))
+            .into_iter()
+            .filter_map(|t| self.words.get(&t))
+            .collect();
+        let mut score = 0.0;
+        let mut matched = Vec::new();
+        for (i, list) in wanted.iter().enumerate() {
+            let best = list
+                .iter()
+                .filter(|m| held.contains(&m.word))
+                .map(|m| TITLE * m.worth * self.match_idf(list, m, portal))
+                .max_by(f64::total_cmp);
+            if let Some(b) = best {
+                score += b;
+                matched.push(i);
+            }
+        }
+        (score, matched)
+    }
+
+    /// BM25 of passage `p` for the `wanted` words, and which terms matched.
+    pub fn bm25(&self, p: &Passage, wanted: &[Vec<Match>], portal: bool) -> (f64, Vec<usize>) {
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
         let mut score = 0.0;
         let mut matched = Vec::new();
-        for (i, t) in terms.iter().enumerate() {
-            let Some(word) = self.words.get(t) else {
-                continue;
-            };
-            let Some(tf) = p.terms.times(word) else {
-                continue;
-            };
-            let tf = f64::from(tf);
-            let df = self.words.passages_with(word);
-            let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len);
-            score += self.idf(df) * tf * (K1 + 1.0) / (tf + norm);
-            matched.push(i);
+        let norm = K1 * (1.0 - B + B * f64::from(p.len) / self.avg_len(portal));
+        for (i, list) in wanted.iter().enumerate() {
+            // the best word this passage holds for the typed one
+            let best = list
+                .iter()
+                .filter_map(|m| {
+                    let tf = f64::from(p.terms.times(m.word)?);
+                    Some(m.worth * self.match_idf(list, m, portal) * tf * (K1 + 1.0) / (tf + norm))
+                })
+                .max_by(f64::total_cmp);
+            if let Some(b) = best {
+                score += b;
+                matched.push(i);
+            }
         }
         (score, matched)
     }
 
     /// The idf of a set of related passages (for an entity's bonus).
-    pub fn idf_of_count(&self, n: usize) -> f64 {
-        self.idf(u32::try_from(n).unwrap_or(u32::MAX))
+    pub fn idf_of_count(&self, n: usize, portal: bool) -> f64 {
+        self.idf(u32::try_from(n).unwrap_or(u32::MAX), portal)
     }
 
     /// How passage `p` relates to a target (an entity or an item id):
@@ -807,11 +1445,13 @@ pub struct Target {
 }
 
 /// The entity directory of `view`.
-fn entities(view: &View) -> Vec<Entity> {
+fn entities(view: &View, schema: &dyn Schema) -> Vec<Entity> {
     let mut out = Vec::new();
     let mut device_assets: BTreeMap<u64, usize> = BTreeMap::new();
     let mut tags: BTreeSet<String> = BTreeSet::new();
     for it in view.items.values().filter(|i| !i.voided) {
+        let it = plain(schema, it);
+        let it = &*it;
         match it.kind.as_str() {
             "device" => {
                 let Some(name) = s(it, "name").and_then(|n| Name::new(n, "name")) else {
@@ -862,6 +1502,8 @@ fn entities(view: &View) -> Vec<Entity> {
         .values()
         .filter(|i| !i.voided && i.kind == "asset")
     {
+        let it = plain(schema, it);
+        let it = &*it;
         // like find: an asset counts once it is confirmed (absent means
         // unconfirmed; ignored never counts)
         if s(it, "confirm") != Some("confirmed") {
@@ -919,6 +1561,10 @@ fn entities(view: &View) -> Vec<Entity> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn schema() -> Arc<dyn Schema> {
+        Arc::new(flynnos_items::TestSchema::default())
+    }
 
     /// An item written at ledger position 1.
     fn item(id: u64, kind: &str, fields: Value) -> ItemState {
@@ -991,11 +1637,13 @@ mod tests {
                 meta: view.items[&first].created.clone(),
             }],
         );
-        let ix = Index::from_source(Source::gather(&view, &|_| false));
+        let ix = Index::from_source(Source::gather(&view, &schema(), &|_| false));
         let shown: Vec<String> = ix
             .passages
             .iter()
-            .map(|p| text_of(&view, ix.seq, p).unwrap_or_else(|| panic!("{}", p.anchor)))
+            .map(|p| {
+                text_of(&view, &*ix.schema, ix.seq, p).unwrap_or_else(|| panic!("{}", p.anchor))
+            })
             .collect();
         for want in [
             "empty body",
@@ -1043,11 +1691,14 @@ mod tests {
             ev: Event::Voided {},
         });
         view.items.insert(first, later.clone());
-        assert_eq!(text_of(&view, ix.seq, p), None);
-        assert_eq!(text_of(&view, ix.seq, c).as_deref(), Some("a comment"));
+        assert_eq!(text_of(&view, &*ix.schema, ix.seq, p), None);
+        assert_eq!(
+            text_of(&view, &*ix.schema, ix.seq, c).as_deref(),
+            Some("a comment")
+        );
         later.voided = true;
         view.items.insert(first, later);
-        assert_eq!(text_of(&view, ix.seq, c), None);
+        assert_eq!(text_of(&view, &*ix.schema, ix.seq, c), None);
     }
 
     #[test]
@@ -1066,5 +1717,142 @@ mod tests {
         assert!(n.exact_case && n.word_eq(0, "TABLE") && !n.word_eq(0, "table"));
         let m = Name::new("MacBook Pro", "name").unwrap();
         assert!(!m.exact_case && m.word_eq(0, "macbook"));
+    }
+
+    /// A made-up ledger's worth of text, at about the size of the real one.
+    /// Words are drawn so that a few are common and most are rare.
+    struct Made(u64);
+
+    impl Made {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) % n
+        }
+
+        fn words(&mut self, n: usize) -> String {
+            let mut out = String::new();
+            for _ in 0..n {
+                let a = self.below(40_000);
+                let w = a * self.below(40_000) / 40_000;
+                out.push_str(&format!("w{w:x}q "));
+            }
+            out
+        }
+
+        fn item(&mut self, id: u64, kind: &str, class: Class, each: &[usize]) -> SourceItem {
+            let title = self.words(8);
+            let passages = each
+                .iter()
+                .enumerate()
+                .map(|(n, &words)| SourcePassage {
+                    kind: kind.into(),
+                    class,
+                    raw: Raw {
+                        anchor: format!("section-{n}"),
+                        heading: Some("synthetic heading".into()),
+                        text: self.words(words),
+                        recorded_ms: 1,
+                    },
+                    state: "current",
+                    outside: false,
+                    part: n as u64,
+                    head: if n == 0 { title.clone() } else { String::new() },
+                })
+                .collect();
+            SourceItem {
+                id,
+                info: ItemInfo {
+                    title,
+                    tags: vec!["synthetic".into(), "scale".into()],
+                    ..ItemInfo::default()
+                },
+                passages,
+            }
+        }
+    }
+
+    /// 2,000 items, 6,800 comments, 250 status updates, 1,200 readings (which
+    /// have no text) and the records and files of the Portal's search.
+    fn todays_scale() -> Source {
+        let mut made = Made(7);
+        let mut items = Vec::new();
+        for id in 1..=1_700 {
+            // four comments to a ticket
+            let mut t = made.item(id, "task", Class::Ticket, &[60, 60, 60, 60]);
+            let comments = made.item(id, "comment", Class::Comment, &[150, 150, 150, 150]);
+            t.passages.extend(comments.passages);
+            items.push(t);
+        }
+        for id in 1_701..=1_740 {
+            items.push(made.item(id, "article", Class::Codex, &[150; 10]));
+        }
+        for id in 1_741..=1_990 {
+            items.push(made.item(id, "status_update", Class::Status, &[25; 25]));
+        }
+        for id in 1_991..=2_500 {
+            items.push(made.item(id, "asset", Class::Thing, &[30]));
+        }
+        for id in 2_501..=2_800 {
+            items.push(made.item(id, "task", Class::File, &[6]));
+        }
+        Source {
+            schema: schema(),
+            seq: 146_000,
+            entities: Vec::new(),
+            live: (1..=4_000).map(|id| (id, "item")).collect(),
+            forgotten: 0,
+            changed: None,
+            items,
+        }
+    }
+
+    /// Resident memory of this process, on Linux.
+    fn resident() -> Option<usize> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: usize = statm.split(' ').nth(1)?.parse().ok()?;
+        Some(pages * 4096)
+    }
+
+    #[test]
+    fn index_at_todays_scale_stays_under_its_limit() {
+        let empty = resident();
+        let source = todays_scale();
+        let ix = Index::from_source(source);
+        let built = resident();
+        let (passages, counted, titles_only) = (ix.passages.len(), ix.bytes(), ix.titles_only);
+        drop(ix);
+        let dropped = resident();
+        recognizer::alloc::give_back();
+        // CI shows this line (.config/nextest.toml). Resident memory is of the
+        // whole test process, which runs this one test.
+        println!(
+            "index at today's scale: {passages} passages, {counted} bytes counted; resident \
+             {empty:?} empty, {built:?} with the index, {dropped:?} after it is dropped, {:?} \
+             after the freed pages are given back",
+            resident()
+        );
+        assert!(!titles_only, "{counted} bytes");
+    }
+
+    #[test]
+    fn past_its_limit_the_index_keeps_titles_only() {
+        let full = Index::from_source(todays_scale());
+        let small = Index::capped(todays_scale(), 4 << 20);
+        assert!(small.titles_only);
+        // one passage an item, and far less memory
+        assert_eq!(small.passages.len(), small.items.len());
+        assert!(small.bytes() < full.bytes() / 4, "{}", small.bytes());
+        let (&id, info) = small.items.iter().next().expect("an item");
+        let word = text::terms(&info.title).into_iter().next().expect("a word");
+        let number = small.words.get(&word).expect("the title is indexed");
+        assert!(
+            small
+                .passages
+                .iter()
+                .any(|p| p.item == id && p.terms.times(number).is_some())
+        );
     }
 }

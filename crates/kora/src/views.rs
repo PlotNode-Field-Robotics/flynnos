@@ -417,11 +417,32 @@ impl Kora {
                 } else {
                     self.explain_field(&r.id)
                 };
-                incident_json(r, now_ms, ex)
+                let mut row = incident_json(r, now_ms, ex);
+                if ns != LAB {
+                    let server = r.devices.iter().any(|d| eng.may_be_server(d, now_ms));
+                    if let Some((what, todo)) = self.advice(r, server) {
+                        row["what"] = json!(what);
+                        row["todo"] = json!(todo);
+                    }
+                    row["snoozed_until"] = json!(self.phone_snoozed(&r.fingerprint, now_ms));
+                    let several = r.cross.as_deref().and_then(|x| eng.incident(x));
+                    row["shared_notice"] = json!(
+                        several.is_some_and(|x| x.urgency == kora_core::wire::Urgency::Urgent)
+                    );
+                }
+                row
             })
             .collect();
+        // phone notices that are due and could not be sent
+        let undelivered = if ns == LAB {
+            Vec::new()
+        } else {
+            self.phone_owed()
+        };
         json!({"ns": if ns == LAB { LAB } else { REAL }, "open_only": open_only,
-               "total": total, "incidents": rows, "provenance": PROVENANCE})
+            "phone": self.phone_on(),
+               "total": total, "incidents": rows, "undelivered": undelivered,
+               "provenance": PROVENANCE})
     }
 
     /// `get @kora` over MCP (FT-1002): read-only, from the same data as the

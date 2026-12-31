@@ -444,9 +444,8 @@
   .tests {
     display: flex;
     gap: var(--sp-2);
-    overflow-x: auto;
-    padding-bottom: var(--sp-1);
-    scrollbar-width: thin;
+    /* every test in view: a sideways row hid some with no hint */
+    flex-wrap: wrap;
   }
 
   .tests button,

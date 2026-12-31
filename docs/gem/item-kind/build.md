@@ -65,7 +65,7 @@ The code is written and is being checked. It still counts as work in progress: t
 ### waiting
 <!-- gem: status/build.waiting | 2b4eab6a9fb90902 -->
 
-The build is stuck on something that is not code, such as an answer from Flynn, a decision or hardware. Name it in `waiting_on`; with it empty FlynnOS refuses the change (rule `TK-002`). Use `owner` when only Flynn can unblock it: the build then shows in the lane that needs him.
+The build is stuck on something that is not code, such as an answer from Flynn, a decision or hardware. Name it in `waiting_on`; with it empty FlynnOS refuses the change (rule `TK-002`). Use `owner` when only Flynn can unblock it: the build then shows in the lane that needs him, unless its `start` is still ahead (he put it off until then), or it only waits on an asked question, which is then the thing listed.
 
 ```
 {"op":"update","id":"FT-52","expected_version":"v:5","set":{"status":"waiting","waiting_on":"owner"}}

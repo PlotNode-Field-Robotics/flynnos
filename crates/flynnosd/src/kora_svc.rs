@@ -35,6 +35,12 @@ use std::time::Duration;
 
 /// The connector name Kora writes tickets as.
 pub const AGENT: &str = "kora";
+/// The line of a ticket's body that says which problem it is about.
+const FINGERPRINT_LINE: &str = "kora-fingerprint: ";
+/// The line `kora::ticket_job` ends a ticket's text with.
+const OLD_FINGERPRINT_LINE: &str = "incident fingerprint: ";
+/// How a comment about a problem seen again begins.
+const SEEN: &str = "Seen again";
 /// How often the tick runs.
 pub const TICK: Duration = Duration::from_secs(30);
 /// How often the explain pass looks for incidents to explain (FT-1144).
@@ -159,6 +165,68 @@ where
         }
     }
 
+    /// An open ticket Kora made about the same problem, to which she holds
+    /// no link any more (FT-2007): the newest with the job's fingerprint
+    /// line, or, from before there were such lines, with exactly its
+    /// subject. With its id and version: how often it was seen again.
+    fn open_same(&self, job: &kora::TicketJob) -> Option<(String, u32, usize)> {
+        let line = format!("{FINGERPRINT_LINE}{}", job.fingerprint);
+        self.tron.reader().read(|v, _| {
+            let text = |it: &flynnos_items::model::ItemState, f: &str| {
+                it.fields
+                    .get(f)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let ours = v.items.values().filter(|it| {
+                !it.voided && it.closed.is_none() && it.kind == "bug" && it.created.agent == AGENT
+            });
+            let marked = ours
+                .clone()
+                .filter(|it| text(it, "body").lines().any(|l| l == line))
+                .max_by_key(|it| it.id);
+            let found = marked.or_else(|| {
+                ours.filter(|it| {
+                    text(it, "subject") == job.subject
+                        && !text(it, "body").lines().any(|l| {
+                            l.starts_with(FINGERPRINT_LINE)
+                                // older tickets name their fault this way:
+                                // another fault's text is never written over
+                                || l.strip_prefix(OLD_FINGERPRINT_LINE)
+                                    .is_some_and(|f| f != job.fingerprint)
+                        })
+                })
+                .max_by_key(|it| it.id)
+            })?;
+            let seen = v
+                .comments
+                .get(&found.id)
+                .map_or(0, |c| c.iter().filter(|c| c.body.starts_with(SEEN)).count());
+            Some((display(found.id), found.version, seen))
+        })
+    }
+
+    /// Write `job` over the open ticket `id`, with a comment if one is given.
+    fn rewrite(
+        &self,
+        id: &str,
+        ver: u32,
+        job: &kora::TicketJob,
+        body: &str,
+        comment: Option<&str>,
+    ) -> Result<(), String> {
+        let mut ops = vec![json!({
+            "op": "update", "id": id,
+            "expected_version": format!("v:{ver}"),
+            "set": {"subject": job.subject, "body": body},
+        })];
+        if let Some(c) = comment {
+            ops.push(json!({"op": "comment", "id": id, "body": c}));
+        }
+        self.run(Value::Array(ops)).map(|_| ())
+    }
+
     /// The open ticket `id`'s version, `None` when closed or gone.
     fn open_version(&self, id: &str) -> Option<u32> {
         self.tron.reader().read(|v, _| {
@@ -175,25 +243,31 @@ where
     S::Error: std::fmt::Debug,
 {
     fn upsert(&self, existing: Option<&str>, job: &kora::TicketJob) -> Result<String, String> {
+        let body = format!("{}\n\n{FINGERPRINT_LINE}{}", job.body, job.fingerprint);
         if let Some(id) = existing
             && let Some(ver) = self.open_version(id)
         {
-            let mut ops = vec![json!({
-                "op": "update", "id": id,
-                "expected_version": format!("v:{ver}"),
-                "set": {"subject": job.subject, "body": job.body},
-            })];
-            if let Some(c) = &job.comment {
-                ops.push(json!({"op": "comment", "id": id, "body": c}));
-            }
-            self.run(Value::Array(ops))?;
+            self.rewrite(id, ver, job, &body, job.comment.as_deref())?;
             return Ok(id.to_string());
+        }
+        // A forgotten link must not make a second ticket. If the one found
+        // cannot be written, file as before: nothing is lost.
+        if let Some((id, ver, seen)) = self.open_same(job) {
+            // the ticket itself is the first sighting
+            let mut note = format!("{SEEN} ({} times in all).", seen + 2);
+            if let Some(c) = &job.comment {
+                note.push('\n');
+                note.push_str(c);
+            }
+            if self.rewrite(&id, ver, job, &body, Some(&note)).is_ok() {
+                return Ok(id);
+            }
         }
         let c = self.run(json!([{
             "op": "create", "kind": "bug",
             "fields": {
                 "subject": job.subject,
-                "body": job.body,
+                "body": body,
                 "priority": job.priority,
                 "tags": ["kora"],
             },
@@ -345,6 +419,10 @@ where
             std::thread::Builder::new()
                 .name("kora-tick".into())
                 .spawn(move || {
+                    // at once, not after the first tick: a process in a
+                    // crash loop may not live that long
+                    k.phone_started(now_ms());
+                    k.phone_tick(now_ms(), &phone);
                     while !stop.sleep(TICK) {
                         let s: Option<&dyn kora::TicketSink> =
                             if tickets { Some(&sink) } else { None };
@@ -352,6 +430,7 @@ where
                         // nothing unless `[kora] phone` is on
                         k.phone_tick(now_ms(), &phone);
                     }
+                    k.phone_stopped();
                 })
                 .map_err(|e| format!("cannot start the kora tick: {e}"))?,
         );
@@ -484,6 +563,11 @@ impl flynnos_portal_api::KoraSource for PortalKora {
             .0
             .mark_shown(ns, target, v, note, by, occurrence, now_ms())?;
         serde_json::to_value(m).map_err(|e| e.to_string())
+    }
+
+    fn snooze(&self, incident: &str, hours: Option<u32>) -> Result<Value, String> {
+        let until = self.0.phone_snooze(incident, hours, now_ms())?;
+        Ok(json!({"incident": incident, "snoozed_until": (hours != Some(0)).then_some(until)}))
     }
 }
 
@@ -667,6 +751,72 @@ mod tests {
                 .and_then(|it| it.fields.get("subject").cloned())
         });
         assert_eq!(subject, Some(json!("Kora: synthetic again")));
+    }
+
+    fn count(tron: &Tron<MemStore>) -> usize {
+        tron.reader().read(|v, _| v.items.len())
+    }
+
+    /// FT-2007: a lost link (pruned or damaged state) does not make a
+    /// second ticket while the first is open.
+    #[test]
+    fn regression_2007_a_problem_with_an_open_ticket_is_added_to_it() {
+        let tron = boot();
+        let t = Tickets::new(Arc::clone(&tron));
+        let id = t.upsert(None, &job("Kora: synthetic")).expect("written");
+        assert_eq!(
+            t.upsert(None, &job("Kora: synthetic later")),
+            Ok(id.clone())
+        );
+        assert_eq!(count(&tron), 1);
+        let said = t.open_same(&job("x")).expect("found");
+        assert_eq!((said.0, said.2), (id, 1));
+        // another problem with the same subject has its own ticket
+        let mut other = job("Kora: synthetic later");
+        other.fingerprint = "dev:DV-1:fp-other".into();
+        t.upsert(None, &other).expect("written");
+        assert_eq!(count(&tron), 2);
+    }
+
+    /// A ticket from before the fingerprint line is found by its exact
+    /// subject, if Kora made it: nobody else's text is ever written over.
+    #[test]
+    fn an_older_ticket_is_found_by_its_subject_only_if_kora_made_it() {
+        let old = json!([{"op": "create", "kind": "bug", "fields": {
+            "subject": "Kora: synthetic", "body": "as filed before",
+            "priority": "normal", "tags": ["kora"]}}]);
+        let tron = boot();
+        let t = Tickets::new(Arc::clone(&tron));
+        t.run(old.clone()).expect("written");
+        t.upsert(None, &job("Kora: synthetic")).expect("written");
+        assert_eq!(count(&tron), 1);
+
+        let tron = boot();
+        let mut theirs = Tickets::new(Arc::clone(&tron));
+        theirs.who = Principal::connector("someone-else", "t");
+        theirs.run(old).expect("written");
+        let t = Tickets::new(Arc::clone(&tron));
+        t.upsert(None, &job("Kora: synthetic")).expect("written");
+        assert_eq!(count(&tron), 2);
+    }
+
+    /// An older ticket that names another fault is never written over,
+    /// even with the same subject; one that names this fault is reused.
+    #[test]
+    fn regression_2007_an_older_ticket_of_another_fault_is_left_alone() {
+        let old = |fp: &str| {
+            json!([{"op": "create", "kind": "bug", "fields": {
+                "subject": "Kora: synthetic",
+                "body": format!("as filed before\n\nincident fingerprint: {fp}\n"),
+                "priority": "normal", "tags": ["kora"]}}])
+        };
+        for (fp, tickets) in [("dev:DV-1:fp-other", 2), ("dev:DV-1:fp-synthetic", 1)] {
+            let tron = boot();
+            let t = Tickets::new(Arc::clone(&tron));
+            t.run(old(fp)).expect("written");
+            t.upsert(None, &job("Kora: synthetic")).expect("written");
+            assert_eq!(count(&tron), tickets, "{fp}");
+        }
     }
 
     /// FT-1471: a busy ingest port holds back the listener only. The tick

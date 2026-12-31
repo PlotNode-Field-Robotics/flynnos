@@ -169,6 +169,9 @@ pub struct Core<S: disc::Store> {
     /// Reaches devices over SSH for the `device` tool (HydraP0id, F-084).
     /// `None` where no service holds the key.
     pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
+    /// Sends the commands that waited in the device line (FT-2016); set with
+    /// `reach`.
+    pub(crate) send_later: Option<crate::reach::SendLater>,
     /// Kora's planned-work folder (FT-1367): a reboot the `device` tool is
     /// asked to make is registered there, so the device's silence while it
     /// is down is planned work and not a fault. `None`: no Kora here.
@@ -179,6 +182,10 @@ pub struct Core<S: disc::Store> {
     /// The ports the `tv` tool tries Home Assistant on; `None`: its own two.
     /// Tests set one, for a made-up Home Assistant.
     pub ha_ports: Option<Arc<[u16]>>,
+    /// Tests only, never in a release build: the `tv` tool's wait for a
+    /// pairing pin ([`Core::with_test_pin_wait`]).
+    #[cfg(debug_assertions)]
+    pub(crate) test_pin_wait: Option<std::time::Duration>,
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
@@ -318,6 +325,9 @@ fn bytes(v: &Value) -> usize {
 /// the call that reads it (FT-992).
 const SUMMARY_BODY_CHARS: usize = 300;
 
+/// The most mentions (links made from text) `linked_from` lists (FT-2023).
+const LINKED_FROM_TEXT: usize = 20;
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
@@ -346,9 +356,12 @@ where
             devices: None,
             up: None,
             reach: None,
+            send_later: None,
             planned_dir: None,
             ha_key: None,
             ha_ports: None,
+            #[cfg(debug_assertions)]
+            test_pin_wait: None,
             uploads: None,
             viewer: None,
             previews: None,
@@ -383,9 +396,12 @@ where
             devices: self.devices.clone(),
             up: self.up.clone(),
             reach: self.reach.clone(),
+            send_later: self.send_later.clone(),
             planned_dir: self.planned_dir.clone(),
             ha_key: self.ha_key.clone(),
             ha_ports: self.ha_ports.clone(),
+            #[cfg(debug_assertions)]
+            test_pin_wait: self.test_pin_wait,
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
@@ -523,7 +539,14 @@ where
     }
 
     /// Let the `device` tool reach devices.
-    pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self {
+    pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self
+    where
+        S: Send + 'static,
+        flynnos_tron::Tron<S>: Send + Sync,
+    {
+        self.send_later = reach
+            .as_ref()
+            .map(|r| crate::reach::send_later(Arc::clone(&self.tron), Arc::clone(r)));
         self.reach = reach;
         self
     }
@@ -546,6 +569,14 @@ where
     pub fn with_ha_on(mut self, file: std::path::PathBuf, ports: &[u16]) -> Self {
         self.ha_ports = Some(ports.into());
         self.with_ha_key(file)
+    }
+
+    /// Tests only, never in a release build: the `tv` tool's wait for a
+    /// pairing pin, in place of its 3 seconds.
+    #[cfg(debug_assertions)]
+    pub fn with_test_pin_wait(mut self, wait: std::time::Duration) -> Self {
+        self.test_pin_wait = Some(wait);
+        self
     }
 
     pub fn instructions(&self) -> String {
@@ -1030,6 +1061,8 @@ where
                     json!({"used_bytes": used, "limit_bytes": u.max_total,
                         "pct": (used as f64 / u.max_total.max(1) as f64 * 1000.0).round() / 10.0})
                 });
+                // the search index's memory against its limit (FT-1913)
+                snap["search_index"] = self.search_index_figures();
                 // the Up list (the same as `get @health`); null when this
                 // connection may not read devices, or nothing is watched
                 snap["up"] =
@@ -1278,6 +1311,16 @@ where
             }
             // the shared viewer (F-024): `@view/sha256:<hex>[/page/N|/text]`
             _ if id.starts_with("@view/") => self.view_registry(id, max_bytes),
+            // what Flynn said, kept beside comments (FT-1913)
+            _ if id == crate::said::REGISTRY || id.starts_with("@said/") => {
+                let mut f = self.store.read(|v, _| {
+                    crate::said::read(v, id, max_bytes, |i| id_str(self, v, i), |t| self.local(t))
+                })?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // procedures (Stage 4): `@skill`, `@skill/<name>[@sha256:<hex>]`
             _ if id == crate::skills::REGISTRY || id.starts_with("@skill/") => {
                 let mut f = self.skill_registry(id, who, max_bytes)?;
@@ -1607,8 +1650,15 @@ where
             .collect();
         o.insert("links".into(), json!(out_links));
         // the backlinks are derived from the same records, not a second write
-        let inbound: Vec<Value> = v
-            .backlinks(it.id)
+        // recorded links first; those made from text after them, newest
+        // first and only so many, so they never crowd a recorded one out
+        let (mut mentions, mut back): (Vec<_>, Vec<_>) =
+            v.backlinks(it.id).into_iter().partition(|r| r.from_text());
+        let mentioned = mentions.len();
+        mentions.reverse();
+        mentions.truncate(LINKED_FROM_TEXT);
+        back.extend(mentions);
+        let inbound: Vec<Value> = back
             .into_iter()
             .map(|r| {
                 let mut j = json!({"lk": r.display(), "type": r.ty, "from": r.from.to_string()});
@@ -1622,6 +1672,9 @@ where
                 if let Some(n) = &r.note {
                     j["note"] = json!(n);
                 }
+                if let Some(m) = &r.meta {
+                    j["meta"] = m.clone();
+                }
                 if is_gone(r.no) {
                     j["dangling"] = json!(true);
                 }
@@ -1629,6 +1682,15 @@ where
             })
             .collect();
         o.insert("linked_from".into(), json!(inbound));
+        if mentioned > LINKED_FROM_TEXT {
+            let to = id_str(self, v, it.id);
+            o.insert(
+                "linked_from_text".into(),
+                json!({"total": mentioned, "listed": LINKED_FROM_TEXT,
+                    "all": {"tool": "find", "arguments": {"queries": [{"kinds": ["status_update"],
+                        "filter": {"link": {"to": to, "from_text": true}}, "order": "-id"}]}}}),
+            );
+        }
         let mut att =
             crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
         // FT-1050: one list of files per item, one row per file name: the
@@ -1792,6 +1854,7 @@ where
             let named = |k: &str| {
                 l.iter().any(|f| {
                     f == k
+                        || (k == "linked_from_text" && f == "linked_from")
                         || (k == "attachments" && f == "files")
                         || (k == "children_progress" && f == "children")
                 })
@@ -1799,6 +1862,7 @@ where
             for k in [
                 "links",
                 "linked_from",
+                "linked_from_text",
                 "attachments",
                 "claim",
                 "children",

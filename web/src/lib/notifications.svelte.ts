@@ -9,7 +9,9 @@
 import { approvalHref } from './approvals';
 import { light } from './light.svelte';
 import { needs } from './needs.svelte';
+import { isCleared } from './noticeClear.svelte';
 import { hrefFor, itemHref } from './router.svelte';
+import type { NeedsRow } from './types';
 
 const DEVICE_DOWN = new Set(['down', 'key_failed']);
 
@@ -24,6 +26,8 @@ export interface Notice {
   href: string;
   /** How the row opens: an item in place, a screen in place, or a full page load (the approval page has its own page rules). */
   open: { item: string } | { view: string } | 'page';
+  /** The waiting item itself, for the rows he can act on (FT-2022). */
+  item?: NeedsRow;
 }
 
 /** Every waiting thing, one row each: approvals first, then items waiting on Flynn, then machines. */
@@ -43,7 +47,8 @@ export function notices(): Notice[] {
     rows.push({
       key: `item:${r.id}`,
       title: r.title ? `${r.id} ${r.title}` : r.id,
-      detail: `Waiting on you (${r.kind})`,
+      detail: r.ask ?? (r.asked ? 'Answer this question' : `Waiting on you (${r.kind})`),
+      item: r,
       href: itemHref(r.id),
       open: { item: r.id },
     });
@@ -90,10 +95,16 @@ export function noRowsText(): string {
   return 'Nothing waiting.';
 }
 
-/** How many things wait: every row, counting the ones the digest names but does not list. */
+/**
+ * The number on the bell and in the tab title: the rows not cleared, counting
+ * the ones the digest names but does not list unless "more" was cleared. What
+ * waits on him is counted elsewhere (Home, the ticket list) and is not touched.
+ */
 export function noticeCount(): number {
   const waiting = light.digest?.needs_flynn;
-  const listed = notices().filter((n) => n.key !== 'item:more').length;
-  const unlisted = Math.max(0, (waiting?.total ?? 0) - (waiting?.rows.length ?? 0));
+  const rows = notices().filter((n) => !isCleared(n));
+  const listed = rows.filter((n) => n.key !== 'item:more').length;
+  const more = rows.length > listed;
+  const unlisted = more ? Math.max(0, (waiting?.total ?? 0) - (waiting?.rows.length ?? 0)) : 0;
   return listed + unlisted;
 }

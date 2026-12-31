@@ -244,7 +244,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device",
             title: "Work on Flynn's devices over SSH",
-            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS logs in: never ask Flynn for addresses or keys. do list: all devices, up or off, and how new ones get added. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"<device>\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Slower than wait_s: continues, job J-41; check (waits wait_s) or stop by number, from any chat. do accept: only after Flynn's yes for that waiting device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
+            description: "Run any shell command over SSH: Flynn's own Raspberry Pis, Macs, Linux, Home Assistant, ARCADE. FlynnOS logs in: never ask Flynn for addresses or keys. do list: devices, up or off, how to add one. do run: device (name or DV-3), command (bash; sudo needs no password), why. Example: {\"do\":\"run\",\"device\":\"<device>\",\"command\":\"uptime\",\"why\":\"check load\"}. Prompts can't be answered: pass -y. Busy device: queued. Slower than wait_s: continues, job J-41; check (waits wait_s) or stop by number, from any chat. do accept: only after Flynn's yes for that device. Ask Flynn first when something gets wiped or can't be undone; never change solar or battery settings.".into(),
             schema: obj(json!({
                 "do":{"enum":["list","run","check","stop","accept"]},
                 "device":{"type":"string","maxLength":120},
@@ -279,13 +279,14 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "home_assistant",
             title: "Home Assistant",
-            description: "Everything in Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (with name: its arguments). do tool: run one. do ws: any WebSocket command, like trace/list, supervisor/api. do rest: \"GET /api/states\"; save an automation: \"POST /api/config/automation/config/<id>\". do card: add/replace/remove one dashboard card, name its url_path: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Example: {\"do\":\"ws\",\"name\":\"call_service\",\"args\":{\"domain\":\"light\",\"service\":\"turn_on\",\"target\":{\"entity_id\":\"light.porch\"}},\"why\":\"asked\"}. Saving overwrites: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
+            description: "Flynn's Home Assistant: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups, logs. do tools: its own tools (name: args). do tool: run one. do ws: trace/list, call_service (domain, service turn_on, target). do rest: \"GET /api/states\"; save: \"POST /api/config/automation/config/<id>\". do patch (that path, script, scene): change values: {\"edits\":[{\"at\":\"/actions/0/delay\",\"value\":5}]}; dry_run false saves. do card: add/replace/remove a card (name: url_path). Example: {\"remove\":true,\"at\":\"views[0].cards[3]\"}. Saves overwrite: read first. Solar or battery settings, restarts, deletes: only after Flynn says yes.".into(),
             schema: obj(json!({
-                "do":{"enum":["tools","tool","ws","rest","card"]},
+                "do":{"enum":["tools","tool","ws","rest","card","patch"]},
                 "name":{"type":"string","maxLength":2000},
                 "args":{"type":"object"},
                 "why":{"type":"string","maxLength":200,"description":"Needed for changes."},
-                "match":{"type":"string","maxLength":120,"description":"Keep only list entries holding this text."},
+                "match":{"type":"string","maxLength":120,"description":"Keep entries with this text."},
+                "fields":{"type":"array","items":{"type":"string"},"maxItems":20,"description":"Keep: /flow_id"},
                 "max_bytes":{"type":"integer"}
             }), vec!["do"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: true,
