@@ -74,8 +74,7 @@ where
         }
         near.extend(cx.v.inbound.get(id).into_iter().flatten().map(|(_, s)| *s));
     }
-    let new: Vec<BTreeSet<String>> = cx
-        .planned
+    let new: Vec<BTreeSet<String>> = super::planned(core, cx)
         .iter()
         .filter(|o| matches!(o.op.as_str(), "create" | "capture"))
         .filter_map(|o| title(&o.raw).or_else(|| title(&o.raw["fields"])))
