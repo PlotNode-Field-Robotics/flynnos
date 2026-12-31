@@ -47,7 +47,7 @@ An acceptance line with a `check` is looked at every five minutes, from what PER
 | `live` | as `merged`, and the deployed build holds each merge | `seen` |
 | `ci_green:<n>` | the newest `n` runs of main since the line was written all passed (on or after `due`) | `ran` |
 
-`ci_green` does not hold yet: PERISCOPE does not save finished main runs. `kora_quiet` is not run. A check that does not hold writes nothing, and a closed ticket is not looked at.
+`ci_green` holds only once PERISCOPE saves finished main runs (at most 20), and never for a repository it could not read. `kora_quiet` is not run. A check that does not hold writes nothing, and a closed ticket is not looked at.
 
 ## What comes back
 
