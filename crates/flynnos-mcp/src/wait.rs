@@ -11,9 +11,12 @@
 
 use crate::core::{Core, arg_refused};
 use crate::validate::ArgError;
+use flynnos_auth::client::is_human_name;
 use flynnos_devices::reach::{JobState, Reach};
 use flynnos_items::ids::{display, make_id};
-use flynnos_items::model::{Event, HIDDEN_KINDS, ItemState, View, ref_of_id};
+use flynnos_items::model::{
+    Comment, Event, HIDDEN_KINDS, HistEntry, ItemState, View, id_of_ref, ref_of_id,
+};
 use flynnos_periscope::{EventKind, Periscope};
 use flynnos_platform::HomeZone;
 use flynnos_tickets::computed::waits_on_owner;
@@ -403,31 +406,124 @@ fn judge(v: &View, cx: &WaitCx<'_>, ticket: u64, w: &Wake) -> WaitState {
     }
 }
 
-/// The wait the ledger records for `ticket`, and since when.
-fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<(Wake, i64)> {
+/// The last write of the ticket's `status` or `waiting_on` after it was made.
+fn restated(it: &ItemState) -> u64 {
+    let says = |f: &str| f == "status" || f == "waiting_on";
+    let wrote = |h: &&HistEntry| match &h.ev {
+        Event::Patched { set, unset, .. } | Event::KindChanged { set, unset, .. } => {
+            set.keys().any(|k| says(k)) || unset.iter().any(|k| says(k))
+        }
+        Event::Reopened { .. } => true,
+        _ => false,
+    };
+    it.history
+        .iter()
+        .filter(wrote)
+        .map(|h| h.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The last open question put in front of `ticket`, as its link's seq.
+fn asked_at(v: &View, ticket: u64) -> u64 {
+    let open = open_asks(v, ticket);
+    v.backlinks(ticket)
+        .into_iter()
+        .filter(|l| l.ty == "blocks")
+        .filter(|l| {
+            open.iter()
+                .any(|(q, _)| ref_of_id(*q).as_ref() == Some(&l.from))
+        })
+        .map(|l| l.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Has Flynn answered about `ticket` since `seq`: a comment of his, or one
+/// that keeps his words, or a question in front of it that is over.
+fn answered(v: &View, ticket: u64, seq: u64) -> bool {
+    let kept = |c: &Comment| {
+        let Some(list) = v
+            .journal
+            .get(&c.meta.rc)
+            .and_then(|j| j.blob.get("said"))
+            .and_then(Value::as_array)
+        else {
+            return false;
+        };
+        // an entry names its comment by place in its batch
+        let first = v
+            .comments
+            .values()
+            .flatten()
+            .filter(|x| x.meta.rc == c.meta.rc)
+            .map(|x| x.no)
+            .min()
+            .unwrap_or(c.no);
+        list.iter().any(|e| e["at"].as_u64() == Some(c.no - first))
+    };
+    let said = v.comments.get(&ticket).is_some_and(|l| {
+        l.iter()
+            .any(|c| c.seq > seq && (is_human_name(&c.meta.agent) || kept(c)))
+    });
+    said || v
+        .backlinks(ticket)
+        .into_iter()
+        .filter(|l| l.ty == "blocks")
+        .filter_map(|l| v.items.get(&id_of_ref(&l.from)?))
+        .any(|q| {
+            q.kind == "question"
+                && (q.closed.is_some() || q.voided)
+                && q.history.iter().any(|h| h.seq > seq)
+        })
+}
+
+/// A wait, since when (ms) and the ledger position that stated it.
+struct Stated {
+    wake: Wake,
+    since: i64,
+    seq: u64,
+}
+
+/// The wait the ledger records for `ticket`. The newest statement wins,
+/// however it was written.
+fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<Stated> {
     let claim = v.item_claim.get(&ticket).and_then(|n| v.claims.get(n));
     // the release of the newest claim: a later claim ends an older wait
-    if let Some(end) = claim.filter(|c| c.released).and_then(|c| c.ended.as_ref()) {
-        let typed = v
-            .journal
-            .get(&end.meta.rc)
-            .and_then(|j| j.blob.get("wake"))
-            .and_then(|w| Wake::check(w).ok());
-        let old = || end.reason.as_deref().and_then(Wake::from_old);
-        if let Some(w) = typed.or_else(old) {
-            return Some((w, end.meta.t));
-        }
-    }
+    let released = claim
+        .filter(|c| c.released)
+        .and_then(|c| c.ended.as_ref())
+        .and_then(|end| {
+            let typed = v
+                .journal
+                .get(&end.meta.rc)
+                .and_then(|j| j.blob.get("wake"))
+                .and_then(|w| Wake::check(w).ok());
+            let old = || end.reason.as_deref().and_then(Wake::from_old);
+            Some(Stated {
+                wake: typed.or_else(old)?,
+                since: end.meta.t,
+                seq: end.seq,
+            })
+        });
     // a `WAKE:` in the last comment, unless the work was taken up after it
-    let last = v
+    let noted = v
         .comments
         .get(&ticket)
-        .and_then(|l| l.iter().max_by_key(|c| c.seq));
-    if let Some(c) = last
-        && claim.is_none_or(|k| k.acquired_ms <= c.meta.t)
-        && let Some(w) = Wake::from_old(&c.body)
-    {
-        return Some((w, c.meta.t));
+        .and_then(|l| l.iter().max_by_key(|c| c.seq))
+        .filter(|c| claim.is_none_or(|k| k.acquired_ms <= c.meta.t))
+        .and_then(|c| {
+            Some(Stated {
+                wake: Wake::from_old(&c.body)?,
+                since: c.meta.t,
+                seq: c.seq,
+            })
+        });
+    let newest = released.into_iter().chain(noted).max_by_key(|s| s.seq);
+    // a later write of what it waits on, or a later question, replaces it
+    let later = restated(it).max(asked_at(v, ticket));
+    if let Some(s) = newest.filter(|s| s.seq > later) {
+        return Some(s);
     }
     // what the ticket itself says it waits on
     let derived = |on: On, reff: String| Wake {
@@ -442,8 +538,10 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<(Wake, i64)> {
             .filter(|x| !HIDDEN_KINDS.contains(&x.kind.as_str()))
             .map(|_| display(i))
     };
+    let stated = |wake: Wake, since: i64, seq: u64| Some(Stated { wake, since, seq });
     if let Some((q, at)) = open_asks(v, ticket).first() {
-        return Some((derived(On::Flynn, name(*q)?), *at));
+        // still open, so no earlier answer ends it
+        return stated(derived(On::Flynn, name(*q)?), *at, asked_at(v, ticket));
     }
     let text = |f: &str| it.fields.get(f).and_then(Value::as_str);
     let waiting_on = text("waiting_on").filter(|_| text("status") == Some("waiting"));
@@ -463,34 +561,37 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<(Wake, i64)> {
     // idea only says what would bring it back (FT-2022)
     let owner = waits_on_owner(it) && !(it.kind == "idea" && text("status") == Some("parked"));
     if owner {
-        return Some((derived(On::Flynn, String::new()), since));
+        return stated(derived(On::Flynn, String::new()), since, restated(it));
     }
     if let Some((b, at)) = blockers(v, ticket).next()
         && let Some(n) = name(b)
     {
-        return Some((derived(On::Item, n), at));
+        return stated(derived(On::Item, n), at, 0);
     }
-    waiting_on.map(|w| {
-        (
-            derived(On::Other, w.chars().take(TEXT_MAX).collect()),
-            since,
-        )
-    })
+    let w = waiting_on?;
+    let other = derived(On::Other, w.chars().take(TEXT_MAX).collect());
+    stated(other, since, 0)
 }
 
 /// The ticket's wait, its state and since when (ms). `None`: no wait.
 ///
-/// In order: the typed or `WAKE:` wait of its last release, a `WAKE:` in its
-/// last comment, an open question blocking it, `waiting_on` naming Flynn, an
-/// open blocker, any other `waiting_on` of a waiting ticket.
+/// The newer of the typed or `WAKE:` wait of its last release and a `WAKE:`
+/// in its last comment, unless `status` or `waiting_on` was written or a
+/// question asked since. Else an open question blocking it, `waiting_on`
+/// naming Flynn, an open blocker, any other `waiting_on` of a waiting ticket.
+/// A wait on Flynn is met once he has answered.
 /// A closed ticket waits for nothing.
 pub fn wait_of(v: &View, cx: &WaitCx<'_>, ticket: u64) -> Option<(Wake, WaitState, i64)> {
     let it = v
         .items
         .get(&ticket)
         .filter(|i| i.closed.is_none() && !i.voided)?;
-    let (wake, since) = recorded(v, ticket, it)?;
+    let Stated { wake, since, seq } = recorded(v, ticket, it)?;
     let state = match (wake.on, wake.reff.is_empty()) {
+        // his answer ends a wait on him, whichever way it was written
+        (On::Flynn, _) if open_asks(v, ticket).is_empty() && answered(v, ticket, seq) => {
+            WaitState::Met
+        }
         // `waiting_on` says Flynn and names no question: nothing to check
         (On::Flynn, true) => WaitState::Waiting,
         _ => judge(v, cx, ticket, &wake),

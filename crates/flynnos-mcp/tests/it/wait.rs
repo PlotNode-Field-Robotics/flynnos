@@ -148,6 +148,28 @@ impl Rig {
         self.call("release", args)
     }
 
+    fn set(&self, id: &str, set: Value) {
+        let v = self.ok("get", json!({"ids":[id]}))["items"][0]["v"].clone();
+        self.write(json!([{"op":"update","id":id,"expected_version":v,"set":set}]));
+    }
+
+    fn released(&self, id: &str, on: &str, reff: &str) {
+        let held = self.claim(id);
+        let (r, err) = self.release(&held, json!({"on":on,"ref":reff,"then":"go on"}));
+        assert!(!err, "{r}");
+    }
+
+    fn says(&self, id: &str, body: &str) {
+        self.ok(
+            "comment",
+            json!({"id":id,"body":body,"idempotency_key":self.key()}),
+        );
+    }
+
+    fn now_waits(&self, id: &str) -> Option<(On, WaitState)> {
+        self.wait(id).map(|(w, state, _)| (w.on, state))
+    }
+
     fn wait(&self, id: &str) -> Option<(Wake, WaitState, i64)> {
         let n: u64 = id.strip_prefix("FT-").unwrap().parse().unwrap();
         self.core
@@ -297,4 +319,49 @@ fn an_old_wake_line_reads_as_other_and_cannot_be_judged() {
         (w.on, w.reff.as_str(), w.then.as_str(), state),
         (On::Other, "the part arrives", "fit it", Unknown)
     );
+}
+
+const HIS_WORDS: &str = "Flynn 2026-12-05 05:00: \"blue\"";
+
+#[test]
+fn regression_1913_the_newest_statement_of_a_wait_wins() {
+    let r = rig("newest");
+    let on_flynn = json!({"status":"waiting","waiting_on":"flynn"});
+    // released, then said to wait on him
+    let id = r.task();
+    r.released(&id, "merge", "#3");
+    assert_eq!(r.now_waits(&id), Some((On::Merge, Met)));
+    r.set(&id, on_flynn.clone());
+    assert_eq!(r.now_waits(&id), Some((On::Flynn, Waiting)));
+    // said to wait on him, then released on something else
+    let id = r.task();
+    r.set(&id, on_flynn);
+    r.released(&id, "merge", "#3");
+    assert_eq!(r.now_waits(&id), Some((On::Merge, Met)));
+    // a question asked after the release
+    let id = r.task();
+    r.released(&id, "merge", "#3");
+    r.write(json!([{"op":"ask","fields":{"subject":"which way?","body":"b","choices":["a","b"]},"on":[id]}]));
+    assert_eq!(r.now_waits(&id), Some((On::Flynn, Waiting)));
+}
+
+#[test]
+fn regression_1913_his_answer_ends_a_wait_on_him() {
+    let r = rig("answer");
+    // waiting, then answered
+    let id = r.task();
+    r.released(&id, "flynn", "the colour");
+    assert_eq!(r.now_waits(&id), Some((On::Flynn, Unknown)));
+    r.says(&id, "a note of no weight");
+    assert_eq!(r.now_waits(&id), Some((On::Flynn, Unknown)));
+    r.says(&id, HIS_WORDS);
+    assert_eq!(r.now_waits(&id), Some((On::Flynn, Met)));
+    // an answer from before the wait does not end it
+    let id = r.task();
+    r.says(&id, HIS_WORDS);
+    r.released(&id, "flynn", "the size");
+    assert_eq!(r.now_waits(&id), Some((On::Flynn, Unknown)));
+    // and a wait on him that the ticket no longer states is gone
+    r.set(&id, json!({"status":"doing"}));
+    assert_eq!(r.now_waits(&id), None);
 }
