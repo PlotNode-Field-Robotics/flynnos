@@ -5,14 +5,21 @@
 //! by a `corrects` link to an item (lane 8A). Work is reached two ways, never
 //! mixed: `recorded` (a session shown the wrong fact wrote afterwards, or an
 //! item links to the one it sits on) and `guess` (text that only names it).
+//!
+//! The list is never complete, and says so. The read log knows items, not
+//! comments (a reader of one comment looks like a reader of its item), and
+//! does not log a re-read at an unchanged version, so readers are missed.
 // needs lane 2D: until `withdrawn.rs` calls `reached`, only tests do
 #![allow(dead_code)]
 
 use crate::core::{Core, first_unseen};
+// needs lane 8B: the mention index
+use crate::mentions::Mentions;
 use crate::wake_pack::PackCx;
 use flynnos_items::ids::display;
 use flynnos_items::model::{View, id_of_ref};
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The link type that withdraws the item it points at.
@@ -21,6 +28,8 @@ const CORRECTS: &str = "corrects";
 const LOOKED: usize = 20;
 const LISTED: usize = 5;
 const ROWS: usize = 8;
+/// What every list says of itself.
+const NOTE: &str = "may be incomplete";
 
 struct Withdrawn {
     /// `cm-7`, `rc-7` or an item
@@ -113,45 +122,83 @@ fn withdrawn(v: &View) -> Vec<Withdrawn> {
     out
 }
 
-/// The items written by sessions that had the wrong fact when they wrote, each
-/// with those sessions. `seen`: the marker the read log has for a session and
-/// an item.
+/// Which writes of a session count: seqs from `lo` to before `end`, after
+/// being shown `shown` (`None`: the session said it).
+#[derive(Clone, Copy)]
+struct Span {
+    lo: u64,
+    end: u64,
+    shown: Option<u64>,
+}
+
+/// The sessions that wrote an item, and why it is listed.
+#[derive(Default)]
+struct Written {
+    why: String,
+    sessions: BTreeSet<String>,
+}
+
+/// The items written by sessions that may have had the wrong fact when they
+/// wrote. `seen`: the marker the read log has for a session and an item.
 ///
-/// The read log keeps one marker per item, so a session that read it again
-/// after the withdrawal drops out, and a comment (which moves no version) is
-/// not seen as read again.
+/// The read log keeps one marker per item: it cannot tell a reader of one
+/// comment from a reader of the item, a session that read the item again
+/// after the withdrawal drops out, and a re-read at an unchanged version is
+/// not logged at all.
 // needs lane 8C: `rl` on a receipt says what its session had seen by then
 fn written_after(
     v: &View,
     w: &Withdrawn,
     seen: &dyn Fn(&str, u64) -> Option<u64>,
-) -> BTreeMap<u64, BTreeSet<String>> {
-    // session -> the first and the end seq of the writes that count
-    let mut spans: BTreeMap<&str, Option<(u64, u64)>> = BTreeMap::new();
-    let mut out: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+) -> BTreeMap<u64, Written> {
+    let mut spans: BTreeMap<&str, Option<Span>> = BTreeMap::new();
+    let mut out: BTreeMap<u64, Written> = BTreeMap::new();
     for j in v.journal.values().filter(|j| !w.skip.contains(&j.no)) {
         let sid = j.meta.session.as_str();
         let span = *spans.entry(sid).or_insert_with(|| {
             // whoever said it had it, until it was withdrawn
             if w.said_by.as_deref() == Some(sid) {
-                return Some((first_unseen(w.said), w.gone));
+                return Some(Span {
+                    lo: first_unseen(w.said),
+                    end: w.gone,
+                    shown: None,
+                });
             }
             w.on.iter()
-                .filter_map(|i| seen(sid, *i))
-                .filter(|m| *m >= w.said && *m < w.gone)
+                .filter_map(|i| Some((seen(sid, *i)?, *i)))
+                .filter(|(m, _)| *m >= w.said && *m < w.gone)
                 .min()
-                .map(|m| (first_unseen(m), u64::MAX))
+                .map(|(m, i)| Span {
+                    lo: first_unseen(m),
+                    end: u64::MAX,
+                    shown: Some(i),
+                })
         });
-        if !span.is_some_and(|(lo, end)| j.first_seq >= lo && j.first_seq < end) {
+        let Some(span) = span.filter(|s| j.first_seq >= s.lo && j.first_seq < s.end) else {
             continue;
-        }
+        };
+        let why = match span.shown {
+            None => format!("wrote after saying {}", w.what),
+            // a withdrawn item is itself what was shown
+            Some(i) if display(i) == w.what => format!("wrote after being shown {}", w.what),
+            Some(i) => format!(
+                "wrote after being shown {}; may not have seen {}",
+                display(i),
+                w.what
+            ),
+        };
         let noted = v
             .comments
             .iter()
             .filter(|(_, l)| l.iter().any(|c| c.meta.rc == j.no))
             .map(|(i, _)| *i);
         for i in j.touched.keys().copied().chain(noted) {
-            out.entry(i).or_default().insert(sid.to_owned());
+            let row = out.entry(i).or_default();
+            // a reader's doubt outranks the author's own writes
+            if row.why.is_empty() || span.shown.is_some() {
+                row.why.clone_from(&why);
+            }
+            row.sessions.insert(sid.to_owned());
         }
     }
     out
@@ -172,11 +219,11 @@ fn reach(
         };
         let mut recorded: BTreeMap<u64, Value> = BTreeMap::new();
         let mut guess: BTreeMap<u64, Value> = BTreeMap::new();
-        for (i, sessions) in written_after(v, &w, seen) {
+        for (i, got) in written_after(v, &w, seen) {
             if listed(i) {
                 recorded.insert(
                     i,
-                    json!({"item": display(i), "why": "written after being shown it", "sessions": sessions}),
+                    json!({"item": display(i), "why": got.why, "sessions": got.sessions}),
                 );
             }
         }
@@ -228,22 +275,32 @@ fn reach(
             break;
         }
     }
-    (!out.is_empty()).then_some(Value::Array(out))
+    (!out.is_empty()).then(|| json!({"note": NOTE, "list": out}))
 }
 
 /// The impact list for the reader of a wake pack: what to check, cut to the
-/// reader's scope. `None`: nothing.
+/// reader's scope, as `{"note":"may be incomplete","list":[..]}`. `None`:
+/// nothing found, which is not proof that nothing was reached.
+///
+/// Called inside `store.read`: it reads `cx.v` and the sextant only.
 pub(crate) fn reached<S: disc::Store>(core: &Core<S>, cx: &PackCx<'_>) -> Option<Value>
 where
     S::Error: std::fmt::Debug,
 {
     let sx = core.sextant.as_ref()?;
+    // built once, and only if something was withdrawn
+    let index = OnceCell::new();
     reach(
         cx.v,
         &|i| cx.scope.holds(i),
         &|sid, i| sx.shown_item(sid, i).map(|s| s.m),
-        // needs lane 8B: the mention index
-        &|_| Vec::new(),
+        // needs lane 8B: the mention index, hits labelled guesses by `reach`
+        &|what| {
+            index
+                .get_or_init(|| Mentions::build(cx.v))
+                .naming(cx.v, what)
+                .ids
+        },
     )
 }
 
@@ -314,8 +371,9 @@ mod tests {
         let got = reach(&ledger(), &|_| true, &seen, &|_| Vec::new()).unwrap();
         assert_eq!(
             got,
-            json!([{"withdrawn":"cm-1","by":"cm-2","recorded":[
-                {"item":"FT-2","why":"written after being shown it","sessions":["reader"]}]}])
+            json!({"note":"may be incomplete","list":[{"withdrawn":"cm-1","by":"cm-2","recorded":[
+                {"item":"FT-2","why":"wrote after being shown FT-1; may not have seen cm-1",
+                 "sessions":["reader"]}]}]})
         );
     }
 
@@ -338,9 +396,10 @@ mod tests {
             vec![id(2), id(4)]
         })
         .unwrap();
-        assert_eq!(got[0]["recorded"].as_array().unwrap().len(), 1, "{got}");
+        let row = &got["list"][0];
+        assert_eq!(row["recorded"].as_array().unwrap().len(), 1, "{got}");
         assert_eq!(
-            got[0]["guess"],
+            row["guess"],
             json!([{"item":"FT-4","why":"guess: its text names cm-1"}])
         );
     }
@@ -368,8 +427,8 @@ mod tests {
         let got = reach(&v, &|_| true, &|_, _| None, &|_| Vec::new()).unwrap();
         assert_eq!(
             got,
-            json!([{"withdrawn":"FT-1","by":"FT-9","recorded":[
-                {"item":"FT-2","why":"links to FT-1: references"}]}])
+            json!({"note":"may be incomplete","list":[{"withdrawn":"FT-1","by":"FT-9","recorded":[
+                {"item":"FT-2","why":"links to FT-1: references"}]}]})
         );
     }
 }

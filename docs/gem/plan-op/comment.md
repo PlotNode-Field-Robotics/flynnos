@@ -33,7 +33,7 @@ Each comment gets an id like `cm-7` and the call a receipt. Read the comments wi
 
 ## Taking something back
 
-Say what was wrong in the body and name it in `reverses`. FlynnOS can then tell whoever holds the affected work what to check: work written by a session that had been shown the wrong statement, and items linked to the one it sits on. Text that only names it is listed apart and labelled a guess. For a whole item that was wrong, link the right one to it with `corrects`.
+Say what was wrong in the body and name it in `reverses`. FlynnOS can then tell whoever holds the affected work what to check: work written by a session that had been shown the wrong statement, and items linked to the one it sits on. Text that only names it is listed apart and labelled a guess. The list may be incomplete: the read log knows which items a session was shown, not which comments, so check it and do not take what is missing as untouched. For a whole item that was wrong, link the right one to it with `corrects`.
 
 ## When it fails
 
