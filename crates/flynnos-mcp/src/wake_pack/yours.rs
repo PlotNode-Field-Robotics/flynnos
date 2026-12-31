@@ -32,7 +32,6 @@ where
     if !cx.resumed {
         return None;
     }
-    let devices = cx.who.devices_grant().has(Devices::Shell);
     let sid = cx.session.id.as_str();
     let mut o = sheet(core, cx.v, &of(cx, sid, &cx.session.agent), CAPS);
     let whole =
