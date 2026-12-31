@@ -93,6 +93,91 @@ test('signed out, a phone link asks for sign-in and shows nothing', async ({ pag
   await expect(page.getByTestId('incident')).toHaveCount(0);
 });
 
+test('all devices on one page, and what was wrong on a day', async ({ page }) => {
+  await openShell(page, '/more');
+  const opened = new Date('2030-01-02T12:00:00').getTime();
+  const incident = {
+    id: 'sinc-2',
+    devices: ['DV-1'],
+    title: 'DV-1: 2 updates waiting',
+    open: false,
+    opened_ms: opened,
+    closed_ms: opened + 3_600_000,
+    last_ms: opened,
+    playbooks: ['mac_updates_waiting'],
+    alerted_ms: null,
+  };
+  await page.route('**/api/v1/kora/**', (r) => {
+    const url = new URL(r.request().url());
+    if (url.pathname.endsWith('/health'))
+      return r.fulfill({
+        json: {
+          devices: [
+            { device: 'DV-1', name: 'Synthetic box', state: 'ok', tentacle_version: '9.9.9', heartbeat_age_s: 60 },
+          ],
+        },
+      });
+    if (url.pathname.endsWith('/unexplained'))
+      return r.fulfill({ json: { devices: [{ device: 'DV-1', lines: 7, new_or_rising: 1 }] } });
+    return r.fulfill({ json: { incidents: url.searchParams.get('open') ? [] : [incident], phone: false } });
+  });
+  await page.goto('/kora?view=devices');
+  const box = page.getByTestId('device');
+  await expect(box).toContainText('9.9.9');
+  await expect(box).toContainText('no list for this device');
+  await expect(box).toContainText('7 lines, 1 kinds new or rising');
+  // a closed problem is not waiting any more
+  await expect(box).toContainText('none reported');
+  await page.locator('input[type=date]').fill('2030-01-02');
+  await expect(page.getByTestId('day')).toContainText('DV-1: 2 updates waiting');
+  await page.locator('input[type=date]').fill('2030-01-04');
+  await expect(page.getByTestId('day')).toContainText('no problem for that day');
+});
+
+test('an alert is marked with one tap or the keyboard, and undone', async ({ page }) => {
+  const posts: unknown[] = [];
+  const row = {
+    id: 'wh-1',
+    device: 'DV-1',
+    issue: 'Disk nearly full',
+    time_ms: Date.now() - 3_600_000,
+    incident: 'sinc-1',
+    score: { verdict: 'wrong', who: 'agent' },
+  };
+  await openShell(page, '/more');
+  await mockKora(page, []);
+  await page.route('**/api/v1/kora/would-haves**', (r) => r.fulfill({ json: { would_haves: [row] } }));
+  await page.route('**/api/v1/kora/for-you', (r) => r.fulfill({ json: { would_haves: [row], chosen: 2 } }));
+  await page.route('**/api/v1/kora/score', (r) => {
+    const body = r.request().postDataJSON() as { verdict?: string; undo?: boolean };
+    posts.push(body);
+    row.score = body.undo ? { verdict: 'wrong', who: 'agent' } : { verdict: body.verdict ?? '', who: 'flynn' };
+    return r.fulfill({ json: {} });
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/kora');
+  const mine = page.getByTestId('for-you');
+  await expect(mine).toContainText('You have marked 0 of 1.');
+  await expect(mine).toContainText('1 of the chosen ones are no longer kept.');
+  // an agent's mark presses nothing and offers no undo
+  await expect(mine.getByRole('button', { name: 'Wrong' })).toHaveAttribute('aria-pressed', 'false');
+  await expect(mine.getByRole('button', { name: 'Undo' })).toHaveCount(0);
+  await expect(page.getByTestId('problems').getByRole('button', { name: 'Right' })).toBeVisible();
+  await mine.getByRole('button', { name: 'Right' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(mine.getByRole('button', { name: 'Right' })).toHaveAttribute('aria-pressed', 'true');
+  await mine.getByRole('button', { name: 'Not worth telling me' }).click();
+  await expect(mine.getByRole('button', { name: 'Not worth telling me' })).toHaveAttribute('aria-pressed', 'true');
+  await mine.getByRole('button', { name: 'Undo' }).click();
+  await expect(mine.getByRole('button', { name: 'Undo' })).toHaveCount(0);
+  expect(posts).toEqual([
+    { target: 'wh-1', verdict: 'agreed', occurrence: 0 },
+    { target: 'wh-1', verdict: 'noise', occurrence: 0 },
+    { target: 'wh-1', undo: true, occurrence: 0 },
+  ]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
 test('a phone notice that could not be sent is said on the page', async ({ page }) => {
   await openShell(page, '/more');
   await mockKora(page, []);
