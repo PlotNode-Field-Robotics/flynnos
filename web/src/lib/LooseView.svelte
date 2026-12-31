@@ -75,7 +75,7 @@
           <button type="button" class="btn btn-quiet" disabled={page >= pages} onclick={() => turn(1)}>Next page</button>
         </p>
         {#if drawing}
-          <canvas bind:this={canvas} role="img" aria-label={`Page ${page} of ${name}`}></canvas>
+          <div role="img" aria-label={`Page ${page} of ${name}`}><canvas bind:this={canvas}></canvas></div>
         {:else}
           <p class="hint" role="status">Loading the page.</p>
         {/if}
