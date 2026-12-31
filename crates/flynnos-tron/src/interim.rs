@@ -1697,6 +1697,11 @@ where
             let has = |k: &str| o.get(k).is_some();
             let ok = match name {
                 "capture" | "create" | "comment" | said::RELAY_OP => true,
+                // a helper takes or returns its order: one update of the
+                // handoff, at the version the op itself reads
+                "accept_handoff" | "return_work" => {
+                    list.iter().filter(|x| !is_comment(x)).count() == 1
+                }
                 "tag" | "untag" => !has("expected_version") && !has("targets") && !has("where"),
                 // a link takes no version: it commutes with other writers
                 // (FT-1654); by id only, never to a `$handle`
@@ -2173,6 +2178,7 @@ where
                 "it is Flynn's own highlight or note on a page",
             ));
             out.extend(crate::rules::unvoid_problems(who, planned, v, now));
+            out.extend(crate::rules::handoff_problems(who, planned, v));
             out
         });
         if !tag_problems.is_empty() {

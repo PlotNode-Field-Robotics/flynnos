@@ -245,3 +245,120 @@ fn return_work_answers_every_line_and_says_why_one_was_not_met() {
     refused(&t, &first(), back(json!([met(1), met(2)])), "illegal_state");
     refused(&t, &second(), accept(&h), "illegal_state");
 }
+
+/// An `update` of the card at the version it is at.
+fn set(t: &Tron<MemStore>, id: &str, set: Value) -> Value {
+    let n = num(t, id);
+    let v = t.reader().read(|v, _| format!("v:{}", v.items[&n].version));
+    json!([{"op":"update","id":id,"expected_version":v,"set":set}])
+}
+
+fn returned(id: &str) -> Value {
+    json!([{"op":"return_work","id":id,"result":"done",
+        "lines":[{"n":1,"met":true},{"n":2,"met":true}]}])
+}
+
+#[test]
+fn only_the_session_that_holds_an_order_returns_it() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    ok(&t, &first(), accept(&h));
+    refused(&t, &second(), returned(&h), "is held by s-1");
+    let done = json!({"state":"returned","result":"done"});
+    refused(&t, &second(), set(&t, &h, done), "is held by s-1");
+    assert_eq!(field(&t, &h, "state"), json!("accepted"));
+    // taken over through the existing path, it is the new one's to return
+    ok(&t, &second(), accept(&h));
+    refused(&t, &first(), returned(&h), "is held by s-2");
+    ok(&t, &second(), returned(&h));
+}
+
+#[test]
+fn a_closed_card_changes_only_by_being_reopened() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    ok(&t, &first(), set(&t, &h, json!({"state":"closed"})));
+    for change in [
+        json!({"state":"accepted"}),
+        json!({"orders":["more"]}),
+        json!({"state":"open","orders":["more"]}),
+    ] {
+        refused(
+            &t,
+            &first(),
+            set(&t, &h, change),
+            "a closed card does not change",
+        );
+    }
+    ok(&t, &first(), set(&t, &h, json!({"state":"open"})));
+    ok(&t, &first(), set(&t, &h, json!({"orders":["more"]})));
+}
+
+#[test]
+fn the_limits_of_a_card_only_narrow() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    // a limit that was never set may be set
+    ok(
+        &t,
+        &first(),
+        set(
+            &t,
+            &h,
+            json!({"paths":["src/a/**","src/b.rs"],"devices":["DV-1"]}),
+        ),
+    );
+    for wider in [
+        json!({"paths":["src/**"]}),
+        json!({"paths":["src/a/**","src/c.rs"]}),
+        json!({"paths":["src/ab.rs"]}),
+        json!({"devices":["DV-1","DV-2"]}),
+    ] {
+        refused(&t, &first(), set(&t, &h, wider), "only ever narrow");
+    }
+    let n = num(&t, &h);
+    let v = t.reader().read(|v, _| format!("v:{}", v.items[&n].version));
+    refused(
+        &t,
+        &first(),
+        json!([{"op":"update","id":h,"expected_version":v,"unset":["paths"]}]),
+        "only ever narrow",
+    );
+    ok(
+        &t,
+        &first(),
+        set(&t, &h, json!({"paths":["src/a/x.rs"],"devices":[]})),
+    );
+}
+
+#[test]
+fn an_agent_never_writes_confirmed() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    let line = json!({"returned":[{"n":1,"met":true,"how":"confirmed"}]});
+    refused(
+        &t,
+        &first(),
+        set(&t, &h, line.clone()),
+        "only the owner confirms",
+    );
+    let mut fields = json!({"objective":"carry on","remaining":["x"],"receiver":"any"});
+    fields["returned"] = line["returned"].clone();
+    refused(
+        &t,
+        &first(),
+        json!([{"op":"create","kind":"handoff","fields":fields}]),
+        "only the owner confirms",
+    );
+}
+
+#[test]
+fn an_order_is_taken_and_returned_without_a_plan() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    for ops in [accept(&h), returned(&h)] {
+        let r = t.apply_inline(&first(), &ops, &key());
+        assert!(matches!(r, Ok(Done::Applied(_))), "{r:?}");
+    }
+    assert_eq!(field(&t, &h, "state"), json!("returned"));
+}
