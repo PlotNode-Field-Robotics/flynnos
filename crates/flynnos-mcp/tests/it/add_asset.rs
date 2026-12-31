@@ -206,3 +206,22 @@ fn one_apply_call_adds_an_asset_and_again_adds_no_second_one() {
     assert!(g["results"][0]["counts"]["total"] == json!(1), "{g}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Agents find the one-call op from the plain one (FT-2012).
+#[test]
+fn a_plain_create_of_an_asset_points_at_add_asset() {
+    let c = core();
+    let ops = json!([{"op":"create","kind":"asset","fields":{"name":"Test jack"}}]);
+    let p = ok(&c, "plan", json!({"ops": ops}));
+    assert!(p["warnings"].to_string().contains("use_add_asset"), "{p}");
+    let (sc, err) = call(
+        &c,
+        "apply",
+        json!({"ops": ops, "idempotency_key": "k-hint-0001"}),
+    );
+    assert!(err, "{sc}");
+    assert!(
+        sc["error"]["problems"].to_string().contains("add_asset"),
+        "{sc}"
+    );
+}

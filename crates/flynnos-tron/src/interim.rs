@@ -1121,6 +1121,9 @@ where
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
         planned.warnings.extend(waits_for_confirm(&added));
+        if who.role() == Role::Agent {
+            planned.warnings.extend(use_add_asset(ops));
+        }
         // the planner counts its own ops against the cap; a for_each of
         // comments is expanded outside it, so both are counted here
         let max = flynnos_items::plan::MAX_OPS;
@@ -1859,7 +1862,19 @@ where
                         "not_supported",
                         "apply without a plan takes a create only as a quick capture (op capture: the capture kind, its required fields, and optionally body, tags and parent) or of a kind that stands alone (a reading, a status_update), with no parent, links or handle",
                     )
-                    .fix("send this batch to plan, then apply the plan_id"),
+                    .fix(
+                        if so
+                            .src
+                            .strip_prefix("/ops/")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .and_then(|n| expanded.get(n))
+                            .is_some_and(|o| o["op"] == "create" && o["kind"] == "asset")
+                        {
+                            "for a new asset send op add_asset instead: apply takes it without a plan"
+                        } else {
+                            "send this batch to plan, then apply the plan_id"
+                        },
+                    ),
                 );
             }
         }
@@ -3073,6 +3088,20 @@ fn name_attach_blob(mut r: Refused, ops: &Value) -> Refused {
         }
     }
     r
+}
+
+/// An agent's plain `create` of an asset is told, once a plan, of the one
+/// call that does it (FT-2012).
+fn use_add_asset(ops: &Value) -> Option<flynnos_items::schema::Warning> {
+    let at = ops
+        .as_array()?
+        .iter()
+        .position(|o| o["op"] == "create" && o["kind"] == "asset")?;
+    Some(flynnos_items::schema::Warning::new(
+        format!("/ops/{at}"),
+        "use_add_asset",
+        "next time use op add_asset: one apply call, no plan, with photos and links (get @gem/add_asset)",
+    ))
 }
 
 /// The plan's note on each asset `add_asset` adds: it is not confirmed yet.
