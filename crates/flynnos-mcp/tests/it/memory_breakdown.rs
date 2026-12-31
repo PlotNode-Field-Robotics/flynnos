@@ -50,7 +50,12 @@ fn call(c: &Core<MemStore>, tool: &str, args: Value) -> Value {
 }
 
 fn breakdown(c: &Core<MemStore>) -> Value {
-    call(c, "get", json!({"ids": ["@system"]}))["items"][0]["fields"]["memory_breakdown"].clone()
+    call(
+        c,
+        "get",
+        json!({"ids": ["@system"], "fields": ["memory_breakdown"]}),
+    )["items"][0]["fields"]["memory_breakdown"]
+        .clone()
 }
 
 #[test]
@@ -112,4 +117,21 @@ fn the_count_is_kept_not_taken_on_every_read() {
         json!({"ops": [{"op": "capture", "title": "a note"}], "idempotency_key": "k-memory-kept"}),
     );
     assert_eq!(breakdown(&c)["holders"]["items"]["count"], 0);
+}
+
+#[test]
+fn a_plain_system_read_does_not_count() {
+    // the count walks the ledger while writers wait (FT-1913)
+    let c = core();
+    for args in [
+        json!({"ids": ["@system"]}),
+        json!({"ids": ["@system"], "view": "full"}),
+        json!({"ids": ["@system"], "fields": ["memory"]}),
+    ] {
+        let out = call(&c, "get", args.clone());
+        assert!(
+            out["items"][0]["fields"].get("memory_breakdown").is_none(),
+            "{args}"
+        );
+    }
 }

@@ -1062,10 +1062,11 @@ where
                 let mut snap = self.system.json(history);
                 snap["collector"] = json!(if self.system_shared { "gridd" } else { "own" });
                 // the process that answers: flynnosd, or an MCP server of its
-                // own (`collector` says which)
+                // own (`collector` says which). Only when asked for by name: the
+                // count walks the ledger while writers wait
                 if sel
                     .as_ref()
-                    .is_none_or(|l| l.iter().any(|f| f == "memory_breakdown"))
+                    .is_some_and(|l| l.iter().any(|f| f == "memory_breakdown"))
                 {
                     snap["memory_breakdown"] = self.memory_breakdown();
                 }
