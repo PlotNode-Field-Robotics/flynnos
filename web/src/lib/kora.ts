@@ -133,6 +133,10 @@ export function statusOf(
   if (page.now_ms - page.heard_ms + readAgoMs > HEARD_OLD_MS) return say('Kora\u2019s data is old');
   const need = page.wrong.filter((w) => w.snoozed_until === null).length;
   if (need) return say(need === 1 ? '1 thing needs you' : `${need} things need you`);
+  // told on the phone, quiet since, and not known to be over
+  const listed = new Set(page.wrong.map((w) => `${w.who}\n${w.what}`));
+  const maybe = page.alerts.filter((a) => a.ongoing && !listed.has(`${a.who}\n${a.what}`)).length;
+  if (maybe) return say(maybe === 1 ? '1 thing may still be wrong' : `${maybe} things may still be wrong`);
   if (page.wrong.length) return say(`Nothing new. ${page.wrong.length} snoozed`, false);
   if (page.undelivered.length) return say('Phone notices are not getting through');
   return say('All good', false, true);

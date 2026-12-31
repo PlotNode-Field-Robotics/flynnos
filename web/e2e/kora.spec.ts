@@ -13,6 +13,8 @@ interface Over {
   wrong?: boolean;
   alerts?: boolean;
   fail?: boolean;
+  /** The id of an alert that is still going. */
+  ongoing?: string;
 }
 
 function device(id: string, name: string, state: string) {
@@ -54,8 +56,8 @@ async function mockKora(page: Page, posts: unknown[] = [], over: Over = {}) {
     what,
     at_ms: now - HOUR,
     since_ms: now - 3 * HOUR,
-    ongoing: false,
-    ended_ms: now - HOUR,
+    ongoing: over.ongoing === id,
+    ended_ms: over.ongoing === id ? null : now - HOUR,
     cleared: true,
     late: false,
     worth,
@@ -155,6 +157,18 @@ test('fine only with fresh data and nothing wrong', async ({ page }) => {
   await open(page, '/kora', [], { wrong: false });
   await expect(status(page)).toContainText('All good');
   await expect(page.getByRole('heading', { name: 'Wrong now' })).toHaveCount(0);
+});
+
+test('never fine while an alert is still going, though nothing is listed', async ({ page }) => {
+  await open(page, '/kora', [], { wrong: false, ongoing: 'al-2' });
+  await expect(status(page)).toContainText('1 thing may still be wrong');
+  await expect(page.getByText('still going')).toBeVisible();
+  await expect(page.getByText('All good')).toHaveCount(0);
+});
+
+test('an alert that is listed as wrong is not counted twice', async ({ page }) => {
+  await open(page, '/kora', [], { ongoing: 'al-3' });
+  await expect(status(page)).toContainText('2 things need you');
 });
 
 for (const [name, over, said] of [
