@@ -22,6 +22,7 @@ mod common;
 mod date_order;
 mod device_fingerprint;
 mod device_jobs;
+mod device_line;
 mod device_registry;
 mod devices;
 mod door_allow;

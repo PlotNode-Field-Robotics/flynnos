@@ -169,6 +169,9 @@ pub struct Core<S: disc::Store> {
     /// Reaches devices over SSH for the `device` tool (HydraP0id, F-084).
     /// `None` where no service holds the key.
     pub reach: Option<Arc<flynnos_devices::reach::Reach>>,
+    /// Sends the commands that waited in the device line (FT-2016); set with
+    /// `reach`.
+    pub(crate) send_later: Option<crate::reach::SendLater>,
     /// Kora's planned-work folder (FT-1367): a reboot the `device` tool is
     /// asked to make is registered there, so the device's silence while it
     /// is down is planned work and not a fault. `None`: no Kora here.
@@ -346,6 +349,7 @@ where
             devices: None,
             up: None,
             reach: None,
+            send_later: None,
             planned_dir: None,
             ha_key: None,
             ha_ports: None,
@@ -383,6 +387,7 @@ where
             devices: self.devices.clone(),
             up: self.up.clone(),
             reach: self.reach.clone(),
+            send_later: self.send_later.clone(),
             planned_dir: self.planned_dir.clone(),
             ha_key: self.ha_key.clone(),
             ha_ports: self.ha_ports.clone(),
@@ -523,7 +528,14 @@ where
     }
 
     /// Let the `device` tool reach devices.
-    pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self {
+    pub fn with_reach(mut self, reach: Option<Arc<flynnos_devices::reach::Reach>>) -> Self
+    where
+        S: Send + 'static,
+        flynnos_tron::Tron<S>: Send + Sync,
+    {
+        self.send_later = reach
+            .as_ref()
+            .map(|r| crate::reach::send_later(Arc::clone(&self.tron), Arc::clone(r)));
         self.reach = reach;
         self
     }

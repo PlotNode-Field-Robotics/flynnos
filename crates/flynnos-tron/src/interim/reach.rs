@@ -126,7 +126,7 @@ fn outcome_of(r: &Result<JobReport, Failed>) -> (Option<bool>, String, String) {
         }
         // the connection broke after the command was sent: it may be running
         Err(f) if f.trouble == Trouble::Broke => (None, "running".into(), f.message.clone()),
-        Err(f) => (Some(false), "not_started".into(), f.message.clone()),
+        Err(f) => (Some(false), NOT_STARTED.into(), f.message.clone()),
     }
 }
 
@@ -157,19 +157,21 @@ where
         m: &Machine,
         c: Command<'_>,
     ) -> Result<(u64, Result<JobReport, Failed>), String> {
-        self.device_run_noting(who, reach, m, c, |_| {})
+        let no = self.device_record_run(who, reach, m, &c)?;
+        let r = self.device_send_run(who, reach, m, no, c.text, c.wait_s, c.limit_s, c.bytes);
+        Ok((no, r))
     }
 
-    /// [`Tron::device_run`] with `starting` called with the job's number
-    /// once it is recorded and before the command is sent (FT-1403).
-    pub fn device_run_noting(
+    /// Write the intent of a command and give its job number; nothing is
+    /// sent. The command waits in line or is sent with
+    /// [`Tron::device_send_run`] (FT-2016).
+    pub fn device_record_run(
         &self,
         who: &Principal,
         reach: &Reach,
         m: &Machine,
-        c: Command<'_>,
-        starting: impl FnOnce(u64),
-    ) -> Result<(u64, Result<JobReport, Failed>), String> {
+        c: &Command<'_>,
+    ) -> Result<u64, String> {
         let hide = reach.masker();
         let args = command_args(&hide.text(c.label.unwrap_or(c.text)), c.text, c.limit_s);
         let intent = DeviceActionRec {
@@ -191,20 +193,54 @@ where
             snapshot: None,
             snapshot_hash: None,
         };
-        let no = self.note_device(who, intent)?;
-        starting(no);
+        self.note_device(who, intent)
+    }
+
+    /// Send the command of job `no`, already recorded, and record how it
+    /// stands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn device_send_run(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        m: &Machine,
+        no: u64,
+        text: &str,
+        wait_s: u32,
+        limit_s: u32,
+        bytes: usize,
+    ) -> Result<JobReport, Failed> {
         let r = reach.start(
             m,
             self.reader.now_ms(),
             &self.job_key(no),
-            c.text,
-            c.wait_s,
-            c.limit_s,
-            c.bytes,
+            text,
+            wait_s,
+            limit_s,
+            bytes,
         );
         // the command ran: a lost outcome record must not hide its answer
         let _ = self.note_outcome(who, reach, no, RUN, &r);
-        Ok((no, r))
+        r
+    }
+
+    /// Job `no` was recorded and never reached its device: the line was
+    /// left, the service stopped, or the device has no trace of it.
+    /// `stopped`: somebody asked for that with `stop`.
+    pub fn device_never_started(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        no: u64,
+        stopped: bool,
+        why: &str,
+    ) -> Result<u64, String> {
+        let action = if stopped { STOP } else { RUN };
+        let r = Err(Failed {
+            trouble: Trouble::NotNow,
+            message: why.to_owned(),
+        });
+        self.note_outcome(who, reach, no, action, &r)
     }
 
     /// What the device knows job `no` by: its number, and when it was
@@ -371,6 +407,9 @@ where
         r
     }
 }
+
+/// The outcome code of a command that was recorded and never ran.
+pub const NOT_STARTED: &str = "not_started";
 
 /// The outcome code of a command that restarted or shut down its device.
 pub const RESTARTING: &str = "restarting";

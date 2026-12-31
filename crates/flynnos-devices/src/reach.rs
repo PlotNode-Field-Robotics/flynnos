@@ -46,8 +46,10 @@ const LOOK_BACK: usize = 16 * 1024;
 pub const OUTPUT_FILE_MAX: u64 = 200_000_000;
 /// The most one `ssh` may answer: a screen's pictures are the biggest.
 pub(crate) const ANSWER_MAX: usize = 2_000_000;
-/// How many calls reach devices at once.
-const IN_FLIGHT_MAX: usize = 8;
+/// How many calls reach devices at once, whatever they are: the backstop
+/// under the waiting line ([`crate::line`]), which leaves room for a stop.
+const IN_FLIGHT_MAX: usize = 12;
+const _: () = assert!(crate::line::TOTAL_AT_ONCE + crate::line::LOOKS_TOTAL < IN_FLIGHT_MAX);
 /// How long one address gets to answer.
 const CONNECT: Duration = Duration::from_secs(3);
 
@@ -457,6 +459,8 @@ pub struct Reach {
     /// The watched addresses that are a device's, by target id.
     heard: Mutex<BTreeMap<String, Heard>>,
     in_flight: Mutex<usize>,
+    /// The waiting line for device commands (FT-2016).
+    pub line: Arc<crate::line::Line>,
     /// The most bytes one output file of a job may hold.
     file_max: u64,
     /// Who works which screen, and the pictures their points belong to.
@@ -507,6 +511,7 @@ impl Reach {
             silent: Mutex::default(),
             heard: Mutex::default(),
             in_flight: Mutex::new(0),
+            line: crate::line::Line::new(crate::line::AT_ONCE_DEFAULT),
             file_max: OUTPUT_FILE_MAX,
             screens: Default::default(),
         }
@@ -515,6 +520,12 @@ impl Reach {
     /// Hide these secret values from every result.
     pub fn with_secrets(mut self, secrets: Arc<dyn Credentials>) -> Reach {
         self.secrets = secrets;
+        self
+    }
+
+    /// Send this many commands to one device at once (`[ssh] device_at_once`).
+    pub fn with_at_once(mut self, at_once: usize) -> Reach {
+        self.line = crate::line::Line::new(at_once);
         self
     }
 

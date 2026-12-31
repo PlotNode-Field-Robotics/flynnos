@@ -586,6 +586,16 @@ pub struct SshSettings {
     /// host-name patterns. Every FlynnOS-managed `authorized_keys` line
     /// should carry a `from=` inside this list (`flynnos bridge doctor`).
     pub allowed_from: Vec<String>,
+    /// FT-2016: how many commands are sent to one device at once.
+    pub device_at_once: Option<u8>,
+}
+
+impl SshSettings {
+    /// `device_at_once`, or its default.
+    pub fn at_once(&self) -> usize {
+        self.device_at_once
+            .map_or(flynnos_devices::line::AT_ONCE_DEFAULT, usize::from)
+    }
 }
 
 impl Default for Config {
@@ -1280,6 +1290,15 @@ impl Config {
                 ));
             }
             c.ssh.allowed_from = list;
+        }
+        if let Some(n) = int(&mut ssh, "device_at_once", "ssh.device_at_once")? {
+            let max = flynnos_devices::line::AT_ONCE_MAX;
+            c.ssh.device_at_once = Some(
+                u8::try_from(n)
+                    .ok()
+                    .filter(|n| (1..=max).contains(&usize::from(*n)))
+                    .ok_or_else(|| invalid("ssh.device_at_once", "a number from 1 to 4"))?,
+            );
         }
         no_leftovers(&ssh, "ssh.")?;
 
@@ -2229,6 +2248,11 @@ enabled = false
             vec![("runner".to_string(), "2027-01-31".to_string())]
         );
         assert!(Config::default().ssh.allowed_from.is_empty());
+        let at = |t: &str| Config::parse(t).map(|c| c.ssh.at_once());
+        assert_eq!(at("").unwrap(), 2);
+        assert_eq!(at("[ssh]\ndevice_at_once = 3").unwrap(), 3);
+        assert!(at("[ssh]\ndevice_at_once = 0").is_err());
+        assert!(at("[ssh]\ndevice_at_once = 5").is_err());
         let bad = |text: &str| matches!(Config::parse(text), Err(ConfigError::Invalid { .. }));
         assert!(bad("[ssh]\nallowed_from = [\"192.0.2.0/33\"]"));
         assert!(bad("[ssh]\nallowed_from = [\"!192.0.2.0/24\"]"));

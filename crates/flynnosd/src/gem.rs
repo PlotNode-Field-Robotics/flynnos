@@ -273,6 +273,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "list of addresses, CIDR blocks or host-name patterns, default empty: where an SSH key line may be pinned to with from= (flynnos bridge doctor warns on any managed line outside it)",
     ),
     (
+        "ssh.device_at_once",
+        "number 1..4, default 2: how many commands of the device tool are sent to one device at once; more wait in line",
+    ),
+    (
         "ssh.allow_addresses",
         "list of IPs or CIDRs the service unit may reach besides the devices' own",
     ),

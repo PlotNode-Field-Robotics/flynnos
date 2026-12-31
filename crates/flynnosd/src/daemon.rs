@@ -839,7 +839,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         config_file: ctx.config_file.clone(),
         devices,
         up: flynnos_devices::health::Board::new(),
-        reach: crate::devices::open_reach(data),
+        reach: crate::devices::open_reach(data, ctx.config.ssh.at_once()),
         local_root,
         sextant,
         portal_auth,
