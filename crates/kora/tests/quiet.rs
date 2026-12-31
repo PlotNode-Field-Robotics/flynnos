@@ -1672,6 +1672,45 @@ fn a_reopened_incident_stands_on_its_own_again() {
 }
 
 #[test]
+fn notices_cannot_be_stopped_while_the_phone_is_off() {
+    let t = Tmp::new("snoozeoff");
+    let kora = open(t.path(), |_| {}, MIDNIGHT);
+    disk_trouble(&kora, MIDNIGHT);
+    let id = kora.with_real(|e| e.incidents().next().unwrap().id.clone());
+    assert!(kora.phone_snooze(&id, None, MIDNIGHT).is_err());
+}
+
+#[test]
+fn a_stop_has_an_end_and_getting_worse_ends_it() {
+    let t = Tmp::new("snooze");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let id = kora.with_real(|e| e.incidents().next().unwrap().id.clone());
+    assert!(kora.phone_snooze("sinc-none", Some(1), noon).is_err());
+    let cap = noon + 30 * DAY;
+    assert_eq!(kora.phone_snooze(&id, None, noon), Ok(cap));
+    assert_eq!(kora.phone_snooze(&id, Some(10_000), noon), Ok(cap));
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    assert_eq!(phone.calls(), 0);
+    // tell me again, then stop for an hour: it goes after the hour
+    kora.phone_snooze(&id, Some(0), noon).unwrap();
+    kora.phone_snooze(&id, Some(1), noon).unwrap();
+    kora.phone_tick(noon + 30 * MIN, &phone);
+    assert_eq!(phone.calls(), 0);
+    kora.phone_tick(noon + HOUR, &phone);
+    assert_eq!(phone.calls(), 1);
+    // stopped again, then it gets worse
+    kora.phone_snooze(&id, None, noon + HOUR).unwrap();
+    kora.with_real_mut(|e| {
+        e.incident_mut(&id).unwrap().urgency = kora_core::wire::Urgency::Urgent;
+    });
+    kora.phone_tick(noon + HOUR + MIN, &phone);
+    assert_eq!(phone.calls(), 2, "{:?}", phone.titles());
+}
+
+#[test]
 fn an_urgent_problem_off_the_list_still_reaches_the_phone() {
     let t = Tmp::new("phoneurgent");
     let kora = open(t.path(), phone_on, MIDNIGHT);
