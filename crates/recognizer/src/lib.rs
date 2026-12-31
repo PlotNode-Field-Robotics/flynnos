@@ -19,7 +19,7 @@
 //! - [`linux`], [`macos`], [`fake`]: the sources. [`fake::FakeSource`] is the
 //!   virtual ARCADE twin used by tests and CI.
 //! - [`limits`]: the service's own cgroup use against its limits.
-//! - [`alloc`]: tells glibc's allocator to give freed memory back.
+//! - [`alloc`]: has glibc's allocator give freed memory back.
 //! - [`redact`]: interface and unit names reduced to what may leave the box.
 //! - [`collector`]: ties a source to a schedule and keeps the latest values
 //!   and their histories; [`collector::SystemStatus`] is the thread-safe
