@@ -697,6 +697,11 @@ impl Engine {
                 .map(|r| r.returned_ms.clone())
                 .unwrap_or_default(),
             unheard: Default::default(),
+            units: e
+                .unit
+                .iter()
+                .map(|u| (e.fingerprint.clone(), u.clone()))
+                .collect(),
         };
         if old.is_some() {
             rec.came_back(now_ms);
