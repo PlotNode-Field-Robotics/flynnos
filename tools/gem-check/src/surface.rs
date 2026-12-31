@@ -580,10 +580,16 @@ fn web_screens(v: &mut Vec<Item>) {
 
 /// Guides that stand alone, each one a page of its own (the owner's yes for
 /// each row is given with its page).
-const GUIDES: &[(&str, &str)] = &[(
-    "add a device",
-    "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
-)];
+const GUIDES: &[(&str, &str)] = &[
+    (
+        "add a device",
+        "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
+    ),
+    (
+        "standing yes",
+        "A standing yes: the rule that answers one kind of question for the owner, how it is proposed, when it stops, and what it never covers",
+    ),
+];
 
 fn guides(v: &mut Vec<Item>) {
     for (id, what) in GUIDES {
