@@ -178,3 +178,29 @@ fn a_form_is_switched_off_and_writes_nothing() {
         .read(|v, _| v.comments.values().flatten().count());
     assert_eq!(comments, 0);
 }
+
+#[test]
+fn a_question_past_a_decisions_title_is_whole_in_its_body() {
+    for n in [200, 201, 2000] {
+        let t = boot();
+        let id = t.ticket();
+        let q = "q".repeat(n);
+        let r = t.ok(
+            "apply",
+            json!({"ops":[{"op":"ask_round","about":[id],"weight":"design",
+                "qs":[{"n":1,"q":q,"rec":"yes"}]}]}),
+        );
+        let to = r["data"]["comments"][0].as_str().unwrap().to_owned();
+        t.ok("apply", answer(&to, json!([{"n":1,"choice":"yes"}])));
+        let d = t.decisions().pop().expect("a decision record");
+        if n == 200 {
+            assert_eq!(d["title"], json!(q), "{d}");
+            assert!(d.get("body").is_none(), "{d}");
+        } else {
+            assert!(d["title"].as_str().unwrap().ends_with(" [cut]"), "{d}");
+            assert_eq!(d["title"].as_str().unwrap().len(), 200, "{d}");
+            assert!(d["body"].as_str().unwrap().contains(&q), "{d}");
+        }
+        assert!(d["question"].as_str().unwrap().len() <= 1000, "{d}");
+    }
+}
