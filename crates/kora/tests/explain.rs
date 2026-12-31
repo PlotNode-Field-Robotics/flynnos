@@ -803,6 +803,7 @@ fn old_stored_incidents_are_sent_for_explanation_only_when_a_problem_has_a_playb
                 last_ms: T0,
                 count: 1,
                 message: "a made-up error".into(),
+                unit: None,
             }],
             playbooks: playbooks.iter().map(|p| p.to_string()).collect(),
             would_haves: Vec::new(),

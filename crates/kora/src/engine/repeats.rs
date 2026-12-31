@@ -143,6 +143,7 @@ impl AppErrors {
                 last_ms: s.last_ms,
                 count: s.count(),
                 message: s.message.clone(),
+                unit: None,
             })
             .collect()
     }

@@ -336,6 +336,7 @@ impl Engine {
                     last_ms: e.time_ms,
                     count: 1,
                     message: message.clone(),
+                    unit: e.unit.clone(),
                 },
             );
         }
