@@ -258,6 +258,19 @@ pub fn starts_later(it: &ItemState, today: i64, now: i64) -> bool {
         .is_some_and(|s| !has_begun(s, today, now))
 }
 
+/// A ticket an `ask` set waiting (`waiting_on` is the bare owner word) while
+/// the question still waits for him: the question is the one thing to do, so
+/// one decision is counted once (FT-2022). A note of its own keeps the ticket
+/// listed.
+fn waits_on_his_question(view: &View, it: &ItemState) -> bool {
+    text(it, "waiting_on") == Some(flynnos_items::plan::WAITING_OWNER)
+        && view.open_blockers(it.id).iter().any(|b| {
+            view.items.get(b).is_some_and(|q| {
+                q.kind == "question" && (status_of(q) == Some("asked") || waits_on_owner(q))
+            })
+        })
+}
+
 /// The lane of a ticket (§11.1), `None` for a voided ticket or a non-ticket.
 /// It reads no clock, so it cannot see that a ticket was put off; where the
 /// time is known use [`lane_on`].
@@ -281,7 +294,7 @@ fn lane(view: &View, it: &ItemState, put_off: bool) -> Option<&'static str> {
     }
     // a parked idea is put off (RL-23): its `waiting_on` says what would
     // bring it back, not that he has something to do now (FT-2022)
-    let his = (waits_on_owner(it) && !is_parked_idea(it))
+    let his = (waits_on_owner(it) && !is_parked_idea(it) && !waits_on_his_question(view, it))
         || (it.kind == "question" && status_of(it) == Some("asked"));
     if his && !put_off {
         return Some("needs_flynn");
