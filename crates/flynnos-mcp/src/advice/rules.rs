@@ -117,7 +117,7 @@ where
                 .and_then(|it| it.fields.get("applies_to"));
             applies
                 .into_iter()
-                .flat_map(|a| words(a))
+                .flat_map(words)
                 .any(|e| ops.iter().any(|f| matches(&e, f)))
         })
         .take(SHOWN)
