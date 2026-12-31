@@ -18,7 +18,7 @@ use flynnos_periscope::{EventKind, Periscope};
 use flynnos_platform::HomeZone;
 use flynnos_tickets::computed::waits_on_owner;
 use flynnos_tron::Principal;
-use flynnos_tron::interim::reach::{job_in, parse_job};
+use flynnos_tron::interim::reach::{job_in_view, parse_job};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
@@ -373,7 +373,7 @@ fn judge(v: &View, cx: &WaitCx<'_>, ticket: u64, w: &Wake) -> WaitState {
             Some(s) if s.tracked || (s.open && !s.merged) => WaitState::Waiting,
             _ => WaitState::Unknown,
         },
-        On::Job => match parse_job(&json!(w.reff)).and_then(|n| job_in(v, n)) {
+        On::Job => match parse_job(&json!(w.reff)).and_then(|n| job_in_view(v, n)) {
             Some(j) if j.state != JobState::Running.as_str() => WaitState::Met,
             Some(j) if !j.past_limit(cx.now) => WaitState::Waiting,
             _ => WaitState::Unknown,
