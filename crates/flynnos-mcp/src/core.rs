@@ -1754,6 +1754,13 @@ where
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
             "last": cs.and_then(|c| c.last()).map(|c| json!({"comment": format!("cm-{}", c.no), "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
+        // only the last one is here: say what reads the others (FT-1187)
+        if cs.is_some_and(|c| c.len() > 1) {
+            let id = id_str(self, v, it.id);
+            if let Some(c) = o.get_mut("comments") {
+                c["read_all"] = json!({"tool": "history", "arguments": {"id": id, "full": true}});
+            }
+        }
         self.notes_part(v, it, sel, &mut o);
         // the work view leaves out what says "nothing here" (FT-1014): no
         // links, backlinks, blockers, claim, parent or comments; the full view

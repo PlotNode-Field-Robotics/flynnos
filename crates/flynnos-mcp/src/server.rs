@@ -229,7 +229,10 @@ where
             })
             .await
             .map_err(|_| {
-                ErrorData::internal_error("the tool call failed inside the server", None)
+                ErrorData::internal_error(
+                    "the tool call failed inside the server, often because it is at its own limit; wait a minute, read what you meant to change, and retry a write with the same idempotency_key",
+                    None,
+                )
             })?;
             // 2026-07-28: the form travels in the result; the retry brings the answer
             if let Some(ask) = pending.as_ref().and_then(crate::forms::input_required) {
