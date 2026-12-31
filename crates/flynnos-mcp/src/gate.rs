@@ -538,7 +538,10 @@ where
             .filter(|_| drift >= self.brief_cfg.drift_quiet)
             .map(|s| self.read_changed(sx, &s.id, effective_cursor(s)));
         let (changed, brief_due) = changed.map_or((None, false), |(c, due)| (Some(c), due));
+        let wrote = wrote(name, r);
         let means = footer_means(&Means {
+            wrote,
+            handle_sent: note.handle.is_some(),
             has_session: session.is_some(),
             session_capable,
             acks: &ack_open,
@@ -713,8 +716,36 @@ fn effective_cursor(s: &flynnos_sextant::Session) -> Option<u64> {
     s.cursor.or_else(|| s.last_brief_ms.map(|_| BEFORE_FIRST))
 }
 
+/// What the answer says became of a gated call.
+#[derive(Clone, Copy)]
+enum Wrote {
+    /// A plan: a dry run.
+    DryRun,
+    /// The call did not succeed.
+    Failed,
+    /// A write that this call applied.
+    Applied,
+    /// Anything else, such as a replay or a write that changed nothing.
+    Unsaid,
+}
+
+fn wrote(name: &str, r: &CallToolResult) -> Wrote {
+    let mws = r.structured_content.as_ref().and_then(|v| v.get("mws"));
+    let applied =
+        mws.is_some_and(|m| m["outcome"] == "applied" && m["replayed"].as_bool() != Some(true));
+    match (r.is_error == Some(true), name) {
+        (true, _) => Wrote::Failed,
+        (false, "plan") => Wrote::DryRun,
+        (false, _) if applied => Wrote::Applied,
+        _ => Wrote::Unsaid,
+    }
+}
+
 /// What a footer that asks for something was worked out from.
 struct Means<'a> {
+    wrote: Wrote,
+    /// A session handle came with the call, good or not.
+    handle_sent: bool,
     has_session: bool,
     session_capable: bool,
     acks: &'a [Retraction],
@@ -731,9 +762,23 @@ struct Means<'a> {
 fn footer_means(m: &Means<'_>) -> Option<String> {
     let mut say: Vec<String> = Vec::new();
     match m.gate.map(|g| (g.verdict, g.reason_names().join(","))) {
-        Some((Verdict::Warn, why)) => say.push(format!(
-            "gate:warn({why}): this write went through; the server only warns. Call brief before the next one."
-        )),
+        Some((Verdict::Warn, why)) => {
+            let what = match m.wrote {
+                Wrote::DryRun => {
+                    "a dry run, nothing was written; the server only warns. Call brief before apply."
+                }
+                Wrote::Failed => {
+                    "this call failed: see the error for what was written. Call brief before trying again."
+                }
+                Wrote::Applied => {
+                    "this write went through; the server only warns. Call brief before the next one."
+                }
+                Wrote::Unsaid => {
+                    "the server only warns; the answer says what was written. Call brief before the next write."
+                }
+            };
+            say.push(format!("gate:warn({why}): {what}"));
+        }
         Some((Verdict::Refuse, why)) => {
             say.push(format!("gate:refused({why}): nothing was written."));
         }
@@ -741,7 +786,11 @@ fn footer_means(m: &Means<'_>) -> Option<String> {
     }
     if !m.has_session {
         if m.session_capable {
-            say.push("No session came with this call: call brief and pass its session.".into());
+            say.push(if m.handle_sent {
+                "The session handle sent is unknown or not yours: call brief and pass the session it gives.".into()
+            } else {
+                "No session came with this call: call brief and pass its session.".into()
+            });
         }
     } else {
         let ids: Vec<&str> = m
@@ -796,10 +845,12 @@ fn footer_acts(text: &str) -> bool {
 
 #[cfg(test)]
 mod footer_means_tests {
-    use super::{Means, footer_means};
+    use super::{Means, Wrote, footer_means};
 
     fn base() -> Means<'static> {
         Means {
+            wrote: Wrote::Unsaid,
+            handle_sent: false,
             has_session: true,
             session_capable: true,
             acks: &[],

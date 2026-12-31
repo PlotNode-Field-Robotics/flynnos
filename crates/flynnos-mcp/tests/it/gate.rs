@@ -159,6 +159,37 @@ fn warn_lets_the_write_through_and_says_so() {
     assert_eq!(t.sx.counters().gate_warned, 1);
 }
 
+/// FT-336: the plain words reach the answer, and say a write went through
+/// only when one did.
+#[test]
+fn a_warned_call_says_in_plain_words_what_became_of_it() {
+    let t = t(GateMode::Warn);
+    let a = who("desk-a");
+    let means = |name: &str, args: Value| {
+        let r = t.raw(name, args, &a);
+        let sc = r.structured_content.unwrap();
+        sc["_footer_means"].as_str().unwrap_or_default().to_owned()
+    };
+    let ops = json!([{"op":"create","kind":"task","fields":{"title":"x"}}]);
+    let said = means("plan", json!({"ops": ops}));
+    assert!(said.contains("dry run, nothing was written"), "{said}");
+    assert!(said.contains("No session came"), "{said}");
+    let said = means("plan", json!({"ops": ops, "session": "s-9-none"}));
+    assert!(said.contains("unknown or not yours"), "{said}");
+    assert!(!said.contains("No session came"), "{said}");
+    let said = means(
+        "apply",
+        json!({"plan_id":"p-none","idempotency_key":"k-ft336-none"}),
+    );
+    assert!(said.contains("this call failed"), "{said}");
+    assert!(!said.contains("went through"), "{said}");
+    let said = means(
+        "apply",
+        json!({"ops":[{"op":"capture","subject":"synthetic"}],"idempotency_key":"k-ft336-cap"}),
+    );
+    assert!(said.contains("this write went through"), "{said}");
+}
+
 #[test]
 fn off_never_reports() {
     let t = t(GateMode::Off);
@@ -360,9 +391,7 @@ fn a_session_brief_is_the_handle_and_the_safety_rules() {
                 "health",
                 "full",
                 // FT-977: the footer, when it says something to act on
-                "_footer",
-                // FT-336: the same in plain words
-                "_footer_means"
+                "_footer"
             ]
             .contains(k),
             "{k}: {b}"
