@@ -18,6 +18,18 @@ pub struct Removal {
     pub seq: u64,
 }
 
+/// The `meta` of a link made from an item's text (FT-2023): the only key
+/// and its value.
+pub const TEXT_LINK_KEY: &str = "made_from";
+pub const TEXT_LINK_VALUE: &str = "text";
+
+/// Is this the `meta` of a link made from an item's text?
+pub fn is_text_link_meta(m: &Value) -> bool {
+    m.as_object().is_some_and(|m| {
+        m.len() == 1 && m.get(TEXT_LINK_KEY).and_then(Value::as_str) == Some(TEXT_LINK_VALUE)
+    })
+}
+
 /// One link, `LK-n`. Wording in both directions comes from the type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkRecord {
@@ -45,6 +57,11 @@ impl LinkRecord {
 
     pub fn display(&self) -> String {
         format!("LK-{}", self.no)
+    }
+
+    /// Made from an item's text, not by a `link` somebody asked for.
+    pub fn from_text(&self) -> bool {
+        self.meta.as_ref().is_some_and(is_text_link_meta)
     }
 }
 
@@ -152,10 +169,12 @@ impl LinkIndex {
     }
 
     /// Live links with an end that `r` says is voided or missing, in link
-    /// order. An external end (`url:`, `gh:`) is never dangling.
+    /// order. An external end (`url:`, `gh:`) is never dangling. A link made
+    /// from an item's text is left out: it is derived, nothing for anyone to
+    /// clear, and comes back into view if the end does.
     pub fn dangling(&self, r: &dyn Resolve) -> Vec<Dangling> {
         let mut out = Vec::new();
-        for rec in self.live() {
+        for rec in self.live().filter(|r| !r.from_text()) {
             for end in [&rec.from, &rec.to] {
                 if end.is_external() {
                     continue;

@@ -70,6 +70,12 @@ async function ask(): Promise<void> {
   settle();
 }
 
+/** Ask at once, past the spacing: the person acted and must see what is stored now. */
+export function reloadLight(): Promise<void> {
+  lastAsk = 0;
+  return refreshLight();
+}
+
 /** Ask now and then every POLL_MS while visible. Returns the stop. */
 export function startLight(): () => void {
   void refreshLight();
