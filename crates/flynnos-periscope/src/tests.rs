@@ -593,6 +593,8 @@ fn a_workflow_gone_while_red_drops_out_after_two_weeks() {
         1
     );
     gh.set("example/app", json!([]), json!([]), json!([]));
+    // a list cut short cannot say it is gone: the two weeks still apply
+    gh.set_workflows("example/app", &[], 5);
     p.poll(&mut gh, ms(T0) + WORKFLOW_GONE_MS - 3_600_001);
     assert_eq!(
         p.brief_section(0, 0, None)["main_red"]
@@ -603,6 +605,36 @@ fn a_workflow_gone_while_red_drops_out_after_two_weeks() {
     );
     p.poll(&mut gh, ms(T0) + WORKFLOW_GONE_MS);
     assert_eq!(p.brief_section(0, 0, None)["main_red"], json!([]));
+}
+
+/// GitHub keeps listing the old runs of a deleted workflow; its absence from
+/// the whole workflow list takes it out of the red list at once.
+#[test]
+fn regression_2010_a_workflow_gone_from_github_leaves_the_red_list() {
+    for listed in [vec![], vec![wf(1, "ci", "deleted")]] {
+        let mut gh = Fake::default();
+        let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+        let red = json!([run(
+            5,
+            "main",
+            "completed",
+            Some("failure"),
+            "2026-01-10T11:00:00Z"
+        )]);
+        gh.set("example/app", json!([]), red.clone(), json!([]));
+        p.poll(&mut gh, ms(T0));
+        assert_eq!(
+            p.brief_section(0, 0, None)["main_red"],
+            json!([{"repo": "app", "workflow": "ci"}])
+        );
+        gh.set("example/app", json!([]), red, json!([]));
+        gh.set_workflows("example/app", &listed, listed.len());
+        // past the hour the list is kept for
+        p.poll(&mut gh, ms(T0) + 3_600_001);
+        assert_eq!(p.brief_section(0, 0, None)["main_red"], json!([]));
+        p.poll(&mut gh, ms(T0) + 3_660_001);
+        assert_eq!(p.brief_section(0, 0, None)["main_red"], json!([]));
+    }
 }
 
 #[test]

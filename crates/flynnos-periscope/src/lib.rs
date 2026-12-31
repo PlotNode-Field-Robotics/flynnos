@@ -1484,6 +1484,18 @@ struct WfList {
 }
 
 impl WfList {
+    /// The workflow `name`, whose run was created at `ran_ms`, is no longer
+    /// on GitHub: a whole list read since then has no such name, or has it
+    /// only as deleted. A list that may be cut short says nothing.
+    fn gone(&self, name: &str, ran_ms: i64) -> bool {
+        let mut of = self.items.iter().filter(|w| w.name == name).peekable();
+        self.read_ms >= ran_ms
+            && match of.peek() {
+                None => self.complete,
+                Some(_) => of.all(|w| w.state == "deleted"),
+            }
+    }
+
     fn standing(&self, name: &str) -> Standing {
         let of: Vec<&Wf> = self.items.iter().filter(|w| w.name == name).collect();
         if of.iter().any(|w| w.state == "active") {
@@ -2070,6 +2082,7 @@ impl Periscope {
         now_ms: i64,
     ) -> Vec<Event> {
         self.read_workflows(http, cfg, now_ms);
+        self.drop_gone_workflows(cfg);
         self.prune_wf_read_err(cfg, now_ms);
         self.trigger_reads = 0;
         let mut runs = match self.read_sched(http, cfg) {
@@ -2093,6 +2106,19 @@ impl Periscope {
             self.fill_sched(http, cfg, &mut runs, now_ms);
         }
         self.derive_sched(http, cfg, st, &runs, full, now_ms)
+    }
+
+    /// A workflow that is gone from GitHub has no colour on main: it must
+    /// not stay in the red list.
+    fn drop_gone_workflows(&mut self, cfg: &RepoCfg) {
+        let Some(list) = self.wfs.get(&cfg.repo) else {
+            return;
+        };
+        let prefix = format!("{}\u{1f}", cfg.repo);
+        self.main.retain(|k, c| {
+            k.strip_prefix(&prefix)
+                .is_none_or(|wf| !list.gone(wf, c.created_ms))
+        });
     }
 
     /// Drop the read errors that nothing will refresh: older than
@@ -2362,6 +2388,15 @@ impl Periscope {
         for (wf, run) in latest {
             let is_red = verdict(run, &all) == Verdict::Bad;
             let k = format!("{}\u{1f}{wf}", cfg.repo);
+            // its old runs are still listed after a workflow is deleted
+            if self
+                .wfs
+                .get(&cfg.repo)
+                .is_some_and(|l| l.gone(wf, run.created_ms))
+            {
+                self.main.remove(&k);
+                continue;
+            }
             if let Some(c) = self.main.get_mut(&k)
                 && awaits_rerun(
                     (c.created_ms, c.run),
