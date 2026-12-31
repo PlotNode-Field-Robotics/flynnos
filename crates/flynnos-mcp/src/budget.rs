@@ -198,7 +198,7 @@ pub fn first_sentence(desc: &str) -> &str {
 pub fn check(catalog: &[ToolDef], instructions: &str, snap: &Snapshot) -> Report {
     let mut r = Report::default();
     if snap.hash != surface_hash(catalog, instructions) {
-        r.errors.push("tool-tokens.json is stale: the rendered tools or instructions changed. Run `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh` (needs ANTHROPIC_API_KEY) or `-- estimate`, and commit it.".into());
+        r.errors.push(format!("tool-tokens.json is stale: the rendered tools or instructions changed (hash is now {}). Run `cargo run -p flynnos-mcp --features dev-tools --bin tool-budget -- refresh` (needs ANTHROPIC_API_KEY) or `-- estimate`, and commit it.", surface_hash(catalog, instructions)));
     }
     let names: Vec<&str> = catalog.iter().map(|d| d.name).collect();
     let snap_names: Vec<&str> = snap.tools.iter().map(|(n, _)| n.as_str()).collect();

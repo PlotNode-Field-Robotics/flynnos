@@ -222,6 +222,34 @@ fn a_long_body_is_cut_rather_than_the_item_left_out() {
     assert_eq!(r["omitted_ids"], json!([]));
 }
 
+// FT-1187: the work view shows the last comment only, and now says what
+// reads the others
+#[test]
+fn an_item_with_more_comments_names_the_call_that_reads_them() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    let id = cap(&d, "many comments", "k-rl-1187");
+    d.ok(
+        "comment",
+        json!({"id": id, "body": "first", "idempotency_key": "k-rl-1187a"}),
+    );
+    let one = d.ok("get", json!({"ids": [id], "view": "work"}));
+    assert!(
+        one["items"][0]["comments"].get("read_all").is_none(),
+        "{one}"
+    );
+    d.ok(
+        "comment",
+        json!({"id": id, "body": "second", "idempotency_key": "k-rl-1187b"}),
+    );
+    let two = d.ok("get", json!({"ids": [id], "view": "work"}));
+    assert_eq!(
+        two["items"][0]["comments"]["read_all"]["arguments"]["id"],
+        json!(id),
+        "{two}"
+    );
+}
+
 /// FT-575: a small answer fits the smallest budget; when a row does not
 /// fit, the query still sends its counts, and one query's hint does not
 /// say to send it again alone.
@@ -308,4 +336,18 @@ fn unknown_fields_are_named_by_find_and_get_alike() {
         json!({"queries": [{"fields": ["subject", "urgency"]}]}),
     );
     assert!(f["results"][0].get("warnings").is_none());
+}
+
+// FT-336: `v` is on every row, and an unknown field without kinds does not
+// list every field there is
+#[test]
+fn asking_for_v_is_no_mistake_and_the_warning_stays_short() {
+    let c = core();
+    let d = RecordingDoor::new(&c, agent("desk"));
+    cap(&d, "short warning", "k-rl-0336");
+    let r = d.ok("find", json!({"queries": [{"fields": ["v", "nonesuch"]}]}));
+    let said = r["results"][0]["warnings"].to_string();
+    assert!(!said.contains("unknown field v"), "{r}");
+    assert!(said.contains("unknown field nonesuch"), "{r}");
+    assert!(said.len() < 200, "{said}");
 }
