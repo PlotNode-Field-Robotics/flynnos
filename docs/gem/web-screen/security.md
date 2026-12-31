@@ -18,7 +18,7 @@ Security lists everything that can get into the Portal. It shows names and dates
 - **See who is Signed in now.** Each row says "This device" or "Another device", the passkey it used, and when it started and was last seen. End signs another device out, with no extra check. The row's id is the one the owner command `flynnosd owner approval-device` takes.
 - **Check Agent tokens.** Each shows its label, the agent, what it may do, who approved it, and when it was last used. Revoke asks for a fresh passkey check ("Revoke with a passkey check").
 - **Check the Chrome extension.** Each live token shows its rights, when it was connected, and when it ends. End stops it now with no extra check. End all shows when there is more than one.
-- **Sign out.** Sign out ends this session. Sign out everywhere ends every session, including this one, after you confirm with "Yes, sign out everywhere". Passkeys stay.
+- **Sign out.** Sign out ends this session. Sign out everywhere ends every session, including this one, after you confirm with "Yes, sign out everywhere". Passkeys stay. Signing out also removes the copy of the item list and the kept articles from this device, in every open tab. Saved views, with their search words, are kept on purpose.
 
 If captures are still waiting to send, signing out first says "N unsent captures will be lost" and offers Sign out and lose them or Cancel. They are kept only on this device, and signing out is the only thing that clears them.
 
