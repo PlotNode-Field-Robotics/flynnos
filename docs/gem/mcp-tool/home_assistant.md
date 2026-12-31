@@ -2,7 +2,7 @@
 id: home_assistant
 kind: mcp-tool
 summary: Do anything in Home Assistant, from any chat
-spec_hash: 1a145ebeef43aab9
+spec_hash: 8413c13be4839b44
 ---
 
 # home_assistant
@@ -11,7 +11,7 @@ Writes: yes
 
 Reads and changes Flynn's Home Assistant from any chat: lights, switches, sensors, history, automations, scripts, scenes, dashboards, areas, integrations, apps, backups and logs. FlynnOS on ARCADE logs in with a key that never leaves ARCADE, sends the request over the home network and brings the answer back.
 
-Nothing is blocked. Ask Flynn before changing solar or battery settings, before a restart and before deleting something.
+Only `patch` refuses anything by what a config holds (see "Change a few values"). Ask Flynn before changing solar or battery settings, before a restart and before deleting something.
 
 ## What it needs
 
@@ -63,7 +63,15 @@ The answer is short: `done` (`added`, `replaced` or `removed`), `path` with numb
 
 ARCADE reads the config, makes the edits, reads it again just before saving and saves only if it has not moved. After saving it reads once more: `read_back` says `as sent`, or where Home Assistant keeps it differently. `before` has the whole config as it was.
 
-**Power equipment.** If the config names a battery, inverter, EcoFlow, EG4, SOK, solar, generator or charger anywhere, or targets by `device_id`, `area_id`, `floor_id` or `label_id`, `patch` changes only words: an `alias`, a `description`, or the `message` or `title` of a `notify` step. Everything else is refused (`not_permitted`), thresholds in triggers and conditions included. It goes by names, so a plug with a neutral name is not recognised: the rule to ask Flynn first still holds.
+**Power equipment.** `patch` changes nothing at all in a config that has to do with power equipment: no threshold, no switch, and no `alias`, `description` or notify `message` either. A dry run is refused too (`not_permitted`). A change there needs Flynn's own OK and a written safety case. The guard goes by names. It reads the config's path and its whole text, before and after the edits, without regard to case, and refuses when it finds:
+
+- a power word: `batter`, `bms`, `charg`, `eco-worthy`, `eco_worthy`, `ecoflow`, `ecoworthy`, `eg4`, `generator`, `inverter`, `jbd`, `mppt`, `shunt`, `sok`, `solar`;
+- a call that acts through an address, a register or a command line: `modbus`, `mqtt.publish`, `rest_command`, `shell_command`;
+- a target by `device_id`, `area_id`, `floor_id` or `label_id`.
+
+So a plug with a neutral name, or a neutral script that drives one, is not recognised, and `rest` saves a config without this guard: the rule to ask Flynn first still holds for both.
+
+**Hidden values.** Where a place holds something FlynnOS shows as `[masked]`, `was` is refused, whatever it says, and the answer never says that a value is the one already there.
 
 ## Save an automation
 

@@ -260,17 +260,31 @@ const POWER: &[&str] = &[
     "eg4",
     "generator",
     "inverter",
+    "jbd",
+    "mppt",
+    "shunt",
     "sok",
     "solar",
 ];
 
+/// Calls that act through an address, a register or a command line, so what
+/// they act on cannot be told from any name.
+const CANNOT_TELL: &[&str] = &["modbus", "mqtt.publish", "rest_command", "shell_command"];
+
 /// Targets that hide what is acted on behind an id.
 const BY_ID: &[&str] = &["device_id", "area_id", "floor_id", "label_id"];
 
-fn words_in(config: &Value) -> Option<String> {
-    let text = config.to_string().to_lowercase();
+/// The guard goes by names, over the whole text in lower case: a power word
+/// or a call in [`CANNOT_TELL`] anywhere, or a target by id.
+fn power_in(text: &str) -> Option<String> {
+    let text = text.to_lowercase();
     if let Some(w) = POWER.iter().find(|w| text.contains(*w)) {
         return Some(format!("it names power equipment ({w:?})"));
+    }
+    if let Some(w) = CANNOT_TELL.iter().find(|w| text.contains(*w)) {
+        return Some(format!(
+            "it uses {w}, so what it acts on cannot be told by name"
+        ));
     }
     BY_ID
         .iter()
@@ -278,42 +292,16 @@ fn words_in(config: &Value) -> Option<String> {
         .map(|k| format!("it targets by {k}, so what it acts on cannot be told"))
 }
 
-/// Is this place words for a person only: an alias or description, or the
-/// message or title of a notify step?
-fn is_words(config: &Value, at: &str) -> bool {
-    let Some((parent, last)) = at.rsplit_once('/') else {
-        return false;
-    };
-    let inside = |k: &str| parent.split('/').any(|p| p == k);
-    if config.pointer(at).is_some_and(|v| !v.is_string()) {
-        return false;
-    }
-    match last {
-        "alias" | "description" => !inside("data") && !inside("target") && !inside("entities"),
-        "message" | "title" => parent.strip_suffix("/data").is_some_and(|step| {
-            config.pointer(step).is_some_and(|s| {
-                ["action", "service"]
-                    .iter()
-                    .any(|k| s[*k].as_str().is_some_and(|a| a.starts_with("notify.")))
-            })
-        }),
-        _ => false,
-    }
-}
-
-/// Why this patch must not be made: the config has to do with power
-/// equipment, before or after, and an edit is more than words.
-pub fn power_refusal(old: &Value, new: &Value, made: &[Made]) -> Option<String> {
-    let found = words_in(old).or_else(|| words_in(new))?;
-    let only_words = made.iter().all(|m| {
-        m.before.as_deref().is_none_or(|p| is_words(old, p))
-            && m.after.as_deref().is_none_or(|p| is_words(new, p))
-    });
-    (!only_words).then(|| {
-        format!(
-            "patch changes only words (alias, description, a notify message or title) in this config, because {found}. Changing what it does needs Flynn's yes first (RL-60)"
-        )
-    })
+/// Why this config takes no patch at all: its path, or what it holds before
+/// or after, has to do with power equipment. No field is exempt: a
+/// description or an alias can sit where it drives behaviour.
+pub fn power_refusal(path: &str, old: &Value, new: &Value) -> Option<String> {
+    let found = power_in(path)
+        .or_else(|| power_in(&old.to_string()))
+        .or_else(|| power_in(&new.to_string()))?;
+    Some(format!(
+        "patch changes nothing in this config, because {found}. A change to power equipment needs Flynn's own OK and a written safety case first (RL-60)"
+    ))
 }
 
 #[cfg(test)]
@@ -358,29 +346,53 @@ mod tests {
     }
 
     #[test]
-    fn power_equipment_takes_only_words() {
-        let old = json!({"alias": "Charge at noon",
-            "triggers": [{"entity_id": "sensor.pack_battery", "below": 30}],
-            "actions": [{"action": "switch.turn_on", "target": {"entity_id": "switch.plug"}},
-                {"action": "notify.phone", "data": {"message": "on", "data": {"tag": "x"}}}]});
-        let why = |v: Value| {
+    fn a_power_config_takes_no_patch_at_all() {
+        let old = json!({"alias": "Charge at noon", "description": "noon",
+            "variables": {"description": "sensor.pack"},
+            "triggers": [{"entity_id": "sensor.pack_battery", "below": 30, "alias": "low",
+                "event_data": {"description": "d"}}],
+            "actions": [{"service_data": {"alias": "a"}},
+                {"action": "notify.phone", "data": {"message": "on", "title": "t"}}]});
+        for at in [
+            "/variables/description",
+            "/triggers/0/event_data/description",
+            "/actions/0/service_data/alias",
+            "/alias",
+            "/description",
+            "/triggers/0/alias",
+            "/triggers/0/below",
+            "/actions/1/data/message",
+            "/actions/1/data/title",
+        ] {
             let mut new = old.clone();
-            let made = apply(&mut new, &edits(v)).unwrap();
-            power_refusal(&old, &new, &made)
-        };
-        assert!(why(json!([{"at": "/triggers/0/below", "value": 3}])).is_some());
-        assert!(why(json!([{"at": "/actions/0", "remove": true}])).is_some());
-        assert!(why(json!([{"at": "/actions/1/data/data/tag", "value": "y"}])).is_some());
-        assert!(why(json!([{"at": "/alias", "value": {"a": 1}}])).is_some());
-        assert!(
-            why(json!([{"at": "/alias", "value": "Noon charge"},
-            {"at": "/actions/1/data/message", "value": "charging"}]))
-            .is_none()
-        );
-        // by id, nothing can be told; a config with neither is free
-        let hidden = json!({"actions": [{"device_id": "abc", "delay": 1}]});
-        assert!(words_in(&hidden).is_some());
-        assert!(words_in(&config()).is_none());
+            apply(&mut new, &edits(json!([{"at": at, "value": "x"}]))).unwrap();
+            let why = power_refusal("/api/config/automation/config/1", &old, &new);
+            assert!(why.is_some(), "{at}");
+        }
+    }
+
+    #[test]
+    fn the_guard_reads_names_calls_ids_and_the_path() {
+        let refused = |path: &str, v: Value| power_refusal(path, &v, &v).is_some();
+        let path = "/api/config/script/config/1";
+        for v in [
+            json!({"sequence": [{"action": "modbus.write_register"}]}),
+            json!({"sequence": [{"action": "rest_command.go"}]}),
+            json!({"sequence": [{"service": "shell_command.go"}]}),
+            json!({"sequence": [{"action": "mqtt.publish"}]}),
+            json!({"actions": [{"device_id": "abc", "delay": 1}]}),
+            json!({"alias": "EcoFlow evening"}),
+        ] {
+            assert!(refused(path, v.clone()), "{v}");
+        }
+        assert!(refused(
+            "/api/config/script/config/inverter_off",
+            json!({"alias": "Off"})
+        ));
+        assert!(!refused(path, config()));
+        // a change that brings power equipment in is refused too
+        let new = json!({"alias": "solar"});
+        assert!(power_refusal(path, &config(), &new).is_some());
     }
 
     #[test]

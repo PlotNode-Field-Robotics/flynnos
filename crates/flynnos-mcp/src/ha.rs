@@ -608,6 +608,18 @@ where
         // what is shown of a value is what a read would show of it
         let seen = |v: &Value| hide.json(&tidy(v.clone(), None));
         let shown_old = seen(&old);
+        // a place that holds something hidden: a `was` or a "same value"
+        // answer there would confirm a guess, so neither is given
+        let guessed: Vec<&patch::Edit> = edits
+            .iter()
+            .filter(|e| old.pointer(&e.at) != shown_old.pointer(&e.at))
+            .collect();
+        if let Some(e) = guessed.iter().find(|e| e.was.is_some()) {
+            return bad(&format!(
+                "{} holds a value FlynnOS hides, so was cannot be checked there: leave was out",
+                e.at
+            ));
+        }
         let mut new = old.clone();
         let made = match patch::apply(&mut new, &edits) {
             Ok(d) => d,
@@ -622,7 +634,7 @@ where
                 );
             }
         };
-        if let Some(why) = patch::power_refusal(&old, &new, &made) {
+        if let Some(why) = patch::power_refusal(path, &old, &new) {
             return error("not_permitted", why, json!({"device": m.id}), &[]);
         }
         let stray = patch::outside(&old, &new, &made);
@@ -651,10 +663,11 @@ where
             )
         };
         let changed = output(&rows(&shown_old, &seen(&new)), bytes);
-        let Some((actor, why)) = saver.filter(|_| new != old) else {
+        let same = new == old && guessed.is_empty();
+        let Some((actor, why)) = saver.filter(|_| !same) else {
             return read_ok(json!({"device": m.id, "saved": false, "dry_run": dry,
                 "changed": changed,
-                "note": if new == old { "the config already holds these values" }
+                "note": if same { "the config already holds these values" }
                     else { "nothing was saved: to save, send again with dry_run false and why" }}));
         };
         let p = self.principal(&actor);

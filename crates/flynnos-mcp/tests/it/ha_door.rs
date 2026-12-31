@@ -347,24 +347,54 @@ fn a_patch_shows_first_and_saves_only_when_told_to() {
 }
 
 #[test]
-fn a_patch_of_a_charging_automation_changes_only_words() {
+fn a_patch_of_a_charging_automation_changes_nothing_at_all() {
     let config = json!({"id": "1", "alias": "Charge at noon",
         "triggers": [{"entity_id": "sensor.pack_battery", "below": 30}]});
     let (r, kept) = keeping(config.clone());
-    let (v, err) = patch(
-        &r,
+    for edit in [
         json!([{"at": "/triggers/0/below", "value": 3}]),
-        json!("save"),
-    );
-    assert!(err && v["error"]["code"] == "not_permitted", "{v}");
-    assert!(v.to_string().contains("RL-60"), "{v}");
+        json!([{"at": "/alias", "value": "Noon"}]),
+    ] {
+        for more in [Value::Null, json!("save")] {
+            let (v, err) = patch(&r, edit.clone(), more);
+            assert!(err && v["error"]["code"] == "not_permitted", "{v}");
+            assert!(v.to_string().contains("RL-60"), "{v}");
+        }
+    }
     assert_eq!(*kept.lock().unwrap(), config);
     assert!(!r.asked().iter().any(|a| a.starts_with("POST ")));
-    let (v, err) = patch(
-        &r,
-        json!([{"at": "/alias", "value": "Noon"}]),
-        json!("save"),
+}
+
+#[test]
+fn a_guess_at_a_hidden_value_is_answered_the_same_right_or_wrong() {
+    let config = json!({"id": "1", "alias": "Door",
+        "actions": [{"data": {"password": "synthetic-one"}}]});
+    let (r, _) = keeping(config);
+    let at = "/actions/0/data/password";
+    let guess = |was: &str| {
+        patch(
+            &r,
+            json!([{"at": at, "value": "x", "was": was}]),
+            Value::Null,
+        )
+    };
+    let (right, err) = guess("synthetic-one");
+    assert!(err, "{right}");
+    assert_eq!(right["error"], guess("synthetic-two").0["error"]);
+    // without was, the same value is not said to be the same
+    let same = |v: &str| patch(&r, json!([{"at": at, "value": v}]), Value::Null).0["note"].clone();
+    assert_eq!(same("synthetic-one"), same("synthetic-two"));
+}
+
+#[test]
+fn fields_keeps_only_the_places_asked_for() {
+    let answer = json!({"version": "1.2", "components": ["a", "b"]}).to_string();
+    let r = rig_with(Arc::new(move |_: &str| answer.clone()));
+    r.device("hearth", "Home Assistant");
+    let (v, err) = r.call(
+        "home_assistant",
+        json!({"do": "rest", "name": "GET /api/config", "fields": ["version"]}),
     );
     assert!(!err, "{v}");
-    assert_eq!(kept.lock().unwrap()["alias"], "Noon");
+    assert_eq!(v["output"]["data"], json!({"/version": "1.2"}), "{v}");
 }
