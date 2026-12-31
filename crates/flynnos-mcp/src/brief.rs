@@ -2088,12 +2088,8 @@ where
     /// The `prov` label of one change of an item, by the role TRON recorded
     /// for it.
     pub(crate) fn entry_prov(&self, v: &View, h: &flynnos_items::model::HistEntry) -> &'static str {
-        let role = v
-            .journal
-            .get(&h.meta.rc)
-            .and_then(|j| j.blob.get("role"))
-            .and_then(Value::as_str);
-        self.brief_cfg.prov_of(role, &h.meta.agent)
+        let role = v.journal.get(&h.meta.rc).and_then(|j| j.blob.str("role"));
+        self.brief_cfg.prov_of(role.as_deref(), &h.meta.agent)
     }
 
     /// Add `prov` to every row that names an item.
@@ -2593,12 +2589,7 @@ where
                     "body": c.body.chars().take(120).collect::<String>()});
                 // FT-1478: the role TRON recorded, as history rows carry it,
                 // so an outside comment is never labelled as an agent's
-                if let Some(r) = v
-                    .journal
-                    .get(&c.meta.rc)
-                    .and_then(|j| j.blob.get("role"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(r) = v.journal.get(&c.meta.rc).and_then(|j| j.blob.str("role")) {
                     row["role"] = json!(r);
                 }
                 ch.push((mine(&c.meta), c.seq, row));

@@ -2796,7 +2796,7 @@ fn the_engine_path_runs_clu_with_reasons_and_records_the_role() {
     .unwrap();
     let blob = t
         .reader()
-        .read(|v, _| v.journal.values().last().unwrap().blob.clone());
+        .read(|v, _| v.journal.values().last().unwrap().blob.parse());
     assert_eq!(blob["role"], "agent");
     assert_eq!(
         blob["intent"]["steps"][0]["args"]["reason"],

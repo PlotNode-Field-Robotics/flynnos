@@ -312,7 +312,7 @@ mod tests {
     fn newest(core: &Core<disc_store_file::MemStore>) -> (Value, usize) {
         core.store.read(|v, _| {
             let j = v.journal.values().next_back().unwrap();
-            (j.blob["rl"].clone(), v.journal.len())
+            (j.blob.at("rl").clone(), v.journal.len())
         })
     }
 

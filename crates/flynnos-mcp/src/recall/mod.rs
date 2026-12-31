@@ -902,12 +902,8 @@ where
 
     /// Whether a write came from an outside source (RL-52).
     fn is_outside(&self, v: &View, m: &flynnos_items::model::Meta) -> bool {
-        let role = v
-            .journal
-            .get(&m.rc)
-            .and_then(|j| j.blob.get("role"))
-            .and_then(Value::as_str);
-        self.brief_cfg.prov_of(role, &m.agent) == "outside"
+        let role = v.journal.get(&m.rc).and_then(|j| j.blob.str("role"));
+        self.brief_cfg.prov_of(role.as_deref(), &m.agent) == "outside"
     }
 
     /// Copy what a whole build of the index reads out of `v`.

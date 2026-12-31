@@ -20,6 +20,7 @@ use crate::mentions::Mentions;
 use crate::result::write_refused;
 use crate::wake_pack::PackCx;
 use flynnos_items::ids::{display, make_id};
+use flynnos_items::journal_blob::JournalBlob;
 use flynnos_items::model::{Comment, JournalRec, View, id_of_ref};
 use flynnos_tron::Principal;
 use rmcp::model::CallToolResult;
@@ -62,8 +63,12 @@ struct Withdrawn {
 
 /// Written by him: as the owner, or signed in on the Portal. Every other
 /// writer is not him.
-fn by_him(blob: &Value) -> bool {
-    blob["role"] == "owner" || (blob["role"] == "human" && blob["channel"] == "web")
+fn by_him(blob: &JournalBlob) -> bool {
+    match blob.str("role").as_deref() {
+        Some("owner") => true,
+        Some("human") => blob.str("channel").as_deref() == Some("web"),
+        _ => false,
+    }
 }
 
 /// Is comment `c` his words: written by him, or kept as what he said (a
@@ -75,7 +80,8 @@ fn his_words(v: &View, c: &Comment) -> bool {
     let all = v.comments.values().flatten();
     let first = all.filter(|x| x.meta.rc == c.meta.rc).map(|x| x.no).min();
     let at = c.no - first.unwrap_or(c.no);
-    let said = j.blob["said"].as_array();
+    let said = j.blob.at("said");
+    let said = said.as_array();
     by_him(&j.blob)
         || said.is_some_and(|l| l.iter().any(|e| e["at"].as_u64() == Some(at)))
         || c.body.starts_with("Flynn 2")
@@ -114,9 +120,7 @@ fn only_his(v: &View, what: &str) -> bool {
             .is_some_and(|c| his_words(v, c)),
         Some(("rc", n)) => n.parse::<u64>().ok().is_some_and(|n| {
             v.journal.get(&n).is_some_and(|j| {
-                by_him(&j.blob)
-                    || j.blob.get("said").is_some()
-                    || j.touched.keys().any(|i| his_item(v, *i))
+                by_him(&j.blob) || j.blob.has("said") || j.touched.keys().any(|i| his_item(v, *i))
             })
         }),
         Some((prefix, n)) => n
@@ -146,7 +150,8 @@ fn withdrawn(v: &View) -> Vec<Withdrawn> {
     let comment = |n: u64| v.comments.values().flatten().find(|c| c.no == n);
     let mut out = Vec::new();
     for j in v.journal.values() {
-        let Some(what) = j.blob.get("reverses").and_then(Value::as_str) else {
+        let reverses = j.blob.str("reverses");
+        let Some(what) = reverses.as_deref() else {
             continue;
         };
         let note = v.comments.values().flatten().find(|c| c.meta.rc == j.no);
@@ -520,7 +525,7 @@ mod tests {
             JournalRec {
                 no,
                 meta: meta(no, session),
-                blob,
+                blob: blob.into(),
                 touched: items.iter().map(|i| (id(*i), 1)).collect(),
                 first_seq: no * 10,
                 count: 1,
@@ -650,7 +655,7 @@ mod tests {
     #[test]
     fn regression_8d_an_agent_cannot_show_his_answer_as_withdrawn() {
         let mut v = ledger();
-        v.journal.get_mut(&1).unwrap().blob = json!({"said": [{"at": 0}]});
+        v.journal.get_mut(&1).unwrap().blob = json!({"said": [{"at": 0}]}).into();
         let got = all(&v);
         assert_eq!(got["list"], json!([]), "{got}");
         let row = &got["disputed"][0];
@@ -663,7 +668,7 @@ mod tests {
         assert!(stands(&v, "cm-1", 50));
         // his own take-back does withdraw it
         v.journal.get_mut(&5).unwrap().blob =
-            json!({"reverses": "cm-1", "role": "human", "channel": "web"});
+            json!({"reverses": "cm-1", "role": "human", "channel": "web"}).into();
         assert!(!stands(&v, "cm-1", 50));
         let got = all(&v);
         assert_eq!(got["list"][0]["withdrawn"], "cm-1", "{got}");

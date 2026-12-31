@@ -187,8 +187,8 @@ pub fn report(view: &View, hash: &str) -> Option<Report> {
     if hidden == 0 {
         let key = format!("blob:sha256:{hash}");
         names.extend(view.journal.values().filter_map(|j| {
-            let name = j.blob.get("names")?.get(&key)?.as_str()?;
-            Some(name.to_owned())
+            let names = j.blob.get("names")?;
+            Some(names.get(&key)?.as_str()?.to_owned())
         }));
     }
     let facts = format!(
@@ -368,7 +368,10 @@ pub fn unattached(view: &View, cap: usize) -> Unattached {
     let uploads = view
         .journal
         .values()
-        .filter_map(|j| j.blob.get("names")?.as_object());
+        .filter_map(|j| match j.blob.get("names") {
+            Some(Value::Object(m)) => Some(m),
+            _ => None,
+        });
     for (key, name) in uploads.flatten() {
         if let Some(set) = key
             .strip_prefix("blob:sha256:")

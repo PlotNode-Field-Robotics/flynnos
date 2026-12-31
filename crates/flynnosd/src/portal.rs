@@ -1925,9 +1925,12 @@ mod tests {
             let j = v
                 .journal
                 .values()
-                .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("key-pv-0002"))
+                .rfind(|j| j.blob.str("key").as_deref() == Some("key-pv-0002"))
                 .expect("the portal write is journaled");
-            (j.blob["role"].as_str().unwrap().to_owned(), j.meta.clone())
+            (
+                j.blob.at("role").as_str().unwrap().to_owned(),
+                j.meta.clone(),
+            )
         });
         assert_eq!(role, "human");
         assert_eq!(who.agent, "flynn");
@@ -2036,9 +2039,9 @@ mod tests {
             let j = view.journal.get(&rc).expect("the decision is journaled");
             let it = view.items.values().find(|i| display(i.id) == a).unwrap();
             (
-                j.blob["role"].as_str().unwrap().to_owned(),
+                j.blob.at("role").as_str().unwrap().to_owned(),
                 j.meta.clone(),
-                flynnos_items::store::reasons_of(&j.blob, it.id),
+                flynnos_items::store::reasons_of(&j.blob.parse(), it.id),
                 it.fields["confirm"].clone(),
             )
         });

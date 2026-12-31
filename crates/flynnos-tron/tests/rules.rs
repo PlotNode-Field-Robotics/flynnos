@@ -540,7 +540,7 @@ fn a_field_the_owner_set_needs_a_reason_but_is_never_protected() {
         v.journal
             .values()
             .last()
-            .and_then(|j| j.blob.get("reasons").cloned())
+            .and_then(|j| j.blob.get("reasons"))
     });
     assert_eq!(reason, Some(json!({"0": "typo in the part name"})));
     // the agent set the title now: no reason needed for the next change

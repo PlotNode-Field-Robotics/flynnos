@@ -383,9 +383,11 @@ fn regression_review_disputed_words_are_not_listed_as_decided() {
     let receipt = v
         .journal
         .values_mut()
-        .find(|j| j.blob.get("said").is_some())
+        .find(|j| j.blob.has("said"))
         .expect("his words were kept");
-    receipt.blob["said"][0]["label"] = json!("disputed");
+    let mut blob = receipt.blob.parse();
+    blob["said"][0]["label"] = json!("disputed");
+    receipt.blob = blob.into();
     let schema = w.core.store.schema().clone();
     let cx = DrawCx {
         now: 1_800_000_000_000,

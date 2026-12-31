@@ -375,7 +375,7 @@ pub(crate) fn after_call<S: disc::Store>(
                 .values()
                 .rev()
                 .take_while(|r| r.meta.t >= p.at)
-                .any(|r| r.blob.get("plan").and_then(Value::as_str) == Some(plan.as_str()))
+                .any(|r| r.blob.str("plan").as_deref() == Some(plan.as_str()))
         });
         if !applied {
             journal.note(line(Kind::PlanUnused, None, &p));

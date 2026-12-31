@@ -1053,7 +1053,7 @@ fn the_owner_releases_any_claim_without_its_token_and_the_holder_goes_stale() {
         // the release changes no version: it is not a field change
         assert_eq!(h.version, 1);
         let j = &v.journal[&h.meta.rc];
-        assert_eq!(j.blob["role"], "owner");
+        assert_eq!(j.blob.at("role"), "owner");
     });
 }
 
@@ -1617,7 +1617,7 @@ fn a_step_up_answers_a_question_with_one_of_its_choices_as_the_owner_on_the_web(
     assert!(closed(&t, 2));
     let blob = t
         .reader()
-        .read(|v, _| v.journal[&ok.committed.no].blob.clone());
+        .read(|v, _| v.journal[&ok.committed.no].blob.parse());
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
     assert_eq!(blob["passkey"], CRED);

@@ -142,10 +142,38 @@ impl From<io::Error> for StoreError {
     }
 }
 
-/// An in-memory [`Store`] for tests.
-#[derive(Clone, Debug, Default)]
+/// An in-memory [`Store`] for tests. It has a payload source like
+/// [`FileStore`], so a state over it releases its payloads as the server's
+/// does: code that reads `records()[..].payload` fails here too (FT-1913).
+#[derive(Debug, Default)]
 pub struct MemStore {
-    records: Vec<Vec<u8>>,
+    records: Arc<RwLock<Vec<Vec<u8>>>>,
+}
+
+/// A clone is its own store, not a second handle on this one.
+impl Clone for MemStore {
+    fn clone(&self) -> MemStore {
+        MemStore {
+            records: Arc::new(RwLock::new(read_mem(&self.records).clone())),
+        }
+    }
+}
+
+struct MemReader(Arc<RwLock<Vec<Vec<u8>>>>);
+
+impl PayloadSource for MemReader {
+    fn record_bytes(&self, seq: u64) -> Option<Vec<u8>> {
+        read_mem(&self.0).get(usize::try_from(seq).ok()?).cloned()
+    }
+
+    fn durable_len(&self) -> u64 {
+        read_mem(&self.0).len() as u64
+    }
+}
+
+// An append cannot leave the list half-changed, so a poisoned lock still reads.
+fn read_mem(r: &RwLock<Vec<Vec<u8>>>) -> RwLockReadGuard<'_, Vec<Vec<u8>>> {
+    r.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl MemStore {
@@ -162,23 +190,29 @@ impl Store for MemStore {
         if records.is_empty() {
             return Err(StoreError::EmptyBatch);
         }
-        self.records.extend(records.iter().cloned());
+        self.records
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(records.iter().cloned());
         Ok(())
     }
 
     fn read(&self, seq: u64) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(usize::try_from(seq)
             .ok()
-            .and_then(|i| self.records.get(i))
-            .cloned())
+            .and_then(|i| read_mem(&self.records).get(i).cloned()))
     }
 
     fn len(&self) -> Result<u64, StoreError> {
-        Ok(self.records.len() as u64)
+        Ok(read_mem(&self.records).len() as u64)
     }
 
     fn sync(&mut self) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    fn payload_source(&self) -> Option<Arc<dyn PayloadSource>> {
+        Some(Arc::new(MemReader(Arc::clone(&self.records))))
     }
 }
 

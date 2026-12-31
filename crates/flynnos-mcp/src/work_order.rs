@@ -225,7 +225,8 @@ where
             if c.holder.session == mine.parent {
                 continue;
             }
-            let asked = |k: &str| strings(v.journal.get(&c.rc).and_then(|j| j.blob.get(k)));
+            let asked =
+                |k: &str| strings(v.journal.get(&c.rc).and_then(|j| j.blob.get(k)).as_ref());
             let same_ticket = items.contains(&mine.ticket);
             let paths = paths_overlap(mine.paths, &asked("paths"));
             let devices = common(&asked("devices"));
@@ -493,9 +494,8 @@ where
         let first = core.store.read(|v, _| {
             v.journal
                 .get(&rc)
-                .and_then(|j| j.blob.get(SENT))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+                .and_then(|j| j.blob.str(SENT))
+                .map(std::borrow::Cow::into_owned)
         });
         return match first {
             Some(h) if h == sent => Err(Box::new(core.replay("apply", rc, None))),

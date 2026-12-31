@@ -977,16 +977,22 @@ impl Interim {
 /// the ledger alone.
 fn outcome_in(v: &View, ledger: &disc::State, rc: u64) -> Option<DeviceOutcome> {
     let last = &v.journal.get(&rc)?.blob;
-    if last["op"] != "device" || last["phase"] != "outcome" {
+    if last.str("op").as_deref() != Some("device")
+        || last.str("phase").as_deref() != Some("outcome")
+    {
         return None;
     }
+    let last = last.parse();
     let plan = last["plan"].as_str()?;
     let mut steps = Vec::new();
     for (no, j) in v.journal.range(..=rc) {
-        let b = &j.blob;
-        if b["op"] != "device" || b["phase"] != "outcome" || b["plan"] != plan {
+        if j.blob.str("op").as_deref() != Some("device")
+            || j.blob.str("phase").as_deref() != Some("outcome")
+            || j.blob.str("plan").as_deref() != Some(plan)
+        {
             continue;
         }
+        let b = j.blob.parse();
         let Some(a) = b["da"].as_u64().and_then(|n| v.device_actions.get(&n)) else {
             continue;
         };
@@ -1044,7 +1050,7 @@ fn started_in(v: &View, ledger: &disc::State, agent: &str, n: u64) -> Option<Dev
         match (a.rec.phase.as_str(), a.rec.intent) {
             ("intent", _) => intents.push(a),
             ("outcome", Some(i)) => {
-                if v.journal.get(&a.meta.rc)?.blob["key"].is_string() {
+                if v.journal.get(&a.meta.rc)?.blob.str("key").is_some() {
                     return None;
                 }
                 outcomes.insert(i, a);
@@ -1053,7 +1059,7 @@ fn started_in(v: &View, ledger: &disc::State, agent: &str, n: u64) -> Option<Dev
         }
     }
     let first = v.journal.get(&intents.first()?.meta.rc);
-    let total = first.and_then(|j| j.blob["steps"].as_u64());
+    let total = first.and_then(|j| j.blob.at("steps").as_u64());
     let steps: Vec<Value> = intents
         .iter()
         .enumerate()
@@ -1061,7 +1067,7 @@ fn started_in(v: &View, ledger: &disc::State, agent: &str, n: u64) -> Option<Dev
             let index = v
                 .journal
                 .get(&a.meta.rc)
-                .and_then(|j| j.blob["step"].as_u64())
+                .and_then(|j| j.blob.at("step").as_u64())
                 .unwrap_or(i as u64);
             match outcomes.get(&a.no) {
                 Some(o) => recorded_step(o, ledger, index, o.meta.rc),

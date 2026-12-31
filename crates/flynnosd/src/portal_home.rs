@@ -446,8 +446,8 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, marks: &Marks, row: &mut Va
             .get(&no)
             .and_then(|c| c.ended.as_ref())
             .and_then(|e| v.journal.get(&e.meta.rc))
-            .and_then(|j| j.blob.get("wake")?.get("then")?.as_str());
-        if let Some(then) = then {
+            .and_then(|j| j.blob.get("wake"));
+        if let Some(then) = then.as_ref().and_then(|w| w.get("then")?.as_str()) {
             row["ask"] = json!(clip_words(
                 &flynnos_items::ids::scrub_person_ids(then),
                 MAX_TITLE
@@ -1288,11 +1288,11 @@ mod tests {
                 let j = v
                     .journal
                     .values()
-                    .rfind(|j| j.blob.get("ns").and_then(Value::as_str) == Some("portal_seen"))
+                    .rfind(|j| j.blob.str("ns").as_deref() == Some("portal_seen"))
                     .expect("the mark is journaled");
                 (
                     j.meta.agent.clone(),
-                    j.blob["why"].as_str().unwrap().to_owned(),
+                    j.blob.at("why").as_str().unwrap().to_owned(),
                 )
             });
             assert_eq!(who, OWNER);

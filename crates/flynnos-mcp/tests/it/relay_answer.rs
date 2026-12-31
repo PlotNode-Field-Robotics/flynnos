@@ -53,8 +53,8 @@ fn receipts(core: &Core<disc_store_file::MemStore>) -> Vec<Value> {
     core.store.read(|v, _| {
         v.journal
             .values()
-            .filter(|j| j.blob.get("said").is_some())
-            .map(|j| j.blob.clone())
+            .filter(|j| j.blob.has("said"))
+            .map(|j| j.blob.parse())
             .collect()
     })
 }

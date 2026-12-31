@@ -706,6 +706,7 @@ where
                         .journal
                         .get(&c.no)
                         .and_then(|j| j.blob.get("comments"))
+                        .as_ref()
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(Value::as_u64).collect())
                         .unwrap_or_default();
@@ -775,11 +776,9 @@ where
     /// What a comment call adds when the server kept Flynn's words from it
     /// (FT-1913): that it did, and the op that keeps the question too.
     fn said_note(&self, c: &Committed) -> Option<&'static str> {
-        let kept = self.store.read(|v, _| {
-            v.journal
-                .get(&c.no)
-                .is_some_and(|j| j.blob.get("said").is_some())
-        });
+        let kept = self
+            .store
+            .read(|v, _| v.journal.get(&c.no).is_some_and(|j| j.blob.has("said")));
         kept.then_some(
             "Kept as his words, relayed (get @said). Next time, apply op relay_answer keeps the question and your recommendation too: get @gem/plan-op/relay_answer.",
         )
@@ -1400,6 +1399,7 @@ where
             // journal keeps each handle's creation index
             let created: serde_json::Map<String, Value> = j
                 .and_then(|j| j.blob.get("handles"))
+                .as_ref()
                 .and_then(Value::as_object)
                 .map(|m| {
                     m.iter()
@@ -1409,7 +1409,8 @@ where
                 })
                 .unwrap_or_default();
             // batch forms: what the first call named is in its journal blob
-            let blob = j.map(|j| &j.blob);
+            let blob = j.map(|j| j.blob.parse());
+            let blob = blob.as_ref();
             let released: Vec<String> = blob.and_then(|b| b.get("claims")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cl-{n}")).collect()).unwrap_or_default();
             let comments: Vec<String> = blob.and_then(|b| b.get("comments")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| format!("cm-{n}")).collect()).unwrap_or_default();
             for l in &released {
@@ -1441,7 +1442,7 @@ where
                 None => (Vec::new(), false),
             };
             let live_claim = v.claims.values().any(|c| c.rc == rc && c.live(now));
-            let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.get("claim")).and_then(Value::as_u64).map(|n| format!("cl-{n}")));
+            let claim = v.claims.values().find(|c| c.rc == rc).map(|c| format!("cl-{}", c.no)).or_else(|| j.and_then(|j| j.blob.u64("claim")).map(|n| format!("cl-{n}")));
             let object = match (&one_comment, &claim) {
                 (Some((label, no)), _) => json!({"type": "comment", "id": no, "parent": {"type": "item", "id": label}}),
                 (None, Some(c)) => json!({"type": "claim", "id": c}),
@@ -2257,9 +2258,9 @@ where
                 .values()
                 .rev()
                 .filter(|j| j.meta.agent == agent)
-                .filter(|j| j.blob.get("op") == Some(&json!("release")))
-                .filter(|j| j.blob.get("key") == Some(&json!(rel_key)))
-                .find_map(|j| Some((j.blob.get("claim")?.as_u64()?, j.no)))
+                .filter(|j| j.blob.str("op").as_deref() == Some("release"))
+                .filter(|j| j.blob.str("key").as_deref() == Some(&*rel_key))
+                .find_map(|j| Some((j.blob.u64("claim")?, j.no)))
         });
         match found {
             Some((n, rc)) => json!({"claim": format!("cl-{n}"), "receipt": format!("rc-{rc}")}),
@@ -2530,6 +2531,7 @@ where
                     v.journal
                         .get(&c.no)
                         .and_then(|j| j.blob.get("comments"))
+                        .as_ref()
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(Value::as_u64).collect())
                         .unwrap_or_default()

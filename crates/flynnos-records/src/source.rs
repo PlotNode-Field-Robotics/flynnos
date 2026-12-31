@@ -100,7 +100,7 @@ fn past<'a>(view: &View, it: &'a ItemState) -> Past<'a> {
         let by_owner = view
             .journal
             .get(&h.meta.rc)
-            .is_some_and(|j| clu::written_by_owner(&j.blob));
+            .is_some_and(|j| clu::written_by_owner(&j.blob.parse()));
         let was = state;
         let mut removed = false;
         match &h.ev {

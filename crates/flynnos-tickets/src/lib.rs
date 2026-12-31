@@ -30,6 +30,7 @@ use flynnos_items::model::{ItemState, View};
 use flynnos_items::schema::{FieldMap, FieldType, KindSpec, LinkType, Problem, Schema, Warning};
 use kinds::{CATEGORY_KIND, CATEGORY_PREFIX, Group, IDEA, UNSORTED};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -163,9 +164,9 @@ fn has_tag(it: &ItemState, tag: &str) -> bool {
 fn who_of<'a>(
     view: &'a View,
     meta: &flynnos_items::model::Meta,
-) -> (Option<&'a str>, Option<&'a str>) {
+) -> (Option<Cow<'a, str>>, Option<Cow<'a, str>>) {
     let blob = view.journal.get(&meta.rc).map(|j| &j.blob);
-    let get = |k: &str| blob.and_then(|b| b.get(k)).and_then(Value::as_str);
+    let get = |k: &str| blob.and_then(|b| b.str(k));
     (get("role"), get("channel"))
 }
 
@@ -188,7 +189,10 @@ fn flynn_prov(who: (Option<&str>, Option<&str>)) -> Option<&'static str> {
 fn handoff_prov(view: &View, it: &ItemState) -> Option<&'static str> {
     use flynnos_items::model::Event;
     let first = it.history.first()?;
-    let prov = flynn_prov(who_of(view, &first.meta))?;
+    let prov = {
+        let (role, channel) = who_of(view, &first.meta);
+        flynn_prov((role.as_deref(), channel.as_deref()))?
+    };
     for h in it.history.iter().skip(1) {
         let edit = match &h.ev {
             Event::Patched { set, unset, .. } | Event::KindChanged { set, unset, .. } => {
@@ -200,7 +204,8 @@ fn handoff_prov(view: &View, it: &ItemState) -> Option<&'static str> {
             Event::Tagged { add, .. } => add.iter().any(|t| t == flynnos_items::HANDOFF_TAG),
             _ => false,
         };
-        if edit && flynn_prov(who_of(view, &h.meta)).is_none() {
+        let (role, channel) = who_of(view, &h.meta);
+        if edit && flynn_prov((role.as_deref(), channel.as_deref())).is_none() {
             return None;
         }
     }

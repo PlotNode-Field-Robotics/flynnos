@@ -341,6 +341,12 @@ impl LedgerHealth {
         Some(self.head_seq.load(Ordering::SeqCst)).filter(|n| *n != u64::MAX)
     }
 
+    /// A record that could not be read back from disk since start, in plain
+    /// words (see [`crate::model::read_fault`]).
+    pub fn read_fault(&self) -> Option<&'static str> {
+        crate::model::read_fault()
+    }
+
     /// Why writes stopped. `Some` until a restart: every write is refused.
     pub fn stopped(&self) -> Option<&str> {
         self.stopped.get().map(String::as_str)

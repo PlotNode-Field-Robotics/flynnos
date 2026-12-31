@@ -202,7 +202,7 @@ where
                         && matches!(&h.ev, Event::Patched { set, .. } if set.contains_key("ha_id"))
                         && (made_unmarked
                             || v.journal.get(&h.meta.rc).is_some_and(|j| {
-                                reasons_of(&j.blob, i.id).iter().any(|r| r == IMPORT_DONE)
+                                reasons_of(&j.blob.parse(), i.id).iter().any(|r| r == IMPORT_DONE)
                             }))
                 })
             })

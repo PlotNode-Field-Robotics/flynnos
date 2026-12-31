@@ -123,7 +123,7 @@ fn a_step_up_undoes_an_agents_change_and_the_journal_shows_flynn_on_the_web() {
     assert_eq!(status(&t, "FT-1"), json!("todo"), "undone");
     let (blob, meta) = t
         .reader()
-        .read(|v, _| (v.journal[&un].blob.clone(), v.journal[&un].meta.clone()));
+        .read(|v, _| (v.journal[&un].blob.parse(), v.journal[&un].meta.clone()));
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
     assert_eq!(blob["passkey"], CRED);
@@ -131,7 +131,7 @@ fn a_step_up_undoes_an_agents_change_and_the_journal_shows_flynn_on_the_web() {
     assert_eq!(meta.session, "portal:s-1");
     // a write by anyone else carries no passkey, and its own channel (every
     // record names its channel since main's journal change), never `web`
-    let other = t.reader().read(|v, _| v.journal[&rc].blob.clone());
+    let other = t.reader().read(|v, _| v.journal[&rc].blob.parse());
     assert!(other.get("passkey").is_none(), "{other}");
     assert_eq!(other["channel"], "mcp");
     assert_eq!(other["role"], "agent");
