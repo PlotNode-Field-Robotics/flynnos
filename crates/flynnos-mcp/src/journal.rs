@@ -84,7 +84,7 @@ fn is_id(s: &str) -> bool {
     s.split_once('-').is_some_and(|(p, n)| {
         (1..=4).contains(&p.len())
             && p.bytes().all(|b| b.is_ascii_alphabetic())
-            && (1..=12).contains(&n.len())
+            && (1..=20).contains(&n.len()) // plan numbers are long
             && n.bytes().all(|b| b.is_ascii_digit())
     })
 }
