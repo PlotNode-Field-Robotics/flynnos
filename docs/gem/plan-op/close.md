@@ -37,6 +37,18 @@ A `done` close of a ticket writes `known`, so a later reader can tell a claim fr
 - A close made before `known` existed reads as `unknown`. Nothing is filled in backwards.
 - A canceled close writes nothing.
 
+### Checks FlynnOS runs itself
+
+An acceptance line with a `check` is looked at every five minutes, from what PERISCOPE saved (`sextant.periscope_state`). When it holds, FlynnOS ticks the line and writes `how` and `ref`. Nothing from the ticket is run.
+
+| `check` | Holds when | `how` |
+|---|---|---|
+| `merged` | a merged pull request names the ticket and no open one does; or the one in `ref` merged | `seen` |
+| `live` | as `merged`, and the deployed build holds each merge | `seen` |
+| `ci_green:<n>` | the newest `n` runs of main since the line was written all passed (on or after `due`) | `ran` |
+
+`ci_green` does not hold yet: PERISCOPE does not save finished main runs. `kora_quiet` is not run. A check that does not hold writes nothing, and a closed ticket is not looked at.
+
 ## What comes back
 
 A plan row with the final `resolution`, a `status` change when the close moves it, `open_children` (children stay open, with a warning) and `unblocks`, the items that stop being blocked. After `apply`, the new version is in `items`.

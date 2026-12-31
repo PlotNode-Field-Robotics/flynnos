@@ -218,6 +218,17 @@ fn start_components(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
         ));
     }
     handles.extend(start_log_sources(rt));
+    // Standing checks: acceptance lines that name a check are ticked from
+    // what PERISCOPE saved. Off without `[sextant].periscope_state`.
+    if let Some(state) = &rt.config.sextant.periscope_state {
+        match crate::standing_svc::spawn(Arc::clone(&rt.tron), state.clone(), rt.shutdown.clone()) {
+            Ok(h) => handles.push(h),
+            Err(e) => logging::warn(
+                "standing check thread did not start",
+                &[("error", &e.to_string())],
+            ),
+        }
+    }
     if let Some(svc) = &rt.sextant {
         let reader = rt.tron.reader();
         let head = Box::new(move || reader.read(|v, _| (v.last_seq, crate::sextant::rules_now(v))));
