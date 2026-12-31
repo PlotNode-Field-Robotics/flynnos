@@ -17,7 +17,7 @@ use flynnos_items::model::{Actor, ItemState, View};
 use flynnos_items::plan::parse_id;
 use flynnos_tron::Principal;
 use rmcp::model::CallToolResult;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// The receipt key that keeps the hash of the ops as sent.
 const SENT: &str = "wo_sent";
@@ -374,14 +374,18 @@ where
         if !constraints.is_empty() {
             filled.push(("constraints", list(constraints)));
         }
-        filled.retain(|(k, _)| field(op, k).is_none());
+        // always under `fields`: at the top level `parent` is the op's own
+        // key, the parent item
+        filled.retain(|(k, _)| {
+            op["fields"].get(k).is_none() && (*k == "parent" || op.get(k).is_none())
+        });
         let changed = !filled.is_empty();
-        let into: Option<&mut Map<String, Value>> = if op["fields"].is_object() {
-            op["fields"].as_object_mut()
-        } else {
-            op.as_object_mut()
-        };
-        if let Some(into) = into {
+        if let Some(op) = op.as_object_mut()
+            && let Some(into) = op
+                .entry("fields")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
             for (k, x) in filled {
                 into.insert(k.to_owned(), x);
             }
