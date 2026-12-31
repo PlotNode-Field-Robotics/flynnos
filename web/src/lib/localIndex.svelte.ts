@@ -54,6 +54,8 @@ export interface IndexItem {
   /** The ids of the open tickets that block this one, and how many more the server does not name (FT-691). */
   blockedBy: string[];
   otherBlockers: number;
+  /** An asset that is not confirmed yet (FT-2011). */
+  unconfirmed: boolean;
   /** Lower-cased copies for matching, built on load; never stored. */
   lc: { id: string; title: string; tags: string[]; kind: string; status: string };
 }
@@ -79,6 +81,7 @@ interface WireRow {
   planned?: string;
   blocked_by?: string[];
   other_blockers?: number;
+  unconfirmed?: boolean;
 }
 
 interface WirePage {
@@ -106,8 +109,9 @@ interface Marker {
  * 3: category and area labels, lane and needs-you (FT-654).
  * 4: due, start and planned dates (FT-674).
  * 5: what blocks a ticket (FT-691).
+ * 6: an asset's unconfirmed flag; no reading rows (FT-2011).
  */
-export const FORMAT = 5;
+export const FORMAT = 6;
 
 /** Kinds that never enter the browser copy. */
 const NEVER = new Set(['person']);
@@ -176,6 +180,7 @@ function build(r: WireRow): IndexItem | null {
     planned: dateOf(r.planned),
     blockedBy: Array.isArray(r.blocked_by) ? r.blocked_by.filter((b) => typeof b === 'string') : [],
     otherBlockers: typeof r.other_blockers === 'number' ? r.other_blockers : 0,
+    unconfirmed: r.unconfirmed === true,
     lc: {
       id: r.id.toLowerCase(),
       title: title.toLowerCase(),
@@ -209,6 +214,7 @@ function stored(i: IndexItem): WireRow {
   if (i.planned !== null) o.planned = i.planned;
   if (i.blockedBy.length > 0) o.blocked_by = i.blockedBy;
   if (i.otherBlockers > 0) o.other_blockers = i.otherBlockers;
+  if (i.unconfirmed) o.unconfirmed = true;
   return o;
 }
 

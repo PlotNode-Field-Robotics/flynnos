@@ -1002,6 +1002,45 @@ fn rollback_never_undoes_flynns_words_or_marks() {
     assert!(it.fields.get("reviewed").is_some());
 }
 
+/// FT-2008: choosing the cover picture is not a change to what the page says.
+#[test]
+fn a_cover_change_spends_no_read_mark_and_no_pin_and_survives_rollback() {
+    let t = boot();
+    let id = t.article(json!({"title":"Meter","body":"one"}));
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),"set":{"body":"two"}}]));
+    t.run_owner(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"pinned":true}}]));
+    t.run_portal(json!([{"op":"review_article","id":id,"expected_version":t.v(&id)}]))
+        .unwrap();
+    // an agent sets the cover: still checked, and the pinned text is unchanged
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"cover":"a.png"}}]));
+    assert_eq!(t.computed(&id)["review"], "checked");
+    assert!(
+        t.reg("@codex")["pinned"][0]
+            .get("changed_since_pin")
+            .is_none()
+    );
+    // Flynn chooses one: the rollback floor stays where it was
+    t.run_portal(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"cover":"b.png"}}]))
+        .unwrap();
+    // so an agent's earlier text can still be rolled back, and the cover stays
+    t.run(
+        json!([{"op":"rollback_article","id":id,"to":1,"expected_version":t.v(&id),
+        "reason":"the first text"}]),
+    );
+    let it = t.item(&id);
+    assert_eq!(it.fields["body"], "one");
+    assert_eq!(it.fields["cover"], "b.png");
+    // a change that also writes text still counts
+    t.run_portal(json!([{"op":"review_article","id":id,"expected_version":t.v(&id)}]))
+        .unwrap();
+    t.run(json!([{"op":"update","id":id,"expected_version":t.v(&id),
+        "set":{"cover":"a.png","body":"three"},"reason":"both"}]));
+    assert_eq!(t.computed(&id)["review"], "unchecked");
+}
+
 #[test]
 fn rollback_keeps_flynn_saw_claims() {
     let t = boot();
