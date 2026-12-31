@@ -2,7 +2,7 @@
 id: claim
 kind: mcp-tool
 summary: Claim items (a lease) or renew one
-spec_hash: 8ea8fc7c2269b178
+spec_hash: e77879da3d654f28
 ---
 
 # claim
