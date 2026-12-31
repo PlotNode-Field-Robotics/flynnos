@@ -630,7 +630,10 @@ pub async fn close_line<S: disc::Store>(core: &Core<S>) {
 /// [`serve`] returned (no new calls start then). Whether all finished.
 pub async fn drain<S: disc::Store>(core: &Core<S>, cap: Duration) -> bool {
     let end = Instant::now() + cap;
-    while core.calls_in_flight.load(Ordering::SeqCst) > 0 {
+    // a command the line has picked is counted as a call only once its
+    // thread runs, so the line is asked too (FT-2016)
+    let sending = || core.reach.as_ref().is_some_and(|r| r.line.busy());
+    while core.calls_in_flight.load(Ordering::SeqCst) > 0 || sending() {
         if Instant::now() >= end {
             return false;
         }
