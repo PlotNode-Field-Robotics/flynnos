@@ -198,6 +198,12 @@ fn apply_line(st: &mut State, line: Line) {
                     wake: None,
                     key_fp: kf,
                     model: None,
+                    work: None,
+                    parent: None,
+                    client: None,
+                    rules_v: None,
+                    brief_hash: None,
+                    carded: false,
                     briefs: 0,
                     calls: 0,
                     writes: 0,
@@ -329,6 +335,13 @@ fn apply_line(st: &mut State, line: Line) {
                     key_fp: x.key_fp,
                     // said again by the `m` line that follows a snapshot
                     model: None,
+                    // said again by the `w` and `d` lines that follow
+                    work: None,
+                    parent: None,
+                    client: None,
+                    rules_v: None,
+                    brief_hash: None,
+                    carded: false,
                     briefs: x.briefs,
                     calls: x.calls,
                     writes: x.writes,
@@ -338,6 +351,32 @@ fn apply_line(st: &mut State, line: Line) {
         Line::Model { s, md } => {
             if let Some(x) = st.sessions.get_mut(&s) {
                 x.model = Some(md);
+            }
+        }
+        Line::Bind {
+            s,
+            w,
+            p,
+            cl,
+            rv,
+            bh,
+        } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                if w.is_some() && w != x.work {
+                    // another order: its own parent, and a card not yet written
+                    x.work = w;
+                    x.parent = None;
+                    x.carded = false;
+                }
+                x.parent = p.or(x.parent.take());
+                x.client = cl.or(x.client.take());
+                x.rules_v = rv.or(x.rules_v.take());
+                x.brief_hash = bh.or(x.brief_hash.take());
+            }
+        }
+        Line::Card { s } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                x.carded = true;
             }
         }
         Line::Fail { a, y, t, .. } => {
@@ -461,6 +500,25 @@ impl Inner {
                     s: id.clone(),
                     md: md.clone(),
                 });
+            }
+            if x.work.is_some()
+                || x.parent.is_some()
+                || x.client.is_some()
+                || x.rules_v.is_some()
+                || x.brief_hash.is_some()
+            {
+                lines.push(Line::Bind {
+                    s: id.clone(),
+                    w: x.work,
+                    p: x.parent.clone(),
+                    cl: x.client.clone(),
+                    rv: x.rules_v.clone(),
+                    bh: x.brief_hash.clone(),
+                });
+            }
+            // after the bind: binding an order clears the mark
+            if x.carded {
+                lines.push(Line::Card { s: id.clone() });
             }
             for (i, sh) in self.st.shown.get(&id).into_iter().flatten() {
                 lines.push(Line::Shown {
@@ -730,6 +788,91 @@ impl Sextant {
         let mut g = self.lock();
         let unnamed = g.st.sessions.get(handle).is_some_and(|s| s.model.is_none());
         unnamed && g.st.told_no_model.insert(handle.to_owned())
+    }
+
+    /// Binds the session to a work order, its parent session and the
+    /// harness's own session id. `None` keeps what is on record, except that
+    /// another `work` also drops the old parent and the card mark. Written
+    /// only when something changes. False for an unknown handle.
+    pub fn bind(
+        &self,
+        handle: &str,
+        work: Option<u64>,
+        parent: Option<&str>,
+        client: Option<&str>,
+    ) -> bool {
+        self.restate(handle, work, parent, client, None, None)
+    }
+
+    /// The rules version and brief hash the session was just served. `None`
+    /// keeps what is on record. False for an unknown handle.
+    pub fn set_served(
+        &self,
+        handle: &str,
+        rules_v: Option<&str>,
+        brief_hash: Option<&str>,
+    ) -> bool {
+        self.restate(handle, None, None, None, rules_v, brief_hash)
+    }
+
+    fn restate(
+        &self,
+        handle: &str,
+        work: Option<u64>,
+        parent: Option<&str>,
+        client: Option<&str>,
+        rules_v: Option<&str>,
+        brief_hash: Option<&str>,
+    ) -> bool {
+        let (mut g, _) = self.enter();
+        let Some(s) = g.st.sessions.get(handle) else {
+            return false;
+        };
+        let new =
+            |given: Option<&str>, had: &Option<String>| given.is_some() && given != had.as_deref();
+        if work.is_some() && work != s.work
+            || new(parent, &s.parent)
+            || new(client, &s.client)
+            || new(rules_v, &s.rules_v)
+            || new(brief_hash, &s.brief_hash)
+        {
+            g.commit(Line::Bind {
+                s: handle.to_string(),
+                w: work,
+                p: parent.map(str::to_string),
+                cl: client.map(str::to_string),
+                rv: rules_v.map(str::to_string),
+                bh: brief_hash.map(str::to_string),
+            });
+        }
+        true
+    }
+
+    /// The session's card is on a committed receipt. Call it after the write
+    /// committed. False for an unknown handle.
+    pub fn mark_carded(&self, handle: &str) -> bool {
+        let (mut g, _) = self.enter();
+        let Some(s) = g.st.sessions.get(handle) else {
+            return false;
+        };
+        if !s.carded {
+            g.commit(Line::Card {
+                s: handle.to_string(),
+            });
+        }
+        true
+    }
+
+    /// `agent`'s session with the harness id `client`: the one that called
+    /// last, then the newest.
+    pub fn by_client(&self, agent: &str, client: &str) -> Option<Session> {
+        self.lock()
+            .st
+            .sessions
+            .values()
+            .filter(|s| s.agent == agent && s.client.as_deref() == Some(client))
+            .max_by_key(|s| (s.last_call_ms, parse_handle(&s.id)))
+            .cloned()
     }
 
     /// A brief was DELIVERED to this session: cursor, `last_brief_ms`,
