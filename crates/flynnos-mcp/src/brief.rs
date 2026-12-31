@@ -593,11 +593,43 @@ impl BriefCfg {
     }
 }
 
+/// The longest model name `brief` takes.
+const MODEL_MAX: usize = 80;
+
+/// `brief`'s `model` (RL-77): short printable ASCII, single spaces only.
+fn claimed_model_arg(args: &Value) -> Result<Option<String>, Box<CallToolResult>> {
+    let Some(m) = args.get("model").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let ok = !m.is_empty()
+        && m.len() <= MODEL_MAX
+        && m.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+        && m.split(' ').all(|word| !word.is_empty());
+    if ok {
+        return Ok(Some(m.to_owned()));
+    }
+    let message = format!(
+        "model: 1 to {MODEL_MAX} printable ASCII characters, no leading, trailing or double spaces; send your model id"
+    );
+    Err(Box::new(error(
+        "invalid_argument",
+        message.clone(),
+        json!({}),
+        &[ArgError {
+            argument: "/model".into(),
+            code: "invalid_argument",
+            message,
+        }],
+    )))
+}
+
 /// One parsed `brief` call.
 struct Req {
     since: Option<u64>,
     handle: Option<String>,
     focus: Option<String>,
+    /// The model the caller says it is (RL-77), already checked.
+    model: Option<String>,
     budget: Option<usize>,
     /// The caller asked for `budget` itself: then the rules count against it
     /// (FT-567). A default or gate budget leaves them outside (C-27).
@@ -878,6 +910,10 @@ where
                 );
             }
         }
+        let model = match claimed_model_arg(args) {
+            Ok(m) => m,
+            Err(r) => return *r,
+        };
         let rec = args.get("reconcile");
         let req = Req {
             since,
@@ -887,6 +923,7 @@ where
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            model,
             budget: args
                 .get("budget")
                 .and_then(Value::as_u64)
@@ -938,11 +975,15 @@ where
         if !unused.is_empty() {
             return error(
                 "invalid_argument",
-                "mode \"session\" takes only session and focus".to_owned(),
+                "mode \"session\" takes only session, focus and model".to_owned(),
                 json!({}),
                 &unused,
             );
         }
+        let model = match claimed_model_arg(args) {
+            Ok(m) => m,
+            Err(r) => return *r,
+        };
         // a focused project's own safety rules apply too, so a focus that
         // names nothing is refused (before a session is minted)
         let asked = args
@@ -983,6 +1024,9 @@ where
                         .id
                 }
             });
+        }
+        if let (Some(sx), Some(sid), Some(m)) = (sx, sid.as_deref(), model.as_deref()) {
+            sx.set_model(sid, m);
         }
         let shown = match (sx, sid.as_deref()) {
             (Some(sx), Some(sid)) => sx.shown(sid),
@@ -1079,6 +1123,7 @@ where
             since: None,
             handle: session.map(str::to_owned),
             focus: None,
+            model: None,
             budget: Some(budget.clamp(BUDGET_MIN, BUDGET_MAX)),
             budget_given: false,
             rules_v: None,
@@ -1540,7 +1585,7 @@ where
         }
         if let Some(d) = self
             .store
-            .read(|v, _| self.device_lines(v, who, sid.as_deref()))
+            .read_chain(|v, l| self.device_lines(v, l, who, sid.as_deref()))
         {
             o.push("devices", d);
         }
@@ -1916,6 +1961,9 @@ where
                 .filter_map(|i| g.versions.get(i).map(|v| (*i, *v)))
                 .collect();
             sx.record_shown(sid, &items, g.marker.unwrap_or(0));
+            if let Some(m) = req.model.as_deref() {
+                sx.set_model(sid, m);
+            }
             // only a focus that resolved is recorded (FT-578)
             let focus_rec = g.focus.as_ref().and_then(|f| f.2.clone());
             sx.record_brief_caused(

@@ -269,6 +269,13 @@ pub trait Schema: Send + Sync {
     fn create_warnings(&self, _kind: &KindSpec, _fields: &FieldMap, _path: &str) -> Vec<Warning> {
         Vec::new()
     }
+    /// The links an item of `kind` gets from its own fields, as `(type,
+    /// id as written)`, most wanted first: the planner makes those whose
+    /// item exists, at create, and keeps them in step when an update changes
+    /// the item (FT-2023). Default: none.
+    fn derived_links(&self, _kind: &KindSpec, _fields: &FieldMap) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
     /// Warnings for a created item judged against the live state (a meter
     /// reading lower than the last one: `meter_went_backwards`). Default
     /// none.
@@ -425,6 +432,12 @@ pub trait Schema: Send + Sync {
     /// was closed when it is one of these, or the one the caller names.
     /// Default none (the kind keeps no status for reopen).
     fn reopen_statuses(&self, _kind: &KindSpec) -> Vec<String> {
+        Vec::new()
+    }
+    /// Warnings about an item as an `update` would leave it (`fields` are the
+    /// merged ones): a state that is allowed but likely not what was meant.
+    /// Default none.
+    fn update_warnings(&self, _kind: &KindSpec, _fields: &FieldMap, _path: &str) -> Vec<Warning> {
         Vec::new()
     }
     /// Warnings about tags a batch adds to an item of `kind`
@@ -1122,8 +1135,14 @@ fn too_long(name: &str, s: &str, max: usize, path: &str) -> Problem {
         format!("{name} must be at most {max} characters"),
     )
     .fix(format!(
-        "{name} is {n} characters, {} over; shorten it, or move the detail to a longer field such as body",
-        n - max
+        "{name} is {n} characters, {} over; {}",
+        n - max,
+        // body is the long field already: there is nowhere longer to move to
+        if name == "body" {
+            "shorten it, or split it into two (a second item, or a comment on this one)"
+        } else {
+            "shorten it, or move the detail to a longer field such as body"
+        }
     ))
 }
 

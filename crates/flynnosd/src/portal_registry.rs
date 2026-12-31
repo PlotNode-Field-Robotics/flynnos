@@ -30,7 +30,7 @@
 //! builds it from the real plugin set, so a bad edit fails CI instead of
 //! reaching a phone.
 
-use crate::portal_find::{HIDDEN_KINDS, UNLISTED_KINDS};
+use crate::portal_find::HIDDEN_KINDS;
 use flynnos_items::Schema;
 use flynnos_items::schema::{FieldType, KindSpec};
 use flynnos_portal_api::RegistrySource;
@@ -365,10 +365,7 @@ fn build(schema: &dyn Schema, data: &Value) -> Result<Value, String> {
 
     let mut kinds = Vec::new();
     for spec in schema.kinds() {
-        // an unlisted kind has no rows in the index, so no list of it either
-        if HIDDEN_KINDS.contains(&spec.name.as_str())
-            || UNLISTED_KINDS.contains(&spec.name.as_str())
-        {
+        if HIDDEN_KINDS.contains(&spec.name.as_str()) {
             continue;
         }
         let p = presentation.get(&spec.name).cloned().unwrap_or(json!({}));

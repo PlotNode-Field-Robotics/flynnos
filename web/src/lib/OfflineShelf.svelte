@@ -4,6 +4,7 @@
   // and opens one read-only. Nothing here writes: the article is drawn with
   // no version, so there is no "I've read it", edit, photo or rollback.
   import Article from './Article.svelte';
+  import { deviceClear } from './deviceClear.svelte';
   import { listKept, type KeptArticle } from './offlineArticles';
 
   let kept = $state<KeptArticle[]>([]);
@@ -11,6 +12,12 @@
   const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
   $effect(() => {
+    // copies that should be gone and are not are never listed
+    if (deviceClear.failed) {
+      kept = [];
+      open = null;
+      return;
+    }
     void listKept().then((rows) => (kept = rows));
   });
 </script>

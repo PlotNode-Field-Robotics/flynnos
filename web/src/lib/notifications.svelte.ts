@@ -10,6 +10,7 @@ import { approvalHref } from './approvals';
 import { light } from './light.svelte';
 import { needs } from './needs.svelte';
 import { hrefFor, itemHref } from './router.svelte';
+import type { NeedsRow } from './types';
 
 const DEVICE_DOWN = new Set(['down', 'key_failed']);
 
@@ -24,6 +25,8 @@ export interface Notice {
   href: string;
   /** How the row opens: an item in place, a screen in place, or a full page load (the approval page has its own page rules). */
   open: { item: string } | { view: string } | 'page';
+  /** The waiting item itself, for the rows he can act on (FT-2022). */
+  item?: NeedsRow;
 }
 
 /** Every waiting thing, one row each: approvals first, then items waiting on Flynn, then machines. */
@@ -43,7 +46,8 @@ export function notices(): Notice[] {
     rows.push({
       key: `item:${r.id}`,
       title: r.title ? `${r.id} ${r.title}` : r.id,
-      detail: `Waiting on you (${r.kind})`,
+      detail: r.ask ?? (r.asked ? 'Answer this question' : `Waiting on you (${r.kind})`),
+      item: r,
       href: itemHref(r.id),
       open: { item: r.id },
     });

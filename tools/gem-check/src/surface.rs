@@ -89,6 +89,7 @@ pub fn collect() -> Vec<Item> {
     config(&mut v);
     web_screens(&mut v);
     guides(&mut v);
+    programs(&mut v);
     v.sort_by_key(Item::key);
     let mut seen = std::collections::BTreeSet::new();
     for i in &v {
@@ -443,7 +444,7 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
     (
         "assets",
         "/assets",
-        "Assets: a shell until the data routes exist",
+        "Assets: every asset with picture, type, place and state, with search, filters and a sort",
     ),
     (
         "more",
@@ -598,6 +599,41 @@ fn guides(v: &mut Vec<Item>) {
             *what,
             format!("guide {id}: {what}"),
         ));
+    }
+}
+
+/// Command pages of programs that register no commands, each one a page of its
+/// own (the owner's yes, 2026-12-30). Id, and what it is.
+const PROGRAMS: &[(&str, &str)] = &[
+    ("tentacle", "tentacle: Kora's probe on each device"),
+    (
+        "tentacle-act",
+        "tentacle-act: the root helper for signed orders",
+    ),
+    (
+        "tentacle-fleet",
+        "tentacle-fleet: updates every device's Tentacle",
+    ),
+    (
+        "flynnos-preview",
+        "flynnos-preview: thumbnails and text from stored files",
+    ),
+    ("eg4-reader", "eg4-reader: EG4 inverters to Home Assistant"),
+    ("sok-reader", "sok-reader: a SOK battery to Home Assistant"),
+    (
+        "eero-reader",
+        "eero-reader: the eero network to Home Assistant",
+    ),
+    (
+        "ecoflow-reader",
+        "ecoflow-reader: an EcoFlow power station to Home Assistant",
+    ),
+];
+
+/// The spec keeps the `host:` text the pages were stamped with.
+fn programs(v: &mut Vec<Item>) {
+    for (id, what) in PROGRAMS {
+        v.push(Item::new("command", *id, *what, format!("host: {what}")));
     }
 }
 

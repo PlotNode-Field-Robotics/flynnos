@@ -162,6 +162,11 @@ impl Schema for Registry {
             .map(|p| p.create_warnings(kind, fields, path))
             .unwrap_or_default()
     }
+    fn derived_links(&self, kind: &KindSpec, fields: &FieldMap) -> Vec<(&'static str, String)> {
+        self.plugin_of(kind)
+            .map(|p| p.derived_links(kind, fields))
+            .unwrap_or_default()
+    }
     fn view_warnings(
         &self,
         view: &View,
@@ -285,6 +290,11 @@ impl Schema for Registry {
             Some(p) => p.fill_at(kind, now, fields, path),
             None => Vec::new(),
         }
+    }
+    fn update_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
+        self.plugin_of(kind)
+            .map(|p| p.update_warnings(kind, fields, path))
+            .unwrap_or_default()
     }
     fn reopen_status(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.reopen_status(kind, fields)

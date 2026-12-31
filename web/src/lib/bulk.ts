@@ -182,9 +182,9 @@ export async function applyOnce(ops: Record<string, unknown>[], reason: string):
 }
 
 /** Take a receipt back: plan the undo, then apply it. */
-export async function undo(receipt: string): Promise<void> {
-  const p = await plan([{ op: 'undo', receipt }], 'undo from Views');
-  await apply(p.planId, 'undo from Views');
+export async function undo(receipt: string, reason = 'undo from Views'): Promise<void> {
+  const p = await plan([{ op: 'undo', receipt }], reason);
+  await apply(p.planId, reason);
 }
 
 /** What a failed plan or apply means, in plain words. */

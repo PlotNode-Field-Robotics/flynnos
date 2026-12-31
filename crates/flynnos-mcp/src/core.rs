@@ -769,6 +769,12 @@ where
             );
         }
         self.log_reads(name, &ctx, &r);
+        // RL-77: a write by a session that never named its model says so
+        let wrote = match name {
+            "release" | "upload" => true,
+            "apply" | "claim" | "comment" => crate::sessions::gated::<S>(name, &args),
+            _ => false,
+        };
         // FT-994: a handle that is not the caller's is said, not swallowed;
         // a brief replaces it with a new session and says so itself
         let mut r = r;
@@ -777,6 +783,9 @@ where
         {
             let recorded = ctx.who.actor.as_ref().map(|a| a.session.as_str());
             crate::sessions::warn_bad_handle(&mut r, code, h, recorded);
+        }
+        if wrote && let Some(s) = ctx.session.as_deref() {
+            self.warn_no_model(&mut r, s);
         }
         // FT-1062: a claim with no session says so in the answer
         if name == "claim" && self.sextant.is_some() && handle.is_none() && ctx.session.is_none() {
@@ -1269,6 +1278,16 @@ where
             }
             // the shared viewer (F-024): `@view/sha256:<hex>[/page/N|/text]`
             _ if id.starts_with("@view/") => self.view_registry(id, max_bytes),
+            // what Flynn said, kept beside comments (FT-1913)
+            _ if id == crate::said::REGISTRY || id.starts_with("@said/") => {
+                let mut f = self.store.read(|v, _| {
+                    crate::said::read(v, id, max_bytes, |i| id_str(self, v, i), |t| self.local(t))
+                })?;
+                if let (Some(l), Some(m)) = (sel, f.as_object_mut()) {
+                    m.retain(|k, _| l.iter().any(|x| x == k));
+                }
+                Some(json!({"id": id, "kind": "registry", "fields": f}))
+            }
             // procedures (Stage 4): `@skill`, `@skill/<name>[@sha256:<hex>]`
             _ if id == crate::skills::REGISTRY || id.starts_with("@skill/") => {
                 let mut f = self.skill_registry(id, who, max_bytes)?;
@@ -1733,6 +1752,13 @@ where
         let cs = v.comments.get(&it.id);
         o.insert("comments".into(), json!({"count": cs.map(Vec::len).unwrap_or(0),
             "last": cs.and_then(|c| c.last()).map(|c| json!({"comment": format!("cm-{}", c.no), "agent": c.meta.agent, "t": c.meta.t, "t_local": self.local(c.meta.t), "body": c.body}))}));
+        // only the last one is here: say what reads the others (FT-1187)
+        if cs.is_some_and(|c| c.len() > 1) {
+            let id = id_str(self, v, it.id);
+            if let Some(c) = o.get_mut("comments") {
+                c["read_all"] = json!({"tool": "history", "arguments": {"id": id, "full": true}});
+            }
+        }
         self.notes_part(v, it, sel, &mut o);
         // the work view leaves out what says "nothing here" (FT-1014): no
         // links, backlinks, blockers, claim, parent or comments; the full view

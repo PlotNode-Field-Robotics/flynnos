@@ -9,6 +9,7 @@
   import Sidebar from './lib/Sidebar.svelte';
   import TopBar from './lib/TopBar.svelte';
   import { isRail, shell, watchWidth } from './lib/shell.svelte';
+  import { clearSignedOut, finishOwedClear, onOtherTabSignedOut } from './lib/deviceClear.svelte';
   import { connectEvents } from './lib/events';
   import { markHook, sendKeptMarks, wipeMarks } from './lib/markHook';
   import { follow, onShow, startFollow } from './lib/follow.svelte';
@@ -60,7 +61,13 @@
     setSignedOutHandler(signedOutNow);
     const stopBoot = startBoot();
     void checkBuild();
-    void checkSession();
+    // a clear a closed tab still owes is finished first: until it is, the answer
+    // stays "checking" and no saved copy is shown
+    void finishOwedClear().then(checkSession);
+    // one tab signing out drops the others' copies too
+    const stopTabs = onOtherTabSignedOut(() => {
+      if (status.auth !== 'signed_out') signedOutNow();
+    });
     // the approval page runs under its own rules, with no worker at all
     // (worker-src 'none'): it never registers one
     if (!isApprovePath(location.pathname)) void startWorker();
@@ -69,6 +76,7 @@
     const stopWidth = watchWidth();
     return () => {
       setSignedOutHandler(undefined);
+      stopTabs();
       stopBoot();
       stop();
       stopWidth();
@@ -131,17 +139,23 @@
   // it to).
   let wasOut = false;
   $effect(() => {
-    if (status.auth === 'signed_out') {
-      wasOut = true;
-      clearCategories();
-      void clearIndex();
-      void clearKept();
-      wipeMarks(false);
-    } else if (status.auth === 'signed_in' && wasOut) {
-      wasOut = false;
-      void clearIndex().then(() => syncIndex());
-      void clearKept();
-    }
+    // the sign-in state is all this effect follows. The clearing is untracked:
+    // it writes what it reads (clearIndex bumps localIndex.version), and tracked
+    // that ran the effect again about a thousand times, until Svelte threw
+    // effect_update_depth_exceeded on every sign-out (FT-2010)
+    const auth = status.auth;
+    untrack(() => {
+      if (auth === 'signed_out') {
+        wasOut = true;
+        clearCategories();
+        void clearSignedOut();
+        wipeMarks(false);
+      } else if (auth === 'signed_in' && wasOut) {
+        wasOut = false;
+        void clearIndex().then(() => syncIndex());
+        void clearKept();
+      }
+    });
   });
 
   // Light as status (FT-263): while signed in, the tab icon, the tab title and

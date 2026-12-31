@@ -39,9 +39,7 @@
 //! when the `since` sent is ahead of the server (a restored copy): the answer
 //! is then a full listing and the client drops its copy first.
 //!
-//! Readings are never listed: they have no title and the page never shows one
-//! from this copy. An asset that is not confirmed yet also carries
-//! `"unconfirmed": true`.
+//! An asset that is not confirmed yet also carries `"unconfirmed": true`.
 //!
 //! A row is `{"id","kind","title","status","tags","updated","v","category",
 //! "priority","parent","category_label","area_label","lane","needs_you","due",
@@ -197,6 +195,10 @@ pub struct IndexRow {
     /// (FT-2011). Never set for any other kind.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unconfirmed: bool,
+    /// The name the item's first write recorded (`flynn`, an agent's name),
+    /// the one `find` calls `created_by` (FT-2010).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {

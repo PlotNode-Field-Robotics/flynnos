@@ -471,6 +471,165 @@ fn owner_with_a_note_needs_flynn() {
     assert_eq!(b["needs_flynn_total"], json!(2));
 }
 
+/// FT-2022: a parked idea is put off, so it does not wait on the owner even
+/// when `waiting_on` names him. Unparking it brings it back.
+#[test]
+fn a_parked_idea_does_not_wait_on_the_owner() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let parked = t.create(
+        &a,
+        "idea",
+        json!({"subject":"maybe some day","status":"parked","waiting_on":"owner: whether to build it"}),
+    );
+    let live = t.create(
+        &a,
+        "idea",
+        json!({"subject":"pick one","status":"exploring","waiting_on":"owner: pick one"}),
+    );
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"plug it in","status":"waiting","waiting_on":"owner: plug it in"}),
+    );
+    assert_eq!(lane(&parked), json!("blocked_waiting"));
+    assert_eq!(lane(&live), json!("needs_flynn"));
+    assert_eq!(lane(&task), json!("needs_flynn"));
+    let schema = t.tron.reader().schema().clone();
+    let count = || {
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))["needs_flynn_total"]
+            .clone()
+    };
+    assert_eq!(count(), json!(2));
+    // the writer is told, at create and at update
+    let warned = |ops: Value| {
+        t.tron
+            .plan(&a, &ops, None)
+            .unwrap()
+            .planned
+            .warnings
+            .iter()
+            .any(|w| w.code == "parked_not_waiting")
+    };
+    assert!(warned(
+        json!([{"op":"create","kind":"idea","fields":{"subject":"another","status":"parked","waiting_on":"Flynn"}}])
+    ));
+    assert!(warned(
+        json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"priority":"low"}}])
+    ));
+    assert!(!warned(
+        json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"waiting_on":"later: after the roof"}}])
+    ));
+    // unparking leaves a waiting status, so the planner drops `waiting_on`:
+    // the idea waits on him again only when it names him again
+    t.run(
+        &a,
+        json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"status":"exploring"}}]),
+    );
+    assert_eq!(lane(&parked), json!("in_progress"));
+    assert_eq!(count(), json!(2));
+    t.run(
+        &a,
+        json!([{"op":"update","id":parked,"expected_version":t.v(&parked),"set":{"waiting_on":"owner: build it?"}}]),
+    );
+    assert_eq!(lane(&parked), json!("needs_flynn"));
+    assert_eq!(count(), json!(3));
+    // a ticket being worked on that names him still waits on him
+    let doing = t.create(
+        &a,
+        "task",
+        json!({"subject":"half done","status":"doing","waiting_on":"owner: one photo"}),
+    );
+    assert_eq!(lane(&doing), json!("needs_flynn"));
+    assert_eq!(count(), json!(4));
+}
+
+/// FT-2022: one decision, one count. A ticket waiting only on an asked
+/// question is not listed beside the question.
+#[test]
+fn an_ask_counts_once() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(&a, "task", json!({"subject":"fit it","status":"doing"}));
+    let c = t.run(
+        &a,
+        json!([{"op":"ask","on":[task],"subject":"Which screws?","choices":["a","b"]}]),
+    );
+    let q = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(lane(&q), json!("needs_flynn"));
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(1));
+    // a note of its own is something else to do
+    t.run(
+        &a,
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"set":{"waiting_on":"owner: plug it in"}}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+}
+
+/// FT-2022: "Not now". A future `start` puts a ticket off: it does not wait
+/// on the owner until that day, then it does again.
+#[test]
+fn a_ticket_put_off_does_not_wait_on_the_owner_yet() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(
+        &a,
+        "task",
+        json!({"subject":"plug it in","status":"waiting","waiting_on":"owner","start":"2999-01-01"}),
+    );
+    let due_again = t.create(
+        &a,
+        "task",
+        json!({"subject":"tap allow","status":"waiting","waiting_on":"owner","start":"2000-01-01"}),
+    );
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    assert_eq!(lane(&due_again), json!("needs_flynn"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(1));
+    t.run(
+        &a,
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"unset":["start"]}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+    // the bell's own write, on a ticket and on an asked question: the row and
+    // the count both leave the brief, which the Portal digest reads
+    let o = t.owner();
+    let q = t.create(&a, "question", json!({"subject":"which colour?"}));
+    t.run(
+        &o,
+        json!([{"op":"update","id":q,"expected_version":t.v(&q),"set":{"status":"asked","waiting_on":"owner"}}]),
+    );
+    let total = || {
+        t.tron
+            .reader()
+            .read(|v, now| schema.brief(v, now, 10, None))["needs_flynn_total"]
+            .clone()
+    };
+    assert_eq!(total(), json!(3));
+    for id in [&task, &q] {
+        t.run(
+            &o,
+            json!([{"op":"update","id":id,"expected_version":t.v(id),"set":{"start":"2999-01-01"}}]),
+        );
+    }
+    assert_eq!(total(), json!(1));
+}
+
 #[test]
 fn lanes_follow_section_11() {
     let t = boot();

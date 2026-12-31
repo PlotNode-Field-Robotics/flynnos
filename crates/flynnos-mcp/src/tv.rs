@@ -74,7 +74,11 @@ fn screen_of(it: &ItemState) -> Screen {
 /// newest recorded show, home or rest the screen said it did (FT-997). The
 /// record holds the show's label (its kind and size, a page's host), never
 /// its words.
-fn last_shown(v: &flynnos_items::model::View, id: &str) -> Option<(String, i64)> {
+fn last_shown(
+    v: &flynnos_items::model::View,
+    ledger: &disc::State,
+    id: &str,
+) -> Option<(String, i64)> {
     let done: std::collections::BTreeSet<u64> = v
         .device_actions
         .values()
@@ -89,15 +93,17 @@ fn last_shown(v: &flynnos_items::model::View, id: &str) -> Option<(String, i64)>
         .filter(|d| done.contains(&d.no))
         .max_by_key(|d| (d.meta.t, d.no))
         .map(|d| {
-            let what = d
-                .rec
-                .args
-                .as_ref()
-                .and_then(|a| a["command"].as_str())
-                .unwrap_or(&d.rec.action)
-                .chars()
-                .take(120)
-                .collect();
+            let what = match d.full_rec(ledger) {
+                Ok(r) => r
+                    .args
+                    .as_ref()
+                    .and_then(|a| a["command"].as_str())
+                    .unwrap_or(&d.rec.action)
+                    .chars()
+                    .take(120)
+                    .collect(),
+                Err(e) => e.to_string(),
+            };
             (what, d.meta.t)
         })
 }
@@ -483,7 +489,7 @@ where
         }
         if ping {
             o["answers"] = json!(true);
-            let last = self.store.read(|v, _| last_shown(v, &s.id));
+            let last = self.store.read_chain(|v, l| last_shown(v, l, &s.id));
             if let Some((what, at)) = &last {
                 o["last_shown"] = json!({"what": what, "at": self.local(*at)});
             }
