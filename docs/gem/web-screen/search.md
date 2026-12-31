@@ -1,7 +1,7 @@
 ---
 id: search
 kind: web-screen
-summary: Find any ticket or record by words or id, from a copy kept on this device, and capture a thought if nothing matches
+summary: Find anything by its words or id, in titles, bodies and comments, and capture a thought if nothing matches
 spec_hash: 7429a35b7a9099fc
 ---
 
@@ -9,12 +9,14 @@ spec_hash: 7429a35b7a9099fc
 
 Address: `/search`
 
-Search finds a ticket or record from a few words or its id. It answers as you type, from a list kept on this device, so it is fast and still works with no connection. Use it when you know roughly what a ticket is called, or have an id.
+Search finds a ticket or record from a few words or its id. It answers as you type: first ids, titles and tags from a list kept on this device, which is fast and works with no connection, then what the server finds inside bodies and comments. The same box opens over any screen with Cmd K (Ctrl K elsewhere).
 
 ## What you can do
 
 - **Open it.** Press the magnifying glass at the top right of any screen, or use the shortcut `g s`. It opens at `/search`, with the cursor in the box.
 - **Search.** Type words or an id. Every word you type must match somewhere in the id, title, tags, kind or status. An id matches from its start: `ft-2` finds FT-2 and FT-21. A title matches words that begin with what you typed, or any text inside it. Kind and status match whole words, such as `bug` or `waiting`. The best match is first; Enter opens it.
+- **Read what is inside.** Under the title matches, results are grouped: Tickets, Codex, Decisions and rules, Notes, Status updates, Assets, Devices, Projects, Other and Help pages. Assets, projects and other records are found by their names and plain fields, and attached files by their name and caption. An asset nobody has confirmed says so. The serial number, plate, VIN and location fields are never searched, nor any field marked sensitive; the same text typed into a body, note, comment or file name is ordinary text and is found. People records and marks are never searched, their ids read [hidden] and cannot be searched for, and a file that is also attached to one of them is left out. An ignored asset is left out. The first 8 words are looked for. Each shows the section or comment it was found in, with the found words marked; pressing it opens the item at that place. Up to 8 per group; the number beside the name is how many there are. A typo or the start of a word also finds it.
+- **Filter it.** Once you type, buttons under the box keep one kind of result, or only open or closed items. On the Search screen a filter stays after a reload. The `/` key opens Search from any screen.
 - **Narrow it.** Start with `t:` to look at tickets only, or `n:` for notes only. `t:pump` finds tickets about pumps.
 - **Read the best match.** It is shown as a card with the id, kind, status, last change date, version and tags. Press its id, or Enter in the box, to open the item page. The other matches are rows below it, up to 12 in all. Press a row to open it.
 - **Capture.** If you typed words without a prefix, a Capture this card shows them. Capture it saves them as a new idea, one line of at most 80 characters. If you press it again for the same words, it says "Already captured". It needs a connection: when it cannot send, it says it may not have been sent. Trying again is safe and cannot file the thought twice.

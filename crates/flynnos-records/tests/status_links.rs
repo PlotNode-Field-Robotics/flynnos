@@ -104,6 +104,11 @@ impl Ledger {
         self.run(json!([{"op":"void","id":id,"expected_version":v}]));
     }
 
+    fn void_unlinking(&mut self, id: &str) {
+        let v = self.ver(id);
+        self.run(json!([{"op":"void","id":id,"expected_version":v,"unlink":true}]));
+    }
+
     /// The live link from `from` to `to`, as `LK-n`.
     fn lk(&self, from: &str, to: &str) -> String {
         let (n, to) = (self.id(from), to.to_owned());
@@ -285,4 +290,44 @@ fn a_text_link_somebody_removed_stays_removed() {
     b.edit("SU-1", "FT-2");
     b.edit("SU-1", "FT-1 FT-2");
     assert_eq!(b.links("SU-1"), ["references FT-1", "references FT-2"]);
+}
+
+/// An edit that dropped a mention of an item voided before or after it.
+#[test]
+fn an_edit_that_dropped_a_mention_of_a_voided_item_can_be_undone() {
+    for void_first in [true, false] {
+        let mut b = Ledger::new();
+        b.run(tasks(2));
+        b.run(json!([status("FT-1 FT-2")]));
+        if void_first {
+            b.void("FT-1");
+        }
+        b.edit("SU-1", "FT-2");
+        let edit = b.rc;
+        if !void_first {
+            b.void("FT-1");
+        }
+        b.undo(edit);
+        assert_eq!(
+            b.links("SU-1"),
+            ["references FT-1", "references FT-2"],
+            "void first: {void_first}"
+        );
+        assert!(b.missing().is_empty());
+    }
+}
+
+#[test]
+fn a_void_that_unlinked_can_be_undone() {
+    let mut b = Ledger::new();
+    b.run(tasks(2));
+    b.run(json!([status("FT-1")]));
+    b.run(json!([{"op":"link","from":"FT-2","type":"blocks","to":"FT-1"}]));
+    for end in ["FT-1", "SU-1"] {
+        b.void_unlinking(end);
+        assert!(b.links("SU-1").is_empty(), "{end}");
+        b.undo(b.rc);
+        assert_eq!(b.links("SU-1"), ["references FT-1"], "{end}");
+        assert_eq!(b.links("FT-2"), ["blocks FT-1"], "{end}");
+    }
 }

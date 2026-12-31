@@ -173,6 +173,8 @@ pub struct ApiState {
     pub(crate) kora: Option<Arc<dyn crate::kora::KoraSource>>,
     /// The help pages behind `GET /api/v1/gem` (`None`: 501 after the gate).
     pub(crate) gem: Option<Arc<dyn crate::gem::GemSource>>,
+    /// The search behind `GET /api/v1/search` (`None`: 501 after the gate).
+    pub(crate) search: Option<Arc<dyn crate::search::SearchSource>>,
     /// The setup line of a new device (`None`: 404).
     pub(crate) setup: Option<Arc<dyn crate::setup::SetupDesk>>,
     /// One item for `GET /api/v1/items/{id}` (`None`: 501 after the gate).
@@ -181,6 +183,8 @@ pub struct ApiState {
     pub(crate) blobs: Option<Arc<dyn crate::blob::BlobSource>>,
     /// Slots for downloads in flight (a download holds one until it ends).
     pub(crate) blob_slots: Arc<Semaphore>,
+    /// Places in the short line for a download slot.
+    pub(crate) blob_waiters: Arc<Semaphore>,
     /// Where `POST /api/v1/upload` stores a file (`None`: 501 after the gate).
     pub(crate) uploads: Option<Arc<dyn crate::upload::UploadSink>>,
     /// Slots for uploads in flight (one is held until the file is stored).
@@ -231,10 +235,12 @@ impl ApiState {
             github: None,
             kora: None,
             gem: None,
+            search: None,
             setup: None,
             items: None,
             blobs: None,
             blob_slots: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_STREAMS)),
+            blob_waiters: Arc::new(Semaphore::new(crate::blob::MAX_BLOB_WAITERS)),
             uploads: None,
             upload_slots: Arc::new(Semaphore::new(crate::upload::MAX_UPLOADS)),
             review: None,
@@ -300,6 +306,12 @@ impl ApiState {
     /// Where `GET /api/v1/github` reads PERISCOPE's GitHub status from.
     pub fn with_github(mut self, github: Arc<dyn crate::github::GithubSource>) -> ApiState {
         self.github = Some(github);
+        self
+    }
+
+    /// What answers `GET /api/v1/search`.
+    pub fn with_search(mut self, search: Arc<dyn crate::search::SearchSource>) -> ApiState {
+        self.search = Some(search);
         self
     }
 
@@ -529,6 +541,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/gem", any(crate::gem::list))
         .route("/api/v1/gem/search", any(crate::gem::search))
         .route("/api/v1/gem/{kind}/{name}", any(crate::gem::page))
+        // one search over everything written (FT-2011): same gate, read only
+        .route("/api/v1/search", any(crate::search::search))
         // the item page (stage 5): one item, same gate, read only
         .route("/api/v1/items/{id}", any(crate::item::item))
         // an attached file (stage 8): same gate, only what the item page may show

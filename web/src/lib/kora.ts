@@ -20,6 +20,13 @@ export interface Incident {
   alerted_ms: number | null;
 }
 
+/** A notice that was due and could not be sent. */
+export interface Undelivered {
+  incident: string;
+  title: string;
+  since_ms: number;
+}
+
 interface Health {
   devices: { device: string; name: string | null }[];
 }
@@ -29,13 +36,14 @@ export interface Kora {
   names: Record<string, string>;
   /** Are phone notices switched on? */
   phone: boolean;
+  undelivered: Undelivered[];
 }
 
 export async function getKora(): Promise<Kora> {
   // the open ones by themselves, so that old open ones are never pushed out
   // by newer closed ones; the others for a link to a problem that is over
   const [open, recent, health] = await Promise.all([
-    getJson<{ incidents: Incident[]; phone: boolean }>('/kora/incidents?open=1&limit=500'),
+    getJson<{ incidents: Incident[]; phone: boolean; undelivered?: Undelivered[] }>('/kora/incidents?open=1&limit=500'),
     getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
     getJson<Health>('/kora/health'),
   ]);
@@ -43,7 +51,7 @@ export async function getKora(): Promise<Kora> {
   for (const d of health.devices) if (d.name) names[d.device] = d.name;
   const seen = new Set(open.incidents.map((i) => i.id));
   const incidents = [...open.incidents, ...recent.incidents.filter((i) => !seen.has(i.id))];
-  return { incidents, names, phone: open.phone };
+  return { incidents, names, phone: open.phone, undelivered: open.undelivered ?? [] };
 }
 
 /** `hours`: null is as long as it lasts (30 days at most), 0 is tell me again. */

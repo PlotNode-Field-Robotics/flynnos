@@ -33,6 +33,7 @@ Saving a status update links it to what its title, body and `items` name: every 
 - An id inside a code block, inline code or a web address is not read.
 - One update links at most 40 items: the followed update first, then in the order written. Past that the save warns `links_capped` and the rest are not linked.
 - Editing the text adds the new links and removes those it made for ids no longer named. A link a person or agent made with `link` is never removed this way.
+- A link made from text is marked: `meta` on `get`'s `links` and `linked_from`, "(mention)" in the Portal. `get` lists every recorded link in `linked_from` and the newest 20 mentions; `linked_from_text` then says how many there are and the `find` that lists them. A link filter takes `"from_text": true` or `false` to ask for one sort. Codex usage counts and the staleness check leave mentions out, and `apply` answers with `text_links`: how many, and the first few ids.
 - Inside a longer name is not a mention: a branch such as `claude/FT-1-x` or `FT-1-x` links nothing.
 - A link made from the text that you remove with `unlink` stays removed, on later edits and on a backfill, while the text keeps naming the item. Taking the id out and writing it again links it again.
 - Voiding the update, or an item it names, hides these links with it: they are not listed as dangling, and they are there again if the void is undone. They never stop the undo of a create.

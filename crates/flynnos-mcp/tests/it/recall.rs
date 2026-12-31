@@ -394,6 +394,39 @@ fn a_word_only_in_one_note_finds_that_note_first_with_its_author() {
     assert_eq!(out["hits"][0]["state"], "archived", "{out}");
 }
 
+#[test]
+fn typos_starts_of_words_ids_and_titles() {
+    let r = rig();
+    let task = |subject: &str, body: &str| {
+        r.create(
+            "task",
+            json!({"subject": subject, "body": body, "category": "unsorted",
+                "tags": ["synthetic", "test"], "priority": "low"}),
+        )
+    };
+    let tentacle = task("synthetic Tentacle reports", "It sends a heartbeat.");
+    let sok = task("synthetic SOK battery", "Charges overnight.");
+    let other = task("synthetic platform", "IsoKron, IsoKron and IsoKron again.");
+    let first = |q: &str| {
+        let out = r.recall(json!({"query": q}));
+        out["hits"][0]["ref"].as_str().unwrap_or("").to_owned()
+    };
+    assert_eq!(first("tentacel"), tentacle, "a typo");
+    assert_eq!(first("Tentac"), tentacle, "the start of a word");
+    assert_eq!(first("synthetic heartbeat"), tentacle, "two words");
+    let spaced = sok.to_lowercase().replace('-', " ");
+    assert_eq!(first(&spaced), sok, "an id with a space");
+    assert_eq!(first(&sok.to_lowercase()), sok, "an id in lower case");
+    let out = r.recall(json!({"query": "SOK"}));
+    assert_eq!(out["hits"][0]["ref"], sok.as_str(), "{out}");
+    assert!(
+        out["hits"]
+            .as_array()
+            .is_some_and(|h| h.iter().all(|h| h["ref"] != other.as_str())),
+        "a word inside another word does not match: {out}"
+    );
+}
+
 /// FT-2023: a day in order, read-only: the decision record, his words from a
 /// comment, the update, and the tickets closed and opened.
 #[test]

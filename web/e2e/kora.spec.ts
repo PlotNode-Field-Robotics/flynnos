@@ -92,3 +92,19 @@ test('signed out, a phone link asks for sign-in and shows nothing', async ({ pag
   await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeVisible();
   await expect(page.getByTestId('incident')).toHaveCount(0);
 });
+
+test('a phone notice that could not be sent is said on the page', async ({ page }) => {
+  await openShell(page, '/more');
+  await mockKora(page, []);
+  await page.route('**/api/v1/kora/incidents**', (r) =>
+    r.fulfill({
+      json: {
+        incidents: [],
+        phone: true,
+        undelivered: [{ incident: 'inc-1', title: 'Synthetic box: disk trouble', since_ms: Date.now() - 3_600_000 }],
+      },
+    }),
+  );
+  await page.goto('/kora');
+  await expect(page.getByTestId('undelivered')).toContainText('Synthetic box: disk trouble');
+});

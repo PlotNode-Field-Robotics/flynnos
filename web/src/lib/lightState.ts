@@ -80,10 +80,11 @@ export function lightWords(l: Light): string {
   }
 }
 
-export function tabTitle(l: Light, place = ''): string {
+/** `count` is the number the tab shows: the notices not cleared, where the caller knows them. */
+export function tabTitle(l: Light, place = '', count = l.state === 'needs' ? l.count : 0): string {
   // the screen or record comes first, so tabs can be told apart (FT-2010)
   const name = place ? `${place} · FlynnOS` : 'FlynnOS';
-  if (l.state === 'needs') return `(${l.count}) ${name}`;
+  if (count > 0) return `(${count}) ${name}`;
   if (l.state === 'stale') return `${name} (old readings)`;
   return name;
 }

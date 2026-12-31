@@ -196,6 +196,18 @@ where
                 .values()
                 .flat_map(|it| it.history.iter())
                 .filter(|h| h.seq >= lo && h.meta.session != sid)
+                // links made from an item's text are derived: a status
+                // update counts once, not once a mention (FT-2023)
+                .filter(|h| {
+                    use flynnos_items::model::Event::{LinkAdded, LinkRemoved};
+                    let (LinkAdded { link } | LinkRemoved { link }) = &h.ev else {
+                        return true;
+                    };
+                    !link
+                        .meta
+                        .as_ref()
+                        .is_some_and(flynnos_links::index::is_text_link_meta)
+                })
                 .count();
             let notes = v
                 .comments

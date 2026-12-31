@@ -67,6 +67,19 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SOCKET_PATH: usize = 103;
 /// How long a client waits on a ledger that is locked with nobody serving it.
 const BUSY_PATIENCE: Duration = Duration::from_secs(5);
+
+/// [`BUSY_PATIENCE`]; a debug build lets a test shorten it, a release build
+/// reads nothing.
+fn busy_patience() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("FLYNNOS_TEST_BUSY_PATIENCE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    BUSY_PATIENCE
+}
 /// How often a client starts another hub while the ledger is held.
 const RESPAWN: Duration = Duration::from_secs(1);
 /// How long a client waits for the hub's answer to its hello (the hub
@@ -602,6 +615,16 @@ where
     Ok(())
 }
 
+/// Close the device line for good: every command still in it is written down
+/// as never sent (FT-2016). Only for a service that is shutting down, never
+/// for one server of several that ended. Call it before [`drain`].
+pub async fn close_line<S: disc::Store>(core: &Core<S>) {
+    // it writes the ledger, so not on an async worker
+    if let Some(reach) = core.reach.clone() {
+        let _ = tokio::task::spawn_blocking(move || reach.line.close()).await;
+    }
+}
+
 /// Wait (up to `cap`) for the tool calls in flight to finish, so a service
 /// that is stopping never exits in the middle of a write. Call it after
 /// [`serve`] returned (no new calls start then). Whether all finished.
@@ -844,7 +867,7 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
                 }
             }
         }
-        let held = busy.is_some_and(|t| t.elapsed() >= BUSY_PATIENCE);
+        let held = busy.is_some_and(|t| t.elapsed() >= busy_patience());
         if Instant::now() >= deadline && for_flynnosd {
             return Err(format!(
                 "flynnosd did not answer on {} (it serves this data dir); check `systemctl status flynnosd`",

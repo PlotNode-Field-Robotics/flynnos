@@ -4,6 +4,7 @@
   // answers (/api/v1/home/*): a value nobody collected is left out, and a
   // part with nothing to show says why it is empty (RL-16). The greeting is
   // worked out from this device's clock when the page runs.
+  import Focus from '../lib/Focus.svelte';
   import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
   import AssetsWaiting from '../lib/AssetsWaiting.svelte';
@@ -249,6 +250,9 @@
 
     <!-- The widgets (FT-54): only the ones turned on, real values only -->
     <Tiles {health} {healthFailed} />
+
+    <!-- what matters now (FT-2022); nothing until the server sends the groups -->
+    {#if digest}<Focus {digest} />{/if}
 
     <AssetsWaiting />
 
