@@ -521,6 +521,8 @@ async fn a_loose_file_has_pdf_pages_and_no_other_query() {
     assert_eq!(h(&resp, "content-type"), "image/png");
     assert_eq!(h(&resp, "x-content-type-options"), "nosniff");
     assert_eq!(h(&resp, "x-page-count"), "1");
+    // unlike an attached file's pages, never kept by the browser
+    assert_eq!(h(&resp, "cache-control"), "private, no-store");
     let resp = send(&r.app, get(&at("w=400"), Some(&r.cookie))).await;
     assert_eq!(resp.status, StatusCode::BAD_REQUEST);
     assert_eq!(

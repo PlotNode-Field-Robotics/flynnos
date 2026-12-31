@@ -6,6 +6,7 @@
   import Markdown from './Markdown.svelte';
   import type { ViewKind } from './looseKind';
   import { looseHref, loosePageHref, loosePages, fileText } from './looseView';
+  import { status } from './status.svelte';
 
   let { hex, name, kind, attached = false }: { hex: string; name: string; kind: ViewKind; attached?: boolean } = $props();
 
@@ -14,6 +15,8 @@
   let pages = $state(0);
   let page = $state(1);
   let failed = $state(false);
+  // the offline copy keeps no file bytes, so Open could only fail there
+  const offline = $derived(status.auth === 'unreachable');
 
   async function load() {
     failed = false;
@@ -31,11 +34,13 @@
   }
 </script>
 
-<button type="button" class="btn btn-quiet" aria-expanded={open} aria-label={`${open ? 'Close' : 'Open'} ${name}`} onclick={toggle}>{open ? 'Close' : 'Open'}</button>
-{#if open}
+<button type="button" class="btn btn-quiet" aria-expanded={open} aria-label={`${open ? 'Close' : 'Open'} ${name}`} disabled={offline} onclick={toggle}>{open ? 'Close' : 'Open'}</button>
+{#if offline}<span class="hint">Opening it needs the server.</span>{/if}
+{#if open && !offline}
   <div class="view" data-testid="loose-view">
     {#if failed}
       <p role="alert">It cannot be shown here. Download it instead.</p>
+      <button type="button" class="btn btn-quiet" onclick={() => void load()}>Try again</button>
     {:else if kind === 'picture'}
       <img src={looseHref(hex)} alt={name} onerror={() => (failed = true)} />
     {:else if kind === 'pdf'}
@@ -63,6 +68,7 @@
   .view {
     max-height: 70dvh;
     overflow: auto;
+    overflow-wrap: anywhere;
     border: 1px solid var(--line);
     border-radius: 10px;
     padding: var(--sp-3);
