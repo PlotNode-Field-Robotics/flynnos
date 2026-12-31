@@ -6,7 +6,7 @@
 //! easy to test with synthetic events. Nothing writes a file or reads a key:
 //! the only file ever read is the session transcript's tail, by the status
 //! line, and only to look for one tool name. Nothing touches the network
-//! unless the owner turns on [`wake`], which is off by default.
+//! unless [`wake`] is told how to reach FlynnOS.
 //!
 //! The rules the hooks follow:
 //! - `SessionStart` (startup, resume, clear, compact) and `SubagentStart` add a

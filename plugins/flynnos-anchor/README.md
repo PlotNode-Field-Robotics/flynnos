@@ -21,9 +21,15 @@ If neither is found, the hook prints a one-line warning ("the flynnos-anchor bin
 
 `PreCompact` and `PreToolUse` are not registered: they print nothing today. They come back with the deferred retraction gate (blocking world-changing Bash while a safety retraction is pending), which needs the live chain.
 
-## Calling `brief` for you (off by default)
+## Calling `brief` for you
 
-Set `FLYNNOS_ANCHOR_BRIEF_CMD` to the command that starts the FlynnOS MCP server on stdio (the line your MCP config runs). At each session start, including after a compaction, the hook then calls `brief` and puts the answer in context, passing Claude Code's session id as `client_session` (and `lost_context` after a compaction). Subagents still get only the reminder.
+To turn it on, set `FLYNNOS_ANCHOR_BRIEF_CMD` to the command that starts the FlynnOS MCP server on stdio (the line your MCP config runs), for example in Claude Code's settings:
+
+```json
+{"env": {"FLYNNOS_ANCHOR_BRIEF_CMD": "ssh flynnos-host flynnosd mcp"}}
+```
+
+Put your own host and command there. Without it the hook cannot reach FlynnOS and only adds the reminder. To turn it off, remove it. At each session start, including after a compaction, the hook then calls `brief` and puts the answer in context, passing Claude Code's session id as `client_session` (and `lost_context` after a compaction). Subagents still get only the reminder.
 
 The command is split on spaces and run without a shell (use a wrapper script if an argument holds a space). It does its own sign-in: the hook reads no key or token, writes no file and prints neither the command nor its errors. If it fails, is refused or takes over 8 seconds, the ordinary reminder is added. A server without `client_session` support refuses it, so there you get the reminder. The status line does not count the hook's call.
 

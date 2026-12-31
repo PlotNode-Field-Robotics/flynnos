@@ -1,6 +1,6 @@
-//! The hook calling FlynnOS `brief` itself (design 4.5). **Off unless the
-//! owner sets [`SETTING`]**: whether a hook may do this on its own is an open
-//! question to him, so the default stays the one-line reminder.
+//! The hook calling FlynnOS `brief` itself at session start (design 4.5). It
+//! needs [`SETTING`] to know how to reach FlynnOS; without it the hook only
+//! prints the one-line reminder.
 //!
 //! The setting holds the command that starts the FlynnOS MCP server on stdio
 //! (the same line the app's MCP config runs). It is split on whitespace and run
@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// The environment setting. Unset or blank: off.
+/// The environment setting: how to reach FlynnOS. Unset or blank: off.
 pub const SETTING: &str = "FLYNNOS_ANCHOR_BRIEF_CMD";
 /// The whole exchange is given up after this long. Below the hook's own limit
 /// in `hooks.json`, so the reminder still gets out.
