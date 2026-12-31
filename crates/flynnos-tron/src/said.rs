@@ -1074,7 +1074,7 @@ mod tests {
         let op = json!({"op": CONFIRM_OP, "to": "cm-1"});
         for who in [
             Principal::mcp("a", "s"),
-            Principal::mcp_form("a", "s"),
+            Principal::form_in_tests(),
             Principal::web("a", "s"),
             Principal::human("p", "s"),
             Principal::cli("a", "s").as_owner(),
@@ -1093,7 +1093,7 @@ mod tests {
         let op = json!({"op": RELAY_OP, "about": "FT-1",
             "qs": [{"n": 1, "q": "Keep it?", "rec": "yes"}],
             "answers": [{"n": 1, "choice": "yes"}], "said_at": "2026-03-09T17:29"});
-        let r = relay(&Principal::mcp_form("a", "s"), &op, "/ops/0", |_| None).unwrap();
+        let r = relay(&Principal::form_in_tests(), &op, "/ops/0", |_| None).unwrap();
         assert_eq!(r[0].said.as_ref().unwrap()["label"], FORM_YES);
         assert!(relay(&Principal::mcp("a", "s"), &op, "/ops/0", |_| None).is_err());
     }
