@@ -7,6 +7,7 @@
   // undone). The page decides nothing: the server's list says what may be
   // undone, and an undo that no longer matches what was listed is refused with
   // a message and the list is read again.
+  import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { ApiFailure } from '../lib/api';
@@ -206,7 +207,7 @@
               </div>
               <p class="why" data-testid="why">{c.why ?? 'No reason was recorded.'}</p>
               <p class="what">
-                {items(c)}{c.actions.length ? ` (${c.actions.join(', ')})` : ''}
+                <Linked text={items(c)} />{c.actions.length ? ` (${c.actions.join(', ')})` : ''}
               </p>
               {#if c.undoes.length}<p class="tag">Undid {c.undoes.join(', ')}</p>{/if}
               {#if c.undone_by}<p class="tag">Undone by {c.undone_by}</p>{/if}

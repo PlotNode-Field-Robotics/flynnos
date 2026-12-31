@@ -1,28 +1,33 @@
 ---
 id: assets
 kind: web-screen
-summary: The place for your asset records, with no list of its own yet and a link to the plain one
-spec_hash: c220be2b14922e19
+summary: Your assets with picture, type, place and state, with search, filters and a sort
+spec_hash: 9f5ae56d31df4a12
 ---
 
 # assets
 
 Address: `/assets`
 
-Assets is meant to list your asset records, such as equipment you own. It has no list of its own yet: it says "Assets has no screen of its own yet" and links to the plain list of assets on the Views screen (`/views?kind=asset`), drawn from the copy on this device. It never shows sample rows.
+Assets lists your asset records, such as equipment you own. Each row shows the first picture, the name, the type, make and model, the place it is in, and its id. A chip says when an asset is not confirmed, is ignored, or is not in service. It never shows sample rows.
 
 ## What you can do
 
 - **Open it.** Choose Assets under More in the side menu, or use the shortcut `g a`.
-- **See your assets.** Press Open the list of assets. Press a row to read that record.
+- **Search.** Type a name, make, model, place or tag. Every word must match.
+- **Filter.** By type, lifecycle, place (with the places inside it) and whether it is confirmed. Ignored assets show only when you choose Ignored.
+- **Sort.** By name, last change, type or place.
+- **Open an asset.** Press its row.
 
 ## Example
 
-You open Assets to look for a charger, press Open the list of assets, and open its record.
+You open Assets to look for a charger, type `charger`, and press its row.
 
 ## When something goes wrong
 
-This page loads nothing. Offline, the list still shows the copy kept on this device.
+- **The list cannot be read:** the screen says so and offers Try again.
+- **Offline:** the list is not kept on the device. A list already on the open screen stays, marked out of date, and is read again when the connection is back. Otherwise the screen says "Cannot load your assets. Nothing is shown because nothing has been read." Nothing here changes anything, so nothing is queued to send later.
+- **Very many assets:** at most 2000 are sent, the newest, and the screen says "Showing the newest 2000 of N". Search and filters only cover those.
 
 ## See also
 

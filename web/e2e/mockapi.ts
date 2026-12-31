@@ -297,6 +297,8 @@ export interface MockItem {
   area_label?: string;
   lane?: string;
   needs_you?: boolean;
+  /** Who made it (FT-2010). */
+  created_by?: string;
   /** The due, start and planned days (`2026-12-13`), for the list and the Tickets timeline (FT-668, FT-674). */
   due?: string;
   start?: string;
@@ -2306,6 +2308,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
                 // left out when none, as the server does
                 blocked_by: blockedBy(i).length > 0 ? blockedBy(i) : undefined,
                 other_blockers: i.other_blockers,
+                created_by: i.created_by,
               },
         );
         const next = all.length > size ? String(part[part.length - 1]!.n) : null;

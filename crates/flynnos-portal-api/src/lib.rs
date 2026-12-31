@@ -44,6 +44,9 @@
 mod approvals;
 #[cfg(test)]
 mod approvals_tests;
+mod assets;
+#[cfg(test)]
+mod assets_tests;
 mod auth;
 mod auth_routes;
 #[cfg(test)]
@@ -143,6 +146,7 @@ mod work;
 mod work_tests;
 
 pub use approvals::{ApprovalFail, ApprovalList, DeviceStatus, OpenedApproval};
+pub use assets::AssetsSource;
 pub use auth::{Audit, AuthError, Clock, ExtDenied, ExtFail, PortalAuth, system_clock};
 pub use blob::{
     BlobAnswer, BlobFile, BlobSource, MAX_BLOB_BYTES, MAX_BLOB_STREAMS, MAX_QUERY_PAGE,
