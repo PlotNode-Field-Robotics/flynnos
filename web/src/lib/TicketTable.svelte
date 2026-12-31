@@ -1,6 +1,6 @@
 <script lang="ts">
   // The Tickets table (FT-668): the filtered tickets as sortable columns (ID,
-  // kind icon, Title, Status, Priority, Area, Epic, Due, Updated). A heading
+  // kind icon, Title, Made by, Status, Priority, Area, Epic, Due, Updated). A heading
   // sorts by its column and pressed again turns the order round (aria-sort
   // says which); the header stays put while the rows scroll, and only the
   // table scrolls sideways. A row opens its ticket like a list row does.
@@ -10,7 +10,7 @@
   import type { IndexItem } from './localIndex.svelte';
   import { itemHref, openItem } from './router.svelte';
   import { TABLE_COLUMNS, type TableColumn, type TableSort } from './ticketLayouts';
-  import { areaOf, dueOf, dueSoon, dueText, statusGroup, statusWord } from './tickets';
+  import { areaOf, dueOf, dueSoon, dueText, makerOf, statusGroup, statusWord } from './tickets';
 
   interface Props {
     rows: readonly IndexItem[];
@@ -58,6 +58,7 @@
           >
           <td class="c-kind"><KindIcon kind={i.kind} /></td>
           <td class="c-title"><a href={itemHref(i.id)} tabindex="-1" onclick={(e) => openItem(e, i.id)}>{i.title || '(untitled)'}</a></td>
+          <td class="c-by">{makerOf(i)}</td>
           <td class="c-status">{#if i.status}<span class="st g-{group ?? 'none'}">{statusWord(i.status)}</span>{/if} <BlockedMark by={i.blockedBy} other={i.otherBlockers} /></td>
           <td class="c-priority">{#if i.priority && i.priority !== 'none'}<span class="pr p-{i.priority}">{i.priority}</span>{/if}</td>
           <td class="c-area">{areaOf(i)}</td>
