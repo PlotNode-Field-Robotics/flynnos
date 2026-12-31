@@ -16,7 +16,7 @@ Names are looked up first. `TABLE` is the device DV-4 and pulls in what links to
 ## What it needs
 
 - `query` (required): what to look for, in plain words.
-- `intent`: `auto` (default), `general` or `procedure`. `procedure` puts the clearly relevant hits in the order Codex, decisions and rules, tickets and notes, comments, status updates. `auto` picks `procedure` for words such as "how to" or "like we did". `decision`, `timeline`, `precedent` and `current` are not built yet: they answer as `general` and say so in `note`.
+- `intent`: `auto` (default), `general` or `procedure`. `procedure` puts the clearly relevant hits in the order Codex, decisions and rules, tickets and notes, comments, status updates. `auto` picks `procedure` for words such as "how to" or "like we did". `timeline` is the day view, below. `decision`, `precedent` and `current` are not built yet: they answer as `general` and say so in `note`.
 - `kinds`: only these: `codex`, `decision`, `rule`, `ticket` (or one ticket kind such as `task`), `comment`, `status_update`, `note`.
 - `entities`: names or ids the answer is about, resolved like names in the query.
 - `since`, `until`: dates like `"2026-12-14"`, on the date each passage was recorded.
@@ -36,6 +36,22 @@ Names are looked up first. `TABLE` is the device DV-4 and pulls in what links to
 
 The index lives in memory. It is rebuilt when the ledger has moved since the last call, so an answer always matches the ledger head it read. The build runs after that read, so writes do not wait for it.
 
+## A day, or a range of days
+
+`intent: "timeline"` lists what happened, in order. `since` and `until` name the days: `since` alone runs to today, `until` alone is that one day, neither is today. Make `query` `day` for everything; any other words keep only the entries that hold all of them.
+
+Each day lists the decision records first, then `said` (Flynn's words quoted in a comment, marked "from a comment"), status updates, tickets closed, tickets opened, and what PERISCOPE saw merged and go live. `entries` have `at`, `type`, `id` and `text`; `counts` says how many of each there are, and `next_cursor` gives the rest when the budget (4000 tokens unless you say) cuts it.
+
+A `said` entry is matched by its shape, so it can be missed: the comment has `Flynn`, a date and time near it, and a quoted string, like `Flynn 2026-12-30 15:43: "..."`. A decision record is the firmer source. A ticket reopened and closed again shows only the last close.
+
+### One part of each update
+
+Add `part:done`, `part:decided`, `part:next`, `part:blocked` or `part:loops` to the query to get only the status updates, each with the text under that heading. `had: false` means the update has no such heading, which does not mean there was nothing: read it. A heading is a line that starts in bold, a Markdown heading, or the part's word and a colon, such as "Done since 13:40", "Next" or "Loops:"; other headings, such as "Sent back", are not parts.
+
+```
+recall {"query": "part:blocked", "intent": "timeline", "since": "2026-12-28", "until": "2026-12-30"}
+```
+
 ## When it fails
 
 - `invalid_argument` on `/query`: it is empty.
@@ -48,6 +64,7 @@ The index lives in memory. It is rebuilt when the ledger has moved since the las
 ```
 recall {"query": "TABLE SD card"}
 recall {"query": "how did we set up the Pi", "intent": "procedure"}
+recall {"query": "day", "intent": "timeline", "since": "2026-12-30"}
 recall {"query": "drive balance", "kinds": ["status_update"], "since": "2026-12-10"}
 ```
 
