@@ -1345,7 +1345,8 @@ mod read_position_tests {
         assert_eq!(sx.read_position(), Some((day, n + 2)));
 
         // the next day counts its own file from the start
-        clock.advance(MS_PER_DAY);
+        // past midnight, not a day on: an idle session is dropped after 24 h
+        clock.advance(MS_PER_DAY / 2 + 3_600_000);
         let (d, first) = sx.read_position().unwrap();
         assert_eq!(d, day + 1);
         assert_eq!(first, lines_in(&dir, day + 1));
