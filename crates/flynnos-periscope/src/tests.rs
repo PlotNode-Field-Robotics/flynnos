@@ -3657,6 +3657,7 @@ fn a_running_workflow_on_the_commit_keeps_green_pending() {
     );
 }
 
+#[cfg(feature = "service")]
 #[test]
 fn detail_reads_stay_under_the_rate_cap() {
     let cfg = crate::config::Config::parse(
