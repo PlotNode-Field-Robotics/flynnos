@@ -3,6 +3,8 @@
   // is, its meters and devices, a form for every field, and a button that adds
   // photos (on a phone it offers the camera).
   import { tick } from 'svelte';
+  import AssetMeters from './AssetMeters.svelte';
+  import AssetMove from './AssetMove.svelte';
   import AssetSecrets from './AssetSecrets.svelte';
   import { assetWord, TYPE_HINTS, asks, amountOf } from './assets';
   import { assetUpdate, dropped, formOf, rebase, type AssetForm } from './assetEdit';
@@ -48,11 +50,14 @@
     };
   });
 
-  /** Show a message and bring it on screen (a phone's form is longer than the screen). */
+  /**
+   * Show a message and bring it on screen (a phone's form is longer than the
+   * screen). Centred: the page's comment box sticks over the bottom edge.
+   */
   async function say(bad: boolean, text: string) {
     note = { bad, text };
     await tick();
-    said?.scrollIntoView({ block: 'nearest' });
+    said?.scrollIntoView({ block: 'center' });
   }
 
   async function refuse(field: 'name' | 'price' | 'currency', text: string) {
@@ -84,7 +89,9 @@
     if (!form || !opened || busy) return;
     wrong = null;
     if (!form.name.trim()) return refuse('name', 'Give it a name.');
-    if (form.price.trim() && form.price !== opened.form.price) {
+    // a new currency alone rewrites the price too, so it is judged the same way
+    const repriced = form.price !== opened.form.price || form.currency.trim().toUpperCase() !== opened.form.currency;
+    if (form.price.trim() && repriced) {
       if (!/^[A-Za-z]{3}$/.test(form.currency.trim())) return refuse('currency', 'A currency is three letters, like USD.');
       if (!amountOf(form.price, form.currency)) return refuse('price', 'The price is not an amount like 100 or 99.95.');
     }
@@ -119,6 +126,12 @@
     if (both.length === 0) return false;
     await say(true, `Changed both elsewhere and by you: ${both.join(', ')}. Saving keeps yours.`);
     return true;
+  }
+
+  /** After a move or a reading: read the item again and move an open form onto it. */
+  async function changed() {
+    await onchanged();
+    await keepUp();
   }
 
   async function run() {
@@ -213,10 +226,6 @@
         No place yet
       {/if}
     </dd>
-    {#each view.meters as m (m.name)}
-      <dt>{m.name}</dt>
-      <dd>{m.value ?? 'Not read yet'}{m.value != null && m.unit !== 'text' ? ` ${m.unit}` : ''}{m.at ? ` · ${m.at.slice(0, 10)}` : ''}</dd>
-    {/each}
     {#if view.devices.length > 0}
       <dt>Device</dt>
       <dd>
@@ -225,6 +234,8 @@
     {/if}
   </dl>
 
+  <AssetMove {item} ondone={changed} />
+  <AssetMeters {item} ondone={changed} />
   <AssetSecrets {item} onwrong={() => !form && edit()} onconfirmed={async () => {
     await onchanged();
     await keepUp();

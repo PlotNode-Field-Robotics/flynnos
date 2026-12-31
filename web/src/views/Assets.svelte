@@ -5,6 +5,7 @@
   // the last answer marked out of date (RL-16).
   import { onMount, untrack } from 'svelte';
   import AssetQueue from '../lib/AssetQueue.svelte';
+  import AssetForm from '../lib/AssetForm.svelte';
   import { assetWord, getAssets, NO_FILTER, placeName, shownAssets, type AssetFilter, type AssetsResponse } from '../lib/assetList';
   import { blobHref } from '../lib/item';
   import { status } from '../lib/status.svelte';
@@ -13,6 +14,7 @@
   let failed = $state(false);
   let loading = $state(true);
   const filter = $state<AssetFilter>({ ...NO_FILTER });
+  let adding = $state(false);
 
   // the newest answer wins: an older, slower one never overwrites it
   let seq = 0;
@@ -67,13 +69,22 @@
 </script>
 
 <div class="page">
-  <h1>Assets</h1>
+  <div class="head">
+    <h1>Assets</h1>
+    {#if data && !adding}
+      <button class="btn btn-primary" type="button" onclick={() => (adding = true)}>Add asset</button>
+    {/if}
+  </div>
 
   {#if stale}
     <div class="stale" role="alert" data-testid="stale">
       <p>{data ? 'Cannot read the latest. This list is out of date.' : 'Cannot load your assets. Nothing is shown because nothing has been read.'}</p>
       <button class="btn" type="button" onclick={() => void load()} disabled={loading}>Try again</button>
     </div>
+  {/if}
+
+  {#if data && adding}
+    <AssetForm {data} onclose={() => (adding = false)} onsaved={() => void load()} />
   {/if}
 
   {#if !data}
@@ -116,6 +127,11 @@
     {#if data.total > data.assets.length}
       <p class="hint" data-testid="cut">Showing the newest {data.assets.length} of {data.total}. Search and filters cover only those.</p>
     {/if}
+    {#if (data.places_total ?? 0) > data.places.length}
+      <p class="hint" data-testid="places-cut">
+        Only {data.places.length} of {data.places_total} places are listed. The others show as their id and cannot be picked here.
+      </p>
+    {/if}
     <p class="hint" role="status" data-testid="count">
       {rows.length} of {data.total} asset{data.total === 1 ? '' : 's'}
     </p>
@@ -153,6 +169,14 @@
   .page {
     display: flex;
     flex-direction: column;
+    gap: var(--sp-3);
+  }
+
+  .head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
     gap: var(--sp-3);
   }
 

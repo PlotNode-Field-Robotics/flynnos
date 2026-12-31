@@ -582,6 +582,23 @@ where
         ops
     }
 
+    /// An asset the person adds is confirmed as it is made (CLU AS-002, Flynn's
+    /// decision on FT-2012), unless the op says otherwise or carries an import.
+    fn confirm_own_adds(mut ops: Value) -> Value {
+        for op in ops.as_array_mut().into_iter().flatten() {
+            if op["op"] == "create"
+                && op["kind"] == "asset"
+                && let Some(fields) = op.get_mut("fields").and_then(Value::as_object_mut)
+                && !fields.contains_key("import")
+            {
+                fields
+                    .entry("confirm")
+                    .or_insert_with(|| json!("confirmed"));
+            }
+        }
+        ops
+    }
+
     /// The envelope as the signed-in person `writer` on `session`. The name
     /// is `flynn` and the session is the sign-in's own: the same person on
     /// the same session can apply what they planned. The channel is `web`
@@ -590,7 +607,7 @@ where
     fn run_as(&self, writer: &str, session: &str, env: CommandEnvelope) -> CommandReply {
         let me = Principal::web_human(writer, session);
         let tron = &self.core.tron;
-        let ops = self.with_reason(env.ops, env.reason.as_deref());
+        let ops = Self::confirm_own_adds(self.with_reason(env.ops, env.reason.as_deref()));
         let ops = self.keep_other_ids(ops);
         let key = env.idempotency_key;
         // a plan id applies a plan that was checked when it was made
@@ -875,9 +892,10 @@ pub fn start(
             // the work overview (stage 6): one index over the ledger
             .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
             // the asset list (FT-2012)
-            .with_assets(Arc::new(crate::portal_assets::StoreAssets::new(
-                rt.tron.reader(),
-            )))
+            .with_assets(Arc::new(
+                crate::portal_assets::StoreAssets::new(rt.tron.reader())
+                    .with_zone(rt.config.time_zone.clone()),
+            ))
             // checkpoints and open loops per project (stage 6)
             .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
                 rt.tron.reader(),
@@ -1668,6 +1686,40 @@ mod tests {
             assert_eq!(r["assets"][0]["changed"], true, "{r}");
             assert!(!r.to_string().contains("SYNTH-"), "{r}");
         }
+    }
+
+    #[test]
+    fn an_asset_added_in_the_portal_is_confirmed_and_an_agents_is_not() {
+        let t = t("own-add");
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        t.cmds
+            .core
+            .tron
+            .apply_inline(
+                &agent,
+                &json!([{"op": "capture", "subject": "agent first"}]),
+                "key-oa-0001",
+            )
+            .unwrap();
+        let planned = t.run(
+            "plan",
+            json!([{"op": "create", "kind": "asset", "fields": {"name": "Synthetic drill"}}]),
+            "key-oa-0002",
+        );
+        assert_eq!(planned.status, StatusCode::OK, "{}", planned.body);
+        let pid = planned.body["plan_id"].as_str().unwrap().to_owned();
+        let body =
+            json!({"v": 1, "mode": "apply", "plan_id": pid, "idempotency_key": "key-oa-0002"});
+        let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+        let r = t.cmds.run_as("flynn", "portal:s-test-1", env);
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let confirm = t.cmds.core.tron.reader().read(|v, _| {
+            v.items
+                .values()
+                .find(|i| i.kind == "asset")
+                .and_then(|i| i.fields.get("confirm").cloned())
+        });
+        assert_eq!(confirm, Some(json!("confirmed")));
     }
 
     #[test]
