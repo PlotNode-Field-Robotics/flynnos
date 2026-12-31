@@ -1513,4 +1513,61 @@ mod tests {
         t.mark_seen(&flynn, &[(1, Some(4))]).unwrap();
         assert_eq!(cleared(), json!(true));
     }
+
+    /// FT-2022: "Not now" takes a ticket and a question out of the digest and
+    /// out of its count, on the server's own rule.
+    #[test]
+    fn a_ticket_put_off_leaves_the_digest_and_its_count() {
+        let t = Arc::new(
+            Tron::boot(
+                MemStore::new(),
+                flynnos_mcp::default_plugins(&flynnos_platform::HomeZone::default()).unwrap(),
+                TronConfig::default(),
+                Arc::new(ManualClock::new(1_800_000_000_000)),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap(),
+        );
+        let agent = Principal::mcp("desk-a", "desk-a-s1");
+        let run = |ops: Value, key: &str| {
+            let p = t.plan(&agent, &ops, None).unwrap();
+            let done = t.apply(&agent, p.n, key).unwrap();
+            assert!(matches!(done, flynnos_tron::Done::Applied(_)), "{done:?}");
+        };
+        run(
+            json!([{"op":"create","kind":"task","fields":
+                {"subject":"synthetic lamp","status":"waiting","waiting_on":"owner"}}]),
+            "key-off-0001",
+        );
+        run(
+            json!([{"op":"ask","subject":"Which synthetic colour?"}]),
+            "key-off-0002",
+        );
+        let h = home(&t);
+        let waiting = || {
+            let d = h.digest(&DigestQuery::default());
+            let n = &d["needs_flynn"];
+            (
+                n["total"].as_u64().unwrap(),
+                n["rows"].as_array().unwrap().len(),
+            )
+        };
+        assert_eq!(waiting(), (2, 2));
+        run(
+            json!([
+                {"op":"update","id":"FT-1","expected_version":"v:1","set":{"start":"2999-01-01"}},
+                {"op":"update","id":"FT-2","expected_version":"v:1","set":{"start":"2999-01-01"}},
+            ]),
+            "key-off-0003",
+        );
+        assert_eq!(waiting(), (0, 0));
+        run(
+            json!([
+                {"op":"update","id":"FT-1","expected_version":"v:2","unset":["start"]},
+                {"op":"update","id":"FT-2","expected_version":"v:2","unset":["start"]},
+            ]),
+            "key-off-0004",
+        );
+        assert_eq!(waiting(), (2, 2));
+    }
 }

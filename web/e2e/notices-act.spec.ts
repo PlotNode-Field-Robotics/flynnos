@@ -164,3 +164,28 @@ test('a failed write keeps the row and says why', async ({ page }) => {
   await expect(row(page, 'FT-950')).toBeVisible();
   await expect(list(page).getByRole('button', { name: 'Undo FT-950' })).toHaveCount(0);
 });
+
+for (const [status, error] of [
+  [429, 'rate_limited'],
+  [503, 'busy'],
+] as const) {
+  test(`an Undo the server is too busy for (${status}) is offered again, and then works`, async ({ page }) => {
+    const state = newState({ signedIn: true });
+    waiting(state, [TASK]);
+    await openList(page, state);
+    await group(page, 'FT-950').getByRole('button', { name: 'Done' }).click();
+    await expect(list(page)).toContainText('FT-950 handed back.');
+    state.planRefuse = { status, error };
+    const undo = list(page).getByRole('button', { name: 'Undo FT-950' });
+    await undo.click();
+    await expect(list(page).getByRole('alert')).toContainText('was not undone');
+    await expect(undo).toBeVisible();
+    expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
+    const changed = state.items.find((i) => i.id === 'FT-950')!.v;
+    state.planRefuse = null;
+    await undo.click();
+    await expect(undo).toHaveCount(0);
+    await expect.poll(() => state.items.find((i) => i.id === 'FT-950')!.v).not.toBe(changed);
+    expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
+  });
+}
