@@ -393,3 +393,29 @@ fn regression_review_an_asked_question_waits_on_flynn() {
         "{s}"
     );
 }
+
+#[test]
+fn regression_review_an_answered_ticket_no_longer_waits_on_flynn() {
+    let w = world();
+    let id = w.make(
+        "task",
+        json!({"subject": "pick a colour", "status": "waiting", "waiting_on": "owner: green or blue"}),
+    );
+    assert!(!row(&w.get("@status"), "waiting_on_flynn", &id).is_null());
+    let key = w.key();
+    w.door().ok(
+        "comment",
+        json!({"id": id, "body": "Flynn 2027-01-15 09:00: \"green\".", "idempotency_key": key}),
+    );
+    let s = w.get("@status");
+    assert!(row(&s, "waiting_on_flynn", &id).is_null(), "{s}");
+}
+
+#[test]
+fn all_draws_from_the_first_record() {
+    let w = world();
+    built(&w, "shed lamp");
+    let s = w.get("@status/all");
+    assert_eq!(s["from_m"], 0, "{s}");
+    assert!(s.get("left_out").is_none(), "{s}");
+}
