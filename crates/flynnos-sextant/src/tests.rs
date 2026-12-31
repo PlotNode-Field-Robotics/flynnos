@@ -390,6 +390,125 @@ fn mem_store_prune_matches_file_store() {
     assert_eq!(mem.days(), [today - 90, today]);
 }
 
+// ------------------------------------------------------------ archive (FT-1913)
+
+fn open_dir(dir: &std::path::Path, clock: &Arc<ManualClock>, archive: bool) -> Sextant {
+    Sextant::open(
+        Box::new(FileStore::open(dir, clock.clone()).unwrap()),
+        clock.clone(),
+        Arc::new(CounterRng::default()),
+        SextantConfig {
+            archive,
+            ..SextantConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+/// A mint line, so that a replayed day file would show up as a session.
+fn old_day(dir: &std::path::Path, day: i64) -> Vec<u8> {
+    let line = Line::Mint {
+        s: "s-7-abcd".into(),
+        a: "desk-a".into(),
+        d: Door::Ssh,
+        c: "stdio".into(),
+        t: day * MS_PER_DAY,
+        kf: None,
+        gate: false,
+    };
+    // a torn tail too: the file moves as it is
+    let bytes = format!("{}\n{{\"k\":\"r", line.encode()).into_bytes();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(file_name(day)), &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn ft1913_an_expired_day_file_is_archived_unchanged_and_not_replayed() {
+    let dir = tmpdir("archive");
+    let old = day_of(t0()) - 91;
+    let bytes = old_day(&dir, old);
+    let clock = Arc::new(ManualClock::new(t0()));
+    // the first open replays it once, then moves it
+    let first = open_dir(&dir, &clock, true);
+    let kept = dir.join(ARCHIVE_DIR).join(file_name(old));
+    assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+    assert!(!dir.join(file_name(old)).exists());
+    let stats = first.replay_stats();
+    assert_eq!(stats.pruned_files, 1);
+    assert_eq!(stats.archived_files, 1);
+    assert_eq!(stats.archived_bytes, bytes.len() as u64);
+    drop(first);
+    // a restart over the archive: nothing in it is read or removed
+    let again = open_dir(&dir, &clock, true);
+    assert!(again.session("s-7-abcd").is_none());
+    let stats = again.replay_stats();
+    assert_eq!((stats.pruned_files, stats.skipped), (0, 0));
+    assert_eq!(stats.archived_files, 1);
+    assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ft1913_archive_off_deletes_as_before() {
+    let dir = tmpdir("noarchive");
+    let old = day_of(t0()) - 91;
+    old_day(&dir, old);
+    let sx = open_dir(&dir, &Arc::new(ManualClock::new(t0())), false);
+    assert_eq!(sx.replay_stats().pruned_files, 1);
+    assert_eq!(sx.replay_stats().archived_files, 0);
+    assert!(!dir.join(file_name(old)).exists());
+    assert!(!dir.join(ARCHIVE_DIR).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ft1913_the_archive_is_never_written_over() {
+    let dir = tmpdir("clash");
+    let now = t0();
+    let old = day_of(now) - 91;
+    let name = file_name(old);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut fs = FileStore::open(&dir, Arc::new(ManualClock::new(now))).unwrap();
+    for text in ["first\n", "second\n"] {
+        std::fs::write(dir.join(&name), text).unwrap();
+        assert_eq!(fs.archive(now, 90).unwrap(), 1);
+    }
+    let kept = dir.join(ARCHIVE_DIR);
+    assert_eq!(
+        std::fs::read_to_string(kept.join(&name)).unwrap(),
+        "first\n"
+    );
+    let numbered = name.replace(".jsonl", ".1.jsonl");
+    assert_eq!(
+        std::fs::read_to_string(kept.join(numbered)).unwrap(),
+        "second\n"
+    );
+    assert_eq!(fs.archive_totals(), (2, 13));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ft1913_a_session_in_use_and_the_gate_start_outlive_archiving() {
+    let dir = tmpdir("carry");
+    let clock = Arc::new(ManualClock::new(t0()));
+    let sx = open_dir(&dir, &clock, true);
+    let s = sx.mint("desk-a", Door::Ssh, "stdio");
+    sx.record_brief(&s.id, 1, None, None);
+    // in use every 12 hours for 92 days, so its mint day leaves the live set
+    for _ in 0..184 {
+        clock.advance(12 * H);
+        assert!(sx.touch(&s.id, false));
+    }
+    let since = sx.coverage().gate_since_ms;
+    drop(sx);
+    let again = open_dir(&dir, &clock, true);
+    assert_eq!(again.session(&s.id).unwrap().created_ms, t0());
+    assert_eq!(again.coverage().gate_since_ms, since);
+    assert!(again.replay_stats().archived_files >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ------------------------------------------------------------ handles, mint, resolve
 
 #[test]

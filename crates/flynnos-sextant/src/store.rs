@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex};
 
 pub const MS_PER_DAY: i64 = 86_400_000;
 
+/// The folder under the store's own where [`OpStore::archive`] puts expired day
+/// files. It is never replayed and nothing here deletes from it (FT-1913).
+pub const ARCHIVE_DIR: &str = "archive";
+
 // ---------------------------------------------------------------- days
 
 /// UTC day number (days since 1970-01-01) of a millisecond timestamp.
@@ -87,6 +91,12 @@ pub trait OpStore: Send {
     /// Delete day files older than `keep_days` days before `now_ms`'s day.
     /// Returns how many were removed.
     fn prune(&mut self, now_ms: i64, keep_days: u32) -> io::Result<usize>;
+    /// Like [`OpStore::prune`], but keeps the files: each moves, unchanged, to
+    /// the archive, which is never replayed. Returns how many were moved.
+    fn archive(&mut self, now_ms: i64, keep_days: u32) -> io::Result<usize>;
+    /// (files, bytes) in the archive; (0, 0) when there is none or it cannot
+    /// be read.
+    fn archive_totals(&self) -> (u64, u64);
     /// Make everything appended so far durable (day roll, shutdown).
     fn sync(&mut self) -> io::Result<()> {
         Ok(())
@@ -128,6 +138,14 @@ impl FileStore {
             }
         }
         v.sort();
+        Ok(v)
+    }
+
+    /// The day files older than `keep_days` days before `now_ms`'s day.
+    fn expired(&self, now_ms: i64, keep_days: u32) -> io::Result<Vec<(i64, PathBuf)>> {
+        let cutoff = day_of(now_ms) - i64::from(keep_days);
+        let mut v = self.day_files()?;
+        v.retain(|(day, _)| *day < cutoff);
         Ok(v)
     }
 
@@ -195,15 +213,42 @@ impl OpStore for FileStore {
     }
 
     fn prune(&mut self, now_ms: i64, keep_days: u32) -> io::Result<usize> {
-        let cutoff = day_of(now_ms) - i64::from(keep_days);
         let mut n = 0;
-        for (day, path) in self.day_files()? {
-            if day < cutoff {
-                fs::remove_file(path)?;
-                n += 1;
-            }
+        for (_, path) in self.expired(now_ms, keep_days)? {
+            fs::remove_file(path)?;
+            n += 1;
         }
         Ok(n)
+    }
+
+    fn archive(&mut self, now_ms: i64, keep_days: u32) -> io::Result<usize> {
+        let old = self.expired(now_ms, keep_days)?;
+        if old.is_empty() {
+            return Ok(0);
+        }
+        let to = self.dir.join(ARCHIVE_DIR);
+        fs::create_dir_all(&to)?;
+        let mut n = 0;
+        // one file that will not move must not hold back the others
+        let mut failed = None;
+        for (day, path) in old {
+            match free_name(&to, day).and_then(|dest| fs::rename(path, dest)) {
+                Ok(()) => n += 1,
+                Err(e) => failed = Some(e),
+            }
+        }
+        failed.map_or(Ok(n), Err)
+    }
+
+    fn archive_totals(&self) -> (u64, u64) {
+        let Ok(entries) = fs::read_dir(self.dir.join(ARCHIVE_DIR)) else {
+            return (0, 0);
+        };
+        entries
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.len()))
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -214,6 +259,21 @@ impl OpStore for FileStore {
     }
 }
 
+/// A name in `dir` for `day`'s file that nothing has yet: `2026-12-08.jsonl`,
+/// else `2026-12-08.1.jsonl` and so on (a clock set back can write a day twice).
+/// The archive is never written over.
+fn free_name(dir: &Path, day: i64) -> io::Result<PathBuf> {
+    let first = file_name(day);
+    let stem = first.trim_end_matches(".jsonl");
+    let mut path = dir.join(&first);
+    let mut n = 0u32;
+    while path.try_exists()? {
+        n += 1;
+        path = dir.join(format!("{stem}.{n}.jsonl"));
+    }
+    Ok(path)
+}
+
 // ---------------------------------------------------------------- MemOpStore
 
 /// In-memory store for tests. Clones share the same lines, so a "restart" is
@@ -221,6 +281,7 @@ impl OpStore for FileStore {
 #[derive(Clone)]
 pub struct MemOpStore {
     days: Arc<Mutex<BTreeMap<i64, Vec<String>>>>,
+    archived: Arc<Mutex<BTreeMap<i64, Vec<String>>>>,
     clock: Arc<dyn Clock>,
     failing: Arc<AtomicBool>,
 }
@@ -229,6 +290,7 @@ impl MemOpStore {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         MemOpStore {
             days: Arc::default(),
+            archived: Arc::default(),
             clock,
             failing: Arc::default(),
         }
@@ -283,6 +345,25 @@ impl OpStore for MemOpStore {
             g.remove(d);
         }
         Ok(old.len())
+    }
+
+    fn archive(&mut self, now_ms: i64, keep_days: u32) -> io::Result<usize> {
+        let cutoff = day_of(now_ms) - i64::from(keep_days);
+        let mut g = self.lock();
+        let kept = g.split_off(&cutoff);
+        let old = std::mem::replace(&mut *g, kept);
+        let n = old.len();
+        let mut a = self.archived.lock().unwrap_or_else(|e| e.into_inner());
+        for (day, lines) in old {
+            a.entry(day).or_default().extend(lines);
+        }
+        Ok(n)
+    }
+
+    fn archive_totals(&self) -> (u64, u64) {
+        let a = self.archived.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = a.values().flatten().map(|l| l.len() as u64 + 1).sum();
+        (a.len() as u64, bytes)
     }
 }
 

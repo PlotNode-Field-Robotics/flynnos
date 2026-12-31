@@ -26,13 +26,20 @@ const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 #[derive(Clone, Debug)]
 pub struct SextantConfig {
-    /// `[sextant].retention_days`, default 90.
+    /// `[sextant].retention_days`, default 90: how long a day file stays in
+    /// the live set (replayed at start, its sessions kept in memory).
     pub retention_days: u32,
+    /// `[sextant].archive`, default true: an older day file is moved to the
+    /// archive instead of being deleted.
+    pub archive: bool,
 }
 
 impl Default for SextantConfig {
     fn default() -> Self {
-        SextantConfig { retention_days: 90 }
+        SextantConfig {
+            retention_days: 90,
+            archive: true,
+        }
     }
 }
 
@@ -65,7 +72,11 @@ pub struct ReplayStats {
     pub lines: u64,
     pub skipped: u64,
     pub ms: u64,
+    /// Day files that left the live set at start (archived or deleted).
     pub pruned_files: usize,
+    /// What the archive holds, after that.
+    pub archived_files: u64,
+    pub archived_bytes: u64,
 }
 
 /// A copy of the persisted state, for tests and the `@sessions` registry.
@@ -114,6 +125,7 @@ struct Inner {
     last_touch_logged: BTreeMap<String, i64>,
     last_day: i64,
     retention_days: u32,
+    archive: bool,
 }
 
 /// One per TRON holder; share it through an `Arc`.
@@ -375,7 +387,7 @@ impl Inner {
         apply_line(&mut self.st, line);
     }
 
-    /// Day roll and start-up housekeeping: fsync, prune, carry live
+    /// Day roll and start-up housekeeping: fsync, expire old day files, carry live
     /// sessions forward, drop sessions that were never used again.
     fn maintain(&mut self, now: i64, force: bool) -> usize {
         let day = day_of(now);
@@ -386,7 +398,12 @@ impl Inner {
         if self.store.sync().is_err() {
             self.st.degraded = true;
         }
-        let pruned = match self.store.prune(now, self.retention_days) {
+        let expired = if self.archive {
+            self.store.archive(now, self.retention_days)
+        } else {
+            self.store.prune(now, self.retention_days)
+        };
+        let pruned = match expired {
             Ok(n) => n,
             Err(_) => {
                 self.st.degraded = true;
@@ -400,7 +417,7 @@ impl Inner {
     }
 
     /// A session minted before the retention cutoff has lost its mint line
-    /// to the prune. While it is still in use, re-state it (whole-session
+    /// from the live set. While it is still in use, re-state it (whole-session
     /// `n` line, its read log and open retractions) in today's file. All of
     /// these lines are idempotent on replay.
     fn carry_forward(&mut self, now: i64) {
@@ -485,7 +502,7 @@ impl Inner {
         }
     }
 
-    /// The `h` line must outlive the prune: once the day it sits in is past
+    /// The `h` line must stay in the live set: once the day it sits in is past
     /// retention, say it again in today's file (idempotent on replay).
     fn carry_gate_on(&mut self, now: i64) {
         let cutoff = day_of(now) - i64::from(self.retention_days);
@@ -560,11 +577,13 @@ impl Sextant {
             last_touch_logged: BTreeMap::new(),
             last_day: day_of(now),
             retention_days: cfg.retention_days,
+            archive: cfg.archive,
         };
         if inner.st.gate_since.is_none() {
             inner.commit(Line::GateOn { t: now });
         }
         stats.pruned_files = inner.maintain(now, true);
+        (stats.archived_files, stats.archived_bytes) = inner.store.archive_totals();
         stats.ms = started.elapsed().as_millis() as u64;
         Ok(Sextant {
             inner: Mutex::new(inner),
@@ -1094,7 +1113,8 @@ impl Sextant {
         self.lock().store.sync()
     }
 
-    /// Explicit housekeeping (the daemon's daily tick). Returns files pruned.
+    /// Explicit housekeeping (the daemon's daily tick). Returns how many day
+    /// files left the live set.
     pub fn maintain(&self) -> usize {
         let now = self.clock.now_ms();
         self.lock().maintain(now, true)
