@@ -246,7 +246,7 @@ fn ft1913_extras_reach_the_blob_of_every_device_record() {
         limit_s: 5,
         bytes: 1_000,
     };
-    t.device_run(&who, &reach, &machine, command).unwrap();
+    let _ = t.device_run(&who, &reach, &machine, command).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
     let all = phases(&t);
