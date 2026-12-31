@@ -24,6 +24,11 @@
 //! the owner may undo it. CLU judges the inverse ops like any write, so an
 //! agent's undo of a field the owner set needs a `reason` (KR-001).
 //!
+//! An undo never brings a rule, an instruction or a procedure back to
+//! confirmed or live, nor his words of the yes back onto it, unless every
+//! field his confirm covers is what it was when he confirmed it (FT-2026,
+//! [`unconfirmed_return`]).
+//!
 //! Every inverse op pins the item's current version, so a write that lands
 //! between the plan and the apply refuses the undo as a `conflict`: never a
 //! partial undo. Spawned series copies are not voided yet: nothing spawns
@@ -35,8 +40,8 @@
 use crate::principal::Principal;
 use clu::Role;
 use flynnos_items::ids::display;
-use flynnos_items::model::{Event, FieldMap, JournalRec, View};
-use flynnos_items::plan::{Conflict, Planned, Refused};
+use flynnos_items::model::{Event, FieldMap, ItemState, JournalRec, View};
+use flynnos_items::plan::{Conflict, Effect, Planned, Refused};
 use flynnos_items::schema::Problem;
 use flynnos_links::LinkRecord;
 use serde_json::{Map, Value, json};
@@ -44,6 +49,173 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// How long after a write it may be undone: 15 minutes.
 pub const UNDO_WINDOW_MS: i64 = 15 * 60 * 1000;
+
+/// The fields the owner's confirm of a rule covers: a change to one by
+/// anyone else takes the rule back to `proposed`.
+pub const RULE_CONFIRMED: &[&str] = &[
+    "code",
+    "text",
+    "strength",
+    "scope",
+    "decisions",
+    "goes_live",
+    "applies_to",
+];
+/// The same for an instruction.
+pub const INSTRUCTION_CONFIRMED: &[&str] = &["file", "code", "md", "goes_live"];
+/// The same for a procedure.
+pub const PROCEDURE_CONFIRMED: &[&str] = &["name", "version", "files", "digest", "focus_on"];
+
+/// The fields the owner's confirm covers, `None` for a kind he does not
+/// confirm.
+pub fn confirmed_fields(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "rule" => Some(RULE_CONFIRMED),
+        "instruction" => Some(INSTRUCTION_CONFIRMED),
+        "procedure" => Some(PROCEDURE_CONFIRMED),
+        _ => None,
+    }
+}
+
+fn confirmed_state(f: &FieldMap) -> bool {
+    matches!(
+        f.get("state").and_then(Value::as_str),
+        Some("confirmed" | "live")
+    )
+}
+
+/// The ledger position of the owner's last yes on `it`: the newest write,
+/// undos aside, that set `confirmed_hash` or took it to confirmed or live.
+/// 0 when it was made that way.
+fn confirmed_at(view: &View, it: &ItemState) -> u64 {
+    it.history
+        .iter()
+        .rev()
+        .find(|h| {
+            let Event::Patched { set, before, .. } = &h.ev else {
+                return false;
+            };
+            let undo = view
+                .journal
+                .get(&h.meta.rc)
+                .is_some_and(|j| j.blob.get("undoes").is_some());
+            !undo
+                && (set.contains_key("confirmed_hash")
+                    || (confirmed_state(set) && !confirmed_state(before)))
+        })
+        .map_or(0, |h| h.seq)
+}
+
+/// The first write after `seq` that changed `field`, as `(value before it,
+/// the write)`.
+fn first_change<'a>(it: &'a ItemState, seq: u64, field: &str) -> Option<(Option<&'a Value>, u64)> {
+    it.history
+        .iter()
+        .filter(|h| h.seq > seq)
+        .find_map(|h| match &h.ev {
+            Event::Patched { set, unset, before }
+                if set.contains_key(field) || unset.iter().any(|u| u == field) =>
+            {
+                Some((before.get(field), h.meta.rc))
+            }
+            _ => None,
+        })
+}
+
+/// Why a batch that holds an undo may not be written: it would make a record
+/// confirmed or live again, change one that stays so, or put his note or
+/// label back, while a field his confirm covers is not what he confirmed.
+/// Judged on what the whole batch writes, so no second op gets round it.
+pub(crate) fn unconfirmed_return(view: &View, effects: &[Effect]) -> Vec<Problem> {
+    let mut after: BTreeMap<u64, (FieldMap, bool)> = BTreeMap::new();
+    for e in effects {
+        let id = match e {
+            Effect::Patch { id, .. }
+            | Effect::KindChange { id, .. }
+            | Effect::Void { id }
+            | Effect::Unvoid { id } => *id,
+            _ => continue,
+        };
+        let Some(it) = view.items.get(&id) else {
+            continue;
+        };
+        let a = after
+            .entry(id)
+            .or_insert_with(|| (it.fields.clone(), it.voided));
+        match e {
+            Effect::Patch { set, unset, .. } | Effect::KindChange { set, unset, .. } => {
+                a.0.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+                for k in unset {
+                    a.0.remove(k);
+                }
+            }
+            Effect::Void { .. } => a.1 = true,
+            _ => a.1 = false,
+        }
+    }
+    let mut out = Vec::new();
+    for (id, (fields, voided)) in &after {
+        let it = &view.items[id];
+        let Some(covered) = confirmed_fields(&it.kind) else {
+            continue;
+        };
+        let live = !voided && confirmed_state(fields);
+        let was_live = !it.voided && confirmed_state(&it.fields);
+        let returns = live && !was_live;
+        let edits = live && covered.iter().any(|f| fields.get(*f) != it.fields.get(*f));
+        let owned = matches!(
+            fields.get("label").and_then(Value::as_str),
+            Some("owner" | "owner_confirmed")
+        );
+        let words = (fields.contains_key("confirm_note")
+            && !it.fields.contains_key("confirm_note"))
+            || (owned && fields.get("label") != it.fields.get("label"));
+        if !(returns || edits || words) {
+            continue;
+        }
+        let yes = confirmed_at(view, it);
+        let mut changed = Vec::new();
+        let mut later = BTreeSet::new();
+        for f in covered {
+            let first = first_change(it, yes, f);
+            let confirmed = match first {
+                Some((v, _)) => v,
+                None => it.fields.get(*f),
+            };
+            if fields.get(*f) != confirmed {
+                changed.push(*f);
+                later.extend(first.map(|(_, rc)| format!("rc-{rc}")));
+            }
+        }
+        if changed.is_empty() {
+            continue;
+        }
+        let name = display(*id);
+        let since = if later.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = later.into_iter().collect();
+            format!(" (changed in {})", list.join(", "))
+        };
+        out.push(
+            Problem::new(
+                "/ops",
+                "conflict",
+                format!(
+                    "{name}: {} not what was confirmed{since}; undo would put the owner's yes on words he did not confirm, so nothing was undone",
+                    match changed.as_slice() {
+                        [one] => format!("{one} is"),
+                        many => format!("{} are", many.join(", ")),
+                    }
+                ),
+            )
+            .fix(format!(
+                "confirm {name} as it is now, or undo the later edit first and then this one"
+            )),
+        );
+    }
+    out
+}
 
 /// The fused writers' engine records: their writes are not undoable.
 const NOT_UNDOABLE_WRITES: &[&str] = &["claim", "release", "renew", "hold"];

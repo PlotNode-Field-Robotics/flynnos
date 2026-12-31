@@ -5605,6 +5605,9 @@ impl<'a> Sim<'a> {
                 v.clone()
             }
         };
+        if !self.owner && kc.is_none() {
+            self.schema.retract(&ks, &it.fields, &mut merged);
+        }
         let mut changes = Vec::new();
         let mut eff_set = FieldMap::new();
         for (k, v) in &merged {
