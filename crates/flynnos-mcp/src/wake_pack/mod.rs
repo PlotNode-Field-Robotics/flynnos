@@ -869,4 +869,19 @@ mod tests {
         assert_eq!(len(o.get("withdrawn").unwrap()), 1);
         assert!(o.get("over_budget").is_some());
     }
+
+    #[test]
+    fn safety_rules_retractions_and_the_card_survive_the_smallest_budget() {
+        let mut o = pack_of(60);
+        o.push("retractions", rows(3));
+        o.push("retractions_total", json!(3));
+        o.push("rules_scope", json!({"safety": rows(3), "rows": rows(60)}));
+        cut(&mut o, BUDGET_MIN, "s-1-aaaa", None);
+        assert_eq!(o.get("card"), Some(&json!({"work": "CP-1"})));
+        assert_eq!(o.get("rules"), Some(&rows(4)));
+        assert_eq!(o.get("rules_scope").unwrap()["safety"], rows(3));
+        assert_eq!(o.get("retractions"), Some(&rows(3)));
+        assert_eq!(o.get("retractions_total"), Some(&json!(3)));
+        assert!(o.get("cut").is_some(), "{}", o.to_text());
+    }
 }
