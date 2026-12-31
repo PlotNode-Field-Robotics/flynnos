@@ -23,7 +23,7 @@ struct State {
     started: Vec<String>,
     /// Looks and stops sent.
     others: usize,
-    /// Starts that may end.
+    /// Starts that may end, counted from the first: the oldest end first.
     let_go: usize,
     /// The device knows of no job.
     forgot: bool,
@@ -74,16 +74,18 @@ impl Carry for Slow {
         let says = if verb.starts_with("start ") {
             s.running += 1;
             s.most = s.most.max(s.running);
+            // this start's own turn to end: a later start, sent as an
+            // earlier one ends, cannot take it first
+            let mine = s.started.len();
             s.started.push(String::from_utf8_lossy(stdin).into_owned());
             self.changed.notify_all();
-            while s.let_go == 0 {
+            while mine >= s.let_go {
                 let (next, wait) = self.changed.wait_timeout(s, LONG).unwrap();
                 s = next;
                 if wait.timed_out() {
                     break;
                 }
             }
-            s.let_go = s.let_go.saturating_sub(1);
             s.running -= 1;
             "hydrap0id done 0 0 0 0 0\n"
         } else {
@@ -393,4 +395,24 @@ fn ft2016_a_server_that_ends_leaves_the_line_open() {
     r.fake.release(1);
     let v = r.send("uptime");
     assert_eq!(v["state"], "done", "{v}");
+}
+
+#[test]
+fn ft2016_a_stopping_service_waits_for_a_command_the_line_just_picked() {
+    let r = rig(2);
+    let line = &r.core.reach.as_deref().unwrap().line;
+    // a place taken for a job, with no call counted yet: what a command is
+    // between leaving the line and its thread running
+    let Ok(flynnos_devices::line::Entrance::Now(mut place)) = line.enter("DV-1", "s") else {
+        panic!("no place");
+    };
+    place.job(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(hub::close_line(&r.core));
+    assert!(!runtime.block_on(hub::drain(&r.core, Duration::ZERO)));
+    drop(place);
+    assert!(runtime.block_on(hub::drain(&r.core, Duration::ZERO)));
 }

@@ -396,6 +396,11 @@ impl Line {
         self.lock().sending.contains(&no)
     }
 
+    /// Is any job being sent, or picked to be?
+    pub fn busy(&self) -> bool {
+        !self.lock().sending.is_empty()
+    }
+
     /// Take job `no` out of the line. Its work is dropped, not called.
     pub fn cancel(&self, no: u64) -> Cancel {
         let gone = {

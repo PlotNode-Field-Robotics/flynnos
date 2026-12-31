@@ -710,7 +710,9 @@ async fn run_hub(o: &Opts) -> ! {
     let _ = tx.send(Some(Arc::clone(&core)));
     let why = served.await.unwrap_or("failed");
     stop.cancel();
-    // no new calls start now; let the running ones (a write) finish
+    // no new calls start now: write down what still waits for a device, and
+    // let the running ones (a write) finish
+    hub::close_line(&core).await;
     if !hub::drain(&core, hub::DRAIN_CAP).await {
         eprintln!("flynnos-mcp: hub: calls still running after the drain time");
     }
