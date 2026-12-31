@@ -768,13 +768,12 @@ fn set_confirm(ctx: &OpCtx<'_>, op: &Value, to: &str) -> Result<Value, Vec<Probl
     }
     let a = asset_of(ctx, &o)?;
     // the owner's confirm also records the check, so it may be said again:
-    // an agent may have changed the serial or the plate since
+    // an agent may have changed the serial or the plate since. It names the
+    // version too: an unchanged value is no write, and two checks can fall in
+    // one second
     if to == "confirmed" && ctx.who.role() == Role::Owner {
-        return Ok(update(
-            &o,
-            a,
-            json!({"confirm": to, "checked": when_text(ctx.now)}),
-        ));
+        let checked = format!("{} v:{}", when_text(ctx.now), a.version);
+        return Ok(update(&o, a, json!({"confirm": to, "checked": checked})));
     }
     if text(a, "confirm") == Some(to) {
         return Err(vec![Problem::new(

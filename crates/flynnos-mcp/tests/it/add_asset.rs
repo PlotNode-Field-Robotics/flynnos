@@ -233,7 +233,11 @@ fn a_bad_part_is_named_as_sent_and_nothing_is_added() {
     let c = core();
     let missing = format!("blob:sha256:{}", "0".repeat(64));
     for (part, value, at) in [
-        ("photos", json!([missing]), "/ops/0/photos/0/blob"),
+        (
+            "photos",
+            json!([{"blob": missing, "filename": "gone.jpg"}]),
+            "/ops/0/photos/0/blob",
+        ),
         (
             "links",
             json!([{"type": "about", "from": "FT-99"}]),

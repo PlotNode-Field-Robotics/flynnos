@@ -27,7 +27,7 @@ An asset (`AS-n`) is a thing you own and look after: the truck, a charge control
 | `import` | `{source, external_id, seen_at}`: where an importer found it. Set by `import_asset`, and sensitive. |
 | `review` | `{confidence, reason, by, at}`: how sure an assessment was, from 0 to 1. Set by `assess`. |
 | `meter_defs` | Its meters, up to 30, each `{name, unit, kind}`. Add them with `add_meter`. |
-| `checked` | When the owner last confirmed it. A serial, plate or VIN written after that by anyone else waits for him again. Only the owner writes it (rule `AS-012`). |
+| `checked` | When the owner last confirmed it, and the version he saw. A serial, plate or VIN written after that by anyone else waits for him again. Only the owner writes it (rule `AS-012`). |
 | `show_in_ha` | `true` shows it as a device in Home Assistant. Default is off, and only the owner may switch it on (rule `AS-010`). |
 | `plate`, `tire_size` | For a `vehicle` or a `trailer`. `plate` is sensitive. Another type is refused. |
 | `fuel` | For a `vehicle` only |

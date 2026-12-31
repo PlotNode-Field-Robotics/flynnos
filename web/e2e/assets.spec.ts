@@ -118,11 +118,13 @@ test('three assets in a row without leaving the form; only the fields that fit a
   await page.goto('/assets');
   await page.getByRole('button', { name: 'Add asset' }).click();
   const form = page.getByRole('form', { name: 'Add an asset' });
+  // not exact: a select's label holds its options and hint too
+  const type = form.getByLabel('Type');
 
   await expect(form.getByLabel('Licence plate')).toHaveCount(0);
-  await form.getByLabel('Type', { exact: true }).selectOption('vehicle');
+  await type.selectOption('vehicle');
   await expect(form.getByLabel('Licence plate')).toBeVisible();
-  await form.getByLabel('Type', { exact: true }).selectOption('tool');
+  await type.selectOption('tool');
   await expect(form.getByLabel('Licence plate')).toHaveCount(0);
 
   for (const i of [1, 2, 3]) {
@@ -131,7 +133,7 @@ test('three assets in a row without leaving the form; only the fields that fit a
     await form.getByRole('button', { name: 'Save and add another' }).click();
     await expect(form.getByTestId('asset-saved')).toContainText(`AS-${i}`);
     await expect(form.getByLabel('Name', { exact: true })).toHaveValue('');
-    await expect(form.getByLabel('Type', { exact: true })).toHaveValue('tool');
+    await expect(type).toHaveValue('tool');
   }
   expect(sent).toHaveLength(3);
   expect(sent[0]).toEqual([

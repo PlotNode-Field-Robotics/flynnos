@@ -1313,7 +1313,7 @@ mod tests {
         run(&adder, add("Synthetic drill"), "k-who-3");
         run(
             &flynnos_tron::Principal::web_owner("flynn", "portal:s-1", "pk-0001"),
-            json!([{"op":"confirm","id":"AS-2"}]),
+            json!([{"op":"confirm","id":"AS-2","expected_version":"v:1"}]),
             "k-who-4",
         );
         assert_eq!(said("AS-2"), json!({"you": true, "agent": null}));

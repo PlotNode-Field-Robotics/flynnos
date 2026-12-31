@@ -249,7 +249,7 @@ fn a_list_with_anything_but_versioned_confirms_of_assets_is_refused_whole() {
     run(
         &t,
         &agent,
-        json!([{"op":"create","kind":"task","fields":{"title":"Synthetic task"}}]),
+        json!([{"op":"create","kind":"task","fields":{"subject":"Synthetic task"}}]),
         "k-task-1",
     );
     let task = json!({"op":"confirm","id":"FT-1","expected_version":shown(&t, "FT-1")});

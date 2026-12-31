@@ -2840,8 +2840,11 @@ where
                 .find(|o| o.op == name)
                 .and_then(|o| o.kinds.first())
                 .map(|k| (*k).to_owned()),
+            // the handle of an asset `add_asset` named itself is only on the
+            // create it spelled out, so the ops planned so far count too
             (Some(id), _) if id.starts_with('$') => all
                 .iter()
+                .chain(done)
                 .find(|o| o.get("as").and_then(Value::as_str) == Some(id))
                 .and_then(|o| {
                     // an expanding op (add_asset) names no kind: the first
