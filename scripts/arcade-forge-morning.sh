@@ -18,8 +18,9 @@
 #      daily status update is due (STATE_DIR/done-ROUNDID);
 #   5. writes to FlynnOS through the local narrow door, under the agent name
 #      `forge` (never the owner): `flynnos-mcp --agent forge --allow-tools
-#      find,plan,apply --allow-ops create,comment --join`. The door can only
-#      search, create and comment, and only joins the running service;
+#      brief,find,plan,apply --allow-ops create,comment --join`. The door can only
+#      search, create and comment, and only joins the running service. It sends
+#      the session `brief` gave on every call;
 #   6. ONE status update a day, "Forge daily LOCALDATE", made by the first run at or
 #      after FORGE_DAILY_HOUR local time (default 6) and never twice; never one per
 #      round. Its body is a short summary built here (FT-1441): counts, the finds
@@ -219,7 +220,7 @@ case "$("$MCP" --help < /dev/null 2> /dev/null)" in
   *--join-wait*) join+=(--join-wait "$JOIN_WAIT"); RPC_TIMEOUT=$((RPC_TIMEOUT + 10#$JOIN_WAIT)) ;;
 esac
 coproc MCPC { exec "$MCP" --data "$DATA" --agent "$AGENT" --read-only false \
-  --allow-tools find,plan,apply --allow-ops create,comment "${join[@]}" 2> "$work/mcp.err"; }
+  --allow-tools brief,find,plan,apply --allow-ops create,comment "${join[@]}" 2> "$work/mcp.err"; }
 MCP_PID=${MCPC_PID:-}
 rpc_id=0
 REPLY=""
@@ -237,10 +238,26 @@ rpc() { # method params-json; the answer line is left in REPLY
   return 1
 }
 OUT=""
-tool() { # tool-name arguments-json; the structured answer is left in OUT
-  rpc tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name: $n, arguments: $a}')" || return 1
+SESSION="" # the handle the last brief gave, sent on every other call (F-070)
+call_tool() { # tool-name arguments-json; the structured answer is left in OUT
+  rpc tools/call "$(jq -nc --arg n "$1" --argjson a "$2" --arg s "$SESSION" \
+    '{name: $n, arguments: ($a + (if $s == "" then {} else {session: $s} end))}')" || return 1
   OUT=$(jq -c '.result.structuredContent // (.result.content[0].text | fromjson? ) // {}' <<< "$REPLY")
   [ "$(jq -r '(.error != null) or (.result.isError == true)' <<< "$REPLY")" = false ]
+}
+orient() { # brief, keeping the session it gives
+  local s
+  call_tool brief '{}' || return 1
+  s=$(jq -r '.session // empty' <<< "$OUT")
+  [ -z "$s" ] || SESSION=$s
+}
+# Refused as not oriented (nothing was applied): brief once, then the same call again.
+tool() {
+  call_tool "$1" "$2" && return 0
+  [ "$(jq -r '.result.structuredContent.error.code // empty' <<< "$REPLY")" = orient_required ] || return 1
+  journal "$1: orient_required; calling brief again"
+  orient || return 1
+  call_tool "$1" "$2"
 }
 LAST_ERR=""
 # The refusal's problems (path and message), on one short line, from the door's
@@ -289,6 +306,7 @@ write_once() { # idempotency-key ops-json: plan then apply; a refusal's text is 
 rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"flynnos-forge-morning","version":"1"}}' \
   || die "the FlynnOS door did not answer (is flynnosd running? $(safe200 < "$work/mcp.err"))"
 printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"${MCPC[1]}"
+orient || journal "no session from brief; going on without one"
 
 failed=0 made=0 had=0 gone=0 flk=0 su="not due"
 

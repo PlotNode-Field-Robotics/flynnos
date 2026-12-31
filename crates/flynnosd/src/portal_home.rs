@@ -481,7 +481,7 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
             (
                 it.created.t,
                 *n,
-                json!({"id": display(*n), "text": clip(text, MAX_TITLE)}),
+                json!({"id": display(*n), "text": clip_words(text, MAX_TITLE)}),
             )
         })
         .collect();
@@ -624,6 +624,19 @@ where
             "devices": devices_json(&self.up, now),
         })
     }
+}
+
+/// At most `max` characters; a longer text ends at a whole word and says
+/// that there is more.
+fn clip_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head = clip(s, max.saturating_sub(1));
+    let whole = head
+        .rsplit_once(char::is_whitespace)
+        .map_or(&*head, |(a, _)| a);
+    format!("{}…", whole.trim_end())
 }
 
 fn pick(snap: &Value, ptr: &str) -> Value {
@@ -1285,6 +1298,16 @@ mod tests {
         assert_eq!(dropped, 0);
         assert_eq!(out[0]["title"], Value::Null);
         assert!(!json!(out).to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_long_loop_text_ends_at_a_word() {
+        assert_eq!(clip_words("copy the new file", 40), "copy the new file");
+        assert_eq!(
+            clip_words("copy the new tentacle file", 16),
+            "copy the new…"
+        );
+        assert_eq!(clip_words("abcdefghij", 5), "abcd…");
     }
 
     #[test]

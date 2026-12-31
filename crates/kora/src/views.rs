@@ -439,9 +439,16 @@ impl Kora {
                 row
             })
             .collect();
+        // phone notices that are due and could not be sent
+        let undelivered = if ns == LAB {
+            Vec::new()
+        } else {
+            self.phone_owed()
+        };
         json!({"ns": if ns == LAB { LAB } else { REAL }, "open_only": open_only,
             "phone": self.phone_on(),
-               "total": total, "incidents": rows, "provenance": PROVENANCE})
+               "total": total, "incidents": rows, "undelivered": undelivered,
+               "provenance": PROVENANCE})
     }
 
     /// `get @kora` over MCP (FT-1002): read-only, from the same data as the

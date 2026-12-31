@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use kora_core::expect::{FIELD_EXPECTED, PLAYBOOK as EXPECTED_PLAYBOOK};
+use kora_core::expect::{FIELD_EXPECTED, PLAYBOOK as EXPECTED_PLAYBOOK, StateReport};
 use kora_core::hash;
 use kora_core::incident::{DependencyMap, IncidentGrouper, ItemKind};
 use kora_core::planned::Window;
@@ -287,6 +287,8 @@ pub struct Engine {
     repeats: BTreeMap<String, repeats::AppErrors>,
     /// The latest starts of this server.
     starts: Vec<i64>,
+    /// Waking unit on a device to (active since, last report that said so).
+    active_units: BTreeMap<(String, String), (i64, i64)>,
     /// The newest supervisor sample handled, by device ([`supervisor`]).
     sampled: BTreeMap<String, i64>,
     boots: BTreeMap<String, probes::Boot>,
@@ -545,6 +547,7 @@ impl Engine {
             repeats: app_errors,
             starts,
             sampled,
+            active_units: BTreeMap::new(),
             boots,
             net,
             rows,
@@ -669,6 +672,36 @@ impl Engine {
         match self.units_of(device, now_ms) {
             Units::Known(units) => units.contains(crate::phone::WAKING_UNITS[0]),
             _ => true,
+        }
+    }
+
+    /// Has every state report of the last [`crate::phone::LOOP_STEADY_MS`] had this
+    /// waking unit active?
+    pub(crate) fn steady(&self, device: &str, unit: &str, now_ms: i64) -> bool {
+        self.active_units
+            .get(&(device.to_string(), unit.to_string()))
+            .is_some_and(|(since, last)| {
+                now_ms.saturating_sub(*since) >= crate::phone::LOOP_STEADY_MS
+                    && now_ms.saturating_sub(*last) <= crate::phone::LOOP_STEADY_MS
+            })
+    }
+
+    /// Note which waking units a live state report has active.
+    pub(super) fn note_active_units(&mut self, device: &str, report: &StateReport, now_ms: i64) {
+        let Some(items) = report.units.as_ref().and_then(|s| s.items.as_ref()) else {
+            return;
+        };
+        for unit in crate::phone::WAKING_UNITS {
+            let key = (device.to_string(), unit.to_string());
+            if items.iter().any(|u| u == unit) {
+                let (since, last) = self.active_units.entry(key).or_insert((now_ms, now_ms));
+                if now_ms.saturating_sub(*last) > crate::phone::LOOP_STEADY_MS {
+                    *since = now_ms;
+                }
+                *last = now_ms;
+            } else {
+                self.active_units.remove(&key);
+            }
         }
     }
 

@@ -8,13 +8,15 @@
 //! * [`Ha::rest`]: the REST API (automations, scripts and scenes are saved
 //!   there).
 //!
-//! [`lovelace`] changes one card of a dashboard's config (FT-801).
+//! [`lovelace`] changes one card of a dashboard's config (FT-801), and
+//! [`patch`] a few values of an automation, script or scene (FT-336).
 
 #![forbid(unsafe_code)]
 
 mod client;
 pub mod http;
 pub mod lovelace;
+pub mod patch;
 
 pub use client::{
     Failed, Ha, for_record, is_read_rest, is_read_tool, is_read_ws, keep_owner, key_owner,

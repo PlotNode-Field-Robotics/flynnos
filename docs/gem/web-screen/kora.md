@@ -22,6 +22,8 @@ Kora is the watcher of your devices. This page lists the problems she has open, 
 
 - **See all devices.** "All devices" lists each device Kora knows: up or not, its Tentacle version, updates waiting, disk trouble, expected services, other open problems and unexplained errors. "None reported" means Kora holds nothing, not that all is well. Pick a day to see what was wrong then; only the newest 500 problems are searched, and the page says when a day may be incomplete. It only reads.
 
+Phone notices that are due and that Home Assistant did not take are listed at the top until they are sent.
+
 ## Example
 
 Your phone says a box is not answering. You tap it, read "Check its power and network", and press "Snooze 1 day" because you know it is unplugged.

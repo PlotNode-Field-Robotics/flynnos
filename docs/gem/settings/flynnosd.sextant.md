@@ -105,7 +105,7 @@ retention_days = 90
 
 Value: bool, default true: keep the day files that leave the live set in sextant/archive/; false deletes them
 
-Whether the read log is kept for good. With `true` (the default) a day file that leaves the live set is moved, unchanged, to `sextant/archive/` in the data folder. The service never replays it and never deletes it, so it costs disk space only; remove files by hand if you ever want to. A name already there is never written over: the newer file gets a number (`2026-01-01.1.jsonl`). The `sextant open` log line gives `archived_files` and `archived_bytes`. With `false` the file is deleted, as before; files already in the archive stay.
+Whether the read log is kept for good. With `true` (the default) a day file that leaves the live set is moved, unchanged, to `sextant/archive/` in the data folder. The service never replays it and never deletes it, so it costs disk space only; remove files by hand if you ever want to. A name already there is never written over: the newer file gets a number (`2026-01-01.1.jsonl`). The `sextant open` log line gives `archived_files` and `archived_bytes`. With `false` the file is deleted, as before; files already in the archive stay. This setting and `retention_days` are read by flynnosd only: a hub or stdio server that serves a data folder without flynnosd always keeps 90 days live and archives the older files.
 
 ```toml
 [sextant]

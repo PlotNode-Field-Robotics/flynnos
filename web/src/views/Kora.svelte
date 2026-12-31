@@ -78,6 +78,17 @@
   {:else}
     <p class="hint" data-testid="problems-only">This page shows problems only, not how every device is doing.</p>
 
+  {#if data?.undelivered.length}
+    <div class="stale" role="alert" data-testid="undelivered">
+      <p>These phone notices could not be sent yet:</p>
+      <ul>
+        {#each data.undelivered as u (u.incident + u.title)}
+          <li>{u.title}, since {when(u.since_ms)}</li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
   {#if failed}
     <div class="stale" role="alert" data-testid="stale">
       <p>{data ? 'Cannot read the latest. What is below is out of date.' : 'Cannot read Kora. Nothing is shown.'}</p>

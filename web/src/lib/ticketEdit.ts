@@ -115,7 +115,7 @@ export function failText(e: unknown): string {
     if (e.status === 422 || e.code === 'invalid_argument' || e.code === 'refused') {
       // the server's own words, when it gave them (a kind change it cannot make says why)
       if (e.problems.length > 0) {
-        const said = e.problems.map((p) => p.replace(/[.\s]+$/, '')).join('; ');
+        const said = e.problems.map((p) => p.replace(/^[A-Z]{1,4}-\d+:\s*/, '').replace(/[.\s]+$/, '')).join('; ');
         return `The server refused it: ${said}. Nothing was saved.`;
       }
       return 'The server refused that value. Nothing was saved.';
@@ -151,6 +151,11 @@ export const TONE: Record<string, string> = {
   canceled: 'canceled', dropped: 'canceled', skipped: 'canceled', wont_fix: 'canceled',
 };
 
+/** `waiting_on` naming the owner and nothing more. */
+export function isOwner(v: unknown): boolean {
+  return typeof v === 'string' && /^(owner|flynn)$/i.test(v.trim());
+}
+
 /** A field name as a label: `body` reads "Description", `waiting_on` "Waiting on". */
 export function fieldLabel(name: string): string {
   if (name === 'body') return 'Description';
@@ -165,7 +170,7 @@ function changeValue(field: string, v: ItemChange['from'], label?: string | null
   if (typeof v === 'boolean') return v ? 'Yes' : 'No';
   const s = String(v);
   if (field === 'status' || field === 'priority' || field === 'kind') return codeWord(s);
-  if (field === 'waiting_on' && s === 'owner') return 'you';
+  if (field === 'waiting_on' && isOwner(s)) return 'you';
   return s;
 }
 

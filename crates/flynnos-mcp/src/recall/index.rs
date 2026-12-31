@@ -24,7 +24,7 @@
 use super::text::{self, Section};
 use super::words::{Counts, Lexicon};
 use flynnos_items::ids::{display, make_id};
-use flynnos_items::model::{Event, ItemState, Meta, View, id_of_ref};
+use flynnos_items::model::{Event, HIDDEN_KINDS, ItemState, Meta, View, id_of_ref};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -324,10 +324,10 @@ fn class_of(kind: &str) -> Option<Class> {
     })
 }
 
-/// Kinds whose comments are never indexed: people (RL-53) and Flynn's
-/// own marks.
-fn private_kind(kind: &str) -> bool {
-    matches!(kind, "person" | "mark")
+/// Kinds recall never reads, their comments included: people (RL-53) and
+/// Flynn's own marks. The search and the day view both ask here.
+pub(super) fn private_kind(kind: &str) -> bool {
+    HIDDEN_KINDS.contains(&kind)
 }
 
 fn state_of(it: &ItemState, class: Class) -> &'static str {

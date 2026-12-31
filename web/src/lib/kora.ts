@@ -37,6 +37,13 @@ export interface WouldHave {
   score?: { verdict: string; who: 'flynn' | 'agent' } | null;
 }
 
+/** A notice that was due and could not be sent. */
+export interface Undelivered {
+  incident: string;
+  title: string;
+  since_ms: number;
+}
+
 interface Health {
   devices: { device: string; name: string | null }[];
 }
@@ -50,13 +57,14 @@ export interface Kora {
   /** The alerts chosen for the person to check, and how many are no longer kept. */
   forYou: WouldHave[];
   forYouGone: number;
+  undelivered: Undelivered[];
 }
 
 export async function getKora(): Promise<Kora> {
   // the open ones by themselves, so that old open ones are never pushed out
   // by newer closed ones; the others for a link to a problem that is over
   const [open, recent, health, alerts, chosen] = await Promise.all([
-    getJson<{ incidents: Incident[]; phone: boolean }>('/kora/incidents?open=1&limit=500'),
+    getJson<{ incidents: Incident[]; phone: boolean; undelivered?: Undelivered[] }>('/kora/incidents?open=1&limit=500'),
     getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
     getJson<Health>('/kora/health'),
     getJson<{ would_haves?: WouldHave[] }>('/kora/would-haves?limit=500'),
@@ -71,6 +79,7 @@ export async function getKora(): Promise<Kora> {
     incidents,
     names,
     phone: open.phone,
+    undelivered: open.undelivered ?? [],
     alerts: alerts.would_haves ?? [],
     forYou,
     forYouGone: Math.max(0, (chosen.chosen ?? 0) - forYou.length),

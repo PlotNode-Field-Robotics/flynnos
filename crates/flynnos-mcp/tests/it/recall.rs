@@ -7,7 +7,7 @@ use disc_store_file::MemStore;
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core};
 use flynnos_platform::HomeZone;
-use flynnos_tron::{Tron, TronConfig};
+use flynnos_tron::{Done, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -287,7 +287,7 @@ fn budget_limit_cursor_and_later_intents() {
     );
     assert_eq!(out["coverage"]["truncated"], true);
     // intents not built yet answer as general, and say so
-    let out = r.recall(json!({"query": "TABLE", "intent": "timeline"}));
+    let out = r.recall(json!({"query": "TABLE", "intent": "precedent"}));
     assert_eq!(out["intent"], "general");
     assert!(out["note"].as_str().unwrap().contains("not built yet"));
     // bad input names the argument
@@ -392,4 +392,122 @@ fn a_word_only_in_one_note_finds_that_note_first_with_its_author() {
     let out = r.ok("recall", json!({"query": "quillback hinges"}));
     assert_eq!(out["hits"][0]["ref"], json!(nt), "{out}");
     assert_eq!(out["hits"][0]["state"], "archived", "{out}");
+}
+
+/// FT-2023: a day in order, read-only: the decision record, his words from a
+/// comment, the update, and the tickets closed and opened.
+#[test]
+fn a_timeline_is_a_day_in_order() {
+    let r = rig();
+    let day = HomeZone::default().date(1_796_472_000_000);
+    let ticket = r.create(
+        "task",
+        json!({"subject": "Synthetic lamp", "tags": ["x", "y"]}),
+    );
+    r.write(json!({"op": "comment", "id": ticket,
+        "body": format!("Flynn {day} 09:00: \"make it blue\"")}));
+    r.create(
+        "status_update",
+        json!({"title": "Lamp day", "body": "synthetic"}),
+    );
+    r.create(
+        "decision",
+        json!({"title": "Lamps are blue", "status": "decided", "decided_at": day,
+            "words": "blue please", "words_label": "relayed"}),
+    );
+    r.write(json!({"op": "close", "id": ticket, "expected_version": "v:1"}));
+    let types = |v: &Value| -> Vec<String> {
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let asked = json!({"query": "day", "intent": "timeline", "since": day, "until": day});
+    let out = r.recall(asked);
+    assert_eq!(
+        types(&out),
+        ["decision", "said", "update", "closed", "opened"],
+        "{out}"
+    );
+    assert_eq!(out["entries"][1]["source"], "from a comment");
+    assert_eq!(out["entries"][1]["text"], "\"make it blue\"");
+    // every word of another query must be in an entry
+    let out = r.recall(json!({"query": "lamp day", "intent": "timeline", "until": day}));
+    assert_eq!(types(&out), ["update"], "{out}");
+    // the rest of a cut answer is behind the cursor
+    let out = r.recall(json!({"query": "day", "intent": "timeline", "until": day, "limit": 2}));
+    assert_eq!(out["next_cursor"], "rc:2");
+}
+
+/// FT-2023: one part across updates, and an update with no such heading is
+/// said to have none.
+#[test]
+fn a_timeline_gives_one_part_of_each_update() {
+    let r = rig();
+    let day = HomeZone::default().date(1_796_472_000_000);
+    r.create(
+        "status_update",
+        json!({"title": "one", "body": "**Blocked**\n- the lamp\n**Next**\n- paint"}),
+    );
+    r.create(
+        "status_update",
+        json!({"title": "two", "body": "nothing to head"}),
+    );
+    let out = r.recall(json!({"query": "part:blocked", "intent": "timeline", "until": day}));
+    assert_eq!(
+        out["part"],
+        json!({"name": "blocked", "updates": 2, "had": 1})
+    );
+    assert_eq!(out["entries"][0]["text"], "- the lamp");
+    assert_eq!(out["entries"][1]["had"], false, "{out}");
+    let (_, err) = r.call(
+        "recall",
+        json!({"query": "part:blockd", "intent": "timeline"}),
+    );
+    assert!(err);
+}
+
+/// FT-2023: the day view hides what the rest of recall hides: a comment on a
+/// person (RL-53) or on a mark gives no entry, whatever its shape. A batched
+/// comment op refuses such a record; the one-comment door does not, so such
+/// comments can exist.
+#[test]
+fn regression_2023_a_timeline_shows_no_comment_of_a_person_or_mark() {
+    let r = rig();
+    let day = HomeZone::default().date(1_796_472_000_000);
+    let quote = format!("Flynn {day} 09:00: \"synthetic words\"");
+    let pe = r.create("person", json!({"full_name": "Synthetic Person"}));
+    r.ok(
+        "comment",
+        json!({"id": pe, "body": quote, "idempotency_key": "k-recall-person"}),
+    );
+    let merged = r.core.call(
+        "comment",
+        json!({"id": pe, "body": "merged in a synthetic change",
+            "idempotency_key": "k-recall-merged"})
+        .as_object()
+        .cloned(),
+        &common::agent("periscope"),
+    );
+    assert!(!merged.is_error.unwrap_or(false), "{merged:?}");
+    // a mark is Flynn's to write, and so is a comment on it
+    let flynn = Principal::web_human("flynn", "portal:s-test-1");
+    let ops = json!([{"op": "create", "kind": "mark", "fields": {
+        "target": "gem:item-kind/bug", "style": "yellow", "quote": "synthetic"}}]);
+    let made = r.core.tron.apply_inline(&flynn, &ops, "k-recall-mark-1");
+    assert!(matches!(made, Ok(Done::Applied(_))), "{ops}");
+    let mark = r.core.tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .find(|i| i.kind == "mark")
+            .map(|i| i.id)
+            .unwrap()
+    });
+    let said = r.core.tron.comment(&flynn, mark, &quote, "k-recall-mark-2");
+    assert!(matches!(said, Ok(Done::Applied(_))));
+    let out = r.recall(json!({"query": "day", "intent": "timeline", "until": day}));
+    assert_eq!(out["counts"], json!({}), "{out}");
+    assert_eq!(out["entries"], json!([]), "{out}");
 }
