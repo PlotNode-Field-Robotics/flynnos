@@ -63,3 +63,44 @@ test('only ticked, shown assets are sent and left out ones are named', async ({ 
   ]);
   await expect(queue).not.toContainText('SYNTH');
 });
+
+const passkey = () => {
+  const bytes = () => new Uint8Array([1, 2, 3, 4]).buffer;
+  const response = Object.create(AuthenticatorAssertionResponse.prototype);
+  for (const k of ['authenticatorData', 'clientDataJSON', 'signature']) Object.defineProperty(response, k, { value: bytes() });
+  const cred = Object.create(PublicKeyCredential.prototype);
+  Object.defineProperty(cred, 'rawId', { value: bytes() });
+  Object.defineProperty(cred, 'response', { value: response });
+  // the first touch (to show) works, the second (to confirm) is cancelled
+  let touches = 0;
+  Object.defineProperty(navigator.credentials, 'get', {
+    value: () => (++touches === 1 ? Promise.resolve(cred) : Promise.reject(new DOMException('cancelled', 'NotAllowedError'))),
+    configurable: true,
+  });
+};
+
+test('a cancelled touch says that the corrections were saved', async ({ page }) => {
+  await page.addInitScript(passkey);
+  await openShell(page, '/');
+  await page.route('**/api/v1/assets', (r) =>
+    r.fulfill({ json: { total: 1, assets: [row(1)], places: [], types: ['tool'], lifecycles: ['in_service'], place_types: [] } }),
+  );
+  await page.route('**/api/v1/owner/reveal/begin', (r) => r.fulfill({ json: { step_up: stepUp } }));
+  await page.route('**/api/v1/owner/reveal/finish', (r) =>
+    r.fulfill({ json: { ok: true, assets: [{ id: 'AS-1', version: 'v:1', serial: 'SYNTH-1', plate: null, vin: null }] } }),
+  );
+  await page.route('**/api/v1/command', (r) => {
+    const { mode } = r.request().postDataJSON() as { mode: string };
+    return r.fulfill({ json: mode === 'plan' ? { ok: true, plan_id: 'pl-9', preview: [], warnings: [] } : { ok: true, receipt: 'rc-9' } });
+  });
+  // the asset as it is right after the correction
+  await page.route('**/api/v1/items/AS-1*', (r) => r.fulfill({ json: { id: 'AS-1', kind: 'asset', v: 'v:2' } }));
+  await page.route('**/api/v1/owner/begin', (r) => r.fulfill({ json: { ok: true, plan_id: 'pl-1', preview: [], step_up: stepUp } }));
+  await page.goto('/assets');
+  const queue = page.getByRole('region', { name: 'Waiting for your confirm' });
+  await queue.getByRole('button', { name: 'Show serial, plate and VIN' }).click();
+  await queue.getByRole('button', { name: 'This is wrong' }).click();
+  await queue.getByLabel('Right serial number').fill('SYNTH-RIGHT');
+  await queue.getByRole('button', { name: 'Confirm 1' }).click();
+  await expect(queue.getByRole('alert')).toContainText('corrections to AS-1 were saved');
+});

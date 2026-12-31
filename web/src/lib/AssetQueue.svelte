@@ -45,9 +45,14 @@
     fixes = {};
   }
 
+  // how often the page was hidden: values asked for before that are dropped
+  let hides = 0;
+
   $effect(() => {
     const hide = () => {
-      if (document.visibilityState === 'hidden') clear();
+      if (document.visibilityState !== 'hidden') return;
+      hides += 1;
+      clear();
     };
     document.addEventListener('visibilitychange', hide);
     return () => document.removeEventListener('visibilitychange', hide);
@@ -59,8 +64,10 @@
     error = note = '';
     clear();
     const asked = batch.flatMap((a) => (a.v ? [{ id: a.id, version: a.v }] : []));
+    const at = hides;
     try {
       const got = await reveal(asked);
+      if (hides !== at || document.visibilityState === 'hidden') return;
       const next: Record<string, Seen> = {};
       const moved: string[] = [];
       for (const row of got) {
@@ -103,8 +110,9 @@
    * right after that edit: if anything else changed too, the asset is left for
    * another look.
    */
-  async function corrected(id: string, v: string, set: Record<string, string>): Promise<string | null> {
+  async function corrected(id: string, v: string, set: Record<string, string>, saved: string[]): Promise<string | null> {
     await saveOp({ op: 'update', id, expected_version: v, set }, 'corrected on the assets list');
+    saved.push(id);
     const now = (await getItem(id)).v;
     return now === `v:${Number(v.slice(2)) + 1}` ? now : null;
   }
@@ -119,19 +127,22 @@
       return s ? [{ id: a.id, v: s.v, set: fixes[a.id] ? typed(fixes[a.id]!, s.row) : null }] : [];
     });
     const out: string[] = [];
+    // corrections are saved before the touch and stay saved without it
+    const saved: string[] = [];
+    const kept = () => (saved.length > 0 ? ` Your corrections to ${saved.join(', ')} were saved; they still wait for your confirm.` : '');
     try {
       const send: { id: string; version: string }[] = [];
       for (const p of picked) {
         if (!p.set) send.push({ id: p.id, version: p.v });
         else {
           // "this is wrong" with nothing typed is never a confirm
-          const version = Object.keys(p.set).length > 0 ? await corrected(p.id, p.v, p.set) : null;
+          const version = Object.keys(p.set).length > 0 ? await corrected(p.id, p.v, p.set, saved) : null;
           if (version) send.push({ id: p.id, version });
           else out.push(p.id);
         }
       }
       if (send.length === 0) {
-        note = `Nothing was confirmed. Look again at ${out.join(', ')}. A wrong value needs a new one typed over it.`;
+        note = `Nothing was confirmed. Look again at ${out.join(', ')}. A wrong value needs a new one typed over it.` + kept();
         return;
       }
       await confirmAssets(send, 'confirmed on the assets list', (dropped) => {
@@ -141,11 +152,11 @@
       note = `Confirmed ${picked.length - out.length}.` + (out.length > 0 ? ` Left out: ${out.join(', ')}. Look at them again.` : '');
       clear();
     } catch (err) {
-      if (err instanceof DOMException) error = 'The passkey check did not finish, so nothing was confirmed.';
+      if (err instanceof DOMException) error = 'The passkey check did not finish, so nothing was confirmed.' + kept();
       else if ((err as { status?: number }).status === 409) {
-        error = 'Something changed after your check, so nothing was confirmed. Look again.';
+        error = 'Something changed after your check, so nothing was confirmed. Look again.' + kept();
         clear();
-      } else error = failText(err);
+      } else error = failText(err) + kept();
     } finally {
       busy = false;
       await onchanged();

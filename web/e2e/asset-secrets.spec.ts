@@ -65,3 +65,51 @@ test('hidden values show only after the passkey check and go when hidden', async
   await panel.getByRole('button', { name: 'Hide' }).click();
   await expect(panel).not.toContainText('SYNTH');
 });
+
+test('values that arrive while the page is hidden are dropped', async ({ page }) => {
+  await page.addInitScript(() => {
+    const bytes = () => new Uint8Array([1, 2, 3, 4]).buffer;
+    const response = Object.create(AuthenticatorAssertionResponse.prototype);
+    for (const k of ['authenticatorData', 'clientDataJSON', 'signature']) Object.defineProperty(response, k, { value: bytes() });
+    const cred = Object.create(PublicKeyCredential.prototype);
+    Object.defineProperty(cred, 'rawId', { value: bytes() });
+    Object.defineProperty(cred, 'response', { value: response });
+    Object.defineProperty(navigator.credentials, 'get', { value: () => Promise.resolve(cred), configurable: true });
+  });
+  const detail = structuredClone(newState().detail) as Record<string, unknown>;
+  detail['AS-1'] = {
+    id: 'AS-1',
+    kind: 'asset',
+    v: 'v:3',
+    title: 'Synthetic truck',
+    created: 1_760_000_000_000,
+    updated: 1_760_000_000_000,
+    closed: null,
+    provenance: { by: 'desk-a', prov: 'agent' },
+    fields: [{ name: 'name', type: 'text', value: 'Synthetic truck', prov: 'agent' }],
+    parent: null,
+    children: [],
+    links: [],
+    link_choices: [],
+    attachments: [],
+    history: [],
+    asset: { meters: [], location: null, log: [], devices: [], waiting: false, unchecked: [] },
+  };
+  await openShell(page, '/', { detail } as never);
+  await page.route('**/api/v1/owner/reveal/begin', (r) =>
+    r.fulfill({ json: { step_up: { challenge_id: 'ch-1', publicKey: { challenge: 'AAAA', rpId: 'localhost', userVerification: 'required', allowCredentials: [] } } } }),
+  );
+  await page.route('**/api/v1/owner/reveal/finish', async (r) => {
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await r.fulfill({ json: { ok: true, assets: [{ id: 'AS-1', version: 'v:3', serial: 'SYNTH-SERIAL-1', plate: null, vin: null }] } });
+  });
+  await page.goto('/i/AS-1');
+  const panel = page.getByTestId('asset-secrets');
+  const button = panel.getByRole('button', { name: 'Show serial, plate and VIN' });
+  await button.click();
+  await expect(button).toBeEnabled();
+  await expect(panel).not.toContainText('SYNTH');
+});

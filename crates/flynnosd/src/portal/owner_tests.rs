@@ -186,6 +186,13 @@ fn guessed(t: &Rig, ext: &str) -> String {
     id
 }
 
+/// A confirm of `id` at the version it is at now.
+fn confirm_op(t: &Rig, id: &str) -> Value {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    let version = t.cmds.core.tron.reader().read(|v, _| v.items[&n].version);
+    json!({"op":"confirm","id":id,"expected_version":format!("v:{version}")})
+}
+
 fn confirm_of(t: &Rig, id: &str) -> Value {
     let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
     t.cmds
@@ -203,7 +210,7 @@ fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
     let human = t.cmds.run_as(
         "flynn",
         &format!("portal:{}", t.me.session_id()),
-        t.env(json!([{"op":"confirm","id":id}])),
+        t.env(json!([confirm_op(&t, &id)])),
     );
     assert_eq!(
         human.status,
@@ -214,11 +221,7 @@ fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
 
     let planned = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":id}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &id)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
     assert_eq!(
@@ -265,11 +268,7 @@ fn a_step_up_applies_when_the_sign_in_clock_is_ahead_of_the_wall_clock() {
     let id = guessed(&t, "cl-1");
     let planned = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":id}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &id)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
     // the wall clock (TRON's) jumped a day ahead and was put right, so the
@@ -305,19 +304,11 @@ fn a_step_up_for_one_plan_does_not_apply_another_and_is_not_kept() {
     let b = guessed(&t, "cl-2");
     let pa = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":a}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &a)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     let pb = t
         .cmds
-        .owner_plan(
-            &t.stamp(),
-            &t.cred(),
-            t.env(json!([{"op":"confirm","id":b}])),
-        )
+        .owner_plan(&t.stamp(), &t.cred(), t.env(json!([confirm_op(&t, &b)])))
         .unwrap_or_else(|r| panic!("{}", r.body));
     assert_ne!(pa.action, pb.action);
     let proof = t.step_up(&pa.action);

@@ -970,7 +970,28 @@ fn asset_of(schema: &dyn Schema, v: &View, it: &ItemState, now: i64) -> Value {
         "devices": devices,
         "waiting": flynnos_assets::computed::waits_for_owner(v, it),
         "unchecked": flynnos_assets::computed::unchecked(v, it),
+        "confirmed": confirmed_by(v, it),
     })
+}
+
+/// Who confirmed an asset (FT-2012): `you` when Flynn did (a passkey check, or
+/// his own add in the Portal), else the name of the agent that wrote it under
+/// AS-002. `None` while it is not confirmed.
+fn confirmed_by(v: &View, it: &ItemState) -> Option<Value> {
+    if it.fields.get("confirm").and_then(Value::as_str) != Some("confirmed") {
+        return None;
+    }
+    let last = |ptr: &str| {
+        it.history
+            .iter()
+            .rev()
+            .find(|h| h.ev.changed().iter().any(|p| p == ptr))
+    };
+    let confirm = last("/fields/confirm")?;
+    // only he writes `checked`, so a check no older than the confirm is his
+    let you = last("/fields/checked").is_some_and(|c| c.seq >= confirm.seq)
+        || flynnos_tron::clu::set_by_owner(v, it.id, "confirm");
+    Some(json!({"you": you, "agent": (!you).then_some(&confirm.meta.agent)}))
 }
 
 /// The page's JSON for item `n`, or `None` when the page must say not found.

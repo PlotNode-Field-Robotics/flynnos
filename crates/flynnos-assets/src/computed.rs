@@ -359,7 +359,7 @@ pub fn location(rs: &AssetReadings<'_>, off: &OffsetFn) -> Option<Value> {
 
 /// The identity values of an asset that the owner has not confirmed: each of
 /// serial, plate and VIN that is set, was last written by someone other than
-/// him (a passkey, or his own typing in the Portal), and has not been checked
+/// him (the owner role, or a person on the web), and has not been checked
 /// since. Nothing of the values is kept or compared: only the order of writes.
 pub fn unchecked(view: &View, it: &ItemState) -> Vec<&'static str> {
     let wrote = |ptr: &str| {
@@ -369,14 +369,6 @@ pub fn unchecked(view: &View, it: &ItemState) -> Vec<&'static str> {
             .find(|h| h.ev.changed().iter().any(|p| p == ptr))
     };
     let checked = wrote("/fields/checked").map(|h| h.seq);
-    let by_owner = |meta: &flynnos_items::model::Meta| {
-        let role = view
-            .journal
-            .get(&meta.rc)
-            .and_then(|j| j.blob.get("role"))
-            .and_then(Value::as_str);
-        role == Some("owner") || (role == Some("human") && meta.session.starts_with("portal:"))
-    };
     let vin = it.fields.get("external_ids").and_then(|e| e.get("vin"));
     [
         ("serial", "serial", it.fields.get("serial")),
@@ -387,7 +379,10 @@ pub fn unchecked(view: &View, it: &ItemState) -> Vec<&'static str> {
     .filter(|(_, field, value)| {
         value.is_some()
             && wrote(&format!("/fields/{field}"))
-                .is_some_and(|w| !by_owner(&w.meta) && checked.is_none_or(|c| c < w.seq))
+                .is_some_and(|w| checked.is_none_or(|c| c < w.seq))
+            // an undo of his is not his typing: what it put back is still
+            // whoever's wrote it (`set_by_owner`)
+            && !flynnos_tron::clu::set_by_owner(view, it.id, field)
     })
     .map(|(name, ..)| name)
     .collect()

@@ -333,3 +333,15 @@ test('a new place typed with the name of a known one moves there instead', async
   await expect(move.getByRole('status')).toHaveText('Moved to Synthetic PL-1.');
   expect(sent).toEqual([{ op: 'locate', asset: 'AS-1', place: 'PL-1' }]);
 });
+
+test('the page says whether you or an agent confirmed it', async ({ page }) => {
+  const { state, panel } = await openAsset(page);
+  await expect(panel.getByTestId('asset-confirmed-by')).toHaveCount(0);
+  const asset = (state.detail as Record<string, { asset: Record<string, unknown> }>)['AS-1']!;
+  asset.asset.confirmed = { you: false, agent: 'desk-b' };
+  await page.reload();
+  await expect(panel.getByTestId('asset-confirmed-by')).toHaveText('Confirmed by an agent (desk-b), not by you.');
+  asset.asset.confirmed = { you: true, agent: null };
+  await page.reload();
+  await expect(panel.getByTestId('asset-confirmed-by')).toHaveText('Confirmed by you.');
+});

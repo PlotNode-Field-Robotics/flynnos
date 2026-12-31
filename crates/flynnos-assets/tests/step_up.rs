@@ -89,7 +89,7 @@ fn a_fresh_passkey_confirms_a_guess_as_the_owner_on_the_web() {
     let rc = run(
         &t,
         &me,
-        json!([{"op":"confirm","id":id,"reason":"Seen it myself"}]),
+        json!([{"op":"confirm","id":id,"expected_version":shown(&t, &id),"reason":"Seen it myself"}]),
         "k-confirm-1",
     );
     assert_eq!(confirm_state(&t, &id), json!("confirmed"));
@@ -309,4 +309,42 @@ fn one_asset_changed_after_the_check_refuses_the_whole_list() {
     let r = t.plan(&me, &list, None).unwrap_err();
     assert_eq!(r.problems[0].code, "conflict", "{r:?}");
     assert_eq!(r.problems[0].path, "/ops/1/expected_version");
+}
+
+/// FT-2012: a step-up confirm names the version that was shown.
+#[test]
+fn a_step_up_confirm_without_a_version_is_refused() {
+    let t = boot();
+    waiting_assets(&t, 1);
+    let ops = json!([{"op":"confirm","id":"AS-1"}]);
+    let r = t.plan(&owner(), &ops, None).unwrap_err();
+    assert_eq!(r.problems[0].code, "not_permitted", "{r:?}");
+    assert!(t.apply_inline(&owner(), &ops, "k-no-version").is_err());
+    assert_eq!(still_waiting(&t), 1);
+}
+
+/// FT-2012: Flynn undoing an agent's second serial puts the agent's first one
+/// back; he never checked it, so it still waits.
+#[test]
+fn an_undo_by_the_owner_does_not_make_an_agents_serial_his() {
+    let t = boot();
+    waiting_assets(&t, 1);
+    let rc = run(
+        &t,
+        &Principal::mcp("claude", "s1"),
+        json!([{"op":"update","id":"AS-1","expected_version":shown(&t, "AS-1"),"set":{"serial":"SYNTH-SECOND"}}]),
+        "k-second-1",
+    );
+    run(
+        &t,
+        &owner(),
+        json!([{"op":"undo","receipt":format!("rc-{rc}")}]),
+        "k-undo-1",
+    );
+    assert_eq!(still_waiting(&t), 1);
+    t.reader().read(|v, _| {
+        let it = v.items.values().find(|i| i.kind == "asset").unwrap();
+        assert_eq!(it.fields["serial"], json!("SYNTH-1"));
+        assert_eq!(flynnos_assets::computed::unchecked(v, it), vec!["serial"]);
+    });
 }

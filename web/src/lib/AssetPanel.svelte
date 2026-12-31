@@ -234,6 +234,12 @@
     {/if}
   </dl>
 
+  {#if view.confirmed}
+    <p data-testid="asset-confirmed-by">
+      {view.confirmed.you ? 'Confirmed by you.' : `Confirmed by an agent (${view.confirmed.agent}), not by you.`}
+    </p>
+  {/if}
+
   <AssetMove {item} ondone={changed} />
   <AssetMeters {item} ondone={changed} />
   <AssetSecrets {item} onwrong={() => !form && edit()} onconfirmed={async () => {

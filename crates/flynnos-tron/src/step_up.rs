@@ -11,7 +11,7 @@
 //!
 //! | op | shape | what it is |
 //! |---|---|---|
-//! | `confirm` | `{"op":"confirm","id":"AS-n"}` (+ `expected_version`, `reason`) | confirm an asset, whatever its assessment (CLU AS-002 lets the owner); with `expected_version`, only as it was shown (FT-2012) |
+//! | `confirm` | `{"op":"confirm","id":"AS-n","expected_version":"v:1"}` (+ `reason`) | confirm an asset, whatever its assessment (CLU AS-002 lets the owner); with `expected_version`, only as it was shown (FT-2012) |
 //! | `undo` | `{"op":"undo","receipt":"rc-n"}` (+ `reason`) | undo a change an agent made (the receipt's stamped role is `agent`), inside the usual undo window |
 //! | `add_category` | `{"op":"add_category","code":"home","label":"Home"}` (+ `reason`) | add a top-level ticket category (an area); CLU TK-010 lets only the owner (FT-685) |
 //! | `archive_category` | `{"op":"archive_category","code":"home"}` (+ `reason`) | hide an area, and with it its live sub-categories (TK-014) |
@@ -96,19 +96,11 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
     if name == "update" {
         return pin_target(o);
     }
-    // a confirm may name the version that was shown (FT-2012)
-    if name == "confirm" && o.contains_key("expected_version") {
-        let extra = o
-            .keys()
-            .any(|k| !matches!(k.as_str(), "op" | "id" | "expected_version" | "reason"));
-        let text = |k: &str| Some(o.get(k)?.as_str()?.to_owned());
-        return match extra {
-            true => None,
-            false => Some(("confirm", vec![text("id")?, text("expected_version")?])),
-        };
-    }
     let (op, keys): (_, &[&str]) = match name {
-        "confirm" => ("confirm", &["id"]),
+        // the version that was shown is part of what is approved: without it
+        // a change between the prompt and the finish would be confirmed too
+        // (FT-2012)
+        "confirm" => ("confirm", &["id", "expected_version"]),
         "undo" => ("undo", &["receipt"]),
         "add_category" => ("add_category", &["code", "label"]),
         "archive_category" => ("archive_category", &["code"]),
@@ -340,7 +332,7 @@ pub(crate) fn check(
             problems.push(not_permitted(
                 path,
                 format!(
-                    "a passkey step-up may run only {} in their plain shape (op, its one target, reason; pin and unpin are an update whose set holds pinned alone; a category op takes a top-level code)",
+                    "a passkey step-up may run only {} in their plain shape (op, its one target, reason; a confirm also names expected_version; pin and unpin are an update whose set holds pinned alone; a category op takes a top-level code)",
                     STEP_UP_OPS.join(", ")
                 ),
             ));
@@ -638,8 +630,10 @@ mod tests {
     #[test]
     fn only_the_plain_shapes_name_a_target() {
         assert_eq!(
-            op_target(&json!({"op": "confirm", "id": "AS-1", "reason": "seen it"})),
-            Some(("confirm", vec!["AS-1".into()]))
+            op_target(
+                &json!({"op": "confirm", "id": "AS-1", "expected_version": "v:1", "reason": "seen it"})
+            ),
+            Some(("confirm", vec!["AS-1".into(), "v:1".into()]))
         );
         assert_eq!(
             op_target(&json!({"op": "undo", "receipt": "rc-4"})),
@@ -665,7 +659,8 @@ mod tests {
             );
         }
         for bad in [
-            json!({"op": "confirm", "id": "AS-1", "where": {"all": true}}),
+            json!({"op": "confirm", "id": "AS-1"}),
+            json!({"op": "confirm", "id": "AS-1", "expected_version": "v:1", "where": {"all": true}}),
             json!({"op": "confirm", "where": {"all": true}}),
             json!({"op": "undo", "receipt": "rc-4", "id": "FT-1"}),
             json!({"op": "update", "id": "AS-1", "set": {"confirm": "confirmed"}}),
@@ -803,16 +798,28 @@ mod tests {
 
     #[test]
     fn the_action_digest_names_the_session_the_targets_and_the_plan() {
-        let a = json!([{"op": "confirm", "id": "AS-1"}]);
+        let a = json!([{"op": "confirm", "id": "AS-1", "expected_version": "v:1"}]);
         let d = action_digest("s1", 1, &a, "p1");
         assert_eq!(d.len(), 64);
         assert_eq!(d, action_digest("s1", 1, &a, "p1"));
         // a reason is not part of what is approved; everything else is
-        let with_reason = json!([{"op": "confirm", "id": "AS-1", "reason": "x"}]);
+        let with_reason =
+            json!([{"op": "confirm", "id": "AS-1", "expected_version": "v:1", "reason": "x"}]);
         assert_eq!(d, action_digest("s1", 1, &with_reason, "p1"));
         for other in [
             action_digest("s2", 1, &a, "p1"),
-            action_digest("s1", 1, &json!([{"op": "confirm", "id": "AS-2"}]), "p1"),
+            action_digest(
+                "s1",
+                1,
+                &json!([{"op": "confirm", "id": "AS-2", "expected_version": "v:1"}]),
+                "p1",
+            ),
+            action_digest(
+                "s1",
+                1,
+                &json!([{"op": "confirm", "id": "AS-1", "expected_version": "v:2"}]),
+                "p1",
+            ),
             action_digest("s1", 1, &json!([{"op": "undo", "receipt": "AS-1"}]), "p1"),
             action_digest("s1", 1, &a, "p2"),
             // the same ops and plan digest under another plan id

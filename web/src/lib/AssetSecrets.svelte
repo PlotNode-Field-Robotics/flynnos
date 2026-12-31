@@ -22,9 +22,14 @@
     row ? ([['Serial number', row.serial], ['Licence plate', row.plate], ['VIN', row.vin]] as const).filter(([, v]) => !!v) : [],
   );
 
+  // how often the page was hidden: values asked for before that are dropped
+  let hides = 0;
+
   $effect(() => {
     const hide = () => {
-      if (document.visibilityState === 'hidden') shown = null;
+      if (document.visibilityState !== 'hidden') return;
+      hides += 1;
+      shown = null;
     };
     document.addEventListener('visibilitychange', hide);
     return () => document.removeEventListener('visibilitychange', hide);
@@ -53,8 +58,10 @@
     busy = true;
     error = '';
     const v = item.v;
+    const at = hides;
     try {
       const [got] = await reveal([{ id: item.id, version: v }]);
+      if (hides !== at || document.visibilityState === 'hidden') return;
       if (!got || got.changed) error = 'This changed since the page read it. Reload and try again.';
       else shown = { v, row: got };
     } catch (err) {

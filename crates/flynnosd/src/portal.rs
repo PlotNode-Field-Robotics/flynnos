@@ -1285,9 +1285,40 @@ mod tests {
         assert_eq!(t.head(), head, "nothing more was written");
     }
 
-    /// FT-690: everything the ticket page offers to link is accepted by the
-    /// real rules, goes away again by its record, and the refusals it shows
-    /// carry a plain message.
+    #[test]
+    fn an_asset_page_says_whether_flynn_or_an_agent_confirmed_it() {
+        use flynnos_portal_api::{ItemAnswer, ItemSource};
+        let t = t("who-confirmed");
+        let tron = Arc::clone(&t.cmds.core.tron);
+        let run = |who: &flynnos_tron::Principal, ops: Value, key: &str| {
+            let p = tron.plan(who, &ops, None).unwrap();
+            tron.apply(who, p.n, key).unwrap();
+        };
+        let add = |name: &str| json!([{"op":"create","kind":"asset","fields":{"name":name}}]);
+        let adder = flynnos_tron::Principal::mcp("desk-a", "desk-a-s1");
+        run(&adder, add("Synthetic saw"), "k-who-1");
+        let pages = StoreItem::new(t.cmds.core.tron.reader());
+        let said = |id: &str| match pages.item(id) {
+            ItemAnswer::Found(v) => v["asset"]["confirmed"].clone(),
+            ItemAnswer::NotFound => panic!("{id} has no page"),
+        };
+        assert_eq!(said("AS-1"), Value::Null);
+        run(
+            &flynnos_tron::Principal::mcp("desk-b", "desk-b-s1"),
+            json!([{"op":"assess","id":"AS-1","confidence":0.95,"reason":"seen on a receipt"},
+                   {"op":"confirm","id":"AS-1"}]),
+            "k-who-2",
+        );
+        assert_eq!(said("AS-1"), json!({"you": false, "agent": "desk-b"}));
+        run(&adder, add("Synthetic drill"), "k-who-3");
+        run(
+            &flynnos_tron::Principal::web_owner("flynn", "portal:s-1", "pk-0001"),
+            json!([{"op":"confirm","id":"AS-2"}]),
+            "k-who-4",
+        );
+        assert_eq!(said("AS-2"), json!({"you": true, "agent": null}));
+    }
+
     #[test]
     fn an_asset_relates_to_an_asset_and_to_a_device_from_its_page() {
         use flynnos_portal_api::{ItemAnswer, ItemSource};
@@ -1345,6 +1376,9 @@ mod tests {
         }
     }
 
+    /// FT-690: everything the ticket page offers to link is accepted by the
+    /// real rules, goes away again by its record, and the refusals it shows
+    /// carry a plain message.
     #[test]
     fn a_person_adds_and_removes_every_offered_link_and_moves_a_ticket() {
         use flynnos_portal_api::{ItemAnswer, ItemSource};
