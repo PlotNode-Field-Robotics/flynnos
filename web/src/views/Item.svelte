@@ -30,12 +30,14 @@
   import Article from '../lib/Article.svelte';
   import ArticleEdit from '../lib/ArticleEdit.svelte';
   import BlockedMark from '../lib/BlockedMark.svelte';
+  import CommentText from '../lib/CommentText.svelte';
   import Empty from '../lib/Empty.svelte';
   import HandOff from '../lib/HandOff.svelte';
   import Linked from '../lib/Linked.svelte';
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
   import TicketLinks from '../lib/TicketLinks.svelte';
+  import AssetPanel from '../lib/AssetPanel.svelte';
   import NotesAbout from '../lib/NotesAbout.svelte';
   import {
     categoryName,
@@ -776,9 +778,6 @@
   /** Who made it, in the strip: "Flynn", "Agent · claude", "Outside · conn". */
   const whoText = (p: { prov: keyof typeof PROV; by: string }) => (p.prov === 'flynn' ? PROV.flynn.word : `${PROV[p.prov].word} · ${p.by}`);
 
-  /** Records whose words name other records: their long text has links (FT-1677). */
-  const linkIds = $derived(['decision', 'legacy_decision', 'status_update', 'open_loop'].includes(item?.kind ?? ''));
-
   /** A long value (Markdown, a checklist, a long line) takes the grid's full width. */
   const wide = (f: ItemField) => ['markdown', 'checklist', 'object'].includes(f.type) || fieldText(f).length > 48 || fieldText(f).includes('\n');
 
@@ -891,6 +890,13 @@
     addOpen = false;
   }
 
+  /** Cmd or Ctrl with Enter sends the comment. */
+  function commentKeys(e: KeyboardEvent & { currentTarget: HTMLTextAreaElement }) {
+    if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey)) return;
+    e.preventDefault();
+    e.currentTarget.form?.requestSubmit();
+  }
+
   async function sendComment(ev: SubmitEvent) {
     ev.preventDefault();
     const text = commentDraft.trim();
@@ -955,7 +961,7 @@
       <div class="h">
         <b class="prov" data-prov={c.prov} title={PROV[c.prov].means}>{whoText(c)}</b> · {short.format(new Date(c.t))}
       </div>
-      <p class="text">{c.body}</p>
+      <CommentText source={c.body} />
     </li>
   {:else if a.change}
     {@const h = a.change}
@@ -1045,7 +1051,7 @@
 <!-- one value, as text: a guess (an agent wrote it) or an unknown writer gets the dotted underline -->
 {#snippet plain(f: ItemField, text: string)}
   <!-- a long value is not underlined line by line: its label carries a badge instead (guessBadge) -->
-  {#if wide(f)}{#if linkIds}<Linked {text} />{:else}{text}{/if}{:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
+  {#if wide(f)}<Linked {text} />{:else if guessKind(f) === 'guess'}<span class="guess" data-testid="ai-guess" title="An AI guess: an agent wrote this. Not confirmed yet.">{text}</span>{:else if guessKind(f) === 'unknown'}<span class="guess" data-testid="unknown-source" title="Who wrote this is not known. Not confirmed.">{text}</span>{:else}{text}{/if}
 {/snippet}
 
 <!-- the mark of a long value (the description, Markdown, a checklist, long text): one small badge by
@@ -1055,8 +1061,18 @@
     >{:else if guessKind(f) === 'unknown'}<span class="badge" data-testid="unknown-badge" title="Who wrote this is not known. Not confirmed.">unconfirmed</span>{/if}
 {/snippet}
 
+<!-- one row per entry, from the entries themselves: an entry's words can never make another row -->
+{#snippet checklist(f: ItemField)}
+  <ul class="checks">
+    {#each Array.isArray(f.value) ? f.value : [] as entry, i (i)}
+      {@const c = entry as { text?: unknown; done?: unknown }}
+      <li><span role="img" aria-label={c.done === true ? 'Done' : 'Not done'}>{c.done === true ? '☑' : '☐'}</span> <Linked text={String(c.text ?? '')} /></li>
+    {/each}
+  </ul>
+{/snippet}
+
 {#snippet markdown(f: ItemField)}
-  <Markdown source={fieldText(f)} ids={linkIds} />
+  <Markdown source={fieldText(f)} />
 {/snippet}
 
 <!-- a field's value as the grid draws it: status a pill, priority a dot, tags chips -->
@@ -1278,6 +1294,12 @@
           {#if editable}
             <span class="state" data-testid="save-state" data-state={saveState.state} role="status">● {saveState.word}</span>
           {/if}
+          {#if editable}
+            <!-- named for what it does, and not at the far end, where a panel's close would sit (FT-2010) -->
+            <button class="btn small" type="button" data-testid="close-toggle" disabled={saving} onclick={() => void toggleClosed()}>
+              {item.closed ? 'Reopen' : 'Close ticket'}
+            </button>
+          {/if}
           <span class="ver mono">{item.v}</span>
           <span class="more">
             <button
@@ -1305,11 +1327,6 @@
               </span>
             {/if}
           </span>
-          {#if editable}
-            <button class="btn small" type="button" data-testid="close-toggle" disabled={saving} onclick={() => void toggleClosed()}>
-              {item.closed ? 'Reopen' : 'Close'}
-            </button>
-          {/if}
         </span>
       </div>
       {@render noteLine('close')}
@@ -1441,6 +1458,10 @@
         </section>
       {/if}
 
+      {#if item.asset}
+        {#key item.id}<AssetPanel {item} {defs} onchanged={() => reload(item!.id)} />{/key}
+      {/if}
+
       {#if editable || props.length}
         <section aria-label="Fields" class="props" data-testid="fields">
           {#if editable}
@@ -1477,7 +1498,7 @@
                 </button>
               {:else if wide(f) && (f.type === 'markdown' || f.type === 'checklist')}
                 <div class="v block" class:md={f.type === 'markdown'} data-field={f.name} data-prov={f.prov ?? undefined}>
-                  {#if f.type === 'markdown'}{@render markdown(f)}{:else}{@render plain(f, fieldText(f))}{/if}
+                  {#if f.type === 'markdown'}{@render markdown(f)}{:else}{@render checklist(f)}{/if}
                 </div>
                 {#if names.includes(f.name)}
                   <button class="btn btn-quiet small" type="button" aria-label="Edit {label(f.name)}" disabled={saving} onclick={() => startEdit(f.name)}>Edit</button>
@@ -1604,7 +1625,7 @@
         {:else if tab === 'links'}
           {@render noteLine('links')}
           <!-- what is half filled in belongs to its ticket -->
-          {#key item.id}<TicketLinks {item} {editable} busy={saving} save={saveLinks} />{/key}
+          {#key item.id}<TicketLinks {item} editable={editable || !!item.asset} busy={saving} save={saveLinks} />{/key}
         {:else if tab === 'files'}
           {@render filesTab()}
         {:else}
@@ -1618,13 +1639,13 @@
     {#key item.id}<ForgetFile bind:this={forgetting} onchanged={() => void reload(item.id)} />{/key}
   {/if}
 
-  {#if item && !item.article && editable}
+  {#if item && !item.article && (editable || item.asset)}
     <!-- the comment box, pinned to the bottom of the box this page sits in -->
     <form class="composer" onsubmit={sendComment}>
       {@render noteLine('comment')}
       <div class="crow">
         <label class="sr-only" for="new-comment">Add a comment</label>
-        <textarea id="new-comment" bind:value={commentDraft} rows="1" autocapitalize="sentences" placeholder="Add a comment…"></textarea>
+        <textarea id="new-comment" bind:value={commentDraft} rows="1" autocapitalize="sentences" placeholder="Add a comment…" onkeydown={commentKeys}></textarea>
         <button class="btn btn-primary" type="submit" disabled={!commentDraft.trim() || saving}>
           {note?.where === 'comment' && saving ? 'Adding' : 'Comment'}
         </button>
@@ -2398,9 +2419,10 @@
     color: var(--up);
   }
 
-  .text {
+  .checks {
     margin: 0;
-    white-space: pre-wrap;
+    padding: 0;
+    list-style: none;
     overflow-wrap: anywhere;
   }
 

@@ -181,6 +181,8 @@ export interface ArticleView {
   claims: ArticleClaim[];
   pinned: boolean;
   favorite: boolean;
+  /** The file name of the picture chosen as the cover; absent or null: the first attached. */
+  cover?: string | null;
   label: string | null;
   /** Who changed the text after Flynn pinned it (FT-1878), else null. */
   changed_since_pin?: string | null;
@@ -228,6 +230,28 @@ export interface ItemComment {
   body: string;
 }
 
+/** One meter of an asset with its latest reading (none yet: no `value`). */
+export interface AssetMeter {
+  name: string;
+  unit: string;
+  /** counter, gauge or text. */
+  kind: string;
+  value?: number | string | null;
+  at?: string | null;
+  reading?: string | null;
+}
+
+/** What an asset's page shows besides its fields (FT-2012). */
+export interface AssetView {
+  meters: AssetMeter[];
+  /** Where it is now; null when it was never placed. */
+  location: { place: ItemPeer | null; since: string | null; source: string | null; confirmed: boolean | null } | null;
+  /** The items about it, newest change first, at most 10. */
+  log: ItemPeer[];
+  /** The device records that are this asset. */
+  devices: ItemPeer[];
+}
+
 /** GET /api/v1/items/{id} */
 export interface ItemResponse {
   id: string;
@@ -242,7 +266,7 @@ export interface ItemResponse {
   parent: ItemPeer | null;
   children: ItemPeer[];
   links: ItemLink[];
-  /** What a ticket may be linked to, in the order offered. Absent for other items and from an older server. */
+  /** What a ticket or an asset may be linked to, in the order offered. Absent for other items and from an older server. */
   link_choices?: LinkChoice[];
   /** The open tickets that block this one (FT-691). Absent for other items and from an older server. */
   blocked_by?: ItemPeer[];
@@ -263,6 +287,8 @@ export interface ItemResponse {
   area_label?: string | null;
   /** The label of every category code, for the picker. The stored value stays the code. */
   category_labels?: Record<string, string> | null;
+  /** Only for an asset. */
+  asset?: AssetView;
   /** Only for a Codex article: the reader view. Its `fields` is empty. */
   article?: ArticleView;
 }

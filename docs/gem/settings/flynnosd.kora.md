@@ -7,7 +7,7 @@ spec_hash: ddb87c3576e58932
 
 # flynnosd.kora
 
-The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain of device watch. Tentacles on your devices send it signed reports. Kora groups problems into incidents, works out which starter playbook fits, and writes down what it would have done. It alerts your phone when something is urgent or when a Tentacle goes quiet, and keeps one ticket per problem: a problem that comes back counts on the ticket it has, and in warn mode on the one suggestion, until it has been over for eight days or it gets more urgent (a unit's suggestion that asked for a person, or only records, ends after two quiet days). Scoring a row does not stop the count: a row marked right, wrong or noise goes on counting its repeats, because you have judged that problem. A problem on several devices at once gets a row naming each device with its unit or disk, beside any row one of them already had; it counts on that row while it names them all, and a device or unit that joins while it lasts is added to that row (in act mode to its ticket, with a comment). A row you scored is not changed: the next one that joins brings a new row.
+The `[kora]` part of the service settings (`flynnosd.toml`) runs Kora, the brain of device watch. Tentacles on your devices send it signed reports. Kora groups problems into incidents, works out which starter playbook fits, and writes down what it would have done. With `phone` on, it also sends a short list of problems to your phone. It keeps one ticket per problem: a problem that comes back counts on the ticket it has, and in warn mode on the one suggestion, until it has been over for eight days or it gets more urgent (a unit's suggestion that asked for a person, or only records, ends after two quiet days). Scoring a row does not stop the count: a row marked right, wrong or noise goes on counting its repeats, because you have judged that problem. A problem on several devices at once gets a row naming each device with its unit or disk, beside any row one of them already had; it counts on that row while it names them all, and a device or unit that joins while it lasts is added to that row (in act mode to its ticket, with a comment). A row you scored is not changed: the next one that joins brings a new row.
 
 Everything runs in warn mode. Kora never changes anything on a device; it only records its plan, with the evidence, so you can mark each one Agreed, Missed, Wrong or Noise. Those marks become the scorecard for the review.
 
@@ -174,12 +174,57 @@ How many devices must show the same problem at once (for example DNS failing) be
 cross_min_devices = 2
 ```
 
-### kora.alerts
-<!-- gem: config-key/flynnosd.kora.alerts | 8408210d0df27bf3 -->
+### kora.phone
+<!-- gem: config-key/flynnosd.kora.phone | 38f123065b4aafea -->
 
-Value: true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event
+Value: true or false, default false; send Kora's short list of problems to the phone as Home Assistant companion app notices (needs phone_service)
+
+The one switch for phone notices. Off, nothing is sent. On, only these reach the phone: an always-on device that went quiet, a storage hardware or file system fault, a service your dependency map expects that is not running, a disk that is nearly full, one notice when several devices have the same problem, and any other problem Kora rates urgent (that one waits for morning if it starts at night).
+
+A problem must have been there for 10 minutes first (a hardware fault goes at once), and nothing but a hardware fault is sent while somebody is working on the device (an update, a reboot, a job of the device tool) or for 10 minutes after. There is one notice per problem, a reminder after 4 hours (a day for a service or a full disk), and a quiet "Cleared" when it is over. A hardware fault or an "urgent problem" gets no "Cleared", because its log lines stopping proves nothing. **At night (Flynn's rule, confirmed by you on 2026-12-30):** from 22:00 to 07:00 only these wake you: a device gone silent, a disk fault, a problem on several devices, and a FlynnOS service failing on ARCADE. That is this closed list only: `flynnosd`, Caddy (`caddy.service`) and the resolver (`flynnos-resolver`), because without the last two you cannot reach FlynnOS. Periscope, the preview service and the other units do not wake you. It counts when one of the three is in a restart loop that is still going when the 10 minutes are up (one that stopped does not count), or when the device's list of expected services names it and it has not been running for 10 minutes (sent without a further wait). A full disk, any other service and other urgent problems wait until 07:00; if one is over by then you are not told.
+
+Kora runs inside `flynnosd`, so she cannot report that it is dead. That is done by Home Assistant, outside FlynnOS: the sensor `sensor.flynnos_health` with the automations `flynnos_health_poll` and `flynnos_down_notice`, which tells your phone when FlynnOS has not answered for 5 minutes and when it is back. It covers ARCADE being off too. For `flynnosd`, Kora only adds the case she can see herself: it restarting over and over but still coming up. Caddy or the resolver down is seen as above; "not running" needs them on the expected list, otherwise only a restart loop is seen. At most 6 notices go in an hour ("Cleared" and the digest count too), then one summary. A send Home Assistant does not confirm is tried again, waiting longer each time. Updates, held packages, restarts needed and disks filling up come as one digest a day, between 08:30 and noon.
+
+The words are fixed and name the device as FlynnOS records it; no log text is sent. Put devices that are often off on purpose in `sleepy_devices` or `off_on_purpose`, or their silence will reach the phone.
+
+```toml
+[kora]
+phone = true
+phone_service = "notify.mobile_app_my_phone"
+```
+
+### kora.phone_service
+<!-- gem: config-key/flynnosd.kora.phone_service | 221b8dd7f7f8511a -->
+
+Value: a notify.mobile_app_... service, required with phone; the Home Assistant companion app service of the phone that gets Kora's notices
+
+Which phone. Only a companion app service (`notify.mobile_app_...`) is accepted, so this setting can never call anything else in Home Assistant. Kora uses the key FlynnOS already holds for the `home_assistant` tool.
+
+```toml
+[kora]
+phone_service = "notify.mobile_app_my_phone"
+```
+
+### kora.portal_url
+<!-- gem: config-key/flynnosd.kora.portal_url | 565cdcb365833552 -->
+
+Value: https address, optional; the Portal's address, so a phone notice opens the incident's page
+
+With it, tapping a notice opens the incident in the Portal and the notice has Open and Snooze buttons. Without it the notice is text only.
+
+```toml
+[kora]
+portal_url = "https://portal.example"
+```
+
+### kora.alerts
+<!-- gem: config-key/flynnosd.kora.alerts | 7e0ec65017c882a2 -->
+
+Value: true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event; not raised while phone is on
 
 Sends urgent incidents and silent Tentacles to the phone, as the Home Assistant alert event `something_down` (needs `[ha_export]` on). The event carries a count only, never a device name or log text.
+
+While `phone` is on, this does nothing and the event is not raised: only the notices of `kora.phone` go, urgent problems among them, so one problem cannot buzz the phone twice. Switch `phone` off and the event is raised again.
 
 ```toml
 [kora]

@@ -98,14 +98,56 @@ pub fn parse(kind: &str, slug: &str, text: &str) -> Vec<Page> {
     out
 }
 
-/// A section has no front matter: its first paragraph, on one line.
+/// The lines `gem-check` writes from the code, straight under a heading. They
+/// give the syntax or the default, not what the thing does.
+const CODE_LINES: [&str; 4] = ["Use:", "Value:", "Address:", "Writes:"];
+
+/// A section has no front matter: its summary is its first paragraph, on one
+/// line. A section that opens with a code line takes the first sentence of
+/// the prose after it instead.
 fn first_paragraph(body: &str) -> String {
-    body.lines()
-        .skip(1)
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut lines = body.lines().skip(1).map(str::trim_end).peekable();
+    let mut paragraphs = std::iter::from_fn(|| {
+        while lines.next_if(|l| l.is_empty()).is_some() {}
+        lines.peek()?;
+        let p: Vec<&str> = std::iter::from_fn(|| lines.next_if(|l| !l.is_empty())).collect();
+        Some(p.join(" "))
+    });
+    let is_code_line = |p: &str| CODE_LINES.iter().any(|c| p.starts_with(c));
+    let first = paragraphs.next().unwrap_or_default();
+    if !is_code_line(&first) {
+        return first;
+    }
+    match paragraphs.find(|p| !is_code_line(p)) {
+        // a table, a code block or an unwritten part says nothing
+        Some(p) if !p.starts_with('|') && !p.starts_with("```") && !p.starts_with(STUB) => {
+            let (mut sentence, rest) = split_sentence(&p);
+            // an option's text opens by naming its command: go one further
+            if sentence.starts_with("Belongs to ") && !rest.is_empty() {
+                sentence = split_sentence(rest).0;
+            }
+            sentence.to_string()
+        }
+        _ => first,
+    }
+}
+
+/// The first sentence of `text` and what follows it. A sentence ends at `.`,
+/// `!` or `?` before a space and a capital or a code span.
+fn split_sentence(text: &str) -> (&str, &str) {
+    for (i, mark) in text.match_indices(['.', '!', '?']) {
+        let (head, tail) = text.split_at(i + mark.len());
+        let Some(next) = tail.strip_prefix(' ') else {
+            continue;
+        };
+        if next.starts_with(|c: char| c.is_uppercase() || c == '`')
+            && !head.ends_with("e.g.")
+            && !head.ends_with("i.e.")
+        {
+            return (head, next);
+        }
+    }
+    (text, "")
 }
 
 /// Every page and section, sorted by kind then slug. Built once: the files
@@ -354,6 +396,37 @@ mod tests {
         assert_eq!(new.spec_hash, "d1");
         assert_eq!(new.body, "### new\n\nJust in, and\nnot checked.\n\n");
         assert!(all[2].stub);
+    }
+
+    #[test]
+    fn a_section_summary_says_more_than_its_code_line() {
+        let of = |text: &str| first_paragraph(&format!("### x\n\n{text}\n"));
+        assert_eq!(
+            of("Use: `demo run`\n\nRuns the demo, e.g. `a.b`, once\nand stops. Then more."),
+            "Runs the demo, e.g. `a.b`, once and stops."
+        );
+        assert_eq!(
+            of("Value: a number, 3 if not set\n\n\nHow many tries. More."),
+            "How many tries."
+        );
+        assert_eq!(
+            of("Use: `--demo`\n\nBelongs to `demo run`. Skips the question."),
+            "Skips the question."
+        );
+        // with no prose after it, the code line is all there is
+        assert_eq!(of("Use: `demo`"), "Use: `demo`");
+        assert_eq!(of("Use: `demo`\n\n```\ndemo\n```"), "Use: `demo`");
+        assert_eq!(of("Use: `demo`\n\nTODO: write"), "Use: `demo`");
+        // every embedded section that has prose shows it
+        for p in all().iter().filter(|p| p.part_of.is_some()) {
+            assert!(
+                !CODE_LINES.iter().any(|c| p.summary.starts_with(c)),
+                "{}/{}: {}",
+                p.kind,
+                p.slug,
+                p.summary
+            );
+        }
     }
 
     #[test]

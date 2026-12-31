@@ -147,16 +147,19 @@
     {#if canLink}
       <button class="btn" type="button" data-testid="add-link" aria-expanded={open === 'link'} disabled={busy} onclick={() => (open === 'link' ? (open = null) : openLink())}>Add link</button>
     {/if}
-    <button class="btn" type="button" data-testid="set-parent" aria-expanded={open === 'parent'} disabled={busy} onclick={() => (open === 'parent' ? (open = null) : openParent())}
-      >{item.parent ? 'Change parent epic' : 'Set parent epic'}</button
-    >
+    <!-- an asset's parent is another asset, never an epic -->
+    {#if !item.asset}
+      <button class="btn" type="button" data-testid="set-parent" aria-expanded={open === 'parent'} disabled={busy} onclick={() => (open === 'parent' ? (open = null) : openParent())}
+        >{item.parent ? 'Change parent epic' : 'Set parent epic'}</button
+      >
+    {/if}
   </div>
 {/if}
 
 {#if canLink && open === 'link'}
   <form class="box" aria-label="Add link" data-testid="link-form" onsubmit={addLink}>
     {#if !far}
-      <ItemSearch items={linkable(items, item)} label="Ticket or article" focus note={already} onpick={pick} />
+      <ItemSearch items={linkable(items, item)} label="Ticket, article or asset" focus note={already} onpick={pick} />
     {:else}
       <div class="far" data-testid="link-far">
         <KindIcon kind={far.kind} size={14} />

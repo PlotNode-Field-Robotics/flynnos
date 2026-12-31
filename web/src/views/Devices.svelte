@@ -487,6 +487,11 @@
                 {/if}
                 <dt>Last used</dt>
                 <dd data-testid="last-used">{open.last_used_ms !== null ? age(open.last_used_ms) : 'Nothing has been run on it'}</dd>
+                {#if open.asset}
+                  {@const a = open.asset}
+                  <dt>Asset</dt>
+                  <dd data-testid="asset"><a href={itemHref(a.id)} onclick={(e) => openItem(e, a.id)}><span class="mono">{a.id}</span>{a.title ? ` ${a.title}` : ''}</a></dd>
+                {/if}
                 <dt>Codex page</dt>
                 <dd data-testid="codex">
                   {#if open.codex?.length}

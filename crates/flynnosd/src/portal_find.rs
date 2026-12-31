@@ -50,6 +50,10 @@ const MAX_LABEL_CHARS: usize = 80;
 /// `GET /api/v1/marks` and are no part of any list, search or count. Not a
 /// setting: a change is a code change with a decision behind it.
 pub const HIDDEN_KINDS: [&str; 2] = ["person", "mark"];
+/// Kinds that are not worth a row in the browser's copy (FT-2011): readings
+/// are many, have no title and are shown from their asset, not from a list.
+/// Unlike [`HIDDEN_KINDS`] this is about size, not privacy.
+pub const UNLISTED_KINDS: [&str; 1] = [flynnos_assets::kinds::READING];
 
 /// The item index over the store's read model.
 pub struct StoreIndex<S: disc::Store>
@@ -87,9 +91,10 @@ where
 /// sensitive (or anything else the rows depend on) changes it.
 pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
     let mut t = format!(
-        "index/5|{}|hidden:{}",
+        "index/7|{}|hidden:{}|unlisted:{}",
         schema.name(),
-        HIDDEN_KINDS.join(",")
+        HIDDEN_KINDS.join(","),
+        UNLISTED_KINDS.join(",")
     );
     for k in schema.kinds() {
         t.push_str(&format!("|{}", k.name));
@@ -104,6 +109,7 @@ pub fn model_fingerprint(schema: &dyn flynnos_items::Schema) -> String {
             "due",
             "start",
             "planned",
+            "confirm",
         ]) {
             let c = match k.field(f) {
                 None => '-',
@@ -133,6 +139,18 @@ fn changed_at(it: &ItemState) -> u64 {
     it.history.last().map_or(0, |h| h.seq + 1)
 }
 
+/// The longest writer's name a row carries.
+const MAX_CREATOR_CHARS: usize = 64;
+
+/// Who made the item, as the item page names it: the writer of its first write.
+fn creator(it: &ItemState) -> &str {
+    it.history
+        .first()
+        .map_or(&it.created, |h| &h.meta)
+        .agent
+        .as_str()
+}
+
 /// The row for an item that is gone: its id and nothing else.
 fn gone_row(n: u64) -> IndexRow {
     IndexRow {
@@ -157,6 +175,8 @@ fn gone_row(n: u64) -> IndexRow {
         planned: None,
         blocked_by: Vec::new(),
         other_blockers: 0,
+        unconfirmed: false,
+        created_by: None,
     }
 }
 
@@ -189,6 +209,8 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         planned: None,
         blocked_by: Vec::new(),
         other_blockers: 0,
+        unconfirmed: false,
+        created_by: Some(clip(creator(it), MAX_CREATOR_CHARS)),
     };
     let Some(spec) = spec else { return row };
     row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_CATEGORY_CHARS));
@@ -199,6 +221,13 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         .map(|t| clip(t, MAX_TITLE_CHARS));
     row.status = plain_str(spec, it, "status").map(|s| clip(s, MAX_TAG_CHARS));
     let date = |f: &str| plain_str(spec, it, f).map(|s| clip(s, MAX_DATE_CHARS));
+    // absent means unconfirmed, as `find` reads it
+    row.unconfirmed = it.kind == flynnos_assets::kinds::ASSET
+        && spec.field("confirm").is_some_and(|f| !is_sensitive(&f.ty))
+        && !matches!(
+            plain_str(spec, it, "confirm"),
+            Some("confirmed" | "ignored")
+        );
     row.due = date("due");
     row.start = date("start");
     row.planned = date("planned");
@@ -419,7 +448,9 @@ where
             for (n, it) in v.items.range((from, Bound::Unbounded)) {
                 // never listed, and no row of any kind for them, not even a
                 // `gone` one (that would still name the record)
-                if HIDDEN_KINDS.contains(&it.kind.as_str()) {
+                if HIDDEN_KINDS.contains(&it.kind.as_str())
+                    || UNLISTED_KINDS.contains(&it.kind.as_str())
+                {
                     continue;
                 }
                 let wanted = match since {
@@ -585,7 +616,8 @@ mod tests {
                     "start",
                     "planned",
                     "blocked_by",
-                    "other_blockers"
+                    "other_blockers",
+                    "created_by"
                 ]
                 .contains(k),
                 "{k}"
@@ -1288,6 +1320,17 @@ mod tests {
                     ),
                 ],
             });
+            kinds.push(KindSpec {
+                name: "reading".into(),
+                prefix: "RD".into(),
+                parent_kinds: vec![],
+                fields: vec![FieldSpec::new(
+                    "title",
+                    FieldType::Text { max: 200 },
+                    true,
+                    "name",
+                )],
+            });
             WithPerson { inner, kinds }
         }
     }
@@ -1309,7 +1352,7 @@ mod tests {
             self.inner.capture_kind()
         }
         fn capture_kinds(&self) -> Vec<&str> {
-            vec!["task", "person"]
+            vec!["task", "person", "reading"]
         }
     }
 
@@ -1332,7 +1375,8 @@ mod tests {
             &me,
             &json!([
                 {"op": "capture", "title": "a task"},
-                {"op": "capture", "kind": "person", "title": "synthetic person", "tags": ["family"]}
+                {"op": "capture", "kind": "person", "title": "synthetic person", "tags": ["family"]},
+                {"op": "capture", "kind": "reading", "title": "synthetic reading"}
             ]),
             "key-person-0001",
         )
@@ -1349,6 +1393,7 @@ mod tests {
         let text = serde_json::to_string(&page.rows).unwrap();
         assert!(!text.contains("synthetic person") && !text.contains("family"));
         assert!(!text.contains("PE-"));
+        assert!(!text.contains("RD-"), "readings are not listed (FT-2011)");
         // nor in a delta from before it was written
         let delta = idx.page(&IndexQuery {
             since: Some(0),
@@ -1361,6 +1406,27 @@ mod tests {
                 .iter()
                 .any(|r| r.title.as_deref() == Some("a task"))
         );
+    }
+
+    #[test]
+    fn readings_are_not_listed_and_an_unconfirmed_asset_says_so() {
+        let fp = Fp(flynnos_assets::kinds::kind_specs());
+        let mut v = View::default();
+        put(&mut v, "AS", 1, "asset", json!({"name": "synthetic pump"}));
+        put(
+            &mut v,
+            "AS",
+            2,
+            "asset",
+            json!({"name": "synthetic drill", "confirm": "confirmed"}),
+        );
+        let row = |num: u64| {
+            let id = flynnos_items::ids::make_id("AS", num).unwrap();
+            row_of(fp.kind("asset"), id, &v.items[&id])
+        };
+        assert!(row(1).unconfirmed, "absent means unconfirmed");
+        assert!(!row(2).unconfirmed);
+        assert!(UNLISTED_KINDS.contains(&"reading"));
     }
 
     struct Fp(Vec<KindSpec>);

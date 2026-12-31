@@ -593,11 +593,43 @@ impl BriefCfg {
     }
 }
 
+/// The longest model name `brief` takes.
+const MODEL_MAX: usize = 80;
+
+/// `brief`'s `model` (RL-77): short printable ASCII, single spaces only.
+fn claimed_model_arg(args: &Value) -> Result<Option<String>, Box<CallToolResult>> {
+    let Some(m) = args.get("model").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let ok = !m.is_empty()
+        && m.len() <= MODEL_MAX
+        && m.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+        && m.split(' ').all(|word| !word.is_empty());
+    if ok {
+        return Ok(Some(m.to_owned()));
+    }
+    let message = format!(
+        "model: 1 to {MODEL_MAX} printable ASCII characters, no leading, trailing or double spaces; send your model id"
+    );
+    Err(Box::new(error(
+        "invalid_argument",
+        message.clone(),
+        json!({}),
+        &[ArgError {
+            argument: "/model".into(),
+            code: "invalid_argument",
+            message,
+        }],
+    )))
+}
+
 /// One parsed `brief` call.
 struct Req {
     since: Option<u64>,
     handle: Option<String>,
     focus: Option<String>,
+    /// The model the caller says it is (RL-77), already checked.
+    model: Option<String>,
     budget: Option<usize>,
     /// The caller asked for `budget` itself: then the rules count against it
     /// (FT-567). A default or gate budget leaves them outside (C-27).
@@ -625,6 +657,13 @@ fn strings(v: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `health.why` is codes (no spaces), then these plain-words lines.
+fn add_limit_lines(why: &mut Value, lines: &[String]) {
+    if let Some(a) = why.as_array_mut() {
+        a.extend(lines.iter().map(|l| json!(l)));
+    }
 }
 
 /// The safety-strength rules, which every brief carries.
@@ -789,6 +828,16 @@ impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
 {
+    /// Plain words for the service's tasks or memory near their limits, from
+    /// the last published system reading (never collected by `brief`). Only
+    /// inside flynnosd: another server's own cgroup is not FlynnOS's.
+    fn limit_lines(&self) -> Vec<String> {
+        if !self.system_shared {
+            return Vec::new();
+        }
+        recognizer::limits::warnings(&self.system.snapshot())
+    }
+
     /// Use this owner configuration for `brief` (goal, budget, rules, key).
     pub fn with_brief_cfg(mut self, cfg: BriefCfg) -> Self {
         self.brief_cfg = cfg;
@@ -861,6 +910,10 @@ where
                 );
             }
         }
+        let model = match claimed_model_arg(args) {
+            Ok(m) => m,
+            Err(r) => return *r,
+        };
         let rec = args.get("reconcile");
         let req = Req {
             since,
@@ -870,6 +923,7 @@ where
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            model,
             budget: args
                 .get("budget")
                 .and_then(Value::as_u64)
@@ -921,11 +975,15 @@ where
         if !unused.is_empty() {
             return error(
                 "invalid_argument",
-                "mode \"session\" takes only session and focus".to_owned(),
+                "mode \"session\" takes only session, focus and model".to_owned(),
                 json!({}),
                 &unused,
             );
         }
+        let model = match claimed_model_arg(args) {
+            Ok(m) => m,
+            Err(r) => return *r,
+        };
         // a focused project's own safety rules apply too, so a focus that
         // names nothing is refused (before a session is minted)
         let asked = args
@@ -967,6 +1025,9 @@ where
                 }
             });
         }
+        if let (Some(sx), Some(sid), Some(m)) = (sx, sid.as_deref(), model.as_deref()) {
+            sx.set_model(sid, m);
+        }
         let shown = match (sx, sid.as_deref()) {
             (Some(sx), Some(sid)) => sx.shown(sid),
             _ => BTreeMap::new(),
@@ -1006,7 +1067,10 @@ where
         o.push("session", json!(sid));
         o.push("now_local", json!(self.local(now)));
         let missing_line = self.rule_gaps().1;
-        if safe != Safe::Yes || missing_line.is_some() {
+        let limit_lines = self.limit_lines();
+        if safe != Safe::Yes || missing_line.is_some() || !limit_lines.is_empty() {
+            let mut why = json!(why);
+            add_limit_lines(&mut why, &limit_lines);
             let mut health = json!({"safe": safe.as_str(), "why": why});
             if let Some(line) = missing_line {
                 health["rules_missing"] = json!(line);
@@ -1059,6 +1123,7 @@ where
             since: None,
             handle: session.map(str::to_owned),
             focus: None,
+            model: None,
             budget: Some(budget.clamp(BUDGET_MIN, BUDGET_MAX)),
             budget_given: false,
             rules_v: None,
@@ -1334,7 +1399,14 @@ where
             "no_safety_rules",
             "rule_waiting",
         ];
-        let why_list: Vec<&str> = order.iter().copied().filter(|w| why.contains(w)).collect();
+        let mut why_list = json!(
+            order
+                .iter()
+                .copied()
+                .filter(|w| why.contains(w))
+                .collect::<Vec<_>>()
+        );
+        add_limit_lines(&mut why_list, &self.limit_lines());
 
         // ---- focus
         let focus_id: Option<String> = g.focus.as_ref().and_then(|f| f.2.clone());
@@ -1513,7 +1585,7 @@ where
         }
         if let Some(d) = self
             .store
-            .read(|v, _| self.device_lines(v, who, sid.as_deref()))
+            .read_chain(|v, l| self.device_lines(v, l, who, sid.as_deref()))
         {
             o.push("devices", d);
         }
@@ -1889,6 +1961,9 @@ where
                 .filter_map(|i| g.versions.get(i).map(|v| (*i, *v)))
                 .collect();
             sx.record_shown(sid, &items, g.marker.unwrap_or(0));
+            if let Some(m) = req.model.as_deref() {
+                sx.set_model(sid, m);
+            }
             // only a focus that resolved is recorded (FT-578)
             let focus_rec = g.focus.as_ref().and_then(|f| f.2.clone());
             sx.record_brief_caused(
@@ -3105,6 +3180,16 @@ fn final_trims(o: &mut Ordered, cut: &mut Vec<String>) {
                 slim.insert(k.into(), x.clone());
             }
         }
+        // the warning light stays on at any budget (FT-2016)
+        let lines: Vec<&Value> = h["why"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w.as_str().is_some_and(|w| w.contains(' ')))
+            .collect();
+        if !lines.is_empty() {
+            slim.insert("why".into(), json!(lines));
+        }
         if slim.is_empty() {
             o.remove("health");
         } else {
@@ -3862,6 +3947,19 @@ mod tests {
                 "recent": [{"id": "SU-2", "title": "Synthetic two"}]}))
         );
         assert_eq!(o.get("needs_flynn_total"), Some(&json!(0)));
+    }
+
+    /// FT-2016: at the deepest trim the limit sentence stays, the codes go.
+    #[test]
+    fn a_floor_budget_keeps_the_limit_sentence() {
+        let line = "FlynnOS is using 52 of 64 tasks: close to its limit";
+        let mut o = Ordered::new();
+        o.push(
+            "health",
+            json!({"safe": "partial", "why": ["card_unsigned", line]}),
+        );
+        final_trims(&mut o, &mut Vec::new());
+        assert_eq!(o.get("health").unwrap()["why"], json!([line]));
     }
 
     /// FT-1486 (MCPBR-12): the sent-marks of a dropped session go with it.

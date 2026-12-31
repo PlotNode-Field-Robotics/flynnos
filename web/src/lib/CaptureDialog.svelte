@@ -5,6 +5,7 @@
   // text with the chosen target. A native <dialog>: focus stays inside, Escape
   // and the backdrop close it. What waited or was refused stays on the Capture
   // page (/capture), which this dialog links to.
+  import Linked from './Linked.svelte';
   import { tick } from 'svelte';
   import { CAPTURE_TARGETS, capturing, firstTarget, maxFor } from './capture.svelte';
   import CaptureChoice from './CaptureChoice.svelte';
@@ -130,8 +131,10 @@
       <button class="btn btn-primary" type="submit" disabled={busy || !target}>Save</button>
     </div>
 
-    <div class="msg" role="status" aria-live="polite">
-      {#if say && say.tone === 'ok'}{say.words}{/if}
+    <!-- following the captured id closes the box; the link takes the keyboard itself -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+    <div class="msg" role="status" aria-live="polite" onclick={(e) => e.defaultPrevented && close()}>
+      {#if say && say.tone === 'ok'}<Linked text={say.words} />{/if}
     </div>
     {#if say && say.tone === 'bad'}<p class="bad" role="alert">{say.words}</p>{/if}
   </form>

@@ -9,6 +9,7 @@
   // Nothing here rewrites anyone's words: the only change made without the
   // editor is a tick box, flipped by Flynn himself, and that changes only the
   // box (RL-18). Nothing is made up: an empty list says why (RL-16).
+  import { plainPreview } from '../lib/plain';
   import { onMount, untrack } from 'svelte';
   import ItemSearch from '../lib/ItemSearch.svelte';
   import Markdown from '../lib/Markdown.svelte';
@@ -483,7 +484,7 @@
         {#if n.pinned}<span class="pin" aria-label="Pinned">📌</span>{/if}
         {heading(n)}
       </span>
-      {#if n.preview}<span class="preview">{n.preview.replace(/\s+/g, ' ')}</span>{/if}
+      {#if n.preview}<span class="preview">{plainPreview(n.preview)}</span>{/if}
       <span class="meta">
         {@render who_chip(n)}
         <span>{whenWords(n.updated_ms)}</span>

@@ -21,7 +21,7 @@
   import { clearKept } from './lib/offlineArticles';
   import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
-  import { litKey } from './lib/menu';
+  import { litKey, MENU } from './lib/menu';
   import { closeSheet, goTo, here, hrefFor, isApprovePath, isOpenView, linkClick, redirect, route, screenOf } from './lib/router.svelte';
   import {
     applyUpdate,
@@ -131,17 +131,24 @@
   // it to).
   let wasOut = false;
   $effect(() => {
-    if (status.auth === 'signed_out') {
-      wasOut = true;
-      clearCategories();
-      void clearIndex();
-      void clearKept();
-      wipeMarks(false);
-    } else if (status.auth === 'signed_in' && wasOut) {
-      wasOut = false;
-      void clearIndex().then(() => syncIndex());
-      void clearKept();
-    }
+    // the sign-in state is all this effect follows. The clearing is untracked:
+    // it writes what it reads (clearIndex bumps localIndex.version), and tracked
+    // that ran the effect again about a thousand times, until Svelte threw
+    // effect_update_depth_exceeded on every sign-out (FT-2010)
+    const auth = status.auth;
+    untrack(() => {
+      if (auth === 'signed_out') {
+        wasOut = true;
+        clearCategories();
+        void clearIndex();
+        void clearKept();
+        wipeMarks(false);
+      } else if (auth === 'signed_in' && wasOut) {
+        wasOut = false;
+        void clearIndex().then(() => syncIndex());
+        void clearKept();
+      }
+    });
   });
 
   // Light as status (FT-263): while signed in, the tab icon, the tab title and
@@ -151,9 +158,16 @@
     if (!signedIn) return;
     return startLight();
   });
+  /** The tab's name for where this is: a record's id, else the screen's words. Home is just FlynnOS. */
+  const place = $derived.by(() => {
+    if (route.view === 'item') return route.id ?? 'Not found';
+    if (route.view === 'home') return '';
+    const d = screenOf(route.view);
+    return MENU.find((e) => e.key === litKey() && e.screen === route.view)?.label ?? d?.label ?? d?.title ?? 'Not found';
+  });
   $effect(() => {
     if (!signedIn) return;
-    return paintChrome(lightNow());
+    return paintChrome(lightNow(), place);
   });
   $effect(() => {
     const seq = status.lastSeq;
