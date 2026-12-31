@@ -39,7 +39,7 @@ fn called_brief(stdin: &str) -> Option<String> {
     let input: serde_json::Value = serde_json::from_str(stdin).ok()?;
     let args = wake::brief_args(&input)?;
     let pack = wake::call_brief(&command, &args, wake::DEADLINE)?;
-    Some(context("SessionStart", &wake::context_text(&pack)).to_string())
+    Some(context("SessionStart", &wake::context_text(&pack, &args)).to_string())
 }
 
 fn main() {
