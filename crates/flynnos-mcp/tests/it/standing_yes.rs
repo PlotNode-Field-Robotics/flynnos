@@ -1,5 +1,5 @@
 //! A standing yes (FT-1913): off by default, built only from answers the
-//! owner confirmed, never on the never-list. The rules are real records
+//! owner confirmed, and covering one kind of action, never a question. The rules are real records
 //! confirmed with owner proof. One test asks, relays and confirms through the
 //! real ops; the others add answers to a copy of the view, to set their days
 //! and labels. Every word here is invented.
@@ -9,7 +9,8 @@ use disc_store_file::MemStore;
 use flynnos_items::model::{Actor, Comment, Event, HistEntry, ItemState, JournalRec, Meta, View};
 use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::standing_yes::{
-    self as sy, Decision, Kind, Never, Question, Setting, decide, report, rule_text, standing_said,
+    self as sy, CLOSE_DONE, Decision, Kind, Request, SWITCH_TEXT, Setting, decide, report,
+    rule_text, standing_said,
 };
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
@@ -103,7 +104,7 @@ impl Rig {
     /// An agent proposes a rule.
     fn propose(&self, code: &str, text: &str, extra: Value) -> String {
         let mut fields = json!({"code":code,"group":"W","text":text,"strength":"should",
-            "scope":"pm","decisions":["F-1"],"applies_to":["op:ask_round"]});
+            "scope":"pm","decisions":["F-1"],"applies_to":["op:close"]});
         for (k, v) in extra.as_object().into_iter().flatten() {
             fields[k] = v.clone();
         }
@@ -146,6 +147,13 @@ impl Rig {
             .collect()
     }
 
+    /// The owner's half of the switch.
+    fn switch_on(&self) -> String {
+        let id = self.propose("SY-ON", SWITCH_TEXT, json!({}));
+        self.confirm(&id);
+        id
+    }
+
     /// An agent's edit of the rule.
     fn edit(&self, id: &str, set: Value) {
         let v = self.call("get", json!({"ids":[id]}))["items"][0]["v"].clone();
@@ -185,11 +193,12 @@ impl Past {
     fn new(v: View, category: &str) -> Past {
         let mut p = Past { v, n: 1_000 };
         p.ticket(TICKET, category);
+        p.receipt(500, 0, json!({"role":"agent","channel":"mcp"}));
         p
     }
 
     fn ticket(&mut self, id: u64, category: &str) {
-        let m = meta(1, 0);
+        let m = meta(500, 0);
         let fields = json!({"subject":"alpha","category":category});
         let fields = fields.as_object().unwrap().clone();
         let item = ItemState {
@@ -265,7 +274,7 @@ impl Past {
             self.answer(
                 NEW_YEAR - (61 - i * gap) * DAY,
                 label,
-                question("merge"),
+                question("close_as"),
                 "yes",
             );
         }
@@ -273,43 +282,40 @@ impl Past {
 }
 
 fn question(gate: &str) -> Value {
-    json!({"q":"Ship the small green change?","choices":["yes","no"],"rec":"yes","gate":gate})
+    json!({"q":"Close the small job?","choices":["yes","no"],"rec":"yes","gate":gate})
 }
 
 fn kind() -> Kind {
     Kind {
         category: "shed".into(),
-        gate: "merge".into(),
+        action: CLOSE_DONE.into(),
     }
 }
 
-fn ask<'a>(q: &'a str, gate: &'a str, choices: &'a [&'a str]) -> Question<'a> {
-    Question {
-        n: 1,
-        q,
-        why: "it is small",
-        choices,
-        rec: "yes",
-        gate: Some(gate),
-    }
+fn name() -> String {
+    flynnos_items::ids::display(TICKET)
 }
 
-fn decide_at(v: &View, now: i64, rc: u64, gate: &str, q: &str) -> Decision {
-    let zone = HomeZone::default();
-    decide(
-        ON,
-        v,
-        &zone,
-        now,
-        rc,
-        &[TICKET],
-        &ask(q, gate, &["yes", "no"]),
-    )
+fn close() -> Value {
+    json!({"op":"close","id":name(),"expected_version":"v:1","resolution":"done"})
 }
 
-/// What a plain merge question gets on write 100 (not a spot check).
+fn decide_of(v: &View, now: i64, rc: u64, request: Request<'_>) -> Decision {
+    decide(ON, v, &HomeZone::default(), now, rc, 1, request)
+}
+
+fn action(v: &View, tool: &str, op: &Value) -> Decision {
+    decide_of(v, NEW_YEAR, 100, Request::Action { tool, op })
+}
+
+/// What a plain close gets on write 100 (not a spot check).
 fn plain(v: &View, now: i64) -> Decision {
-    decide_at(v, now, 100, "merge", "Ship the small green change?")
+    let op = close();
+    let request = Request::Action {
+        tool: "apply",
+        op: &op,
+    };
+    decide_of(v, now, 100, request)
 }
 
 fn covered(d: &Decision) -> bool {
@@ -330,6 +336,7 @@ fn standing_text() -> String {
 /// A rig with one confirmed standing yes and its ticket.
 fn standing() -> (Rig, String, Past) {
     let rig = Rig::new();
+    rig.switch_on();
     let id = rig.propose("SY-1", &standing_text(), json!({}));
     rig.confirm(&id);
     let past = Past::new(rig.view(), "shed");
@@ -341,10 +348,14 @@ fn off_by_default_it_neither_covers_nor_reports() {
     let (_rig, _, mut past) = standing();
     past.yeses(9, OWNER, 3);
     let zone = HomeZone::default();
-    let q = ask("Ship the small green change?", "merge", &["yes", "no"]);
+    let op = close();
+    let request = Request::Action {
+        tool: "apply",
+        op: &op,
+    };
     let off = Setting::default();
     assert!(!off.on);
-    let d = decide(off, &past.v, &zone, NEW_YEAR, 100, &[TICKET], &q);
+    let d = decide(off, &past.v, &zone, NEW_YEAR, 100, 1, request);
     assert_eq!(d, Decision::Ask);
     assert!(report(off, &past.v, &zone, NEW_YEAR).is_none());
     assert!(covered(&plain(&past.v, NEW_YEAR)));
@@ -353,6 +364,7 @@ fn off_by_default_it_neither_covers_nor_reports() {
 #[test]
 fn only_a_rule_the_owner_confirmed_covers_and_an_agents_edit_ends_it() {
     let rig = Rig::new();
+    rig.switch_on();
     let id = rig.propose("SY-1", &standing_text(), json!({}));
     let proposed = Past::new(rig.view(), "shed");
     assert_eq!(plain(&proposed.v, NEW_YEAR), Decision::Ask);
@@ -370,6 +382,7 @@ fn only_a_rule_the_owner_confirmed_covers_and_an_agents_edit_ends_it() {
 #[test]
 fn review_on_can_end_it_sooner_and_never_later() {
     let rig = Rig::new();
+    rig.switch_on();
     let id = rig.propose("SY-1", &standing_text(), json!({"review_on":"2027-02-01"}));
     rig.confirm(&id);
     let feb = NEW_YEAR + 31 * DAY;
@@ -415,14 +428,15 @@ fn a_rule_of_another_wording_or_too_long_covers_nothing() {
 #[test]
 fn eight_confirmed_yeses_are_proposed_and_seven_are_not() {
     let rig = Rig::new();
+    rig.switch_on();
     let mut past = Past::new(rig.view(), "shed");
     past.yeses(7, OWNER, 3);
     assert_eq!(proposals(&past.v), 0);
-    past.answer(NEW_YEAR - DAY, "owner", question("merge"), "yes");
+    past.answer(NEW_YEAR - DAY, "owner", question("close_as"), "yes");
     let r = report(ON, &past.v, &HomeZone::default(), NEW_YEAR).unwrap();
     let p = &r["propose"][0];
     assert_eq!(p["yes"], 8, "{r}");
-    assert_eq!(p["gate"], "merge");
+    assert_eq!(p["action"], CLOSE_DONE);
     assert_eq!(
         p["rule"]["text"],
         rule_text(&kind(), "2027-01-01", "2027-04-01")
@@ -436,6 +450,7 @@ fn eight_confirmed_yeses_are_proposed_and_seven_are_not() {
 #[test]
 fn eight_yeses_in_under_fourteen_days_wait() {
     let rig = Rig::new();
+    rig.switch_on();
     let mut past = Past::new(rig.view(), "shed");
     past.yeses(8, OWNER, 1);
     assert_eq!(proposals(&past.v), 0);
@@ -444,6 +459,7 @@ fn eight_yeses_in_under_fourteen_days_wait() {
 #[test]
 fn relayed_form_and_standing_answers_never_count() {
     let rig = Rig::new();
+    rig.switch_on();
     for label in ["relayed", "relayed_form_yes", "standing"] {
         let mut past = Past::new(rig.view(), "shed");
         past.yeses(20, label, 2);
@@ -454,11 +470,12 @@ fn relayed_form_and_standing_answers_never_count() {
 #[test]
 fn confirmed_in_one_tap_the_days_are_those_he_answered_on() {
     let rig = Rig::new();
+    rig.switch_on();
     let mut past = Past::new(rig.view(), "shed");
     let mut answers = Vec::new();
     for i in 0..8 {
         let at = NEW_YEAR - (40 - i * 3) * DAY;
-        let cm = past.answer(at, "relayed", question("merge"), "yes");
+        let cm = past.answer(at, "relayed", question("close_as"), "yes");
         answers.push(cm);
     }
     for cm in &answers {
@@ -474,13 +491,14 @@ fn confirmed_in_one_tap_the_days_are_those_he_answered_on() {
 #[test]
 fn one_no_or_one_dispute_or_one_answer_against_the_advice_ends_the_proposal() {
     let rig = Rig::new();
-    let mut against = question("merge");
+    rig.switch_on();
+    let mut against = question("close_as");
     against["rec"] = json!("no");
     for (label, q, choice) in [
-        (OWNER, question("merge"), "no"),
-        ("relayed", question("merge"), "no"),
-        ("disputed", question("merge"), "yes"),
-        (OWNER, question("merge"), "other"),
+        (OWNER, question("close_as"), "no"),
+        ("relayed", question("close_as"), "no"),
+        ("disputed", question("close_as"), "yes"),
+        (OWNER, question("close_as"), "other"),
         (OWNER, against, "yes"),
     ] {
         let mut past = Past::new(rig.view(), "shed");
@@ -492,102 +510,166 @@ fn one_no_or_one_dispute_or_one_answer_against_the_advice_ends_the_proposal() {
 }
 
 #[test]
-fn each_never_list_gate_is_never_covered_or_proposed() {
+fn the_setting_alone_or_an_agent_cannot_switch_it_on() {
     let rig = Rig::new();
-    for (gate, why) in [
-        ("power", Never::Power),
-        ("delete", Never::DeleteOrWipe),
-        ("buy", Never::BuyOrPay),
-        ("reboot", Never::RebootOrRestart),
-        ("rule_change", Never::RuleChange),
-        ("ci_change", Never::CiChange),
-        ("design_choice", Never::DesignChoice),
-        ("scope_cut", Never::ScopeCut),
-        ("other", Never::Unnamed),
-        ("a_new_gate", Never::Unnamed),
-    ] {
-        assert_eq!(sy::never(Some(gate), &["Go ahead?"]), Some(why), "{gate}");
-        // even a confirmed rule that names it covers nothing
-        let k = Kind {
-            category: "shed".into(),
-            gate: gate.into(),
-        };
-        let text = rule_text(&k, "2027-01-01", UNTIL);
-        let id = rig.propose(&format!("SY-{gate}"), &text, json!({}));
-        rig.confirm(&id);
-        let mut past = Past::new(rig.view(), "shed");
-        for i in 0..9 {
-            past.answer(NEW_YEAR - (40 - i * 3) * DAY, OWNER, question(gate), "yes");
-        }
-        assert_eq!(
-            decide_at(&past.v, NEW_YEAR, 100, gate, "Go ahead?"),
-            Decision::Ask
-        );
-        assert_eq!(proposals(&past.v), 0, "{gate}");
-    }
-    assert_eq!(sy::never(None, &["Go ahead?"]), Some(Never::Unnamed));
-}
-
-#[test]
-fn each_never_list_item_is_caught_by_its_words_under_an_ordinary_gate() {
-    let (_rig, _, past) = standing();
-    for (q, why) in [
-        ("Raise the battery charge limit?", Never::Power),
-        ("Change the inverter mode?", Never::Power),
-        ("Delete the old folder?", Never::DeleteOrWipe),
-        ("Wipe the spare card?", Never::DeleteOrWipe),
-        ("Buy a second sensor?", Never::BuyOrPay),
-        ("Pay for the larger plan?", Never::BuyOrPay),
-        ("Reboot it after?", Never::RebootOrRestart),
-        ("Restart the device after?", Never::RebootOrRestart),
-        ("Loosen RL-29 for this?", Never::RuleChange),
-        ("Skip a CI step?", Never::CiChange),
-        ("Take the second design?", Never::DesignChoice),
-        ("Cut it from the scope?", Never::ScopeCut),
-        ("Print the token in the log?", Never::Safety),
-        ("Put it in the public repo?", Never::Safety),
-    ] {
-        assert_eq!(sy::never(Some("merge"), &[q]), Some(why), "{q}");
-        assert_eq!(
-            decide_at(&past.v, NEW_YEAR, 100, "merge", q),
-            Decision::Ask,
-            "{q}"
-        );
-    }
-    assert_eq!(
-        sy::never(Some("merge"), &["Ship the small green change?"]),
-        None
-    );
-    assert_eq!(
-        sy::never(Some("restart_service"), &["Restart the helper?"]),
-        None
-    );
-}
-
-#[test]
-fn only_a_yes_no_question_with_yes_recommended_is_covered() {
-    let (_rig, _, past) = standing();
+    let kind_rule = rig.propose("SY-1", &standing_text(), json!({}));
+    rig.confirm(&kind_rule);
+    let mut past = Past::new(rig.view(), "shed");
+    past.yeses(9, OWNER, 3);
     let zone = HomeZone::default();
-    let choices = ["yes", "no", "later"];
-    let q = ask("Ship it?", "merge", &choices);
-    assert_eq!(
-        decide(ON, &past.v, &zone, NEW_YEAR, 100, &[TICKET], &q),
-        Decision::Ask
-    );
-    let mut q = ask("Ship it?", "merge", &["yes", "no"]);
-    q.rec = "no";
-    assert_eq!(
-        decide(ON, &past.v, &zone, NEW_YEAR, 100, &[TICKET], &q),
-        Decision::Ask
-    );
+    // the setting is on and his standing yes is live, but no switch
+    assert_eq!(plain(&past.v, NEW_YEAR), Decision::Ask);
+    assert!(report(ON, &past.v, &zone, NEW_YEAR).is_none());
+    // an agent's proposed switch is not one
+    let switch = rig.propose("SY-ON", SWITCH_TEXT, json!({}));
+    assert!(!sy::enabled(ON, &rig.view()));
+    rig.confirm(&switch);
+    assert!(sy::enabled(ON, &rig.view()));
+    assert!(!sy::enabled(Setting::default(), &rig.view()));
+    assert!(covered(&plain(&Past::new(rig.view(), "shed").v, NEW_YEAR)));
+}
+
+#[test]
+fn a_power_question_is_asked_however_it_is_worded() {
+    let (_rig, _, past) = standing();
+    assert!(covered(&plain(&past.v, NEW_YEAR)));
+    for q in [
+        "Raise the charge limit to 90%?",
+        "Set max SOC to 100?",
+        "Lower the cutoff voltage a little?",
+        "Let the EG4 charge from the generator?",
+        "Switch the EcoFlow to silent mode?",
+        "Bump the amps on the BMS?",
+        "Turn AC output off tonight?",
+        "Turn the DC side on?",
+        "Run the night script?",
+        "Enable the automation that sheds load?",
+        "Flip switch.shed_outlet?",
+        "Call number.set_value on the pack?",
+        "Stop taking from PV after noon?",
+        "Put the inverter in bypass?",
+        "Start the Honda?",
+        "Open the breaker for a minute?",
+        "Unplug the SOK from the smart plug?",
+        "Change the float setting?",
+        "Equalize the packs?",
+        "Update the reader's thresholds?",
+        "Restart Home Assistant?",
+        "Close as done?",
+        "Cargar la batería al máximo?",
+        "ok?",
+        "",
+    ] {
+        let d = decide_of(&past.v, NEW_YEAR, 100, Request::Question(q));
+        assert_eq!(d, Decision::Ask, "{q}");
+    }
+}
+
+/// Everything but the one named action is asked.
+#[test]
+fn every_other_tool_op_and_target_is_asked() {
+    let (rig, standing_rule, past) = standing();
+    let t = name();
+    let ha = json!({"do":"ws","name":"call_service","args":{"domain":"switch",
+        "service":"turn_off","target":{"entity_id":"switch.eg4_output"}}});
+    let shell = json!({"do":"run","command":"ecoflow set ac off"});
+    for (tool, op) in [
+        ("home_assistant", ha.clone()),
+        (
+            "home_assistant",
+            json!({"do":"tool","name":"script.shed_load"}),
+        ),
+        (
+            "home_assistant",
+            json!({"do":"rest","name":"POST /api/config/automation/config/1"}),
+        ),
+        ("device", shell),
+        (
+            "device",
+            json!({"do":"run","command":"cat ~/.ssh/id_ed25519"}),
+        ),
+        ("device", json!({"do":"run","command":"rm -rf /srv/data"})),
+        ("device", json!({"do":"run","command":"gh pr merge 1"})),
+        ("upload", json!({"op":"upload"})),
+        // the covered op, by another tool
+        ("plan", close()),
+        ("home_assistant", close()),
+    ] {
+        assert_eq!(action(&past.v, tool, &op), Decision::Ask, "{tool} {op}");
+    }
+    for name in [
+        "create",
+        "update",
+        "void",
+        "undo",
+        "confirm",
+        "propose",
+        "retire",
+        "switch_live",
+        "device",
+        "add_category",
+        "purchase",
+        "capture",
+        "attach",
+        "for_each",
+    ] {
+        let mut op = close();
+        op["op"] = json!(name);
+        assert_eq!(action(&past.v, "apply", &op), Decision::Ask, "{name}");
+    }
+    for (key, value) in [
+        ("resolution", json!("wont_do")),
+        ("resolution", json!(null)),
+        ("status", json!("done")),
+        ("set", json!({"body":"x"})),
+        ("targets", json!([t])),
+        ("where", json!({"all":true})),
+        // the standing yes and the switch are rules: never a target
+        ("id", json!(standing_rule)),
+        ("id", json!("FT-1")),
+    ] {
+        let mut op = close();
+        op[key] = value;
+        assert_eq!(action(&past.v, "apply", &op), Decision::Ask, "{op}");
+    }
+    let base = Past::new(rig.view(), "shed").v;
+    let asked = |change: &dyn Fn(&mut View)| {
+        let mut v = base.clone();
+        change(&mut v);
+        assert_eq!(plain(&v, NEW_YEAR), Decision::Ask);
+    };
+    for kind in [
+        "rule",
+        "decision",
+        "device",
+        "procedure",
+        "purchase",
+        "epic",
+        "note",
+    ] {
+        asked(&|v| v.items.get_mut(&TICKET).unwrap().kind = kind.into());
+    }
+    asked(&|v| v.items.get_mut(&TICKET).unwrap().voided = true);
+    asked(&|v| {
+        let lines = json!([{"text":"a","done":false}]);
+        let item = v.items.get_mut(&TICKET).unwrap();
+        item.fields.insert("acceptance".into(), lines);
+    });
+    // a ticket he made
+    asked(&|v| v.journal.get_mut(&500).unwrap().blob = json!({"role":"human","channel":"web"}));
 }
 
 #[test]
 fn one_write_in_ten_goes_to_him_as_a_spot_check() {
     let (_rig, _, past) = standing();
+    let op = close();
     let spots = (100..200)
         .filter(|rc| {
-            let d = decide_at(&past.v, NEW_YEAR, *rc, "merge", "Ship it?");
+            let request = Request::Action {
+                tool: "apply",
+                op: &op,
+            };
+            let d = decide_of(&past.v, NEW_YEAR, *rc, request);
             matches!(d, Decision::SpotCheck { .. })
         })
         .count();
@@ -599,7 +681,7 @@ fn one_write_in_ten_goes_to_him_as_a_spot_check() {
 fn an_overruled_spot_check_suspends_the_rule_and_shows_it() {
     for (label, choice) in [("relayed", "no"), (OWNER, "other"), ("disputed", "yes")] {
         let (_rig, _, mut past) = standing();
-        let mut q = question("merge");
+        let mut q = question("close_as");
         q["spot"] = json!("RL-1");
         past.answer(NEW_YEAR + DAY, label, q, choice);
         assert_eq!(plain(&past.v, NEW_YEAR + 2 * DAY), Decision::Ask, "{label}");
@@ -611,7 +693,7 @@ fn an_overruled_spot_check_suspends_the_rule_and_shows_it() {
 #[test]
 fn a_disputed_standing_answer_suspends_and_an_untouched_one_does_not() {
     let (_rig, _, mut past) = standing();
-    let cm = past.answer(NEW_YEAR, "standing", question("merge"), "yes");
+    let cm = past.answer(NEW_YEAR, "standing", question("close_as"), "yes");
     assert!(covered(&plain(&past.v, NEW_YEAR)));
     past.relabel(cm, "disputed", "human");
     assert_eq!(plain(&past.v, NEW_YEAR + DAY), Decision::Ask);
@@ -621,6 +703,7 @@ fn a_disputed_standing_answer_suspends_and_an_untouched_one_does_not() {
 #[test]
 fn moving_the_ticket_later_does_not_move_its_answers() {
     let rig = Rig::new();
+    rig.switch_on();
     let mut past = Past::new(rig.view(), "shed");
     past.yeses(8, OWNER, 3);
     let item = past.v.items.get_mut(&TICKET).unwrap();
@@ -644,6 +727,7 @@ fn moving_the_ticket_later_does_not_move_its_answers() {
 fn from_real_answers_to_a_covered_question() {
     let rig = Rig::new();
     let zone = HomeZone::default();
+    rig.switch_on();
     rig.as_owner(json!({"op":"add_category","code":"shed","label":"Shed"}));
     let plan = rig.call(
         "plan",
@@ -658,7 +742,7 @@ fn from_real_answers_to_a_covered_question() {
     let me = Principal::web_human("p", "portal-1");
     for i in 0..8 {
         let asked = rig.apply(json!({"op":"ask_round","about":[ticket],"weight":"small",
-            "qs":[{"n":1,"q":"Ship the small green change?","rec":"yes","gate":"merge"}]}));
+            "qs":[{"n":1,"q":"Close the small job?","rec":"yes","gate":"close_as"}]}));
         let answered = rig.apply(json!({"op":"relay_answer","to":asked[0],
             "answers":[{"n":1,"choice":"yes"}],"words":"yes","said_at":"2026-12-01T09:00"}));
         let before = report(ON, &rig.view(), &zone, NEW_YEAR).unwrap();
@@ -688,9 +772,13 @@ fn from_real_answers_to_a_covered_question() {
         json!({"plan_id":plan["plan_id"],"idempotency_key":rig.key()}),
     );
     rig.confirm(&common::first_created(&made));
-    let schema = rig.core.tron.reader().schema().clone();
-    let about = [flynnos_items::plan::parse_id(&*schema, &ticket).unwrap()];
-    let q = ask("Ship the small green change?", "merge", &["yes", "no"]);
-    let d = decide(ON, &rig.view(), &zone, NEW_YEAR, 100, &about, &q);
+    let got = rig.call("get", json!({"ids":[ticket]}));
+    let op = json!({"op":"close","id":ticket,"expected_version":got["items"][0]["v"],
+        "resolution":"done"});
+    let request = Request::Action {
+        tool: "apply",
+        op: &op,
+    };
+    let d = decide(ON, &rig.view(), &zone, NEW_YEAR, 100, 1, request);
     assert!(covered(&d), "{d:?}");
 }
