@@ -24,7 +24,7 @@ A comment goes on an item that already exists, not on a `$handle`. It takes no `
 
 A batch is all or nothing under one key.
 
-A comment an agent starts with `Flynn YYYY-MM-DD HH:MM: "` (a real date and time on his home clock, then his words in straight quotes) is also kept as data: the words of the first quotes and the time, labelled `relayed`, listed by [@said](../registry/said.md). The body is stored exactly as sent. A prefix that is not quite that shape is an ordinary comment. To keep the question and your recommendation too, use [relay_answer](../plan-op/relay_answer.md).
+A comment an agent starts with `Flynn YYYY-MM-DD HH:MM: "` (a real date and time on his home clock, then his words in straight or curly quotes) is also read as his words, labelled `relayed`: the receipt marks the time and where the quote is, and they are listed by [@said](../registry/said.md). The body is stored exactly as sent. The quote runs to its closing mark, words quoted inside it included. When that is not certain (no closing quote in the paragraph, or another quote after it, as in two quotes in a row) nothing is read, so that no fragment passes for what he said. A prefix that is not quite that shape is an ordinary comment. To keep the question and your recommendation too, use [relay_answer](../plan-op/relay_answer.md).
 
 ## What comes back
 

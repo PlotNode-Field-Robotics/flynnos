@@ -33,6 +33,10 @@ pub const MAX_LINE_CHARS: usize = 200;
 /// The most questions one `relay_answer` carries (RL-2 rounds).
 pub const MAX_QUESTIONS: usize = 8;
 const MAX_CHOICES: usize = 8;
+/// What a reader shows as a new line.
+const LINE_BREAKS: [char; 7] = [
+    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
 /// What a yes unblocks, as a question's optional `gate`: a closed list, so
 /// answers can be grouped later.
 const GATES: &[&str] = &[
@@ -101,16 +105,72 @@ fn wall_clock(date: &str, time: &str) -> Option<String> {
         .then(|| format!("{date}T{time}"))
 }
 
-/// The `said` of a plain comment that starts `Flynn YYYY-MM-DD HH:MM: "`: the
-/// first quoted span and the time of the prefix. Anything else, a prefix that
-/// is only nearly right included, is an ordinary comment.
+const QUOTES: [char; 3] = ['"', '“', '”'];
+
+/// The length in bytes of the quote that `open` began at the start of `rest`:
+/// up to the quote that closes it, words quoted inside it included. `None`
+/// when that is not certain: no closing quote in the paragraph, quotes inside
+/// that do not pair up, or another quote after the closing one (two quotes,
+/// or a stray mark such as an inch sign). A fragment could say the opposite of
+/// what he said, so then nothing is read.
+fn quoted(rest: &str, open: char) -> Option<usize> {
+    let end = [rest.find("\n\n"), rest.find("\r\n\r\n")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rest.len());
+    let paragraph = &rest[..end];
+    let mut depth = 1u32;
+    let mut prev = open;
+    let mut chars = paragraph.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|(_, n)| *n);
+        // +1 opens a quote inside, -1 closes one, 0 is ordinary text
+        let step = match (open, c) {
+            ('“', '“') => 1,
+            ('“', '”') => -1,
+            ('"', '"') => {
+                if (prev.is_whitespace() || "([{/-—\"".contains(prev))
+                    && next.is_some_and(|n| !n.is_whitespace() && !".,;:!?)]}".contains(n))
+                {
+                    1
+                } else if !prev.is_whitespace() && !next.is_some_and(char::is_alphanumeric) {
+                    -1
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        if step > 0 {
+            depth += 1;
+        } else if step < 0 {
+            depth -= 1;
+            if depth == 0 {
+                return (!paragraph[i + c.len_utf8()..].contains(QUOTES)).then_some(i);
+            }
+        }
+        prev = c;
+    }
+    None
+}
+
+/// The receipt's marker for a plain comment that starts
+/// `Flynn YYYY-MM-DD HH:MM: "` (straight or curly quotes): the time of the
+/// prefix and `span`, the bytes of the body his quoted words are. The words
+/// are not stored again. Anything else, a prefix that is only nearly right
+/// included, is an ordinary comment.
 pub(crate) fn habit(body: &str) -> Option<Value> {
     let rest = body.strip_prefix("Flynn ")?;
     let (date, rest) = (rest.get(..10)?, rest.get(10..)?.strip_prefix(' ')?);
-    let (time, rest) = (rest.get(..5)?, rest.get(5..)?.strip_prefix(": \"")?);
+    let (time, rest) = (rest.get(..5)?, rest.get(5..)?.strip_prefix(": ")?);
     let said_at = wall_clock(date, time)?;
-    let (words, _) = rest.split_once('"')?;
-    has_visible(words).then(|| json!({"words": words, "said_at": said_at, "label": RELAYED}))
+    let open = rest.chars().next().filter(|c| matches!(c, '"' | '“'))?;
+    let rest = &rest[open.len_utf8()..];
+    let len = quoted(rest, open)?;
+    let start = body.len() - rest.len();
+    has_visible(&rest[..len])
+        .then(|| json!({"said_at": said_at, "label": RELAYED, "span": [start, start + len]}))
 }
 
 /// A `relay_answer` read and checked.
@@ -160,7 +220,9 @@ impl Check<'_> {
             Some(s)
                 if has_visible(s)
                     && s.chars().count() <= max
-                    && !s.chars().any(char::is_control) =>
+                    && !s
+                        .chars()
+                        .any(|c| c.is_control() || LINE_BREAKS.contains(&c)) =>
             {
                 Some(s.to_owned())
             }
@@ -332,6 +394,9 @@ impl Check<'_> {
 
 /// The text of the comment: what he was asked and what he answered.
 fn text(qs: &[Question], answers: &[(u64, String)], words: &str, said_at: &str) -> String {
+    // his words stay on the first line, so that they cannot pass for a
+    // question, an answer or a second quote; the receipt keeps them as sent
+    let words = words.replace("\r\n", " ").replace(LINE_BREAKS, " ");
     let mut t = format!(
         "Flynn {}: \"{words}\" (relayed by an agent)",
         said_at.replace('T', " ")
@@ -482,6 +547,54 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quote_is_read_whole_or_not_at_all() {
+        let words = |quoted: &str| {
+            let body = format!("Flynn 2026-03-09 17:29: {quoted}");
+            habit(&body).map(|h| {
+                let at = |i: usize| h["span"][i].as_u64().unwrap() as usize;
+                body[at(0)..at(1)].to_owned()
+            })
+        };
+        for (quoted, inside) in [
+            (r#""yes""#, "yes"),
+            (
+                r#""do not use the "delete" button""#,
+                r#"do not use the "delete" button"#,
+            ),
+            (
+                r#""press "delete", then stop". Done."#,
+                r#"press "delete", then stop"#,
+            ),
+            (
+                r#""the button marked "stop"""#,
+                r#"the button marked "stop""#,
+            ),
+            (r#"""stop" is the word""#, r#""stop" is the word"#),
+            ("\"one\ntwo\" (noted)", "one\ntwo"),
+            ("\"go\"\n\nThe \"new\" page is up.", "go"),
+            (
+                "“do not use the “delete” button”",
+                "do not use the “delete” button",
+            ),
+            (r#"“the "old" one” then"#, r#"the "old" one"#),
+        ] {
+            assert_eq!(words(quoted).as_deref(), Some(inside), "{quoted}");
+        }
+        for unsure in [
+            r#""yes" then "no""#,
+            r#""use the 5" pipe""#,
+            r#""keep the "old one""#,
+            r#""no closing quote"#,
+            "\"first\n\nsecond\"",
+            "“mixed\"",
+            "\"  \"",
+            "yes",
+        ] {
+            assert_eq!(words(unsure), None, "{unsure}");
+        }
+    }
 
     #[test]
     fn only_an_agents_words_are_read_as_his() {
