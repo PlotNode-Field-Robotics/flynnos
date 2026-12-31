@@ -881,6 +881,9 @@ fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Val
         };
         let rule = table.get(&rec.ty);
         o.insert("link".into(), json!(rec.display()));
+        if rec.from_text() {
+            o.insert("from_text".into(), json!(true));
+        }
         o.insert("ty".into(), json!(rec.ty));
         o.insert("dir".into(), json!(dir));
         o.insert(
@@ -1857,6 +1860,13 @@ mod tests {
         let links = out["links"].as_array().unwrap();
         assert_eq!(links.len(), MAX_RELATED);
         assert!(links.iter().any(|l| l["link"] == "LK-1500"), "{links:?}");
+        // and each mention says it is one
+        for l in links {
+            let mention = l["link"].as_str().unwrap_or("") != "LK-1500";
+            let flagged = l["from_text"] == true;
+            assert!(!flagged || mention, "{l}");
+        }
+        assert!(links.iter().any(|l| l["from_text"] == true), "{links:?}");
     }
 
     fn push_change(v: &mut View, seq: u64, rc: u64, ev: Event) {

@@ -848,6 +848,8 @@
     return one.length > 140 ? `${one.slice(0, 140)}…` : one;
   };
   const linkCount = $derived(item ? (item.parent ? 1 : 0) + item.children.length + item.links.length : 0);
+  /** Of those, the ones made from a mention in some text: counted apart. */
+  const mentionCount = $derived(item?.links.filter((l) => l.from_text).length ?? 0);
   const canHand = $derived(!!item && item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed);
 
   function pickTab(t: Tab) {
@@ -1559,7 +1561,7 @@
           >Activity <span class="n">{activity.length}</span></button
         >
         <button id="tab-links" role="tab" type="button" aria-selected={tab === 'links'} aria-controls="panel" tabindex={tab === 'links' ? 0 : -1} onclick={() => pickTab('links')}
-          >Links <span class="n">{linkCount}</span></button
+          >Links <span class="n">{linkCount - mentionCount}{mentionCount ? ` + ${mentionCount} mentions` : ''}</span></button
         >
         <button id="tab-files" role="tab" type="button" aria-selected={tab === 'files'} aria-controls="panel" tabindex={tab === 'files' ? 0 : -1} onclick={() => pickTab('files')}
           >Files <span class="n">{files.length}</span></button

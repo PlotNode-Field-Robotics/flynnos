@@ -54,6 +54,8 @@ export interface DecisionLink {
   kind?: string;
   title?: string | null;
   ref?: string;
+  /** Made from a mention in some item's text, not linked by anyone. */
+  from_text?: boolean;
 }
 
 export interface Addendum {
@@ -129,5 +131,6 @@ export function wordsLabel(w: Words): string {
 /** The link type in words: "sparked" stays "sparked", "relates_to" is "relates to". */
 export function linkWords(l: DecisionLink): string {
   const t = l.ty.replace(/_/g, ' ');
-  return l.dir === 'in' ? `${t} (from)` : t;
+  const words = l.dir === 'in' ? `${t} (from)` : t;
+  return l.from_text ? `${words} (mention)` : words;
 }

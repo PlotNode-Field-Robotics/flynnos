@@ -318,6 +318,9 @@ fn bytes(v: &Value) -> usize {
 /// the call that reads it (FT-992).
 const SUMMARY_BODY_CHARS: usize = 300;
 
+/// The most mentions (links made from text) `linked_from` lists (FT-2023).
+const LINKED_FROM_TEXT: usize = 20;
+
 impl<S: disc::Store> Core<S>
 where
     S::Error: std::fmt::Debug,
@@ -1598,8 +1601,15 @@ where
             .collect();
         o.insert("links".into(), json!(out_links));
         // the backlinks are derived from the same records, not a second write
-        let inbound: Vec<Value> = v
-            .backlinks(it.id)
+        // recorded links first; those made from text after them, newest
+        // first and only so many, so they never crowd a recorded one out
+        let (mut mentions, mut back): (Vec<_>, Vec<_>) =
+            v.backlinks(it.id).into_iter().partition(|r| r.from_text());
+        let mentioned = mentions.len();
+        mentions.reverse();
+        mentions.truncate(LINKED_FROM_TEXT);
+        back.extend(mentions);
+        let inbound: Vec<Value> = back
             .into_iter()
             .map(|r| {
                 let mut j = json!({"lk": r.display(), "type": r.ty, "from": r.from.to_string()});
@@ -1613,6 +1623,9 @@ where
                 if let Some(n) = &r.note {
                     j["note"] = json!(n);
                 }
+                if let Some(m) = &r.meta {
+                    j["meta"] = m.clone();
+                }
                 if is_gone(r.no) {
                     j["dangling"] = json!(true);
                 }
@@ -1620,6 +1633,15 @@ where
             })
             .collect();
         o.insert("linked_from".into(), json!(inbound));
+        if mentioned > LINKED_FROM_TEXT {
+            let to = id_str(self, v, it.id);
+            o.insert(
+                "linked_from_text".into(),
+                json!({"total": mentioned, "listed": LINKED_FROM_TEXT,
+                    "all": {"tool": "find", "arguments": {"queries": [{"kinds": ["status_update"],
+                        "filter": {"link": {"to": to, "from_text": true}}, "order": "-id"}]}}}),
+            );
+        }
         let mut att =
             crate::blobs::attachment_rows(v, it.id, self.previews.as_deref(), view == "full");
         // FT-1050: one list of files per item, one row per file name: the

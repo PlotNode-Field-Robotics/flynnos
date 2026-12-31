@@ -265,6 +265,9 @@ fn related(v: &View, schema: &dyn Schema, n: u64) -> Vec<Value> {
         let mut o = Map::new();
         o.insert("ty".into(), json!(l.ty));
         o.insert("dir".into(), json!(dir));
+        if l.from_text() {
+            o.insert("from_text".into(), json!(true));
+        }
         match id_of_ref(end) {
             Some(id) => {
                 let Some(Value::Object(m)) = named(v, schema, id) else {
