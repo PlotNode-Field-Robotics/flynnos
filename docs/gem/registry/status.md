@@ -48,4 +48,4 @@ get {"ids": ["@status/SU-1/body"]}
 ## See also
 
 - [status_update](../item-kind/status_update.md): the written notes
-- [@said](said.md): what Flynn said
+- [@said](../registry/said.md): what Flynn said
