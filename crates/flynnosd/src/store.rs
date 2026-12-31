@@ -92,7 +92,7 @@ fn verify(store: FileStore) -> Result<(Loaded<FileStore>, Summary), OpenError> {
     let ledger = Loaded::verify(store).map_err(|e| OpenError::Verify(format!("{e:?}")))?;
     let state = ledger.state();
     let summary = Summary {
-        records: state.map_or(0, |s| s.records().len() as u64),
+        records: state.map_or(0, |s| s.len() as u64),
         head_seq: state.and_then(|s| s.head()).map(|h| h.seq),
         verified: true,
     };

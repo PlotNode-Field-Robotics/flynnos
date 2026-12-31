@@ -24,7 +24,13 @@ use std::sync::Arc;
 // 2026-12-30, a0aedafa) plus 10%. A change that keeps less lowers its figure.
 // Device actions: measured again since old rows drop their long texts.
 // ---------------------------------------------------------------------------
-const LEDGER_RECORDS_BYTES: u64 = 53_550_715;
+// Ledger payloads are read from the store (FT-1913): only the newest record
+// holds its text, and the tenth of this figure is room for it.
+const LEDGER_RECORDS_BYTES: u64 = 1_000;
+// What the records cost apart from their text, the `heap_bytes` estimate:
+// compact rows and indexes, 25,248,704 bytes for 146,995 records, plus 10%.
+// It was 80,784,352 before (FT-1913).
+const LEDGER_RECORDS_HEAP_BYTES: u64 = 27_773_574;
 const JOURNAL_ENTRIES_BYTES: u64 = 6_347_380;
 const DEVICE_ACTIONS_BYTES: u64 = 4_672_008;
 /// At a tenth of the size: the newest rows keep their long texts, and that
@@ -181,4 +187,10 @@ fn regression_ft_1913_holders_stay_within_budget() {
         assert!(bytes > 0, "{name}: nothing counted");
         assert!(bytes <= budget, "{name}: {bytes} bytes, budget {budget}");
     }
+    let heap = held["ledger_records"]["heap_bytes"].as_u64().unwrap();
+    let budget = LEDGER_RECORDS_HEAP_BYTES / scale as u64;
+    assert!(
+        heap <= budget,
+        "ledger_records: {heap} heap, budget {budget}"
+    );
 }

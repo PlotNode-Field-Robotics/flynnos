@@ -533,8 +533,12 @@ fn ledger_with_rtc_seal() -> Counting {
 fn seal_sources(store: &Counting) -> Vec<u8> {
     let state = disc::load(store, &disc_sha256::Sha256Digest).unwrap();
     state
-        .records_of_kind(disc::SEAL_KIND)
-        .map(|r| disc::Seal::decode(&r.payload).unwrap().tsrc)
+        .seqs_of_kind(disc::SEAL_KIND)
+        .iter()
+        .map(|&seq| {
+            let payload = state.payload(seq, &disc_sha256::Sha256Digest).unwrap();
+            disc::Seal::decode(&payload).unwrap().tsrc
+        })
         .collect()
 }
 

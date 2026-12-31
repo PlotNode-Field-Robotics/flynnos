@@ -56,13 +56,13 @@ fn bench_lookup(c: &mut Criterion) {
         let mid = st.len() as u64 / 2;
         let h = *st.hash_of(mid).unwrap();
         g.bench_with_input(BenchmarkId::new("by_seq", n), &n, |b, _| {
-            b.iter(|| black_box(st.record(black_box(mid))));
+            b.iter(|| black_box(st.header(black_box(mid))));
         });
         g.bench_with_input(BenchmarkId::new("by_hash", n), &n, |b, _| {
-            b.iter(|| black_box(st.record_by_hash(black_box(&h))));
+            b.iter(|| black_box(st.header_by_hash(black_box(&h))));
         });
         g.bench_with_input(BenchmarkId::new("stream_records", n), &n, |b, _| {
-            b.iter(|| black_box(st.stream_records(black_box(5)).count()));
+            b.iter(|| black_box(st.stream_seqs(black_box(5)).len()));
         });
         g.bench_with_input(BenchmarkId::new("kind_seqs", n), &n, |b, _| {
             b.iter(|| black_box(st.seqs_of_kind(black_box(2)).len()));
@@ -78,11 +78,12 @@ fn bench_replay(c: &mut Criterion) {
         let st = ledger(n, 64);
         g.throughput(Throughput::Elements(st.len() as u64));
         g.bench_with_input(BenchmarkId::new("borrowed", n), &n, |b, _| {
-            b.iter(|| black_box(replay(st.records(), &D).unwrap()));
+            let records = st.to_records();
+            b.iter(|| black_box(replay(&records, &D).unwrap()));
         });
         g.bench_with_input(BenchmarkId::new("owned", n), &n, |b, _| {
             b.iter_batched(
-                || st.records().to_vec(),
+                || st.to_records(),
                 |rs| black_box(replay_owned(rs, &D).unwrap()),
                 BatchSize::LargeInput,
             );

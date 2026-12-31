@@ -61,7 +61,7 @@ mod tests {
         let st = ledger(200, 32);
         assert_eq!(st.len(), 400);
         assert_eq!(st.stream_seqs(0).len(), 4);
-        let again = disc::replay(st.records(), &Sha256Digest).unwrap();
+        let again = disc::replay(&st.to_records(), &Sha256Digest).unwrap();
         assert_eq!(again, st);
     }
 }

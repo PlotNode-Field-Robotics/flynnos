@@ -257,9 +257,15 @@ fn replay_with(data_dir: &Path, r: &mut Report, pause: Duration) -> Option<State
 /// model), as `hash -> (seq, recorded size)`.
 fn referenced_blobs(state: &State, r: &mut Report) -> BTreeMap<String, (u64, u64)> {
     let mut out = BTreeMap::new();
-    for rec in state.records_of_kind(kinds::BLOB_RECORDED) {
-        let seq = rec.header.seq;
-        match serde_json::from_slice::<Payload>(&rec.payload) {
+    for &seq in state.seqs_of_kind(kinds::BLOB_RECORDED) {
+        let payload = match state.payload(seq, &Sha256Digest) {
+            Ok(payload) => payload,
+            Err(e) => {
+                r.problems.push(format!("blobs: {e}"));
+                continue;
+            }
+        };
+        match serde_json::from_slice::<Payload>(&payload) {
             Ok(Payload {
                 ev: Event::BlobRecorded { hash, size, .. },
                 ..
@@ -277,9 +283,15 @@ fn referenced_blobs(state: &State, r: &mut Report) -> BTreeMap<String, (u64, u64
 /// The forgotten hashes, as `hash -> seq` of the first record that says so.
 fn forgotten_blobs(state: &State, r: &mut Report) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
-    for rec in state.records_of_kind(kinds::BLOB_FORGOTTEN) {
-        let seq = rec.header.seq;
-        match serde_json::from_slice::<Payload>(&rec.payload) {
+    for &seq in state.seqs_of_kind(kinds::BLOB_FORGOTTEN) {
+        let payload = match state.payload(seq, &Sha256Digest) {
+            Ok(payload) => payload,
+            Err(e) => {
+                r.problems.push(format!("blobs: {e}"));
+                continue;
+            }
+        };
+        match serde_json::from_slice::<Payload>(&payload) {
             Ok(Payload {
                 ev: Event::BlobForgotten { hash },
                 ..

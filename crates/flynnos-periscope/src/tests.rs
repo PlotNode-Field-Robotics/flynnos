@@ -593,6 +593,8 @@ fn a_workflow_gone_while_red_drops_out_after_two_weeks() {
         1
     );
     gh.set("example/app", json!([]), json!([]), json!([]));
+    // a list cut short cannot say it is gone: the two weeks still apply
+    gh.set_workflows("example/app", &[], 5);
     p.poll(&mut gh, ms(T0) + WORKFLOW_GONE_MS - 3_600_001);
     assert_eq!(
         p.brief_section(0, 0, None)["main_red"]
@@ -603,6 +605,70 @@ fn a_workflow_gone_while_red_drops_out_after_two_weeks() {
     );
     p.poll(&mut gh, ms(T0) + WORKFLOW_GONE_MS);
     assert_eq!(p.brief_section(0, 0, None)["main_red"], json!([]));
+}
+
+/// GitHub keeps listing the old runs of a deleted workflow. It leaves the red
+/// list only on proof: a whole, non-empty list that does not hold its number.
+#[test]
+fn regression_2010_only_a_whole_list_without_its_number_drops_a_red_workflow() {
+    // shown under its own run-name, or under its name from before a rename
+    let failed = |shown: &str| {
+        let mut r = run(
+            5,
+            "main",
+            "completed",
+            Some("failure"),
+            "2026-01-10T11:00:00Z",
+        );
+        r["name"] = json!(shown);
+        r["workflow_id"] = json!(7);
+        json!([r])
+    };
+    let other = wf(8, "docs", "active");
+    let cases = [
+        // shown name, the list, its total, still red
+        (
+            "Deploy by a synthetic run-name",
+            vec![wf(7, "ci", "active")],
+            1,
+            true,
+        ),
+        (
+            "ci-before-rename",
+            vec![wf(7, "ci", "active"), other.clone()],
+            2,
+            true,
+        ),
+        ("ci", vec![], 0, true),
+        ("ci", vec![other.clone()], 5, true),
+        ("ci", vec![wf(7, "ci", "deleted")], 5, true),
+        ("ci", vec![other.clone()], 1, false),
+        ("ci", vec![wf(7, "ci", "deleted")], 1, false),
+        // a new workflow took the old one's name
+        ("ci", vec![wf(9, "ci", "active")], 1, false),
+    ];
+    for (shown, listed, total, red) in cases {
+        let mut gh = Fake::default();
+        let mut p = Periscope::new(vec![RepoCfg::new("example/app", "core")]);
+        gh.set("example/app", json!([]), failed(shown), json!([]));
+        gh.set_workflows("example/app", &[wf(7, "ci", "active")], 1);
+        p.poll(&mut gh, ms(T0));
+        gh.set_workflows("example/app", &listed, total);
+        // past the hour the list is kept for, then once more with that list
+        for at in [3_600_001, 3_660_001] {
+            p.poll(&mut gh, ms(T0) + at);
+            let want = if red {
+                json!([{"repo": "app", "workflow": shown}])
+            } else {
+                json!([])
+            };
+            assert_eq!(
+                p.brief_section(0, 0, None)["main_red"],
+                want,
+                "{shown} {listed:?} {total}"
+            );
+        }
+    }
 }
 
 #[test]

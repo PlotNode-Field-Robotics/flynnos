@@ -72,7 +72,7 @@ fn holder(count: usize, bytes: u64, heap: u64) -> Value {
 /// `articles` is a part of `items` and their history; `other_view` is the rest
 /// of the read model. So every `heap_bytes` but that of `articles` adds up.
 pub fn holders(v: &View, s: &disc::State) -> Value {
-    let payload: u64 = s.records().iter().map(|r| r.payload.len() as u64).sum();
+    let payload = s.held_payload_bytes();
 
     let (mut journal, mut journal_heap) = (0, heap::btree::<(u64, JournalRec)>(v.journal.len()));
     // The idempotency index is private to the kernel: it is worked out from
@@ -143,7 +143,7 @@ pub fn holders(v: &View, s: &disc::State) -> Value {
     }
 
     json!({
-        "ledger_records": holder(s.records().len(), payload, s.heap_bytes()),
+        "ledger_records": holder(s.len(), payload, s.heap_bytes()),
         "journal_entries": holder(v.journal.len(), journal, journal_heap),
         "device_actions": holder(v.device_actions.len(), actions, action_heap),
         "items": holder(v.items.len(), fields, item_heap),

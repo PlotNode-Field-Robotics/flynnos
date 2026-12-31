@@ -123,7 +123,7 @@ pub fn valid_history(rng: &mut Rng, batches: usize) -> Vec<Record> {
         // The drafts above are always acceptable, so a refusal is a bug here.
         state = append(&state, &drafts, &ctx, &Sha256Digest).expect("junk: valid batch refused");
     }
-    state.records().to_vec()
+    state.to_records()
 }
 
 fn encoded(records: &[Record]) -> Vec<u8> {

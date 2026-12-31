@@ -149,7 +149,7 @@ fn a_failed_write_leaves_the_chain_as_stored(append: bool) {
     // a restart finds that chain, or one that continues it
     let again = open(disk);
     again.read_chain(|_, st| {
-        assert_eq!(&st.records()[..chain.len()], chain.records());
+        assert_eq!(&st.to_records()[..chain.len()], &chain.to_records()[..]);
         assert_eq!(st.len() > chain.len(), !append);
     });
     run(&again, create(1));

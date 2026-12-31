@@ -799,7 +799,7 @@ impl Witness for CheckpointWitness {
         };
         let mut out = f.problems.clone();
         let len = state.len() as u64;
-        let time_of = |seq: u64| state.record(seq).map(|r| r.header.t);
+        let time_of = |seq: u64| state.header(seq).map(|h| h.t);
         if f.none_but_keyed
             && time_of(0).is_some_and(|first| self.now_ms.saturating_sub(first) > DAY_MS)
         {
@@ -966,7 +966,7 @@ mod tests {
     fn a_first_run_without_a_checkpoint_passes_for_a_day_and_without_a_key_for_good() {
         let dir = tmpdir("custody-first-run");
         let s = grow(&dir, 2, "a");
-        let first = s.record(0).unwrap().header.t;
+        let first = s.header(0).unwrap().t;
         assert!(verify(&dir, &ws_at(&dir, first + DAY_MS)).ok());
         assert!(!verify(&dir, &ws_at(&dir, first + DAY_MS + 1)).ok());
         let keyless = |keys| -> Vec<Box<dyn Witness>> {

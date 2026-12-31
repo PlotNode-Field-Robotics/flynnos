@@ -100,7 +100,7 @@ pub enum Refusal {
 
 /// Fill in the kernel's fields of `h`, hash, and push onto `st`.
 fn emit<D: Digest>(st: &mut State, d: &D, mut h: Header, payload: Vec<u8>) -> Result<(), Refusal> {
-    h.seq = st.records().len() as u64;
+    h.seq = st.len() as u64;
     h.prev = st.prev_hash();
     h.phash = payload_hash(d, &payload);
     let hash = h.chain_hash(d).map_err(Refusal::Format)?;
@@ -179,7 +179,7 @@ fn append_batch<D: Digest>(
         Some(p) if ctx.t_src < p => (p, FLAG_CLAMPED),
         _ => (ctx.t_src, 0),
     };
-    let first = st.records().len();
+    let first = st.len();
     for (index, dr) in batch.iter().enumerate() {
         if dr.kind == SEAL_KIND {
             return Err(Refusal::ReservedKind { index });
@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn golden_batch_bytes_and_head() {
         let (s, _) = one(1000);
-        assert_eq!(hex(&encode_all(s.records()).unwrap()), EXPORT);
+        assert_eq!(hex(&encode_all(&s.to_records()).unwrap()), EXPORT);
         assert_eq!(
             s.head(),
             Some(Head {
@@ -284,7 +284,7 @@ mod tests {
                 h: unhex32("840003c79b2b98f5358eb422fc1b452a60e9333e9ff91aa6252f7931987c5a02")
             })
         );
-        assert_eq!(s.records().len(), 2);
+        assert_eq!(s.len(), 2);
     }
 
     #[test]
@@ -294,7 +294,7 @@ mod tests {
         let b = append(&before, &[draft(1, 7, 1, 1, b"hello")], &ctx(1000), &Sha).unwrap();
         assert_eq!(a, b);
         assert_eq!(before, State::new());
-        assert!(before.records().is_empty());
+        assert!(before.is_empty());
         assert_eq!(before.head(), None);
     }
 
@@ -308,7 +308,7 @@ mod tests {
             &Sha,
         )
         .unwrap();
-        let rs = s.records();
+        let rs = s.to_records();
         assert_eq!(rs.len(), 5);
         assert_eq!(rs[0].header.prev, [0u8; 32]);
         for i in 0..5 {
@@ -342,7 +342,7 @@ mod tests {
             &Sha,
         )
         .unwrap();
-        let seal = &s.records()[4];
+        let seal = &s.to_records()[4];
         assert_eq!(seal.header.kind, SEAL_KIND);
         assert_eq!(seal.header.sv, SEAL_SV);
         assert_eq!(
@@ -410,7 +410,7 @@ mod tests {
         for tsrc in 0..=4u8 {
             let c = Ctx { tsrc, ..ctx(5) };
             let s = append(&State::new(), &d, &c, &Sha).unwrap();
-            assert_eq!(Seal::decode(&s.records()[1].payload).unwrap().tsrc, tsrc);
+            assert_eq!(Seal::decode(&s.to_records()[1].payload).unwrap().tsrc, tsrc);
         }
         assert_eq!(
             append(&State::new(), &d, &Ctx { tsrc: 5, ..ctx(5) }, &Sha),
@@ -488,7 +488,7 @@ mod tests {
             dr.basis = Some([9u8; 32]);
             let c = Ctx { ceiling, ..ctx(1) };
             let s = append(&State::new(), &[dr], &c, &Sha).unwrap();
-            assert_eq!(s.records()[0].header.label, want);
+            assert_eq!(s.to_records()[0].header.label, want);
         }
         assert_eq!((LABEL_AI_GUESS, LABEL_RESEARCH), (1, 2));
     }
@@ -504,7 +504,7 @@ mod tests {
         let mut dr = draft(1, 1, 1, 3, b"x");
         dr.basis = Some([5u8; 32]);
         let s = append(&State::new(), &[dr.clone()], &c, &Sha).unwrap();
-        let h = s.records()[0].header;
+        let h = s.to_records()[0].header;
         assert_eq!(
             (h.label, h.flags, h.basis),
             (3, FLAG_BASIS, Some([5u8; 32]))
@@ -512,13 +512,13 @@ mod tests {
         // The ceiling can lower the label below the demand.
         let low = Ctx { ceiling: 2, ..c };
         let s = append(&State::new(), &[draft(1, 1, 1, 4, b"x")], &low, &Sha).unwrap();
-        assert_eq!(s.records()[0].header.label, 2);
+        assert_eq!(s.to_records()[0].header.label, 2);
     }
 
     #[test]
     fn owner_needs_a_basis_already_sealed_in_the_ledger() {
         let (s, c) = one(1000);
-        let known = s.records()[0].header.phash;
+        let known = s.to_records()[0].header.phash;
         let mut dr = draft(2, 8, 1, 4, b"approved");
         dr.basis = Some([1u8; 32]);
         assert_eq!(
@@ -527,9 +527,9 @@ mod tests {
         );
         dr.basis = Some(known);
         let s2 = append(&s, &[dr], &c, &Sha).unwrap();
-        assert_eq!(s2.records()[2].header.label, 4);
+        assert_eq!(s2.to_records()[2].header.label, 4);
         // A seal is not a basis, whatever its payload hash.
-        let seal_hash = s.records()[1].header.phash;
+        let seal_hash = s.to_records()[1].header.phash;
         let mut on_seal = draft(2, 8, 1, 4, b"q");
         on_seal.basis = Some(seal_hash);
         assert_eq!(
@@ -575,7 +575,7 @@ mod tests {
         // within one batch the version moves on after each draft
         let two = [draft(1, 5, 1, 1, b"a"), draft(1, 5, 2, 1, b"b")];
         let t = append(&State::new(), &two, &c, &Sha).unwrap();
-        assert_eq!(t.records()[1].header.sver, 2);
+        assert_eq!(t.to_records()[1].header.sver, 2);
         let dup = [draft(1, 5, 1, 1, b"a"), draft(1, 5, 1, 1, b"b")];
         assert_eq!(
             append(&State::new(), &dup, &c, &Sha),
@@ -602,17 +602,26 @@ mod tests {
         // later: kept, not flagged
         let later = append(&s, &[draft(1, 8, 1, 1, b"x")], &ctx(2000), &Sha).unwrap();
         assert_eq!(
-            (later.records()[2].header.t, later.records()[2].header.flags),
+            (
+                later.to_records()[2].header.t,
+                later.to_records()[2].header.flags
+            ),
             (2000, 0)
         );
         assert_eq!(
-            (later.records()[3].header.t, later.records()[3].header.flags),
+            (
+                later.to_records()[3].header.t,
+                later.to_records()[3].header.flags
+            ),
             (2000, 0)
         );
         // equal: kept, not flagged
         let same = append(&s, &[draft(1, 8, 1, 1, b"x")], &ctx(1000), &Sha).unwrap();
         assert_eq!(
-            (same.records()[2].header.t, same.records()[2].header.flags),
+            (
+                same.to_records()[2].header.t,
+                same.to_records()[2].header.flags
+            ),
             (1000, 0)
         );
         // earlier: clamped to the last t, b2 on every record of the batch and the seal
@@ -624,13 +633,16 @@ mod tests {
         )
         .unwrap();
         for i in 2..5 {
-            assert_eq!(early.records()[i].header.t, 1000);
-            assert_eq!(early.records()[i].header.flags, FLAG_CLAMPED);
+            assert_eq!(early.to_records()[i].header.t, 1000);
+            assert_eq!(early.to_records()[i].header.flags, FLAG_CLAMPED);
         }
         // the first record of an empty ledger is never clamped, even if negative
         let neg = append(&State::new(), &[draft(1, 1, 1, 1, b"x")], &ctx(-5), &Sha).unwrap();
         assert_eq!(
-            (neg.records()[0].header.t, neg.records()[0].header.flags),
+            (
+                neg.to_records()[0].header.t,
+                neg.to_records()[0].header.flags
+            ),
             (-5, 0)
         );
     }
@@ -647,7 +659,10 @@ mod tests {
         let plain = draft(1, 4, 1, 1, b"x");
         let (s, _) = one(1000);
         let s = append(&s, &[cred, based, both, plain], &ctx(10), &Sha).unwrap();
-        let f: Vec<u8> = s.records()[2..6].iter().map(|r| r.header.flags).collect();
+        let f: Vec<u8> = s.to_records()[2..6]
+            .iter()
+            .map(|r| r.header.flags)
+            .collect();
         // t was clamped (10 < 1000), so b2 is on everywhere
         assert_eq!(
             f,
@@ -659,7 +674,7 @@ mod tests {
             ]
         );
         let s = append(&s, &[draft(1, 1, 2, 1, b"x")], &ctx(5000), &Sha).unwrap();
-        assert_eq!(s.records()[7].header.flags, 0);
+        assert_eq!(s.to_records()[7].header.flags, 0);
     }
 
     #[test]
@@ -668,27 +683,27 @@ mod tests {
         let mut dr = draft(0x1234, 0x0102030405060708, 1, 2, b"payload");
         dr.sv = 0x0506;
         let s = append(&State::new(), &[dr], &c, &Sha).unwrap();
-        let h = s.records()[0].header;
+        let h = s.to_records()[0].header;
         assert_eq!(
             (h.epoch, h.kind, h.sv, h.stream, h.sver, h.label),
             (1, 0x1234, 0x0506, 0x0102030405060708, 1, 2)
         );
         assert_eq!(h.plen, 7);
         assert_eq!(h.phash, payload_hash(&Sha, b"payload"));
-        assert_eq!(s.records()[0].payload, b"payload");
+        assert_eq!(s.to_records()[0].payload, b"payload");
     }
 
     #[test]
     fn append_after_a_higher_epoch_keeps_that_epoch() {
         let (s, c) = one(1000);
-        let mut rs = s.records().to_vec();
+        let mut rs = s.to_records();
         for r in rs.iter_mut() {
             r.header.epoch = 2;
         }
         crate::testutil::rechain(&mut rs);
         let s2 = crate::state::replay(&rs, &Sha).unwrap();
         let s3 = append(&s2, &[draft(1, 7, 2, 1, b"x")], &c, &Sha).unwrap();
-        assert!(s3.records()[2..].iter().all(|r| r.header.epoch == 2));
+        assert!(s3.to_records()[2..].iter().all(|r| r.header.epoch == 2));
     }
 
     // ---- in-place append, rollback and indexes ----
@@ -713,14 +728,11 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.head(), b.head());
         assert_eq!(
-            encode_all(a.records()).unwrap(),
-            encode_all(b.records()).unwrap()
+            encode_all(&a.to_records()).unwrap(),
+            encode_all(&b.to_records()).unwrap()
         );
-        assert_eq!(crate::state::replay(a.records(), &Sha).unwrap(), a);
-        assert_eq!(
-            crate::state::replay_owned(a.records().to_vec(), &Sha).unwrap(),
-            a
-        );
+        assert_eq!(crate::state::replay(&a.to_records(), &Sha).unwrap(), a);
+        assert_eq!(crate::state::replay_owned(a.to_records(), &Sha).unwrap(), a);
     }
 
     #[test]
@@ -753,7 +765,7 @@ mod tests {
         append_in_place(&mut s, &ok, &ctx(50), &Sha).unwrap();
         append_in_place(&mut again, &ok, &ctx(50), &Sha).unwrap();
         assert_eq!(s, again);
-        assert_eq!(crate::state::replay(s.records(), &Sha).unwrap(), s);
+        assert_eq!(crate::state::replay(&s.to_records(), &Sha).unwrap(), s);
     }
 
     #[test]
@@ -787,30 +799,34 @@ mod tests {
         let (s, _) = pair(100);
         assert_eq!(s.len(), 9);
         assert!(!s.is_empty());
-        assert_eq!(s.record(3), Some(&s.records()[3]));
-        assert_eq!(s.record(9), None);
-        assert_eq!(s.record(u64::MAX), None);
-        for (i, r) in s.records().iter().enumerate() {
+        let records = s.to_records();
+        assert_eq!(s.header(3), Some(records[3].header));
+        assert_eq!(s.header(9), None);
+        assert_eq!(s.header(u64::MAX), None);
+        for (i, r) in records.iter().enumerate() {
             let h = r.header.chain_hash(&Sha).unwrap();
             assert_eq!(s.hash_of(i as u64), Some(&h));
-            assert_eq!(s.record_by_hash(&h), Some(r));
+            assert_eq!(s.header_by_hash(&h), Some(r.header));
         }
         assert_eq!(s.hash_of(9), None);
-        assert_eq!(s.record_by_hash(&[0xab; 32]), None);
+        assert_eq!(s.header_by_hash(&[0xab; 32]), None);
         assert_eq!(s.seqs_of_kind(1), &[0, 3, 6]);
         assert_eq!(s.seqs_of_kind(2), &[1, 4, 7]);
         assert_eq!(s.seqs_of_kind(SEAL_KIND), &[2, 5, 8]);
         assert_eq!(s.seqs_of_kind(77), &[] as &[u64]);
-        assert_eq!(s.records_of_kind(2).count(), 3);
         assert_eq!(s.stream_seqs(7), &[0, 3, 6]);
-        let vers: Vec<u32> = s.stream_records(7).map(|r| r.header.sver).collect();
+        let vers: Vec<u32> = s
+            .stream_seqs(7)
+            .iter()
+            .map(|&q| s.header(q).unwrap().sver)
+            .collect();
         assert_eq!(vers, [1, 2, 3]);
         assert_eq!(s.stream_seqs(8), &[1]);
         assert!(s.stream_seqs(1234).is_empty());
         // the same payload sits in seqs 0, 3 and 6: the first one is indexed
-        let ph = s.records()[3].header.phash;
-        assert_eq!(s.sealed_record(&ph).map(|r| r.header.seq), Some(0));
-        assert_eq!(s.sealed_record(&[0xee; 32]), None);
+        let ph = s.header(3).unwrap().phash;
+        assert_eq!(s.sealed_header(&ph).map(|h| h.seq), Some(0));
+        assert_eq!(s.sealed_header(&[0xee; 32]), None);
     }
 
     /// A ledger of 3000 batches (12000 records) built in place: the indexes stay
@@ -855,12 +871,12 @@ mod tests {
         for k in 0..10u64 {
             assert_eq!(s.stream_version(k), v[k as usize]);
         }
-        let last = s.records().last().unwrap().header.chain_hash(&Sha).unwrap();
+        let last = s.headers().next_back().unwrap().chain_hash(&Sha).unwrap();
         assert_eq!(
-            s.record_by_hash(&last).map(|r| r.header.seq),
+            s.header_by_hash(&last).map(|h| h.seq),
             Some(total as u64 - 1)
         );
-        let r = crate::state::replay_owned(s.records().to_vec(), &Sha).unwrap();
+        let r = crate::state::replay_owned(s.to_records(), &Sha).unwrap();
         assert_eq!(r, s);
     }
 
