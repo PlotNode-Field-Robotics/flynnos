@@ -2,7 +2,7 @@
 id: comment
 kind: mcp-tool
 summary: Add comments (append-only, one or many)
-spec_hash: c0a56f1aef76ce01
+spec_hash: cae2f9e9e82c90a2
 ---
 
 # comment
@@ -18,6 +18,7 @@ Send `id` with `body`, or `comments`, not both.
 - `id`: the item.
 - `body`: 1 to 4000 characters, not blank.
 - `comments`: 1 to 50 objects `{"id":"FT-12","body":"..."}`. All or nothing: one bad id or body refuses all and names each problem. An item may appear more than once.
+- `reverses`: not built yet. A call that sends it is refused `not_supported`; say in `body` what you take back.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `comment` is gated by the freshness gate.
 
@@ -31,6 +32,7 @@ Nothing is written.
 
 - `not_found`: an item does not exist. In a batch, the problem path says which one (`/comments/1/id`).
 - `invalid_argument`: `body` is blank or too long, `id` is not an id, both forms were sent, or `id` or `body` is missing.
+- `not_supported`: `reverses` was sent.
 - `idempotency_key_reused`: the key belongs to another request.
 - `orient_required`: only in `enforce` mode, call `brief` and retry.
 

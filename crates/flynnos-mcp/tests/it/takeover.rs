@@ -150,9 +150,11 @@ impl T {
         )
     }
 
-    /// What lane 1B's retake writes, as a plain update.
+    /// A second `accept_handoff`, by another session.
+    // needs lane 1B: until it is merged, an accepted order is not retaken
+    // (`illegal_state`) and the tests that retake fail here.
     fn retake(&self, sid: &str, order: &str) -> Answer {
-        self.update(sid, order, json!({"accepted_by": sid}))
+        self.accept(sid, order)
     }
 
     fn touch(&self, sid: &str, ticket: &str) -> Answer {

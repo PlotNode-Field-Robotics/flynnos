@@ -603,8 +603,12 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
+        let by = match crate::impact::dress(self, args, self.principal(&actor)) {
+            Ok(p) => p,
+            Err(r) => return *r,
+        };
         if args.get("comments").is_some() {
-            return self.comment_batch(args, &actor);
+            return self.comment_batch(args, &by);
         }
         if args.get("id").is_none() || args.get("body").is_none() {
             return arg_refused(
@@ -621,12 +625,10 @@ where
             Err(e) => return arg_refused(self.def(op), &[e]),
         };
         let key = Self::key_of(args);
-        match self.tron.comment(
-            &self.principal(&actor),
-            id,
-            args["body"].as_str().unwrap_or(""),
-            &key,
-        ) {
+        match self
+            .tron
+            .comment(&by, id, args["body"].as_str().unwrap_or(""), &key)
+        {
             Ok(Done::Applied(c)) => self.comment_done(&c, id, &key, false),
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
@@ -635,7 +637,7 @@ where
     }
 
     /// Many comments, one DISC batch, one key: all or nothing.
-    fn comment_batch(&self, args: &Value, actor: &Actor) -> CallToolResult {
+    fn comment_batch(&self, args: &Value, by: &Principal) -> CallToolResult {
         let op = "comment";
         if args.get("id").is_some() || args.get("body").is_some() {
             return arg_refused(
@@ -665,7 +667,7 @@ where
             return arg_refused(self.def(op), &errs);
         }
         let key = Self::key_of(args);
-        match self.tron.comment_many(&self.principal(actor), &list, &key) {
+        match self.tron.comment_many(by, &list, &key) {
             Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(c)) => {
@@ -872,7 +874,7 @@ where
             return r;
         }
         match self.tron.claim(&who, &ids, ttl_ms, note, &key) {
-            Ok(Done::Replay { rc, token }) => self.replay(op, rc, token),
+            Ok(Done::Replay { rc, token }) => self.claim_replayed(args, &actor, rc, token),
             Ok(Done::Reused { rc }) => self.reused(op, &key, rc),
             Ok(Done::Applied(g)) => {
                 // The claim generation is not the item's version (FT-629):
@@ -951,6 +953,33 @@ where
             }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// A repeated `claim` answers as the first did, with what `claim_scope`
+    /// adds too.
+    fn claim_replayed(
+        &self,
+        args: &Value,
+        actor: &Actor,
+        rc: u64,
+        token: Option<String>,
+    ) -> CallToolResult {
+        let items: Vec<u64> = self.store.read(|v, _| {
+            v.claims
+                .values()
+                .find(|c| c.rc == rc)
+                .map_or_else(Vec::new, |c| c.items.keys().copied().collect())
+        });
+        let mut r = self.replay("claim", rc, token);
+        if let Some(data) = r
+            .structured_content
+            .as_mut()
+            .and_then(|s| s.get_mut("data"))
+            && let Some(line) = crate::claim_scope::answer(self, args, actor, &items, data)
+        {
+            r.content.push(rmcp::model::ContentBlock::text(line));
+        }
+        r
     }
 
     /// The open-PR cap (FT-1130, Bosun): with `[sextant].open_pr_cap` set to N
@@ -1459,6 +1488,7 @@ where
         let mut data = data;
         if op == "apply" {
             crate::work_order::answer(self, rc, &mut data);
+            crate::takeover::after_apply(self, rc, &mut data);
         }
         write_done(mws, data, &text, false)
     }
@@ -2622,6 +2652,7 @@ where
                 }
                 put_links(&mut data, &linked);
                 crate::work_order::answer(self, c.no, &mut data);
+                crate::takeover::after_apply(self, c.no, &mut data);
                 // the plan's would_assign ids were advisory: say which moved
                 let moved: Vec<Value> = done
                     .would_assign
@@ -2800,9 +2831,13 @@ fn locked_comment_next(problems: &[Value], ops: Option<&Value>) -> Option<Value>
         .iter()
         .filter(|o| o["op"] == "comment")
         .filter_map(|o| {
+            let mut args = json!({"id": o["id"].as_str()?, "body": o["body"].as_str()?, "idempotency_key": key});
+            if let Some(r) = o.get("reverses") {
+                args["reverses"] = r.clone();
+            }
             Some(json!({"tool": "comment",
                 "why": "comments are never locked: the refusal took yours with the rest; send it on its own",
-                "args": {"id": o["id"].as_str()?, "body": o["body"].as_str()?, "idempotency_key": key}}))
+                "args": args}))
         })
         .collect();
     (!rows.is_empty()).then(|| json!(rows))
