@@ -738,6 +738,11 @@ pub fn start(
             .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
                 rt.tron.reader(),
             )))
+            // "Said today": what agents recorded him as saying (FT-1913)
+            .with_said(Arc::new(crate::portal_said::StoreSaid::new(
+                rt.tron.reader(),
+                rt.config.time_zone.clone(),
+            )))
             // the decision register, read only (stage 6)
             .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
