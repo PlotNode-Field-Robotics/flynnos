@@ -71,6 +71,8 @@ struct Args {
     pos: Vec<String>,
     vals: Vec<(String, String)>,
     flags: Vec<String>,
+    /// `--help` or `-h` was given.
+    help: bool,
 }
 
 impl Args {
@@ -83,6 +85,8 @@ impl Args {
                 r.vals.push((x.clone(), v.clone()));
             } else if BOOL_FLAGS.contains(&x.as_str()) {
                 r.flags.push(x.clone());
+            } else if x == "--help" || x == "-h" {
+                r.help = true;
             } else if x.starts_with("--") {
                 return Err(format!("unknown flag {x}"));
             } else {
@@ -329,7 +333,12 @@ fn run(args: &[String]) -> Res {
         return Ok(crate::gem_term::run(&args[1..]));
     }
     let a = Args::parse(args).map_err(|e| (2, e))?;
-    let cmd: Vec<&str> = a.pos.iter().map(String::as_str).collect();
+    // asking for help never runs the command it is asked about
+    let cmd: Vec<&str> = if a.help {
+        Vec::new()
+    } else {
+        a.pos.iter().map(String::as_str).collect()
+    };
     match cmd.as_slice() {
         [] | ["help"] => {
             print!("{USAGE}");

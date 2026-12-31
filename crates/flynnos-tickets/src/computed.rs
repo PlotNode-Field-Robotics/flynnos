@@ -246,6 +246,11 @@ pub fn names_owner(w: &str) -> bool {
     (word.eq_ignore_ascii_case("owner") || word.eq_ignore_ascii_case("flynn")) && !joined
 }
 
+/// Is this an idea that was put off for now?
+fn is_parked_idea(it: &ItemState) -> bool {
+    it.kind == kinds::IDEA && status_of(it) == Some("parked")
+}
+
 /// The lane of a ticket (§11.1), `None` for a voided ticket or a non-ticket.
 pub fn lane_of(view: &View, it: &ItemState) -> Option<&'static str> {
     if it.voided {
@@ -255,7 +260,11 @@ pub fn lane_of(view: &View, it: &ItemState) -> Option<&'static str> {
     if it.closed.is_some() || g.finished() {
         return Some("done");
     }
-    if waits_on_owner(it) || (it.kind == "question" && status_of(it) == Some("asked")) {
+    // a parked idea is put off (RL-23): its `waiting_on` says what would
+    // bring it back, not that he has something to do now (FT-2022)
+    if (waits_on_owner(it) && !is_parked_idea(it))
+        || (it.kind == "question" && status_of(it) == Some("asked"))
+    {
         return Some("needs_flynn");
     }
     if !view.open_blockers(it.id).is_empty() || g == Group::Waiting {
