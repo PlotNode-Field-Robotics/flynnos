@@ -497,6 +497,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Guides: step-by-step setups for a bench instrument (the OWON meter first), the key or jack lit on its panel picture",
     ),
     (
+        "kora",
+        "/kora",
+        "Kora: what is wrong, on which device, what to do and since when; snooze its phone notices",
+    ),
+    (
         "loops",
         "/loops",
         "Checkpoints and open loops per project: the latest checkpoint and the open loops with their ages, read only",

@@ -741,9 +741,10 @@ pub fn start(
                 crate::portal_now::core_for(rt),
             )))
             // the asset list (FT-2012)
-            .with_assets(Arc::new(crate::portal_assets::StoreAssets::new(
-                rt.tron.reader(),
-            )))
+            .with_assets(Arc::new(
+                crate::portal_assets::StoreAssets::new(rt.tron.reader())
+                    .with_zone(rt.config.time_zone.clone()),
+            ))
             // checkpoints and open loops per project (stage 6)
             .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
                 rt.tron.reader(),

@@ -224,10 +224,14 @@ fn a_key_put_in_the_id_file_by_mistake_is_never_said() {
             .cloned(),
         &common::agent("desk-a"),
     );
-    let records = r.core.store.read(|v, _| {
+    let records = r.core.store.read_chain(|v, l| {
         v.device_actions
             .values()
-            .map(|d| serde_json::to_value(&d.rec).unwrap().to_string())
+            .map(|d| {
+                serde_json::to_value(d.full_rec(l).unwrap())
+                    .unwrap()
+                    .to_string()
+            })
             .collect::<String>()
     });
     for said in [serde_json::to_string(&answer).unwrap(), records] {

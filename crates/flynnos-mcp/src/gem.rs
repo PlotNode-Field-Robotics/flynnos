@@ -28,6 +28,12 @@ pub const REGISTRIES: &[(&str, u32)] = &[
     ("@gem", 4),
     // `@gem/<kind>/<slug>`
     ("@gem/page", 3),
+    ("@activity", 1),
+    // `@rule` and `@rule/<id>`
+    ("@rule", 1),
+    // `@sessions`, `@sessions/live` and `@sessions/all`
+    (crate::sessions::REGISTRY, 1),
+    ("@card", 1),
 ];
 
 /// Every flag of the binary and its value, for GEM (`gem-check`). A test keeps

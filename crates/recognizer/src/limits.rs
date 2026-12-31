@@ -109,7 +109,8 @@ impl ServiceLimits {
 
 /// Plain-words lines for an `@system` snapshot whose tasks or memory are at or
 /// above 80% of the limit. Empty when they are not, or were not read. Memory
-/// is counted without the reclaimable file cache, when that was read.
+/// is counted without the reclaimable file cache, when that was read. Also a
+/// line when the newest backup is old, missing or cannot be seen.
 pub fn warnings(snapshot: &Value) -> Vec<String> {
     let num = |p: &str| snapshot.pointer(p).and_then(Value::as_u64);
     let close = |used: u64, of: u64| of > 0 && u128::from(used) * 100 >= u128::from(of) * WARN_PCT;
@@ -137,7 +138,40 @@ pub fn warnings(snapshot: &Value) -> Vec<String> {
             ));
         }
     }
+    out.extend(backup_warning(snapshot));
     out
+}
+
+/// The nightly backup may not be older than this (docs/design/backups.md).
+const BACKUP_STALE_MS: u64 = 36 * 3_600_000;
+
+/// A warning when the newest backup is old, missing or cannot be seen. Silent
+/// only for a fresh one, before the first look, and on macOS, where no backup
+/// is collected. Both times are the snapshot's own.
+fn backup_warning(snapshot: &Value) -> Option<String> {
+    if snapshot["source"] == "macos" {
+        return None;
+    }
+    if snapshot["backup"].is_null() {
+        // collected and still null: the folder is not there or not readable
+        snapshot.pointer("/collected_ms/backup")?;
+        return Some(
+            "no backup can be seen: the backup folder is missing or cannot be read".into(),
+        );
+    }
+    let Some(made) = snapshot
+        .pointer("/backup/modified_ms")
+        .and_then(Value::as_u64)
+    else {
+        return Some("there is no backup in the backup folder".into());
+    };
+    let age = snapshot["at_ms"].as_u64()?.saturating_sub(made);
+    (age > BACKUP_STALE_MS).then(|| {
+        format!(
+            "the newest backup is {} hours old: the nightly backup is not running",
+            age / 3_600_000
+        )
+    })
 }
 
 #[cfg(test)]
@@ -280,5 +314,30 @@ mod tests {
             assert_eq!(take(tree("other", cgroup, &files)), None, "{cgroup}");
         }
         assert!(warnings(&json!({"service_limits": null})).is_empty());
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_seen_or_is_old_is_a_warning() {
+        const H: u64 = 3_600_000;
+        let at = 1000 * H;
+        let snap = |backup: Value| json!({"source": "linux", "at_ms": at, "collected_ms": {"backup": at}, "backup": backup});
+        assert_eq!(
+            warnings(&snap(Value::Null)),
+            ["no backup can be seen: the backup folder is missing or cannot be read"]
+        );
+        assert_eq!(
+            warnings(&snap(json!({"date": null, "modified_ms": null}))),
+            ["there is no backup in the backup folder"]
+        );
+        assert_eq!(
+            warnings(&snap(json!({"modified_ms": at - 37 * H}))),
+            ["the newest backup is 37 hours old: the nightly backup is not running"]
+        );
+        assert!(warnings(&snap(json!({"modified_ms": at - 36 * H}))).is_empty());
+        // not looked yet, or a machine that collects no backup
+        assert!(warnings(&json!({"source": "linux", "at_ms": 0, "backup": null})).is_empty());
+        let mut mac = snap(Value::Null);
+        mac["source"] = json!("macos");
+        assert!(warnings(&mac).is_empty());
     }
 }

@@ -66,17 +66,21 @@ impl JobOf {
     /// now, whatever the last record says (FT-883). A job with no recorded
     /// limit is never taken as over.
     pub fn past_limit(&self, now_ms: i64) -> bool {
-        self.limit_s.is_some_and(|l| {
-            let l = i64::try_from(l)
-                .unwrap_or(i64::MAX / 2)
-                .saturating_mul(1000);
-            now_ms
-                > self
-                    .started_ms
-                    .saturating_add(l)
-                    .saturating_add(PAST_LIMIT_GRACE_MS)
-        })
+        past_limit(self.started_ms, self.limit_s, now_ms)
     }
+}
+
+/// [`JobOf::past_limit`] from what the read model keeps of every job.
+fn past_limit(started_ms: i64, limit_s: Option<u64>, now_ms: i64) -> bool {
+    limit_s.is_some_and(|l| {
+        let l = i64::try_from(l)
+            .unwrap_or(i64::MAX / 2)
+            .saturating_mul(1000);
+        now_ms
+            > started_ms
+                .saturating_add(l)
+                .saturating_add(PAST_LIMIT_GRACE_MS)
+    })
 }
 
 /// `J-41`.
@@ -225,13 +229,7 @@ where
         action: &str,
         r: &Result<JobReport, Failed>,
     ) -> Result<u64, String> {
-        let Some(mut rec) = self.reader.read_chain(|v, s| {
-            v.device_actions
-                .get(&no)
-                .map(|d| d.full_rec(s).into_owned())
-        }) else {
-            return Err("no such job".into());
-        };
+        let mut rec = self.intent_to_answer(no)?;
         let (ok, code, summary) = outcome_of(r);
         rec.phase = "outcome".into();
         rec.action = action.into();
@@ -242,6 +240,20 @@ where
         rec.code = Some(code);
         rec.summary = Some(reach.masker().text(&summary).chars().take(200).collect());
         self.note_device(who, rec)
+    }
+
+    /// The whole record of job `no`, to write its outcome from. One that
+    /// cannot be read back is refused: an outcome written from blanks would
+    /// be in the ledger for good.
+    fn intent_to_answer(&self, no: u64) -> Result<DeviceActionRec, String> {
+        self.reader
+            .read_chain(|v, s| v.device_actions.get(&no).map(|d| d.full_rec(s)))
+            .ok_or("no such job")?
+            .map_err(|e| {
+                // most callers drop this error: leave a trace of it
+                eprintln!("no outcome written for job {}: {e}", job_id(no));
+                e.to_string()
+            })
     }
 
     /// What the ledger knows about job `no`; `None` if it is none.
@@ -295,7 +307,14 @@ where
                     ("outcome", Some(i)) if d.rec.code.as_deref() != Some("running") => {
                         ended.insert(i);
                     }
-                    ("intent", _) if d.rec.action == RUN && !ended.contains(no) => open.push(*no),
+                    // judged before anything is read back from the ledger
+                    ("intent", _)
+                        if d.rec.action == RUN
+                            && !ended.contains(no)
+                            && !past_limit(d.meta.t, d.rec.limit_s, now_ms) =>
+                    {
+                        open.push(*no)
+                    }
                     _ => {}
                 }
             }
@@ -303,7 +322,6 @@ where
         });
         nos.into_iter()
             .filter_map(|n| Some((n, self.device_job(n)?)))
-            .filter(|(_, j)| !j.past_limit(now_ms))
             .take(max)
             .collect()
     }
@@ -317,13 +335,7 @@ where
         reach: &Reach,
         no: u64,
     ) -> Result<u64, String> {
-        let Some(mut rec) = self.reader.read_chain(|v, s| {
-            v.device_actions
-                .get(&no)
-                .map(|d| d.full_rec(s).into_owned())
-        }) else {
-            return Err("no such job".into());
-        };
+        let mut rec = self.intent_to_answer(no)?;
         rec.phase = "outcome".into();
         rec.action = RUN.into();
         rec.args = None;
@@ -393,9 +405,10 @@ pub fn job_in_view(v: &View, no: u64) -> Option<JobOf> {
 }
 
 fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
+    // with no ledger, what the view still holds
     let whole = |d: &DeviceActionState| match ledger {
-        Some(l) => d.full_rec(l).into_owned(),
-        None => d.rec.clone(),
+        Some(l) => d.full_rec(l).map_err(|e| e.to_string()),
+        None => Ok(d.rec.clone()),
     };
     let d = v.device_actions.get(&no)?;
     if d.rec.action != RUN || d.rec.phase != "intent" {
@@ -406,14 +419,23 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
         .range(no + 1..)
         .rev()
         .find(|(_, o)| o.rec.intent == Some(no))
-        .map(|(_, o)| whole(o));
-    let rec = whole(d);
+        .map(|(_, o)| o);
+    // a record that cannot be read back says so where its text would be
+    let (command, why) = match whole(d) {
+        Ok(r) => {
+            let command = r.args.as_ref().and_then(|a| a["command"].as_str());
+            (command.unwrap_or("").to_owned(), r.why)
+        }
+        Err(e) => (e.clone(), e),
+    };
     let state = last
-        .as_ref()
-        .and_then(|r| r.code.clone())
+        .and_then(|o| o.rec.code.clone())
         .unwrap_or_else(|| JobState::Running.as_str().to_owned());
-    let ok = last.as_ref().and_then(|r| r.ok);
-    let summary = last.and_then(|r| r.summary.clone());
+    let ok = last.and_then(|o| o.rec.ok);
+    let summary = last.and_then(|o| match whole(o) {
+        Ok(r) => r.summary,
+        Err(e) => Some(e),
+    });
     let exit = match (state.as_str(), ok) {
         ("done", Some(true)) => Some(0),
         ("done", _) => summary
@@ -424,13 +446,8 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
     };
     Some(JobOf {
         device: d.rec.device.clone(),
-        command: rec
-            .args
-            .as_ref()
-            .and_then(|a| a["command"].as_str())
-            .unwrap_or("")
-            .to_owned(),
-        why: rec.why.clone(),
+        command,
+        why,
         started_ms: d.meta.t,
         by: d.meta.agent.clone(),
         session: d.meta.session.clone(),
@@ -438,7 +455,7 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
         ok,
         summary,
         exit,
-        limit_s: rec.args.as_ref().and_then(|a| a["limit_s"].as_u64()),
+        limit_s: d.rec.limit_s,
     })
 }
 

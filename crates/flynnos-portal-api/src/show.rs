@@ -83,6 +83,7 @@ pub const REFUSED: &[(&str, &str)] = &[
         "/work",
         "not allowed yet: a look-only follow of it has not been decided",
     ),
+    ("/kora", "snoozing a notice acts on a tap"),
     (
         "/loops",
         "not allowed yet: a look-only follow of it has not been decided",
