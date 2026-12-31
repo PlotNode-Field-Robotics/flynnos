@@ -424,7 +424,8 @@ mod tests {
         let mut v = view();
         let mut m = Mentions::build(&v);
         assert_eq!(
-            m.named_by(&v, id("FT-1")).json(flynnos_items::ids::display),
+            m.named_by(&v, id("FT-1"))
+                .json(|t| t.show(flynnos_items::ids::display)),
             json!({"guess": true, "at_seq": 40, "ids": ["F-002", "FT-2"]})
         );
         // built at 40 until refreshed, whatever the ledger does meanwhile
