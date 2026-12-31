@@ -31,9 +31,10 @@ use flynnos_auth::portal_session::{Principal as WhoPrincipal, Stamp};
 use flynnos_devices::health::{Board, Level, State};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, FieldMap, ItemState, Meta, View};
-use flynnos_items::schema::Schema;
+use flynnos_items::schema::{Schema, is_sensitive};
 use flynnos_portal_api::{BuildInfo, CaughtUpError, DigestQuery, HomeSource};
-use flynnos_tickets::kinds::{is_ticket, parent_code};
+use flynnos_tickets::computed::{group_of, names_owner};
+use flynnos_tickets::kinds::{self, Group, is_ticket, parent_code};
 use flynnos_tron::{Principal, Tron};
 use recognizer::SystemStatus;
 use serde_json::{Value, json};
@@ -316,6 +317,133 @@ pub fn clean_needs(v: &View, schema: &dyn Schema, rows: &[Value]) -> (Vec<Value>
     (out, dropped)
 }
 
+/// The most choices of a question a row carries.
+const MAX_CHOICES: usize = 8;
+
+/// `waiting_on` as the one line of what he has to do: the leading "owner" or
+/// "Flynn" and its punctuation taken off. `None` when nothing is left, so the
+/// page says it has no note instead of making one up (RL-16).
+fn ask_of(waiting_on: &str) -> Option<String> {
+    if !names_owner(waiting_on) {
+        return None;
+    }
+    let rest = waiting_on
+        .trim_start()
+        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+        .trim_start_matches(|c: char| c.is_whitespace() || ":;,.-\u{2013}\u{2014}".contains(c))
+        .trim_end();
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    Some(clip(
+        &first.to_uppercase().chain(chars).collect::<String>(),
+        MAX_TITLE,
+    ))
+}
+
+/// Since when the item has named the owner in `waiting_on` without a break;
+/// for one that never did (an asked question), since it was made.
+fn waiting_since(it: &ItemState) -> i64 {
+    let named = |m: &FieldMap| {
+        m.get("waiting_on")
+            .and_then(Value::as_str)
+            .is_some_and(names_owner)
+    };
+    let mut since = None;
+    for h in it.history.iter().rev() {
+        let (set, unset, before) = match &h.ev {
+            Event::Patched { set, unset, before } => (set, unset, before),
+            Event::KindChanged {
+                set, unset, before, ..
+            } => (set, unset, before),
+            Event::Created { fields, .. } => {
+                if named(fields) {
+                    since = Some(h.meta.t);
+                }
+                break;
+            }
+            _ => continue,
+        };
+        if unset.iter().any(|f| f == "waiting_on") {
+            break;
+        }
+        if set.contains_key("waiting_on") {
+            if !named(set) {
+                break;
+            }
+            since = Some(h.meta.t);
+            if !named(before) {
+                break;
+            }
+        }
+    }
+    since.unwrap_or(it.created.t)
+}
+
+/// The status a waiting ticket goes back to when it stops waiting: the one it
+/// had before, else its kind's usual open one. `None` when it is not waiting.
+fn status_back(it: &ItemState) -> Option<String> {
+    if group_of(it) != Some(Group::Waiting) {
+        return None;
+    }
+    let def = kinds::def(&it.kind)?;
+    let open = |s: &str| {
+        matches!(
+            def.group_of(s),
+            Some(Group::Backlog | Group::Todo | Group::Active)
+        )
+    };
+    let now = it.fields.get("status").and_then(Value::as_str);
+    let before = it.history.iter().rev().find_map(|h| match &h.ev {
+        Event::Patched { set, before, .. } if set.get("status").and_then(Value::as_str) == now => {
+            before.get("status").and_then(Value::as_str)
+        }
+        _ => None,
+    });
+    Some(
+        before
+            .filter(|s| open(s))
+            .unwrap_or_else(|| def.open_status())
+            .to_owned(),
+    )
+}
+
+/// What a row of the Portal's waiting list needs beyond its title (FT-2022):
+/// the version to write against, what he has to do, since when, the status to
+/// hand it back in, and an asked question's choices. A field the kind marks
+/// sensitive is never read.
+fn add_waiting_detail(v: &View, schema: &dyn Schema, row: &mut Value) {
+    let Some(it) = row
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| flynnos_items::plan::parse_id(schema, s).ok())
+        .and_then(|n| v.items.get(&n))
+    else {
+        return;
+    };
+    let spec = schema.kind(&it.kind);
+    let plain = |f: &str| spec.and_then(|s| plain_str(s, it, f));
+    row["v"] = json!(format!("v:{}", it.version));
+    row["since_ms"] = json!(waiting_since(it));
+    if let Some(a) = plain("waiting_on").and_then(ask_of) {
+        row["ask"] = json!(a);
+    }
+    if let Some(back) = status_back(it) {
+        row["back"] = json!(back);
+    }
+    if let Some(s) = plain("start") {
+        row["start"] = json!(s);
+    }
+    if it.kind == "question" && plain("status") == Some("asked") {
+        row["asked"] = json!(true);
+        let secret = spec
+            .and_then(|s| s.field("choices"))
+            .is_some_and(|f| is_sensitive(&f.ty));
+        if let Some(Value::Array(c)) = it.fields.get("choices").filter(|_| !secret) {
+            row["choices"] = json!(c.iter().take(MAX_CHOICES).collect::<Vec<_>>());
+        }
+    }
+}
+
 /// What needs the owner (from the tickets plugin's own computation, through
 /// the schema's public `brief`) and the open loops.
 fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
@@ -324,7 +452,7 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
         .get("needs_flynn_total")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let (rows, dropped) = clean_needs(
+    let (mut rows, dropped) = clean_needs(
         v,
         schema,
         sections
@@ -332,6 +460,9 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, now: i64) -> (Value, Value) {
             .and_then(Value::as_array)
             .map_or(&[][..], Vec::as_slice),
     );
+    for r in &mut rows {
+        add_waiting_detail(v, schema, r);
+    }
     let total = total.saturating_sub(dropped as u64);
     let mut loops: Vec<(i64, u64, Value)> = v
         .items
@@ -1261,5 +1392,65 @@ mod tests {
         assert_eq!(d["targets"][0]["id"], "DV-1");
         assert_eq!(d["worst"], "down");
         assert_eq!((&d["checked"], &d["off"]), (&json!(2), &json!(0)));
+    }
+
+    #[test]
+    fn what_he_has_to_do_drops_the_owner_word_and_nothing_else() {
+        for (w, ask) in [
+            ("owner: plug the lamp in", Some("Plug the lamp in")),
+            ("Flynn - pick a colour", Some("Pick a colour")),
+            ("owner", None),
+            ("flynn:", None),
+            ("part", None),
+        ] {
+            assert_eq!(ask_of(w).as_deref(), ask, "{w:?}");
+        }
+    }
+
+    #[test]
+    fn a_waiting_row_says_what_to_do_since_when_and_where_it_goes_back() {
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let mut b = Plugins::builder();
+        b.add(flynnos_tickets::plugin(flynnos_tickets::computed::utc_day()))
+            .unwrap();
+        let t = Arc::new(
+            Tron::boot(
+                MemStore::new(),
+                b.build(),
+                TronConfig::default(),
+                clock.clone(),
+                Arc::new(CounterRng::default()),
+            )
+            .unwrap(),
+        );
+        let who = Principal::mcp("desk-a", "desk-a-s1");
+        let run = |key: &str, ops: Value| {
+            let p = t
+                .plan(&who, &ops, None)
+                .unwrap_or_else(|r| panic!("{:?}", r.problems));
+            t.apply(&who, p.n, key).unwrap();
+        };
+        run(
+            "key-wait-0001",
+            json!([{"op":"create","kind":"task","fields":{"subject":"lamp","status":"doing"}}]),
+        );
+        clock.advance(1_000_000);
+        run(
+            "key-wait-0002",
+            json!([{"op":"update","id":"FT-1","expected_version":"v:1",
+                    "set":{"status":"waiting","waiting_on":"owner: plug it in"}}]),
+        );
+        // a later rewording does not start the wait again
+        clock.advance(1_000_000);
+        run(
+            "key-wait-0003",
+            json!([{"op":"update","id":"FT-1","expected_version":"v:2",
+                    "set":{"waiting_on":"owner: plug the lamp in"}}]),
+        );
+        let rows = home(&t).digest(&DigestQuery::default())["needs_flynn"]["rows"].clone();
+        assert_eq!(rows[0]["ask"], "Plug the lamp in");
+        assert_eq!(rows[0]["since_ms"], 2_000_000);
+        assert_eq!(rows[0]["back"], "doing");
+        assert_eq!(rows[0]["v"], "v:3");
     }
 }

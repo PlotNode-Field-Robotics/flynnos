@@ -3,7 +3,7 @@
   "path": "/assets",
   "order": 40,
   "label": "Assets",
-  "hint": "No list of its own yet",
+  "hint": "What you own, where it is",
   "component": "Assets",
   "show": "allowed",
   "menu": {

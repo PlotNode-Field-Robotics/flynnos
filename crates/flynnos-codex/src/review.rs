@@ -57,6 +57,18 @@ fn content(h: &HistEntry) -> bool {
     )
 }
 
+/// Did this change only choose the cover picture? That is not what the page
+/// says, so it never spends Flynn's read mark.
+fn cover_only(h: &HistEntry) -> bool {
+    match &h.ev {
+        Event::Patched { set, unset, .. } => {
+            let mut keys = set.keys().chain(unset.iter()).peekable();
+            keys.peek().is_some() && keys.all(|k| k == "cover")
+        }
+        _ => false,
+    }
+}
+
 /// The version Flynn last read, from the `reviewed` field.
 pub fn read_version(it: &ItemState) -> Option<u32> {
     it.fields
@@ -94,11 +106,11 @@ impl Review {
         if self.checked {
             match self.read {
                 Some(r) if self.now > r + 1 => format!(
-                    "checked: flynn read v:{r}; only his own changes since (now v:{})",
+                    "checked: flynn read v:{r}; no one else changed the text since (now v:{})",
                     self.now
                 ),
                 Some(r) => format!("checked: flynn read v:{r}"),
-                None => "checked: flynn wrote every version".into(),
+                None => "checked: flynn wrote all the text".into(),
             }
         } else {
             let since = self.since.unwrap_or(1);
@@ -136,7 +148,7 @@ pub fn of(view: &View, it: &ItemState) -> Review {
     let mut since = None;
     let mut agents: Vec<String> = Vec::new();
     let mut read_at = None;
-    for h in it.history.iter().filter(|h| content(h)) {
+    for h in it.history.iter().filter(|h| content(h) && !cover_only(h)) {
         if read.is_some()
             && let Event::Patched { set, .. } = &h.ev
             && set.get("reviewed").and_then(Value::as_u64) == Some(u64::from(r))
