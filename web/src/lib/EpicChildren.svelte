@@ -3,16 +3,19 @@
   // finished ones folded away. A canceled child is not part of the count.
   import KindIcon from './KindIcon.svelte';
   import StatusPill from './StatusPill.svelte';
-  import type { ItemPeer } from './item';
+  import type { ChildCount, ItemPeer } from './item';
   import { itemHref, openItem } from './router.svelte';
   import { TONE } from './ticketEdit';
 
-  let { list }: { list: ItemPeer[] } = $props();
+  let { list, counts }: { list: ItemPeer[]; counts?: ChildCount } = $props();
   const canceled = (c: ItemPeer) => !!c.status && TONE[c.status] === 'canceled';
   const open = $derived(list.filter((c) => !c.closed));
   const shut = $derived(list.filter((c) => c.closed));
-  const done = $derived(shut.filter((c) => !canceled(c)).length);
-  const total = $derived(open.length + done);
+  // the server counts every child; the list it sends is capped
+  const done = $derived(counts?.done ?? shut.filter((c) => !canceled(c)).length);
+  const total = $derived(counts?.total ?? open.length + done);
+  const all = $derived(counts?.all ?? list.length);
+  const shutAll = $derived(counts ? counts.all - counts.open : shut.length);
 </script>
 
 {#snippet rows(some: ItemPeer[])}
@@ -34,10 +37,13 @@
   <h2 id="h-children">Children</h2>
   <p class="count" data-testid="children-count">{done} of {total} done</p>
   <progress max={total || 1} value={done} aria-label="Children done"></progress>
+  {#if all > list.length}
+    <p class="count" data-testid="children-capped">Showing {list.length} of {all} children, open ones first</p>
+  {/if}
   {@render rows(open)}
   {#if shut.length}
     <details>
-      <summary>Closed ({shut.length})</summary>
+      <summary>Closed ({shutAll})</summary>
       {@render rows(shut)}
     </details>
   {/if}

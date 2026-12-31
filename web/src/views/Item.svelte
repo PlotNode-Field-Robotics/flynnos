@@ -1587,7 +1587,7 @@
       {/if}
 
       {#if epic && item.children.length}
-        <EpicChildren list={item.children} />
+        <EpicChildren list={item.children} counts={item.child_count} />
       {/if}
 
       <div class="tabs" role="tablist" aria-label="Ticket sections" tabindex="-1" onkeydown={tabKeys}>

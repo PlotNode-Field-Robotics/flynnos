@@ -473,6 +473,40 @@ fn peer(schema: &dyn Schema, v: &View, id: u64) -> Option<Value> {
     }))
 }
 
+/// Statuses that take a closed child out of the done count (the portal's
+/// `canceled` tone, `web/src/lib/ticketEdit.ts`).
+const DROPPED: [&str; 4] = ["canceled", "dropped", "skipped", "wont_fix"];
+
+/// The children the page lists, open ones first and at most [`MAX_RELATED`],
+/// and the counts over all of them, so the cap never changes the progress.
+fn children_of(schema: &dyn Schema, v: &View, n: u64) -> (Vec<Value>, Value) {
+    let mut kids: Vec<_> = v
+        .children
+        .get(&n)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| v.items.get(c))
+        .filter(|c| shown(c))
+        .collect();
+    let done = kids
+        .iter()
+        .filter(|c| {
+            let status = c.fields.get("status").and_then(Value::as_str);
+            c.closed.is_some() && !status.is_some_and(|s| DROPPED.contains(&s))
+        })
+        .count();
+    let open = kids.iter().filter(|c| c.closed.is_none()).count();
+    let count = json!({"done": done, "total": open + done, "open": open, "all": kids.len()});
+    // stable: within open and within closed the order stays by id
+    kids.sort_by_key(|c| c.closed.is_some());
+    let list = kids
+        .iter()
+        .filter_map(|c| peer(schema, v, c.id))
+        .take(MAX_RELATED)
+        .collect();
+    (list, count)
+}
+
 fn plain_names<'a>(
     spec: Option<&KindSpec>,
     names: impl Iterator<Item = &'a String>,
@@ -973,14 +1007,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         .history
         .first()
         .map_or("outside", |h| prov_of(v, &h.meta));
-    let children: Vec<Value> = v
-        .children
-        .get(&n)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| peer(schema, v, *c))
-        .take(MAX_RELATED)
-        .collect();
+    let (children, child_count) = children_of(schema, v, n);
     let article = (it.kind == ARTICLE).then(|| article_of(schema, spec, v, it, None));
     let fields = if article.is_some() {
         Vec::new()
@@ -1017,6 +1044,7 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
         "fields": fields,
         "parent": it.parent.and_then(|p| peer(schema, v, p)),
         "children": children,
+        "child_count": child_count,
         "links": links,
         "attachments": attachments_of(v, n),
         "history": history_of(schema, v, it, spec, &labels),
@@ -2768,6 +2796,33 @@ mod tests {
         assert!(!text.contains("PE-"), "{text}");
         assert_eq!(out["history"][0]["why"], json!(["asked [hidden] about it"]));
         assert_eq!(out["children"][0]["title"], "Call [hidden] back");
+    }
+
+    #[test]
+    fn regression_ft2005_epic_count_covers_every_child() {
+        let s = article_schema();
+        let (mut v, id) = article_view();
+        for no in 1..=130u64 {
+            let child = flynnos_items::ids::make_id("FT", 1000 + no).unwrap();
+            let mut c = item(child, "note", json!({"title": "Synthetic child"}));
+            c.parent = Some(id);
+            // the first hundred are done, the thirty newer ones open
+            c.closed = (no <= 100).then(|| flynnos_items::model::Closed {
+                resolution: None,
+                t: 100,
+                agent: "desk-a".into(),
+            });
+            v.items.insert(child, c);
+            v.children.entry(id).or_default().insert(child);
+        }
+        let out = render(&s, &v, id, 0).unwrap();
+        assert_eq!(
+            out["child_count"],
+            json!({"done": 100, "total": 130, "open": 30, "all": 130})
+        );
+        let kids = out["children"].as_array().unwrap();
+        assert_eq!(kids.len(), MAX_RELATED);
+        assert!(kids[..30].iter().all(|k| k["closed"] == false));
     }
 
     #[test]
