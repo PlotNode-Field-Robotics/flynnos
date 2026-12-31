@@ -39,7 +39,7 @@ FlynnOS is Flynn's own system for tickets, assets, decisions and the rules his A
 ## When something does not work
 
 - Cannot reach FlynnOS, or the door seems broken: see `orient` (fallback ladder) and `bridge-doctor`.
-- A tool is clumsy or surprising: one line, tagged `mcp-friction`, under FT-336 (RL-86).
+- A FlynnOS tool is clumsy or surprising: one comment on that tool's standing ticket under FT-336 (RL-96, see `capture`).
 - You do not know who owns something or what is allowed: ask Flynn in one short question.
 
 Things this file does not say (accounts, hosts, people, hardware) are not for you to assume. Read them from `brief` or `get`.

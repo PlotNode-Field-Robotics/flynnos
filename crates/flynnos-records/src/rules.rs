@@ -59,6 +59,7 @@ use flynnos_tron::clu::{
     Change, Check, Hop, ItemId, Look, Mode, Role, Rule, RuleCode, RulePack, Watch, Witness,
     prefix_of,
 };
+use flynnos_tron::undo::{INSTRUCTION_CONFIRMED, PROCEDURE_CONFIRMED};
 use serde_json::Value;
 
 /// The agents (the door's `--agent`) that may bring in a newer import of a
@@ -127,27 +128,14 @@ fn owned_label(s: &str) -> bool {
 
 /// The fields whose change drops a confirmed record back to `proposed`: the
 /// hashed content, and the ones a served row shows (`decisions` gives its
-/// `src`) or that decide when it goes live.
+/// `src`) or that decide when it goes live. The lists are TRON's
+/// ([`flynnos_tron::undo`]), which an undo is judged by too.
 fn gated(kind: &str) -> &'static [&'static str] {
-    match kind {
-        RULE => &[
-            "code",
-            "text",
-            "strength",
-            "scope",
-            "decisions",
-            "goes_live",
-            "applies_to",
-        ],
-        PROCEDURE => PROCEDURE_CONTENT,
-        _ => &["file", "code", "md", "goes_live"],
-    }
+    flynnos_tron::undo::confirmed_fields(kind).unwrap_or(INSTRUCTION_CONFIRMED)
 }
 
 /// A procedure's content: what the owner confirmed and the brief and
 /// `@skill` serve. It never changes once the procedure is live (RC-032).
-const PROCEDURE_CONTENT: &[&str] = &["name", "version", "files", "digest", "focus_on"];
-
 fn changed_field(before: &ItemState, after: &ItemState) -> Option<&'static str> {
     gated(&after.kind)
         .iter()
@@ -185,6 +173,30 @@ pub fn content_hash(kind: &str, fields: &FieldMap) -> Option<String> {
 }
 
 // ---------------------------------------------------------------- Class 2
+
+/// What an edit by anyone but the owner takes off a record in the same
+/// write (FT-2026): when a confirmed field changes and the record is not
+/// confirmed or live after it, his words of the yes (`confirm_note`) and the
+/// owner's label would stand beside text he never read. History keeps them.
+pub(crate) fn retract(kind: &str, was: &FieldMap, now: &mut FieldMap) {
+    if !CLASS2.contains(&kind)
+        || matches!(
+            now.get("state").and_then(Value::as_str),
+            Some("confirmed" | "live")
+        )
+        || !gated(kind).iter().any(|f| was.get(*f) != now.get(*f))
+    {
+        return;
+    }
+    now.remove("confirm_note");
+    if now
+        .get("label")
+        .and_then(Value::as_str)
+        .is_some_and(owned_label)
+    {
+        now.remove("label");
+    }
+}
 
 /// RC-001: only the owner makes a record confirmed, live or retired.
 pub const RC_001: Rule = Rule {
@@ -224,7 +236,7 @@ fn state_is_the_owners(c: &Change<'_>) -> Option<Witness> {
 /// puts it back to proposed in the same batch.
 pub const RC_002: Rule = Rule {
     id: "RC-002",
-    rev: 2,
+    rev: 3,
     says: "A confirmed or live rule or instruction changes only by the owner, or goes back to proposed with the edit",
     fix: "set state to proposed in the same update; the owner confirms the new text",
     gem: "rules/RC-002",
@@ -248,6 +260,8 @@ pub const RC_002: Rule = Rule {
             "files",
             "digest",
             "focus_on",
+            "confirm_note",
+            "label",
         ],
         &[],
     ),
@@ -259,10 +273,17 @@ fn edit_drops_to_proposed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
         return None;
     }
     let (b, a) = (l.before(id)?, l.item(id)?);
-    if !CLASS2.contains(&b.kind.as_str()) || !is_confirmed(state_of(b)) {
+    if !CLASS2.contains(&b.kind.as_str()) {
         return None;
     }
-    if !is_confirmed(state_of(a)) {
+    // his words and label come off only with the edit that makes them stale
+    let stale = a.kind == b.kind && !is_confirmed(state_of(a)) && changed_field(b, a).is_some();
+    let note = b.fields.contains_key("confirm_note") && !a.fields.contains_key("confirm_note");
+    let label = text(b, "label").is_some_and(owned_label) && !a.fields.contains_key("label");
+    if !stale && (note || label) {
+        return Some(Witness::at(if note { "confirm_note" } else { "label" }));
+    }
+    if !is_confirmed(state_of(b)) || !is_confirmed(state_of(a)) {
         return None;
     }
     changed_field(b, a).map(Witness::at)
@@ -272,7 +293,7 @@ fn edit_drops_to_proposed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// yes) are the owner's fields.
 pub const RC_003: Rule = Rule {
     id: "RC-003",
-    rev: 3,
+    rev: 4,
     says: "Only the owner writes confirmed_hash and confirm_note",
     fix: "leave confirmed_hash and confirm_note alone; the owner's confirm writes them",
     gem: "rules/RC-003",
@@ -286,6 +307,10 @@ fn hash_is_the_owners(c: &Change<'_>) -> Option<Witness> {
     let field = ["confirmed_hash", "confirm_note"]
         .into_iter()
         .find(|f| *f == c.field)?;
+    // taking the note off is RC-002's to judge: only with a stale edit
+    if field == "confirm_note" && c.value.is_none() && c.created_kind.is_none() {
+        return None;
+    }
     (c.role != Role::Owner).then(|| Witness::at(field))
 }
 
@@ -610,7 +635,7 @@ fn decided_is_the_owners(l: &Look<'_>, id: ItemId) -> Option<Witness> {
 /// RC-012: an `owner` or `owner_confirmed` label is the owner's to write.
 pub const RC_012: Rule = Rule {
     id: "RC-012",
-    rev: 1,
+    rev: 2,
     says: "Only the owner writes an owner or owner_confirmed label, or changes one",
     fix: "use relayed for words an agent wrote down; the owner confirms them",
     gem: "rules/RC-012",
@@ -636,6 +661,15 @@ fn labels_are_the_owners(c: &Change<'_>) -> Option<Witness> {
         .map(str::to_owned);
     let to = c.value.and_then(Value::as_str).map(str::to_owned);
     if to == was {
+        return None;
+    }
+    // an unset of a rule's or instruction's label is RC-002's to judge
+    let class2 = c
+        .before
+        .items
+        .get(&c.item)
+        .is_some_and(|b| CLASS2.contains(&b.kind.as_str()));
+    if class2 && c.field == "label" && c.value.is_none() {
         return None;
     }
     let touches_owned =
@@ -948,7 +982,7 @@ pub const RC_032: Rule = Rule {
     gem: "rules/RC-032",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(PROC, PROCEDURE_CONTENT, &[]),
+    watch: watch(PROC, PROCEDURE_CONFIRMED, &[]),
     check: Check::State(confirmed_procedure_is_fixed),
 };
 
@@ -957,7 +991,7 @@ fn confirmed_procedure_is_fixed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     if b.kind != PROCEDURE || state_of(b) == "proposed" {
         return None;
     }
-    PROCEDURE_CONTENT
+    PROCEDURE_CONFIRMED
         .iter()
         .copied()
         .find(|f| b.fields.get(*f) != a.fields.get(*f))
