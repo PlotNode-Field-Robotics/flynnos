@@ -574,7 +574,9 @@ where
             && let Some(Value::Object(m)) = r.structured_content.as_mut()
         {
             m.insert("_footer".into(), json!(text));
-            if let Some(means) = means {
+            // not on a brief: it says all this itself, and the words would
+            // push a small budget over (FT-887)
+            if let Some(means) = means.filter(|_| name != "brief") {
                 m.insert("_footer_means".into(), json!(means));
             }
         }
