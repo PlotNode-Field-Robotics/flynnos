@@ -4,6 +4,7 @@
 //! * `GET /api/v1/kora/health`: each Tentacle's state and the keys waiting.
 //! * `GET /api/v1/kora/incidents?open=1&ns=real&limit=50`
 //! * `GET /api/v1/kora/would-haves?ns=real&device=DV-13&day=2026-12-15&playbook=oom_kill&unscored=1&limit=100`
+//! * `GET /api/v1/kora/for-you`: the rows chosen for the owner to mark.
 //! * `GET /api/v1/kora/scorecard?ns=real&days=14` (`ns=lab`: the Proving
 //!   Ground results)
 //! * `GET /api/v1/kora/grants`: watcher grants (FT-821), waiting ones first,
@@ -23,6 +24,8 @@
 //!   would-have `missed`. A mark made here is Flynn's (the signed-in person);
 //!   an agent scores through the MCP (`kora_score`, `kora_miss`, FT-1363),
 //!   its marks show apart (`score.who`) and Flynn's mark on a row wins.
+//!   With `"undo": true` (and no verdict) it takes back Flynn's newest mark
+//!   of that occurrence.
 //!
 //! Same gate as every other `/api/v1` route (a signed-in person; an agent
 //! token is refused), `no-store`, parameters checked by shape before the
@@ -58,6 +61,16 @@ pub trait KoraSource: Send + Sync + 'static {
         by: &str,
         occurrence: Option<i64>,
     ) -> Result<Value, String>;
+    /// Take back Flynn's newest mark of a row (the same door as `score`).
+    fn unscore(
+        &self,
+        _ns: &str,
+        _target: &str,
+        _by: &str,
+        _occurrence: Option<i64>,
+    ) -> Result<Value, String> {
+        Err("there is nothing to undo here".into())
+    }
     /// Stop (or with 0 hours, resume) phone notices about an incident's
     /// problem.
     fn snooze(&self, _incident: &str, _hours: Option<u32>) -> Result<Value, String> {
@@ -65,7 +78,8 @@ pub trait KoraSource: Send + Sync + 'static {
     }
 }
 
-const VIEWS: [&str; 6] = [
+const VIEWS: [&str; 7] = [
+    "for-you",
     "health",
     "incidents",
     "would-haves",
@@ -169,7 +183,10 @@ struct ScoreBody {
     #[serde(default)]
     ns: Option<String>,
     target: String,
+    #[serde(default)]
     verdict: String,
+    #[serde(default)]
+    undo: bool,
     #[serde(default)]
     note: String,
     #[serde(default)]
@@ -216,12 +233,19 @@ pub(crate) async fn score(State(s): State<ApiState>, req: Request) -> Response {
                 bad("ns is real or lab".into())
             } else if !value_ok(&b.target) {
                 bad("target is a would-have or incident id".into())
+            } else if b.undo != b.verdict.is_empty() {
+                bad("send a verdict, or undo alone".into())
             } else {
                 // the writer comes from the session alone: a signed-in
                 // Portal person (the body cannot name one)
                 tokio::task::spawn_blocking(move || {
                     let by = "flynn (portal)";
-                    match src.score(&ns, &b.target, &b.verdict, &b.note, by, b.occurrence) {
+                    let done = if b.undo {
+                        src.unscore(&ns, &b.target, by, b.occurrence)
+                    } else {
+                        src.score(&ns, &b.target, &b.verdict, &b.note, by, b.occurrence)
+                    };
+                    match done {
                         Ok(v) => reply(StatusCode::OK, v),
                         Err(e) => reply(
                             StatusCode::BAD_REQUEST,

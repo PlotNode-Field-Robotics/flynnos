@@ -6,6 +6,8 @@
   // only ever text.
   import { onMount } from 'svelte';
   import { ageWords } from '../lib/loops';
+  import KoraDevices from '../lib/KoraDevices.svelte';
+  import KoraMarks from '../lib/KoraMarks.svelte';
   import { getKora, snooze, type Incident, type Kora } from '../lib/kora';
   import { hrefFor, linkClick, route } from '../lib/router.svelte';
 
@@ -50,12 +52,15 @@
   }
 
   const picked = $derived(new URLSearchParams(route.search).get('id'));
+  const devices = $derived(!picked && new URLSearchParams(route.search).get('view') === 'devices');
   const one = $derived(data?.incidents.find((i) => i.id === picked));
   // the ones Kora has advice for first
   const open = $derived(
     (data?.incidents ?? []).filter((i) => i.open).sort((a, b) => Number(!!b.what) - Number(!!a.what)),
   );
   const where = (i: Incident) => i.devices.map((d) => data?.names[d] ?? d).join(', ');
+  const alertsOf = (id: string) => (data?.alerts ?? []).filter((a) => a.incident === id);
+  const marked = $derived((data?.forYou ?? []).filter((a) => a.score?.who === 'flynn').length);
   const since = (i: Incident) => `${ageWords(now - i.opened_ms)} ago`;
   const stopped = (i: Incident) => (i.snoozed_until ?? 0) > now;
   const when = (ms: number) =>
@@ -64,7 +69,14 @@
 
 <div class="page">
   <h1>Kora</h1>
-  <p class="hint" data-testid="problems-only">This page shows problems only, not how every device is doing.</p>
+  <p class="views">
+    {#if devices}<a href="/kora">Problems</a>{:else}<a href="/kora?view=devices">All devices</a>{/if}
+  </p>
+
+  {#if devices}
+    <KoraDevices />
+  {:else}
+    <p class="hint" data-testid="problems-only">This page shows problems only, not how every device is doing.</p>
 
   {#if data?.undelivered.length}
     <div class="stale" role="alert" data-testid="undelivered">
@@ -124,7 +136,32 @@
         {/if}
       </section>
     {/if}
-  {:else if open.length === 0}
+    {#each alertsOf(picked) as a (a.id)}
+      <div class="card" data-testid="alert">
+        <span>{a.issue}</span>
+        <KoraMarks row={a} reload={load} />
+      </div>
+    {/each}
+  {:else}
+    {#if data.forYou.length || data.forYouGone}
+      <section data-testid="for-you" aria-labelledby="for-you-title">
+        <h2 id="for-you-title">For you to check</h2>
+        <p class="hint">
+          Was each alert right? You have marked {marked} of {data.forYou.length}.
+          {#if data.forYouGone}{data.forYouGone} of the chosen ones are no longer kept.{/if}
+        </p>
+        <ul>
+          {#each data.forYou as a (a.id)}
+            <li class="card">
+              <strong>{a.issue}</strong>
+              <span class="hint">{data.names[a.device] ?? a.device}, {when(a.time_ms)}</span>
+              <KoraMarks row={a} reload={load} />
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+  {#if open.length === 0}
     <p data-testid="none">Kora has no open problem.</p>
   {:else}
     <ul data-testid="problems">
@@ -134,9 +171,14 @@
             <strong>{i.what ?? i.title}</strong>
             <span class="hint">{where(i)}, {since(i)}{stopped(i) ? ', snoozed' : ''}</span>
           </a>
+          {#each alertsOf(i.id) as a (a.id)}
+            <KoraMarks row={a} reload={load} />
+          {/each}
         </li>
       {/each}
     </ul>
+  {/if}
+  {/if}
   {/if}
 </div>
 
@@ -148,10 +190,21 @@
     max-width: 90ch;
   }
 
+  .views a {
+    display: inline-block;
+    min-height: 44px;
+  }
+
   ul {
     list-style: none;
     margin: 0;
     padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  li:not(.card) {
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);

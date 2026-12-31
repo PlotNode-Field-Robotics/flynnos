@@ -205,6 +205,9 @@ impl Schema for Registry {
     fn hidden_unless(&self, it: &ItemState) -> Option<String> {
         self.plugins[*self.owner.get(&it.kind)?].hidden_unless(it)
     }
+    fn create_alias(&self, kind: &str, name: &str) -> Option<(&'static str, &'static str)> {
+        self.plugins[*self.owner.get(kind)?].create_alias(kind, name)
+    }
     fn append_only(&self, kind: &str) -> bool {
         self.owner
             .get(kind)

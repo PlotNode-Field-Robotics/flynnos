@@ -13,7 +13,7 @@
 //! |---|---|
 //! | RC-001 | `state` becomes `confirmed`, `live` or `retired` only by the owner (one exception: `switch_live`) |
 //! | RC-002 | a non-owner edit of a confirmed or live record drops it to `proposed` |
-//! | RC-003 | `confirmed_hash` is written only by the owner |
+//! | RC-003 | `confirmed_hash` and `confirm_note` are written only by the owner |
 //! | RC-004 | a confirmed or live record's hash matches its content |
 //! | RC-005 | a retired record names the decision that retired it |
 //! | RC-006 | a project is confirmed only by the owner |
@@ -268,21 +268,25 @@ fn edit_drops_to_proposed(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     changed_field(b, a).map(Witness::at)
 }
 
-/// RC-003: `confirmed_hash` is the owner's field.
+/// RC-003: `confirmed_hash` and `confirm_note` (the owner's words of the
+/// yes) are the owner's fields.
 pub const RC_003: Rule = Rule {
     id: "RC-003",
-    rev: 2,
-    says: "Only the owner writes confirmed_hash",
-    fix: "leave confirmed_hash alone; the owner's confirm writes it",
+    rev: 3,
+    says: "Only the owner writes confirmed_hash and confirm_note",
+    fix: "leave confirmed_hash and confirm_note alone; the owner's confirm writes them",
     gem: "rules/RC-003",
     code: RuleCode::NotPermitted,
     mode: Mode::Enforce,
-    watch: watch(CLASS2, &["confirmed_hash"], &[]),
+    watch: watch(CLASS2, &["confirmed_hash", "confirm_note"], &[]),
     check: Check::Change(hash_is_the_owners),
 };
 
 fn hash_is_the_owners(c: &Change<'_>) -> Option<Witness> {
-    (c.field == "confirmed_hash" && c.role != Role::Owner).then(|| Witness::at("confirmed_hash"))
+    let field = ["confirmed_hash", "confirm_note"]
+        .into_iter()
+        .find(|f| *f == c.field)?;
+    (c.role != Role::Owner).then(|| Witness::at(field))
 }
 
 /// RC-004: what is confirmed is what was read: the hash matches the content.

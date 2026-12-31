@@ -24,7 +24,7 @@ A plan row for the new link. After `apply`, `get` with view `work` or `full` lis
 
 ## When it fails
 
-- `not_found`: the blob was never uploaded. Use `upload` first.
+- `not_found`: the blob was never uploaded; the problem names `blob`. Use `upload` first.
 - `invalid_argument`: a bad blob id, a bad `filename` (or none, for a blob no upload named), or a caption that is too long.
 - `illegal_state`: the item is closed. `locked`: someone else claimed it.
 

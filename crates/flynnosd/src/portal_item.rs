@@ -63,7 +63,7 @@
 //!   `location`: the place and since when, never a map fix), `log` (the items
 //!   `about` it) and `devices` (the device records that name it). A sensitive
 //!   field (serial, plate, VIN) is left out as everywhere. Like a ticket, an
-//!   asset also gets `link_choices`.
+//!   asset also gets `link_choices`, and an article's are for assets only.
 //!
 //! * **Codex articles** (`article`, `CDX-n`, FT-291): the answer also carries
 //!   an `article` section for the reader view: the body and notes as plain
@@ -141,6 +141,8 @@ where
     reader: ItemReader<S>,
     /// The `[portal] code_folder`; with none, no answer has a `code_link`.
     code_folder: Option<String>,
+    /// The stored files, for a proposed procedure's text (FT-483).
+    blobs: Option<std::path::PathBuf>,
 }
 
 impl<S: disc::Store> StoreItem<S>
@@ -151,7 +153,14 @@ where
         StoreItem {
             reader,
             code_folder: None,
+            blobs: None,
         }
+    }
+
+    /// Read a proposed procedure's files from `dir`.
+    pub fn with_blob_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.blobs = Some(dir);
+        self
     }
 
     /// Add a `code_link` (FT-196) to every answer, opening Claude Code in `folder`.
@@ -170,7 +179,14 @@ where
         let Ok(n) = parse_id(&*schema, id) else {
             return ItemAnswer::NotFound;
         };
-        let found = self.reader.read(|v, now| render(&*schema, v, n, now));
+        let found = self.reader.read(|v, now| {
+            let mut page = render(&*schema, v, n, now)?;
+            let proposal = crate::portal_proposal::of_item(v, &*schema, self.blobs.as_deref(), n);
+            if let (Some(p), Some(o)) = (proposal, page.as_object_mut()) {
+                o.insert("proposal".into(), p);
+            }
+            Some(page)
+        });
         let Some(mut page) = found else {
             return ItemAnswer::NotFound;
         };
@@ -853,6 +869,18 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
     let near = Ref::item(here, 1);
     let mut out = Vec::new();
     for (ty, ends) in OFFERED {
+        let mut ends = ends.to_vec();
+        // an asset also relates to other assets and to devices (FT-2012)
+        if here == flynnos_assets::kinds::ASSET_PREFIX && ty == "relates" {
+            ends.extend([
+                flynnos_assets::kinds::ASSET_PREFIX,
+                flynnos_records::kinds::DEVICE_PREFIX,
+            ]);
+        }
+        // and an article relates to assets
+        if here == flynnos_codex::kinds::PREFIX && ty == "relates" {
+            ends.push(flynnos_assets::kinds::ASSET_PREFIX);
+        }
         let Some(rule) = table.get(ty).filter(|r| r.set_by == SetBy::Link) else {
             continue;
         };
@@ -880,6 +908,23 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
         }
     }
     out
+}
+
+/// What an article's page may link: assets only (FT-2012). Its other links
+/// are still read there, not edited.
+fn article_choices(table: &LinkTable) -> Vec<Value> {
+    let asset = flynnos_assets::kinds::ASSET_PREFIX;
+    link_choices(table, flynnos_codex::kinds::PREFIX)
+        .into_iter()
+        .filter_map(|mut c| {
+            let ends = c["ends"].as_array()?;
+            let takes = ends.iter().any(|e| e == asset);
+            takes.then(|| {
+                c["ends"] = json!([asset]);
+                c
+            })
+        })
+        .collect()
 }
 
 fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Value> {
@@ -978,7 +1023,35 @@ fn asset_of(schema: &dyn Schema, v: &View, it: &ItemState, now: i64) -> Value {
         .filter_map(|d| peer(schema, v, d.id))
         .take(MAX_RELATED)
         .collect();
-    json!({"meters": meters, "location": location, "log": log, "devices": devices})
+    json!({
+        "meters": meters,
+        "location": location,
+        "log": log,
+        "devices": devices,
+        "waiting": flynnos_assets::computed::waits_for_owner(v, it),
+        "unchecked": flynnos_assets::computed::unchecked(v, it),
+        "confirmed": confirmed_by(v, it),
+    })
+}
+
+/// Who confirmed an asset (FT-2012): `you` when Flynn did (a passkey check, or
+/// his own add in the Portal), else the name of the agent that wrote it under
+/// AS-002. `None` while it is not confirmed.
+fn confirmed_by(v: &View, it: &ItemState) -> Option<Value> {
+    if it.fields.get("confirm").and_then(Value::as_str) != Some("confirmed") {
+        return None;
+    }
+    let last = |ptr: &str| {
+        it.history
+            .iter()
+            .rev()
+            .find(|h| h.ev.changed().iter().any(|p| p == ptr))
+    };
+    let confirm = last("/fields/confirm")?;
+    // only he writes `checked`, so a check no older than the confirm is his
+    let you = last("/fields/checked").is_some_and(|c| c.seq >= confirm.seq)
+        || flynnos_tron::clu::set_by_owner(v, it.id, "confirm");
+    Some(json!({"you": you, "agent": (!you).then_some(&confirm.meta.agent)}))
 }
 
 /// The page's JSON for item `n`, or `None` when the page must say not found.
@@ -1068,6 +1141,11 @@ pub fn render(schema: &dyn Schema, v: &View, n: u64, now: i64) -> Option<Value> 
             "link_choices".into(),
             json!(link_choices(&table, flynnos_assets::kinds::ASSET_PREFIX)),
         );
+    }
+    if spec.is_some_and(|s| s.prefix == flynnos_codex::kinds::PREFIX)
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("link_choices".into(), json!(article_choices(&table)));
     }
     if let Some(s) = spec.filter(|s| s.prefix == flynnos_tickets::kinds::PREFIX)
         && let Some(o) = out.as_object_mut()
@@ -3593,12 +3671,36 @@ mod tests {
             rows,
             want.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
         );
-        // a ticket's page has the list; an article's, which only reads, does not
+        // a ticket's page has the list; an article's offers assets only
         let out = render(&schema(), &view(), NOTE, 0).unwrap();
         assert_eq!(out["link_choices"], json!(choices));
         let (v, n) = article_view();
         let out = render(&article_schema(), &v, n, 0).unwrap();
-        assert!(out.get("link_choices").is_none());
+        assert_eq!(
+            out["link_choices"],
+            json!(article_choices(&LinkTable::standard()))
+        );
+    }
+
+    #[test]
+    fn an_article_may_link_assets_and_nothing_else() {
+        let choices = article_choices(&LinkTable::standard());
+        assert!(choices.iter().any(|c| c["ty"] == "relates"), "{choices:?}");
+        for c in &choices {
+            assert_eq!(c["ends"], json!(["AS"]), "{c}");
+        }
+    }
+
+    #[test]
+    fn an_asset_may_also_relate_to_assets_and_devices() {
+        let ends = |here: &str| {
+            link_choices(&LinkTable::standard(), here)
+                .into_iter()
+                .find(|c| c["ty"] == "relates")
+                .map(|c| c["ends"].clone())
+        };
+        assert_eq!(ends("AS"), Some(json!(["FT", "CDX", "AS", "DV"])));
+        assert_eq!(ends("FT"), Some(json!(["FT", "CDX"])));
     }
 
     #[test]

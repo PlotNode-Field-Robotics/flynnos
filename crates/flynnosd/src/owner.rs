@@ -639,7 +639,7 @@ fn show_record(it: &ItemState) -> Value {
 }
 
 /// The fields of a rule or an instruction the owner reads before he confirms.
-const RECORD_FIELDS: &[&str] = &[
+pub(crate) const RECORD_FIELDS: &[&str] = &[
     "file",
     "code",
     "strength",

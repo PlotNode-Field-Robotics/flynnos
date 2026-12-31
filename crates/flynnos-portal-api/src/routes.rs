@@ -581,6 +581,14 @@ pub fn router(state: ApiState) -> Router {
         // the owner step-up (FT-466): a fresh passkey for one planned action
         .route("/api/v1/owner/begin", any(crate::owner::begin))
         .route("/api/v1/owner/finish", any(crate::owner::finish))
+        .route(
+            "/api/v1/owner/reveal/begin",
+            any(crate::owner_reveal::begin),
+        )
+        .route(
+            "/api/v1/owner/reveal/finish",
+            any(crate::owner_reveal::finish),
+        )
         .route("/api/v1/owner/file", any(crate::owner::file))
         .route("/api/v1/owner/files", any(crate::owner::files))
         // the bytes of one of those files, a download only

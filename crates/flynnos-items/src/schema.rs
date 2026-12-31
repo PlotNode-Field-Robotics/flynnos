@@ -251,6 +251,12 @@ pub trait Schema: Send + Sync {
     fn name(&self) -> &str;
     fn kinds(&self) -> &[KindSpec];
     fn link_types(&self) -> &[LinkType];
+    /// A name a create takes for one member of an object field, as
+    /// `(field, member)`: an asset's `vin` is `external_ids.vin`. The value
+    /// is put there beside the object's other members, never over one.
+    fn create_alias(&self, _kind: &str, _name: &str) -> Option<(&'static str, &'static str)> {
+        None
+    }
     /// Fields shown in compact rows when a read names no fields.
     fn summary_fields(&self) -> &[&str];
     /// Extra checks on a whole field map after the built-in type checks.

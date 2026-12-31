@@ -7,11 +7,13 @@
   import Focus from '../lib/Focus.svelte';
   import Linked from '../lib/Linked.svelte';
   import { onMount } from 'svelte';
+  import AssetsWaiting from '../lib/AssetsWaiting.svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { sayError } from '../lib/auth';
   import { devicesSummary, getDevices, type DevicesResponse } from '../lib/devices';
   import { ago, greeting } from '../lib/greeting';
   import Line from '../lib/Line.svelte';
+  import RulesWaiting from '../lib/RulesWaiting.svelte';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
   import { hrefFor, itemHref, keepInStep, keptInStep, linkClick, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
@@ -252,6 +254,11 @@
 
     <!-- what matters now (FT-2022); nothing until the server sends the groups -->
     {#if digest}<Focus {digest} />{/if}
+
+    {#if digest?.proposals}
+      <RulesWaiting proposals={digest.proposals} ondone={loadDigest} />
+    {/if}
+    <AssetsWaiting />
 
     <section aria-labelledby="h-digest" class="block">
       <h2 id="h-digest">Since you last looked</h2>
