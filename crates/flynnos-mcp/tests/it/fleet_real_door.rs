@@ -133,6 +133,10 @@ fn the_door_allows_create_and_close_and_nothing_that_answers_or_asks() {
     };
     assert!(ok("close").is_ok());
     assert!(ok("create").is_ok());
+    // what adding to an open ticket needs
+    for tool in ["find", "get", "comment"] {
+        assert!(door.check(tool, None).is_ok(), "{tool}");
+    }
     for bad in ["ask", "answer", "void", "update", "link"] {
         assert!(ok(bad).is_err(), "{bad} must not be on the door");
     }
@@ -201,4 +205,143 @@ done
         assert_eq!(c["params"]["arguments"]["session"], "s-1-test");
     }
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Every updater ticket, open or closed: (id, body).
+fn tickets(f: &mut McpFlynn) -> Vec<(String, String)> {
+    let r = f
+        .call(
+            "find",
+            json!({"queries":[{"kinds":["task"],"state":"any","order":"id","fields":["body"]}]}),
+        )
+        .expect("find");
+    r["results"][0]["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap().to_owned(),
+                t["body"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The first line of each comment, oldest first.
+fn comments(f: &mut McpFlynn, id: &str) -> Vec<String> {
+    let h = f
+        .call("get", json!({"ids":[id],"view":"history"}))
+        .expect("history");
+    let mut all: Vec<(u64, String)> = h["items"][0]["history"]
+        .as_array()
+        .expect("history")
+        .iter()
+        .filter(|r| r["op"] == "comment")
+        .map(|r| {
+            let body = r["body"].as_str().unwrap();
+            (
+                r["seq"].as_u64().unwrap(),
+                body.lines().next().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    all.sort();
+    all.into_iter().map(|(_, l)| l).collect()
+}
+
+fn report(f: &mut McpFlynn, key: &str) {
+    f.file_ticket(key, &format!("synthetic {key}"), "synthetic report")
+        .expect("filed");
+}
+
+/// FT-2007: a new release failing the same way on the same device is not a
+/// new ticket while the old one is open.
+#[test]
+fn regression_2007_a_repeat_is_added_to_the_open_ticket() {
+    let d = scratch("repeat");
+    let _hubs = crate::hub::Hubs(d.join("disc.seg"));
+    let mut f = open(&d.join("disc.seg"), "tentacle-fleet");
+    report(&mut f, "tentacle-update-fail-0.1.8-DV-1");
+    report(&mut f, "tentacle-update-fail-0.1.9-DV-1");
+    // the same report again adds nothing
+    report(&mut f, "tentacle-update-fail-0.1.9-DV-1");
+    report(&mut f, "tentacle-update-fail-0.1.8-DV-1");
+    report(&mut f, "tentacle-update-fail-0.2.0-DV-1");
+    let all = tickets(&mut f);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(
+        comments(&mut f, &all[0].0),
+        [
+            "Seen again (2 times in all). updater-key: tentacle-update-fail-0.1.9-DV-1",
+            "Seen again (3 times in all). updater-key: tentacle-update-fail-0.2.0-DV-1",
+        ]
+    );
+    // another device (whose id begins the same) and another problem are new
+    report(&mut f, "tentacle-update-fail-0.2.0-DV-13");
+    report(&mut f, "tentacle-update-ro-0.2.0-DV-1");
+    assert_eq!(tickets(&mut f).len(), 3);
+}
+
+/// A closed ticket takes no repeats: what comes back is filed anew.
+#[test]
+fn a_problem_that_returns_after_its_ticket_closed_is_filed_anew() {
+    let d = scratch("returns");
+    let _hubs = crate::hub::Hubs(d.join("disc.seg"));
+    let mut f = open(&d.join("disc.seg"), "tentacle-fleet");
+    report(&mut f, "tentacle-update-fail-0.1.8-DV-1");
+    let first = tickets(&mut f)[0].0.clone();
+    let got = f.call("get", json!({"ids":[first.as_str()]})).unwrap();
+    let v = got["items"][0]["v"].as_str().unwrap().to_owned();
+    write(
+        &mut f,
+        "k-door-close-1",
+        json!([{"op":"close","id":first,"expected_version":v,"status":"done","reason":"test"}]),
+    );
+    report(&mut f, "tentacle-update-fail-0.1.9-DV-1");
+    assert_eq!(tickets(&mut f).len(), 2);
+    assert!(comments(&mut f, &first).is_empty());
+}
+
+/// A ticket from before the problem line is found by its exact subject.
+#[test]
+fn an_older_ticket_with_the_same_subject_is_not_filed_once_more() {
+    let d = scratch("unmarked");
+    let _hubs = crate::hub::Hubs(d.join("disc.seg"));
+    let mut f = open(&d.join("disc.seg"), "tentacle-fleet");
+    let key = "tentacle-update-fail-0.1.8-DV-1";
+    write(
+        &mut f,
+        "k-door-old-1",
+        json!([{"op":"create","kind":"task","fields":{
+            "subject": format!("synthetic {key}"), "body": "as filed before",
+            "category": "flynnos.devices", "tags": ["tentacle","auto-update"],
+            "priority": "high"}}]),
+    );
+    report(&mut f, key);
+    let all = tickets(&mut f);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(comments(&mut f, &all[0].0).len(), 1);
+    // another subject is another ticket
+    report(&mut f, "tentacle-update-ro-0.1.8-DV-1");
+    assert_eq!(tickets(&mut f).len(), 2);
+}
+
+/// Long logs do not make a repeat a second ticket: the comment is cut to the
+/// store's limit, on a character boundary.
+#[test]
+fn regression_2007_a_long_repeat_is_still_added_to_the_open_ticket() {
+    let d = scratch("long");
+    let _hubs = crate::hub::Hubs(d.join("disc.seg"));
+    let mut f = open(&d.join("disc.seg"), "tentacle-fleet");
+    report(&mut f, "tentacle-update-fail-0.1.8-DV-1");
+    f.file_ticket(
+        "tentacle-update-fail-0.1.9-DV-1",
+        "synthetic long report",
+        &"é".repeat(5000),
+    )
+    .expect("filed");
+    let all = tickets(&mut f);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(comments(&mut f, &all[0].0).len(), 1);
 }

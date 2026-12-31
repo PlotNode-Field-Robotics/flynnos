@@ -3,10 +3,13 @@
 //! The door is `flynnos-mcp --join` with a narrow allowlist, the same way the
 //! Forge morning note reaches FlynnOS: it joins the running service, so no key
 //! is needed here, the kernel records every `device` command, and this agent
-//! can search, read, create, close (a question nobody answered, with a reason), comment and use `device`, nothing else.
+//! can search, read, create, close (a question nobody answered, with a reason), comment and
+//! use `device`, nothing else.
+//! A repeat of a problem with an open ticket is a comment on it (FT-2007).
 
 use super::release::Github;
 use super::rollout::{Clock, Dev, Flynn, Hb, Out, Question, RunErr};
+use flynnos_items::store::MAX_COMMENT_CHARS;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -508,6 +511,113 @@ impl Drop for McpFlynn {
     }
 }
 
+/// The tags of every ticket the updater files.
+const TICKET_TAGS: [&str; 2] = ["tentacle", "auto-update"];
+/// The line of a ticket's body that says which problem it is about.
+const PROBLEM_LINE: &str = "updater-problem: ";
+/// The line that says which report made it; a comment ends its first line so.
+const KEY_LINE: &str = "updater-key: ";
+/// How a comment about a repeat begins.
+const SEEN: &str = "Seen again";
+
+/// The problem a ticket key is about: the key without its release version
+/// and its time, so the same trouble on the same device is one problem.
+fn problem_of(key: &str) -> String {
+    let changes = |p: &&str| {
+        let digit = p.starts_with(|c: char| c.is_ascii_digit());
+        // a version (1.2.3, or the line 1.2), or a time in milliseconds
+        digit && (p.contains('.') || (p.len() >= 12 && p.bytes().all(|b| b.is_ascii_digit())))
+    };
+    key.strip_prefix("tentacle-update-")
+        .unwrap_or(key)
+        .split('-')
+        .filter(|p| !changes(p))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+impl McpFlynn {
+    /// The newest open ticket of the updater with the line `problem`, and
+    /// its body. Failing that, the newest one from before there were such
+    /// lines whose subject is exactly `subject`. `None` also when it cannot
+    /// be searched.
+    fn open_ticket(&mut self, problem: &str, subject: &str) -> Option<(String, String)> {
+        let mut query = json!({"kinds": ["task"], "state": "open",
+            "filter": {"tags": TICKET_TAGS},
+            "fields": ["subject", "body"], "order": "-id", "limit": 50});
+        let mut unmarked = None;
+        loop {
+            let args = json!({"queries": [query.clone()], "max_bytes": 200_000});
+            let r = self.tool("find", args, 60).ok()?;
+            let page = &r["results"][0];
+            for row in page["rows"].as_array()? {
+                let (Some(id), Some(body)) = (row["id"].as_str(), row["body"].as_str()) else {
+                    continue;
+                };
+                if body.lines().any(|l| l.trim_end() == problem) {
+                    return Some((id.to_owned(), body.to_owned()));
+                }
+                let old = !body.lines().any(|l| l.starts_with(PROBLEM_LINE));
+                if unmarked.is_none() && old && row["subject"] == subject {
+                    unmarked = Some((id.to_owned(), body.to_owned()));
+                }
+            }
+            match page["next_cursor"].as_str() {
+                Some(c) => query["cursor"] = json!(c),
+                None => return unmarked,
+            }
+        }
+    }
+
+    /// Add one more sighting to the ticket `id`. A report already on it
+    /// (the same key) adds nothing, as filing it twice added nothing.
+    fn seen_again(
+        &mut self,
+        id: &str,
+        first: &str,
+        key: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let line = format!("{KEY_LINE}{key}");
+        if first.lines().any(|l| l.trim_end() == line) {
+            return Ok(());
+        }
+        let h = self
+            .tool(
+                "get",
+                json!({"ids": [id], "view": "history", "max_bytes": 200_000}),
+                60,
+            )
+            .map_err(|e| e.message)?;
+        let said: Vec<&str> = h["items"][0]["history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["op"] == "comment")
+            .filter_map(|r| r["body"].as_str()?.lines().next())
+            .filter(|l| l.starts_with(SEEN))
+            .collect();
+        let end = format!(" {line}");
+        if said.iter().any(|l| l.ends_with(&end)) {
+            return Ok(());
+        }
+        // the ticket itself is the first sighting
+        let n = said.len() + 2;
+        let text = format!("{SEEN} ({n} times in all). {line}\n\n{subject}\n\n{body}");
+        // a longer comment is refused, and the report would be filed as a
+        // second ticket; the key line is first, so it is never cut off
+        let text: String = text.chars().take(MAX_COMMENT_CHARS).collect();
+        self.tool(
+            "comment",
+            json!({"id": id, "body": text, "idempotency_key": format!("seen-{key}")}),
+            60,
+        )
+        .map(|_| ())
+        .map_err(|e| e.message)
+    }
+}
+
 /// How much of a job's output is asked for: the most the `device` tool gives.
 const OUTPUT_BYTES: u32 = 100_000;
 
@@ -726,12 +836,23 @@ impl Flynn for McpFlynn {
             }))
     }
 
+    /// One open ticket for each problem and device (FT-2007): a repeat is a
+    /// comment on it. No open one, or any trouble on the way to it, files a
+    /// ticket as before, so a report is never lost. A closed ticket is not
+    /// looked at: what recurs after it is filed anew.
     fn file_ticket(&mut self, key: &str, subject: &str, body: &str) -> Result<(), String> {
+        let problem = format!("{PROBLEM_LINE}{}", problem_of(key));
+        if let Some((id, first)) = self.open_ticket(&problem, subject)
+            && self.seen_again(&id, &first, key, subject, body).is_ok()
+        {
+            return Ok(());
+        }
+        let body = format!("{problem}\n{KEY_LINE}{key}\n\n{body}");
         self.write(
             key,
             json!([{"op":"create","kind":"task","fields":{
                 "subject": subject, "body": body, "category": "flynnos.devices",
-                "tags": ["tentacle","auto-update"], "priority": "high"}}]),
+                "tags": TICKET_TAGS, "priority": "high"}}]),
         )
     }
 
@@ -1008,6 +1129,21 @@ done
         assert_eq!(devs[0].id, "DV-1");
         assert_eq!(std::fs::read_to_string(d.join("mcp.n")).unwrap(), "3\n");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_problem_is_named_without_its_release_and_time() {
+        for (key, problem) in [
+            ("tentacle-update-fail-0.1.8-DV-6", "fail-DV-6"),
+            ("tentacle-update-stuck-0.1.8-DV-6-71", "stuck-DV-6-71"),
+            ("tentacle-update-behind-off-0.1-DV-6", "behind-off-DV-6"),
+            (
+                "tentacle-update-behind-held-0.1-DV-6-1800000000000",
+                "behind-held-DV-6",
+            ),
+        ] {
+            assert_eq!(problem_of(key), problem, "{key}");
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ spec_hash: b76648c565e8e163
 
 # tentacle-fleet
 
-`tentacle-fleet` keeps the [Tentacle](../command/tentacle.md) on every device on the newest release. A timer on ARCADE runs it every 30 minutes. It first checks that the release really was built by the FlynnOS release workflow from code on the main branch, and refuses it if not. Then it updates ARCADE first, and the other devices one at a time only after ARCADE is healthy. A device that does not come back healthy gets the old version back, the rollout of that version stops and a ticket is filed. A device that is off is tried again at the next run.
+`tentacle-fleet` keeps the [Tentacle](../command/tentacle.md) on every device on the newest release. A timer on ARCADE runs it every 30 minutes. It first checks that the release really was built by the FlynnOS release workflow from code on the main branch, and refuses it if not. Then it updates ARCADE first, and the other devices one at a time only after ARCADE is healthy. A device that does not come back healthy gets the old version back, the rollout of that version stops and a ticket is filed. A device that is off is tried again at the next run. While a ticket about a problem on a device is open, the same problem on that device again (also with a newer release) is a comment on it that says how many times it was seen; once the ticket is closed, the next time files a new one.
 
 To stop all Mac updates, make a file named `hold-mac` in its state folder with the reason inside; delete it to let them update again. A release that was stopped has a file `halted-VERSION` there; delete it to try that version again. The state folder is `/var/lib/tentacle-fleet`. The full rules are in `deploy/arcade-update/README.md` in the code.
 
