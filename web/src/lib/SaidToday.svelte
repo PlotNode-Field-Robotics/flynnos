@@ -1,7 +1,8 @@
 <script lang="ts">
   // "Said today" (FT-1913, design 5.4): what agents recorded the signed-in
-  // person as saying today, newest first, each with yes or wrong, and one tap
-  // for the whole day. Signed in is enough: no passkey prompt. A yes or a
+  // person as saying, newest first, each with yes or wrong, and one tap for
+  // all of them. An unanswered one stays until judged; a standing answer can
+  // only be marked wrong. Signed in is enough: no passkey prompt. A yes or a
   // wrong is one ordinary command; a try with no clear answer is sent again
   // with the same key, so it is written once. Nothing is shown that the server
   // did not send (RL-16). Text is always text.
@@ -105,8 +106,8 @@
   });
 
   const unanswered = (r: Row) => r.label === 'relayed' || r.label === 'relayed_form_yes';
-  /** A row he answered himself, or a standing yes, takes no tap. */
-  const judged = (r: Row) => unanswered(r) || r.label === 'owner_confirmed' || r.label === 'disputed';
+  /** Only a row he answered himself takes no tap. */
+  const judged = (r: Row) => r.label !== 'owner';
   const open = $derived((data?.rows ?? []).filter(unanswered).map((r) => r.comment));
 
   /** "17:29", with the day too when it was not said today. */
@@ -134,7 +135,7 @@
   {#if !data}
     {#if !failed}<p class="dim" role="status">Loading</p>{/if}
   {:else if data.rows.length === 0}
-    <p class="dim">Nothing recorded today.</p>
+    <p class="dim">Nothing to check.</p>
   {:else}
     <ul>
       {#each data.rows as r (r.comment)}
@@ -146,12 +147,16 @@
           {#each r.qs ?? [] as q (q.n)}
             <p class="q">{q.q} <strong>{q.choice}</strong> {#if advised(q)}<span class="dim">({advised(q)})</span>{/if}</p>
           {/each}
-          <p class="words">“{r.words}”</p>
+          {#if r.words}<p class="words">“{r.words}”</p>{/if}
           {#if judged(r)}
             <div class="taps">
-              <button class="btn" type="button" aria-pressed={r.label === 'owner_confirmed'} disabled={sending || r.label === 'owner_confirmed'} onclick={() => void send('confirm_said', [r.comment])}>
-                {r.label === 'owner_confirmed' ? 'Confirmed' : 'Yes, I said that'}
-              </button>
+              {#if r.label === 'standing'}
+                <span class="dim">Covered by a standing yes</span>
+              {:else}
+                <button class="btn" type="button" aria-pressed={r.label === 'owner_confirmed'} disabled={sending || r.label === 'owner_confirmed'} onclick={() => void send('confirm_said', [r.comment])}>
+                  {r.label === 'owner_confirmed' ? 'Confirmed' : 'Yes, I said that'}
+                </button>
+              {/if}
               <button class="btn" class:btn-danger={r.label === 'disputed'} type="button" aria-pressed={r.label === 'disputed'} disabled={sending || r.label === 'disputed'} onclick={() => void send('dispute_said', [r.comment])}>
                 {r.label === 'disputed' ? 'Marked wrong' : 'Wrong'}
               </button>
@@ -161,7 +166,7 @@
       {/each}
     </ul>
     {#if data.more}
-      <p class="dim">{data.total - data.rows.length} older ones from today are not shown.</p>
+      <p class="dim">{data.total - data.rows.length} more are not shown yet.</p>
     {/if}
   {/if}
 </section>

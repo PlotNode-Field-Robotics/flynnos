@@ -1,13 +1,15 @@
 //! "Said today" for the Portal (FT-1913, design 5.4): the daemon's side of
 //! `GET /api/v1/said`.
 //!
-//! One row per comment recorded today (the home zone's day) that keeps the
-//! person's words, newest first: `comment`, `item`, `title`, `said_at`,
-//! `label`, `words`, and `qs` (`n`, `q`, `rec`, `choice`, `followed`) where
-//! the question was recorded. The label is the newest `label_of` receipt for
-//! that comment, else the one it was recorded with. Comments on a voided item
-//! or on a hidden kind (people, RL-53) are left out. Read only: a yes or a
-//! wrong is written by `confirm_said` / `dispute_said` on the command route.
+//! One row per comment that keeps the person's words, newest first: every
+//! answer not yet judged, however old, and whatever was recorded or judged
+//! today (the home zone's day), a `standing` one included. A row has
+//! `comment`, `item`, `title`, `said_at`, `label`, `words`, and `qs` (`n`,
+//! `q`, `rec`, `choice`, `followed`) where the question was recorded. The
+//! label is the one last given on the Portal, else the one it was recorded
+//! with. Comments on a voided item or on a hidden kind (people, RL-53) are
+//! left out. Read only: a yes or a wrong is written by `confirm_said` /
+//! `dispute_said` on the command route.
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
 use flynnos_items::ids::display;
@@ -16,12 +18,12 @@ use flynnos_items::schema::Schema;
 use flynnos_items::store::ItemReader;
 use flynnos_platform::HomeZone;
 use flynnos_portal_api::SaidSource;
-use flynnos_tron::said::MAX_WORDS_CHARS;
+use flynnos_tron::said::{MAX_WORDS_CHARS, ask_entry, owner_labels};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The most rows one answer holds. A day's tap sends one op per row, so this
-/// stays under the command envelope's limit.
+/// The most rows one answer holds, the unjudged ones first. One tap sends one
+/// op per row, so this stays under the command envelope's limit.
 const MAX_ROWS: usize = 100;
 const MAX_TITLE: usize = 120;
 
@@ -64,29 +66,24 @@ fn entry<'a>(v: &'a View, rc: u64, key: &str, at: u64) -> Option<&'a Value> {
         .find(|e| e["at"].as_u64() == Some(at))
 }
 
-/// The newest label each comment was given after writes `from` on. A receipt
-/// holds one `{to, label}` or, for a day's tap, a list of them.
-// needs lane 6A: it writes `label_of`
-fn labels(v: &View, from: u64) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (_, j) in v.journal.range(from..) {
-        let Some(l) = j.blob.get("label_of") else {
-            continue;
-        };
-        let many = l.as_array().map(Vec::as_slice);
-        for e in many.unwrap_or(std::slice::from_ref(l)) {
-            if let (Some(to), Some(label)) = (e["to"].as_str(), e["label"].as_str()) {
-                out.insert(to.to_owned(), label.to_owned());
-            }
-        }
-    }
-    out
+/// The comments he was given a label for today.
+fn judged_today(v: &View, zone: &HomeZone, today: &str) -> BTreeSet<String> {
+    v.journal
+        .values()
+        .filter(|j| zone.date(j.meta.t) == today)
+        .filter_map(|j| j.blob.get("label_of")?["to"].as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// His words: the receipt's, or the `span` of a plain comment's body.
 fn words<'a>(said: &'a Value, body: &'a str) -> Option<&'a str> {
     if let Some(w) = said["words"].as_str() {
         return Some(w);
+    }
+    // a form's answer: he picked, and typed nothing
+    if said["span"].is_null() {
+        return Some("");
     }
     let at = |i: usize| usize::try_from(said["span"][i].as_u64()?).ok();
     body.get(at(0)?..at(1)?)
@@ -121,28 +118,33 @@ fn title(v: &View, schema: &dyn Schema, id: u64) -> Option<String> {
         .map(|t| clip(t, MAX_TITLE))
 }
 
+/// Still waiting for his yes or wrong.
+fn unjudged(label: &str) -> bool {
+    matches!(label, "relayed" | "relayed_form_yes")
+}
+
 fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
     let today = zone.date(now);
-    // a comment's place in its write is counted from the write's first
-    let mut todays: Vec<&Comment> = v
+    let mut kept: Vec<&Comment> = v
         .comments
         .values()
         .flatten()
-        .filter(|c| zone.date(c.meta.t) == today)
         .filter(|c| {
             v.journal
                 .get(&c.meta.rc)
                 .is_some_and(|j| j.blob.get("said").is_some())
         })
         .collect();
-    todays.sort_by_key(|c| c.no);
+    kept.sort_by_key(|c| c.no);
+    // a comment's place in its write is counted from the write's first
     let mut first: BTreeMap<u64, u64> = BTreeMap::new();
-    for c in &todays {
+    for c in &kept {
         first.entry(c.meta.rc).or_insert(c.no);
     }
-    let relabelled = labels(v, first.keys().next().copied().unwrap_or(u64::MAX));
-    let (mut rows, mut total, mut open) = (Vec::new(), 0usize, 0usize);
-    for c in todays.iter().rev() {
+    let labels = owner_labels(v);
+    let judged = judged_today(v, zone, &today);
+    let mut found = Vec::new();
+    for c in kept.iter().rev() {
         let shown = v
             .items
             .get(&c.item)
@@ -153,30 +155,51 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
         let Some(said) = entry(v, c.meta.rc, "said", at).filter(|_| shown) else {
             continue;
         };
-        let Some(words) = words(said, &c.body) else {
-            continue;
-        };
         let id = format!("cm-{}", c.no);
-        let label = relabelled
-            .get(&id)
+        let label = labels
+            .get(&c.no)
             .map(String::as_str)
             .or_else(|| said["label"].as_str())
             .unwrap_or("relayed");
-        total += 1;
-        if matches!(label, "relayed" | "relayed_form_yes") {
-            open += 1;
-        }
-        if rows.len() == MAX_ROWS {
+        let open = unjudged(label);
+        if !(open || zone.date(c.meta.t) == today || judged.contains(&id)) {
             continue;
         }
-        let mut row = json!({"comment": id, "item": display(c.item),
-            "title": title(v, schema, c.item), "said_at": said["said_at"],
-            "label": label, "words": clip(words, MAX_WORDS_CHARS)});
-        if let Some(ask) = entry(v, c.meta.rc, "ask", at) {
-            row["qs"] = questions(ask, said).into();
+        if let Some(words) = words(said, &c.body) {
+            found.push((open, *c, at, said, label.to_owned(), words));
         }
-        rows.push(row);
     }
+    let total = found.len();
+    let open = found.iter().filter(|f| f.0).count();
+    // the unjudged get the places first, then the list is newest first again
+    found.sort_by_key(|f| !f.0);
+    found.truncate(MAX_ROWS);
+    found.sort_by_key(|f| std::cmp::Reverse(f.1.no));
+    let rows: Vec<Value> = found
+        .into_iter()
+        .map(|(_, c, at, said, label, words)| {
+            // a form or a standing yes may carry no clock time of his
+            let said_at = said["said_at"].as_str().map_or_else(
+                || zone.format(c.meta.t).chars().take(16).collect(),
+                str::to_owned,
+            );
+            let mut row = json!({"comment": format!("cm-{}", c.no), "item": display(c.item),
+                "title": title(v, schema, c.item), "said_at": said_at,
+                "label": label, "words": clip(words, MAX_WORDS_CHARS)});
+            // an answer to a round asked earlier: the questions are on that ask
+            let ask = match said["to"].as_str() {
+                Some(to) => to
+                    .strip_prefix("cm-")
+                    .and_then(|n| n.parse().ok())
+                    .and_then(|n| ask_entry(v, n)),
+                None => entry(v, c.meta.rc, "ask", at).cloned(),
+            };
+            if let Some(ask) = ask {
+                row["qs"] = questions(&ask, said).into();
+            }
+            row
+        })
+        .collect();
     let more = total > rows.len();
     json!({"day": today, "total": total, "open": open, "more": more, "rows": rows})
 }
@@ -225,11 +248,11 @@ mod tests {
             matches!(self.tron.apply_inline(who, &ops, key), Ok(Done::Applied(_)))
         }
 
-        /// A ticket and two relayed answers on it.
+        /// A ticket he made on the Portal and two relayed answers on it.
         fn two_answers(&self) {
             let ticket = json!([{"op": "create", "kind": "task",
-                "fields": {"title": "Synthetic shed"}}]);
-            let Ok(Done::Applied(made)) = self.tron.apply_inline(&agent(), &ticket, "k-said-0001")
+                "fields": {"subject": "Synthetic shed"}}]);
+            let Ok(Done::Applied(made)) = self.tron.apply_inline(&person(), &ticket, "k-said-0001")
             else {
                 panic!("the ticket is made");
             };
@@ -260,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn todays_answers_come_newest_first_and_tomorrow_they_are_gone() {
+    fn an_unjudged_answer_stays_until_he_judges_it() {
         let r = rig();
         r.two_answers();
         let day = r.read();
@@ -273,11 +296,25 @@ mod tests {
         assert_eq!(day["rows"][0]["label"], "relayed");
         assert_eq!(day["rows"][0]["title"], "Synthetic shed");
         assert_eq!(day["rows"][1]["item"], day["rows"][0]["item"]);
+        // two days on, both are still asked
         r.clock.advance(2 * 86_400_000);
-        assert_eq!(r.read()["total"], 0);
+        let day = r.read();
+        assert_eq!(
+            (day["total"].as_u64(), day["open"].as_u64()),
+            (Some(2), Some(2))
+        );
+        // a judged one stays for that day, then is gone
+        assert!(r.apply(&person(), json!([yes(&day["rows"][0])]), "k-said-late-1"));
+        assert_eq!(r.read()["total"], 2);
+        r.clock.advance(86_400_000);
+        let day = r.read();
+        assert_eq!(
+            (day["total"].as_u64(), day["open"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(day["rows"][0]["qs"][0]["q"], "Keep the old light?");
     }
 
-    // needs lane 6A (confirm_said, dispute_said) for the three tests below
     #[test]
     fn one_tap_writes_once_and_a_retry_writes_nothing() {
         let r = rig();
