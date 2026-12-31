@@ -27,7 +27,7 @@ pub const SAMPLE_MS: u128 = 5 * 60 * 1000;
 /// The last holder count of one service, shared by its clients.
 pub(crate) type Sample = Arc<Mutex<Option<(Instant, Value)>>>;
 
-type CacheRef = Weak<Mutex<Option<Arc<crate::recall::index::Index>>>>;
+type CacheRef = Weak<Mutex<Option<crate::recall::index::Index>>>;
 
 /// Every `recall` cache made in this process: each holds its own copy of the
 /// search index.
@@ -97,9 +97,15 @@ pub fn holders(v: &View, s: &disc::State) -> Value {
         0,
         heap::btree::<(u64, DeviceActionState)>(v.device_actions.len()),
     );
+    // only the newest rows keep their long texts (`DEVICE_FULL`)
     for a in v.device_actions.values() {
-        actions += json_len!(&a.rec);
-        action_heap += heap::device_rec(&a.rec) + heap::meta(&a.meta);
+        action_heap += heap::device_row(&a.rec) + heap::meta(&a.meta);
+        if a.trimmed() {
+            actions += heap::row_text(&a.rec);
+        } else if let Ok(full) = a.full_rec(s) {
+            actions += json_len!(&full);
+            action_heap += heap::device_texts(&full);
+        }
     }
 
     let (mut fields, mut item_heap) = (0, heap::btree::<(u64, ItemState)>(v.items.len()));
@@ -170,7 +176,8 @@ fn kora_files(dir: &Path) -> Value {
     json!({"count": n, "bytes": bytes})
 }
 
-/// The search index copies built in this process now.
+/// The search index copies built in this process now. It keeps no text of its
+/// own (the read model has it), so `heap_bytes` is the index's own count.
 fn search_index() -> Value {
     let caches: Vec<_> = INDEXES
         .lock()
@@ -181,16 +188,16 @@ fn search_index() -> Value {
     let (mut copies, mut passages, mut bytes) = (0, 0, 0);
     for c in caches {
         // a build holds the cache's lock: never wait for one
-        let Ok(index) = c.try_lock().map(|i| i.clone()) else {
+        let Ok(index) = c.try_lock() else {
             continue;
         };
-        if let Some(i) = index {
+        if let Some(i) = index.as_ref() {
             copies += 1;
             passages += i.passages.len();
-            bytes += i.passages.iter().map(|p| p.text.len() as u64).sum::<u64>();
+            bytes += i.bytes() as u64;
         }
     }
-    json!({"copies": copies, "passages": passages, "text_bytes": bytes})
+    json!({"copies": copies, "passages": passages, "heap_bytes": bytes})
 }
 
 impl<S: disc::Store> Core<S>
@@ -211,8 +218,7 @@ where
         drop(last);
         let process = recognizer::memory::ProcessMemory::of_this_process();
         let search = search_index();
-        // the index's passages are text the holders do not include
-        let accounted = accounted(&held) + search["text_bytes"].as_u64().unwrap_or(0);
+        let accounted = accounted(&held) + search["heap_bytes"].as_u64().unwrap_or(0);
         let unexplained = process
             .and_then(|m| m.resident)
             .map(|r| r as i64 - accounted as i64);

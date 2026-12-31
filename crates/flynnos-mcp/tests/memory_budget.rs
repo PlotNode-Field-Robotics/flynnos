@@ -22,10 +22,11 @@ use std::sync::Arc;
 // ---------------------------------------------------------------------------
 // BUDGETS, at full size, in bytes: the first full run (macOS arm64,
 // 2026-12-30, a0aedafa) plus 10%. A change that keeps less lowers its figure.
+// Device actions: measured again since old rows drop their long texts.
 // ---------------------------------------------------------------------------
 const LEDGER_RECORDS_BYTES: u64 = 53_550_715;
 const JOURNAL_ENTRIES_BYTES: u64 = 6_347_380;
-const DEVICE_ACTIONS_BYTES: u64 = 22_379_566;
+const DEVICE_ACTIONS_BYTES: u64 = 4_672_008;
 const ITEMS_BYTES: u64 = 4_089_063;
 const COMMENTS_BYTES: u64 = 2_244_000;
 const ARTICLES_BYTES: u64 = 389_873;

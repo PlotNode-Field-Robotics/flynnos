@@ -41,7 +41,7 @@ A health check of the box FlynnOS runs on: CPU, memory, disk, temperature, power
 | `unexplained_bytes` | resident memory less `accounted_heap_bytes`: the program itself, stacks, memory the allocator keeps, and whatever nothing above counts. |
 | `holders_age_s` | how old that count is. It is taken again at most every 5 minutes. |
 | `scrubber` | `cache_sets`: how many sets of the secret scrubber's working memory have been made. |
-| `search_index` | `copies` built now, their `passages` and `text_bytes`. |
+| `search_index` | `copies` built now, their `passages` and `heap_bytes` (the index keeps no text of its own). |
 | `kora_files` | how many files Kora keeps and their size on disk. |
 
 `view: full` or `view: history` adds `history`: the sparkline samples of `cpu_pct`, `memory_pct` and `temp_c`, with their window. `fields` keeps only the named top-level keys.

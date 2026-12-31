@@ -239,6 +239,16 @@ impl State {
         }
     }
 
+    /// Pack the indexes after a whole replay (FT-1913): filling a map key by
+    /// key leaves its nodes partly empty. Nothing they hold changes.
+    fn compact(&mut self) {
+        fn pack<K: Ord, V>(m: &mut BTreeMap<K, V>) {
+            *m = core::mem::take(m).into_iter().collect();
+        }
+        pack(&mut self.by_hash);
+        pack(&mut self.sealed);
+    }
+
     fn reserve(&mut self, n: usize) {
         self.records.reserve(n);
         self.hashes.reserve(n);
@@ -449,6 +459,7 @@ fn replay_cows<'a, D: Digest>(
             kind: VerifyKind::Incomplete,
         });
     }
+    st.compact();
     Ok(st)
 }
 

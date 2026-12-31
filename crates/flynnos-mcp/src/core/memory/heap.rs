@@ -3,7 +3,8 @@
 //! not say how full its nodes are, so that part is an estimate.
 
 use flynnos_items::model::{
-    Actor, DeviceActionRec, Event, FieldMap, HistEntry, ItemState, Link, Meta, View,
+    Actor, DeviceActionRec, DeviceActionRow, Event, FieldMap, HistEntry, ItemState, Link, Meta,
+    View,
 };
 use flynnos_links::{LinkRecord, Ref};
 use serde_json::Value;
@@ -68,7 +69,55 @@ fn links(l: &Vec<Link>) -> u64 {
     slice(l) + l.iter().map(|l| string(&l.ty)).sum::<u64>()
 }
 
-pub(super) fn device_rec(r: &DeviceActionRec) -> u64 {
+/// The text a device action row keeps.
+pub(super) fn row_text(r: &DeviceActionRow) -> u64 {
+    [
+        &r.phase,
+        &r.device,
+        &r.action,
+        &r.risk,
+        &r.plan,
+        &r.args_hash,
+        &r.hold,
+    ]
+    .into_iter()
+    .map(|s| s.len() as u64)
+    .sum()
+}
+
+pub(super) fn device_row(r: &DeviceActionRow) -> u64 {
+    [
+        &r.phase,
+        &r.device,
+        &r.action,
+        &r.risk,
+        &r.plan,
+        &r.args_hash,
+        &r.hold,
+    ]
+    .into_iter()
+    .map(string)
+    .sum::<u64>()
+        + opt(&r.code)
+        + opt(&r.snapshot_hash)
+}
+
+/// The long texts of a record the read model still keeps whole, boxed.
+pub(super) fn device_texts(r: &DeviceActionRec) -> u64 {
+    block(size_of::<(
+        Option<Value>,
+        String,
+        Option<String>,
+        Option<Value>,
+    )>())
+        + string(&r.why)
+        + opt(&r.summary)
+        + r.args.as_ref().map_or(0, value)
+        + r.snapshot.as_ref().map_or(0, value)
+}
+
+/// What a `DeviceAction` event of an item's history owns.
+fn device_rec(r: &DeviceActionRec) -> u64 {
     [
         &r.phase,
         &r.device,
