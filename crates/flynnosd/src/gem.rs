@@ -310,6 +310,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "bool, default true: keep the day files that leave the live set in sextant/archive/; false deletes them",
     ),
     (
+        "sextant.journal",
+        "bool, default true: note refused calls and advice, shape only, in journal/ (kept like the day files above) and put one hash a day of it and of the read log in the ledger",
+    ),
+    (
         "sextant.budget_default",
         "400..100000 tokens, default 8000: the brief budget when none is given",
     ),

@@ -15,6 +15,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+// Declared here, not in lib.rs: only the service uses it.
+#[path = "journal_files.rs"]
+mod journal_files;
+
 /// Everything a component of the service can use. Components run on their own
 /// threads, stop when `shutdown` is requested, and are joined at exit.
 pub struct Runtime {
@@ -49,6 +53,9 @@ pub struct Runtime {
     pub tiles: Arc<flynnos_ha_read::Tiles>,
     /// Kora, the device-watch brain (FT-793), when `[kora] enabled`.
     pub kora: Option<Arc<kora::Kora>>,
+    /// Where the MCP cores note refusals and advice, unless
+    /// `[sextant].journal` is false.
+    pub journal: Option<Arc<dyn flynnos_mcp::journal::Journal>>,
 }
 
 /// How often the remote listener checks the config file for client changes.
@@ -311,6 +318,7 @@ fn serve_mcp_socket(
             .with_brief_cfg(crate::kora_svc::brief_cfg(x.brief_cfg(), rt.kora.as_ref())),
         None => core,
     };
+    let core = with_journal(core, rt);
     let core = with_blob_store(core, &ledger);
     // previews come from the preview service, when this box runs one
     let core = match ledger.parent() {
@@ -390,6 +398,14 @@ fn purge_forgotten(tron: &Tron<FileStore>, data: &std::path::Path) {
     failed.iter().for_each(|why| log_purge(why));
     if !failed.is_empty() {
         flynnos_mcp::blobs::retry_purge(blobs, hashes, &PURGE_RETRIES, log_purge);
+    }
+}
+
+/// The journal of refusals and advice, shared by both Cores.
+fn with_journal(core: flynnos_mcp::Core<FileStore>, rt: &Runtime) -> flynnos_mcp::Core<FileStore> {
+    match &rt.journal {
+        Some(j) => core.with_journal(Arc::clone(j)),
+        None => core,
     }
 }
 
@@ -474,6 +490,7 @@ fn serve_remote(
     };
     // the same blob store as the local socket: upload and the readers of
     // stored files (tv with a file, resources/read) work here too (FT-756)
+    let core = with_journal(core, rt);
     let core = with_blob_store(core, &rt.dirs.data.join(crate::store::STORE_FILE));
     let core = Arc::new(
         match &rt.devices {
@@ -829,6 +846,11 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
     let portal_auth = crate::portal::open_auth(&ctx.config, data);
     let tron = Arc::new(tron);
     let kora = crate::kora_svc::open(&ctx.config.kora, &ctx.config.time_zone, data, &tron);
+    let sx = &ctx.config.sextant;
+    let (journal, journal_writer) = sx
+        .journal
+        .then(|| journal_files::open(data, sx.retention_days, sx.archive, Arc::new(SystemClock)))
+        .unzip();
     let rt = Runtime {
         tron,
         status,
@@ -845,8 +867,16 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         portal_auth,
         tiles: Arc::new(flynnos_ha_read::Tiles::new(&ctx.config.ha_read)),
         kora,
+        journal: journal.map(|j| j as Arc<dyn flynnos_mcp::journal::Journal>),
     };
-    let handles = start_components(&rt)?;
+    let mut handles = start_components(&rt)?;
+    // a store opened read-only takes no hash; the service writes nothing
+    if let Some(w) = journal_writer.filter(|_| read_only.is_none()) {
+        match journal_files::spawn(w, Arc::clone(&rt.tron), rt.shutdown.clone()) {
+            Ok(h) => handles.push(h),
+            Err(e) => logging::warn("journal is off", &[("error", &e.to_string())]),
+        }
+    }
     rt.status.set_ready(true);
     signals::notify_ready();
     logging::info("ready", &[]);
