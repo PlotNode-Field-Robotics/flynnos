@@ -906,7 +906,7 @@ where
                     }
                     (gens, rows, took)
                 });
-                let claimed: Vec<u64> = g.items.iter().map(|(i, _)| *i).collect();
+                let claimed: Vec<u64> = g.items.keys().copied().collect();
                 let labels: Vec<&String> = gens.keys().collect();
                 let mws = json!({"shape": "write-result/0.2", "outcome": "applied", "repeat": "same_key", "operation": "claim",
                     "object": {"type": "claim", "id": format!("cl-{}", g.claim)},
