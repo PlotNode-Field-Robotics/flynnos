@@ -389,7 +389,7 @@
         <span class="chip" data-testid="article-type">{article.type}</span>
         {#if article.area}<span class="chip">{article.area}</span>{/if}
         <!-- a tag that only repeats the area is not drawn twice ("solar solar") -->
-        {#each article.tags.filter((t) => t !== article.area) as t (t)}<span class="chip dash">{t}</span>{/each}
+        {#each article.tags.filter((t) => t.toLowerCase() !== article.area?.toLowerCase()) as t (t)}<span class="chip dash">{t}</span>{/each}
         {#if wholeApplies}<span class="chip" data-testid="article-applies">Applies to {wholeApplies}</span>{/if}
         {#if article.pinned}<span class="chip pin">Pinned</span>{/if}
         {#if article.changed_since_pin}<span class="chip" data-testid="changed-since-pin">changed since you pinned it, by {article.changed_since_pin}</span>{/if}

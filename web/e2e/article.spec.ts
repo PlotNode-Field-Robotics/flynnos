@@ -583,8 +583,26 @@ test('an attached Markdown file opens in the page, an HTML one as words (FT-2010
 });
 
 test('a tag that repeats the area is drawn once (FT-2010)', async ({ page }) => {
-  await open(page, { ...article, article: { ...article.article, area: 'solar', tags: ['solar', 'bench'] } });
-  await expect(page.getByTestId('article-type').locator('..').getByText('solar', { exact: true })).toHaveCount(1);
+  await open(page, { ...article, article: { ...article.article, area: 'solar', tags: ['Solar', 'bench'] } });
+  // in any case: the area chip is the only one of the two
+  const header = page.getByTestId('article-type').locator('..');
+  await expect(header.getByText(/^solar$/i)).toHaveCount(1);
+  await expect(header.getByText('bench', { exact: true })).toHaveCount(1);
+});
+
+test('the files entry says Attached files when the text has its own Files heading (FT-2010)', async ({ page }) => {
+  await open(page, withBody('## Files\n\nSynthetic words about files.'));
+  // the rail and the phone bar list the same sections; the rail may be hidden
+  const contents = page.getByRole('navigation', { name: 'Contents and facts', exact: true, includeHidden: true });
+  await expect(contents.getByRole('link', { name: 'Attached files', exact: true, includeHidden: true })).toHaveCount(1);
+  await expect(contents.getByRole('link', { name: 'Files', exact: true, includeHidden: true })).toHaveCount(1);
+});
+
+test('the files entry is just Files otherwise (FT-2010)', async ({ page }) => {
+  await open(page);
+  const contents = page.getByRole('navigation', { name: 'Contents and facts', exact: true, includeHidden: true });
+  await expect(contents.getByRole('link', { name: 'Files', exact: true, includeHidden: true })).toHaveCount(1);
+  await expect(contents.getByRole('link', { name: 'Attached files', exact: true, includeHidden: true })).toHaveCount(0);
 });
 
 const attachedWords = (name: string, hex: string) => ({ name, blob: `blob:sha256:${hex}`, size: 40, mime: 'text/plain', at: T0, by: 'desk-a', caption: null, versions: 1, older: [] });
