@@ -572,8 +572,8 @@ test('a kept article reads offline, read-only, and sign-out forgets it', async (
 test('an attached Markdown file opens in the page, an HTML one as words (FT-2010)', async ({ page }) => {
   const file = (name: string, hex: string) => ({ name, blob: `blob:sha256:${hex}`, size: 40, mime: 'text/plain', at: T0, by: 'desk-a', caption: null, versions: 1, older: [] });
   const detail = { ...article, article: { ...article.article, files: [file('notes.md', HASH_A), file('page.html', HASH_B)] } };
-  await page.route('**/api/v1/blob/*', (route) => route.fulfill({ contentType: 'text/plain', body: route.request().url().endsWith(HASH_A) ? '# Synthetic heading' : '<b>not bold</b>' }));
   await open(page, detail);
+  await page.route('**/api/v1/blob/*', (route) => route.fulfill({ contentType: 'text/plain', body: route.request().url().endsWith(HASH_A) ? '# Synthetic heading' : '<b>not bold</b>' }));
   const files = page.getByTestId('attachments');
   await files.getByRole('button', { name: 'Open notes.md' }).click();
   await expect(files.getByRole('heading', { name: 'Synthetic heading' })).toBeVisible();
