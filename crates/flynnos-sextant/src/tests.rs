@@ -1506,3 +1506,26 @@ fn a_session_idle_past_retention_is_dropped() {
     r.sx.maintain();
     assert_eq!(r.sx.session(&s.id), None);
 }
+
+#[test]
+fn ft1913_a_failed_move_keeps_the_file_and_stays_degraded_until_it_works() {
+    let dir = tmpdir("blocked");
+    let old = day_of(t0()) - 91;
+    let bytes = old_day(&dir, old);
+    // a plain file where the archive folder should be (stops root too)
+    let blocker = dir.join(ARCHIVE_DIR);
+    std::fs::write(&blocker, b"").unwrap();
+    let sx = open_dir(&dir, &Arc::new(ManualClock::new(t0())), true);
+    assert_eq!(sx.replay_stats().pruned_files, 0);
+    assert_eq!(std::fs::read(dir.join(file_name(old))).unwrap(), bytes);
+    assert!(sx.upkeep_error().unwrap().contains(ARCHIVE_DIR));
+    // a good append does not clear it
+    sx.mint("desk-a", Door::Ssh, "stdio");
+    assert!(sx.degraded());
+    std::fs::remove_file(&blocker).unwrap();
+    assert_eq!(sx.maintain(), 1);
+    assert_eq!(std::fs::read(blocker.join(file_name(old))).unwrap(), bytes);
+    assert!(!sx.degraded());
+    assert_eq!(sx.upkeep_error(), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

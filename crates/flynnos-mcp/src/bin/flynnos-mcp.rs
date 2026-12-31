@@ -559,8 +559,10 @@ fn open_loads(ledger: &std::path::Path) -> Option<Arc<flynnos_mcp::loads::Loads>
 }
 
 /// Open the sextant store beside the ledger (`<data dir>/sextant`) with the
-/// default config. A store that cannot open is reported and the hub runs on
-/// without orientation.
+/// default config: `[sextant]` `retention_days` and `archive` are flynnosd's
+/// alone, so the hub always keeps 90 days live and archives older day files.
+/// A store that cannot open is reported and the hub runs on without
+/// orientation.
 fn open_sextant(ledger: &std::path::Path) -> Option<Arc<flynnos_sextant::Sextant>> {
     use flynnos_items::store::{Clock, OsRng, SystemClock};
     let dir = data_dir_of(ledger).join("sextant");
