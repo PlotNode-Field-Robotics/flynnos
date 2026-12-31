@@ -827,6 +827,10 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
                 flynnos_records::kinds::DEVICE_PREFIX,
             ]);
         }
+        // and an article relates to assets
+        if here == flynnos_codex::kinds::PREFIX && ty == "relates" {
+            ends.push(flynnos_assets::kinds::ASSET_PREFIX);
+        }
         let Some(rule) = table.get(ty).filter(|r| r.set_by == SetBy::Link) else {
             continue;
         };
@@ -3529,12 +3533,15 @@ mod tests {
             rows,
             want.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned()))
         );
-        // a ticket's page has the list; an article's, which only reads, does not
+        // a ticket's page has the list; an article's offers assets only
         let out = render(&schema(), &view(), NOTE, 0).unwrap();
         assert_eq!(out["link_choices"], json!(choices));
         let (v, n) = article_view();
         let out = render(&article_schema(), &v, n, 0).unwrap();
-        assert!(out.get("link_choices").is_none());
+        assert_eq!(
+            out["link_choices"],
+            json!(article_choices(&LinkTable::standard()))
+        );
     }
 
     #[test]
