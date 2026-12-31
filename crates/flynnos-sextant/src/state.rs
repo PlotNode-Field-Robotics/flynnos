@@ -117,6 +117,9 @@ struct State {
     /// When gate recording began (the `h` line); see [`Line::GateOn`].
     gate_since: Option<i64>,
     degraded: bool,
+    /// Sessions already told they named no model (RL-77), since their last
+    /// brief. Memory only: a restart says it once more.
+    told_no_model: BTreeSet<String>,
 }
 
 struct Inner {
@@ -194,6 +197,7 @@ fn apply_line(st: &mut State, line: Line) {
                     focus_ms: None,
                     wake: None,
                     key_fp: kf,
+                    model: None,
                     briefs: 0,
                     calls: 0,
                     writes: 0,
@@ -208,6 +212,7 @@ fn apply_line(st: &mut State, line: Line) {
             w,
             gate,
         } => {
+            st.told_no_model.remove(&s);
             if let Some(x) = st.sessions.get_mut(&s) {
                 if !gate && x.briefs >= 1 {
                     st.events.push(t, EvKind::Rebrief);
@@ -322,11 +327,18 @@ fn apply_line(st: &mut State, line: Line) {
                     focus_ms: x.focus_ms,
                     wake: x.wake,
                     key_fp: x.key_fp,
+                    // said again by the `m` line that follows a snapshot
+                    model: None,
                     briefs: x.briefs,
                     calls: x.calls,
                     writes: x.writes,
                 },
             );
+        }
+        Line::Model { s, md } => {
+            if let Some(x) = st.sessions.get_mut(&s) {
+                x.model = Some(md);
+            }
         }
         Line::Fail { a, y, t, .. } => {
             if let Some(why) = FailWhy::parse(&y) {
@@ -444,6 +456,12 @@ impl Inner {
                 calls: x.calls,
                 writes: x.writes,
             })));
+            if let Some(md) = &x.model {
+                lines.push(Line::Model {
+                    s: id.clone(),
+                    md: md.clone(),
+                });
+            }
             for (i, sh) in self.st.shown.get(&id).into_iter().flatten() {
                 lines.push(Line::Shown {
                     s: id.clone(),
@@ -521,6 +539,7 @@ impl Inner {
             self.st.shown.remove(id);
             self.st.retractions.remove(id);
             self.st.gate_sessions.remove(id);
+            self.st.told_no_model.remove(id);
             self.last_touch_logged.remove(id);
         }
         // Closed-out retractions are history, not state.
@@ -687,6 +706,30 @@ impl Sextant {
             }
         }
         true
+    }
+
+    /// The session says which model it is (RL-77). Written only when it
+    /// differs from what is on record. False for an unknown handle.
+    pub fn set_model(&self, handle: &str, model: &str) -> bool {
+        let (mut g, _) = self.enter();
+        let Some(s) = g.st.sessions.get(handle) else {
+            return false;
+        };
+        if s.model.as_deref() != Some(model) {
+            g.commit(Line::Model {
+                s: handle.to_string(),
+                md: model.to_string(),
+            });
+        }
+        true
+    }
+
+    /// True when this session has no model on record and has not been told
+    /// so since its last brief (or this start); it now has.
+    pub fn tell_no_model(&self, handle: &str) -> bool {
+        let mut g = self.lock();
+        let unnamed = g.st.sessions.get(handle).is_some_and(|s| s.model.is_none());
+        unnamed && g.st.told_no_model.insert(handle.to_owned())
     }
 
     /// A brief was DELIVERED to this session: cursor, `last_brief_ms`,

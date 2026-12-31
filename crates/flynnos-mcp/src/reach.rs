@@ -497,7 +497,8 @@ where
         let p = flynnos_tron::principal::Principal::mcp_accept(
             actor.agent.clone(),
             actor.session.clone(),
-        );
+        )
+        .with_model(self.claimed_model(&actor));
         let done = self
             .tron
             .plan(&p, &ops, None)
