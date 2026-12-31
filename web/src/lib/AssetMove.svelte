@@ -12,6 +12,7 @@
   let name = $state('');
   let busy = $state(false);
   let error = $state('');
+  let moved = $state('');
 
   // the places come from the copy on this device
   $effect(() => {
@@ -29,6 +30,8 @@
     if (busy || !place || (place === 'new' && !name.trim())) return;
     busy = true;
     error = '';
+    moved = '';
+    const to = place === 'new' ? name.trim() : (places.find((p) => p.id === place)?.title || place);
     try {
       if (place === 'new') {
         await applyOnce(
@@ -39,6 +42,10 @@
           'moved on the asset page',
         );
       } else await saveOp({ op: 'locate', asset: item.id, place }, 'moved on the asset page');
+      // Cleared first: a second press must not make the same place twice.
+      place = '';
+      name = '';
+      moved = `Moved to ${to}`;
       void syncIndex();
       await ondone();
     } catch (err) {
@@ -63,6 +70,7 @@
   {/if}
   <button class="btn btn-primary" type="submit" disabled={busy || !place || (place === 'new' && !name.trim())}>{busy ? 'Moving' : 'Move'}</button>
   {#if error}<p role="alert">{error}</p>{/if}
+  <p role="status">{moved}</p>
 </form>
 
 <style>
