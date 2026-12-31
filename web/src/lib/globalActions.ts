@@ -4,7 +4,7 @@
 
 import { palette, registerActions, type ActionSpec } from './actions.svelte';
 import { openCapture } from './capture.svelte';
-import { navigate } from './router.svelte';
+import { hrefFor, navigate, navigateHref } from './router.svelte';
 
 // the places with a shortcut that are entries in the side menu (a drawer
 // behind the menu button on a phone); each entry carries data-action
@@ -54,6 +54,14 @@ export function registerGlobalActions(): () => void {
       // the magnifying glass at the top right of every signed-in screen
       touch: 'button',
       run: () => navigate('search'),
+    },
+    {
+      id: 'nav.tickets',
+      label: 'Go to Tickets',
+      shortcut: 'g t',
+      // the Tickets entry in the side menu, and the palette
+      touch: 'menu',
+      run: () => navigateHref(hrefFor('views') + '?kind=task', 'tickets'),
     },
     {
       id: 'nav.security',

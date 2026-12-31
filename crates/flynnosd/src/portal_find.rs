@@ -134,6 +134,18 @@ fn changed_at(it: &ItemState) -> u64 {
     it.history.last().map_or(0, |h| h.seq + 1)
 }
 
+/// The longest writer's name a row carries.
+const MAX_CREATOR_CHARS: usize = 64;
+
+/// Who made the item, as the item page names it: the writer of its first write.
+fn creator(it: &ItemState) -> &str {
+    it.history
+        .first()
+        .map_or(&it.created, |h| &h.meta)
+        .agent
+        .as_str()
+}
+
 /// The row for an item that is gone: its id and nothing else.
 fn gone_row(n: u64) -> IndexRow {
     IndexRow {
@@ -159,6 +171,7 @@ fn gone_row(n: u64) -> IndexRow {
         blocked_by: Vec::new(),
         other_blockers: 0,
         unconfirmed: false,
+        created_by: None,
     }
 }
 
@@ -192,6 +205,7 @@ pub fn row_of(spec: Option<&KindSpec>, n: u64, it: &ItemState) -> IndexRow {
         blocked_by: Vec::new(),
         other_blockers: 0,
         unconfirmed: false,
+        created_by: Some(clip(creator(it), MAX_CREATOR_CHARS)),
     };
     let Some(spec) = spec else { return row };
     row.category = plain_str(spec, it, "category").map(|s| clip(s, MAX_CATEGORY_CHARS));
@@ -595,7 +609,8 @@ mod tests {
                     "start",
                     "planned",
                     "blocked_by",
-                    "other_blockers"
+                    "other_blockers",
+                    "created_by"
                 ]
                 .contains(k),
                 "{k}"

@@ -131,6 +131,10 @@ test('Ticket files an idea through the capture path; the box empties for the nex
   expect(state.captureLog).toHaveLength(2);
   // nothing moved under it
   await expect(page).toHaveURL(/\/notes$/);
+  // the id is a link, and following it closes the box (FT-2010)
+  await dlg.getByRole('link', { name: /^FT-\d+$/ }).click();
+  await expect(page).toHaveURL(/\/i\/FT-\d+$/);
+  await expect(dlg).toBeHidden();
 });
 
 test('offline, it waits on this device and goes when the server is back, as before', async ({ page }) => {

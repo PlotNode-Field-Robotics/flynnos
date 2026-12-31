@@ -50,7 +50,7 @@ Someone is working out if and how to do it. It counts as work in progress.
 ### parked
 <!-- gem: status/idea.parked | 3a81cbf750d2d26c -->
 
-A good idea for another day. Parking needs `waiting_on`, like any waiting status, so say what would bring it back: `owner`, `part`, `weather`, `agent:<name>` or a short note. Without it FlynnOS refuses the change (rule `TK-002`).
+A good idea for another day. Parking needs `waiting_on`, like any waiting status, so say what would bring it back: `owner`, `part`, `weather`, `agent:<name>` or a short note. Without it FlynnOS refuses the change (rule `TK-002`). A parked idea is never in the lane that needs Flynn, even when `waiting_on` is `owner`: it is put off, so there is nothing for him to do now. A plan that parks an idea on him warns (`parked_not_waiting`): write `waiting_on` as what would bring it back, such as `later: after the roof is done`.
 
 ```
 {"op":"update","id":"FT-31","expected_version":"v:2","set":{"status":"parked","waiting_on":"after the roof is done"}}
