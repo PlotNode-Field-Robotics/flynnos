@@ -6,6 +6,34 @@ import { getJson } from './api';
 
 export type Health = 'on_track' | 'at_risk' | 'off_track' | 'complete';
 
+/** One fact of a drawn body, and the record it came from. */
+export interface DrawnLine {
+  text: string;
+  ref: string;
+}
+
+export interface DrawnRow {
+  id: string;
+  /** Empty for a record that may not be opened (a voided one). */
+  title: string;
+  lines: DrawnLine[];
+  /** Lines left out. */
+  more?: number;
+}
+
+export interface DrawnSection {
+  key: string;
+  title: string;
+  rows: DrawnRow[];
+  /** Rows left out. */
+  more?: number;
+}
+
+/** A body worked out from the ledger (FT-1913). */
+export interface Drawn {
+  sections: DrawnSection[];
+}
+
 export interface StatusUpdate {
   id: string;
   at_ms: number;
@@ -17,6 +45,10 @@ export interface StatusUpdate {
   /** Who corrected it last, and when; null when nobody did. */
   edited: { at_ms: number; by: string } | null;
   items: { id: string; kind: string; title: string | null }[];
+  /** The writer's own view; absent when none was written. */
+  judgement?: string;
+  /** Only on an update written with a range and no body. */
+  drawn?: Drawn;
 }
 
 export interface StatusPage {

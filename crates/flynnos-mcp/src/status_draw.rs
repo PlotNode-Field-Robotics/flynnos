@@ -18,7 +18,7 @@ use flynnos_items::model::{Event, HistEntry, ItemState, View, id_of_ref};
 use flynnos_items::plan::parse_id;
 use flynnos_items::schema::{Schema, is_sensitive};
 use flynnos_links::Ref;
-use flynnos_records::{STATUS_UPDATE, STATUS_UPDATE_PREFIX};
+use flynnos_records::kinds::{STATUS_UPDATE, STATUS_UPDATE_PREFIX};
 use flynnos_tickets::computed::names_owner;
 use flynnos_tickets::kinds::{Group, def};
 use serde_json::{Map, Value, json};

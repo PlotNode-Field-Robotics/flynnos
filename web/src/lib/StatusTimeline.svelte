@@ -23,7 +23,39 @@
         {#if u.health}<span class="health" data-health={u.health}>{HEALTH_WORD[u.health] ?? u.health}</span>{/if}
       </div>
       <h3><Linked text={u.title ?? u.id} /></h3>
+      {#if u.judgement}<p class="judgement"><Linked text={u.judgement} /></p>{/if}
       {#if u.body}<Markdown source={u.body} ids />{/if}
+      {#if u.drawn}
+        <div class="drawn" data-testid="status-drawn">
+          {#each u.drawn.sections as s (s.key)}
+            <section aria-label={s.title}>
+              <h4>{s.title}</h4>
+              <ul>
+                {#each s.rows as r (r.id)}
+                  <li>
+                    {#if r.title}
+                      <a class="row" href={itemHref(r.id)} onclick={(e) => openItem(e, r.id)}
+                        ><span class="id">{r.id}</span> {r.title}</a
+                      >
+                    {:else}
+                      <span class="id">{r.id}</span>
+                    {/if}
+                    <ul class="lines">
+                      {#each r.lines as l, n (n)}
+                        <li><Linked text={l.text} /> <span class="ref">{l.ref}</span></li>
+                      {/each}
+                      {#if r.more}<li class="ref">and {r.more} more</li>{/if}
+                    </ul>
+                  </li>
+                {/each}
+              </ul>
+              {#if s.more}<p class="ref">and {s.more} more</p>{/if}
+            </section>
+          {:else}
+            <p class="ref">Nothing was recorded in this range.</p>
+          {/each}
+        </div>
+      {/if}
       {#if u.items.length}
         <ul class="about" aria-label="About">
           {#each u.items as i (i.id)}
@@ -119,6 +151,43 @@
   h3 {
     margin: 0;
     overflow-wrap: anywhere;
+  }
+
+  .judgement,
+  .drawn p,
+  h4 {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .drawn {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    min-width: 0;
+  }
+
+  .drawn ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .drawn .lines {
+    padding-left: var(--sp-3);
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 44px;
+  }
+
+  .ref {
+    color: var(--text-dim);
+    font-size: var(--fs-s);
   }
 
   .about {
