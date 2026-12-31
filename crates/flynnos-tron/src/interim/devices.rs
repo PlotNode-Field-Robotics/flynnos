@@ -787,7 +787,9 @@ where
         };
         let role = who.role().as_str();
         let intent_no = match self.writer.device_action(&actor, &stamp, base.clone(), |no| {
-            json!({"interim": 1, "op": "device", "phase": "intent", "da": no, "plan": format!("pl-{plan}"), "role": role, "step": index, "steps": bind.total})
+            let mut b = json!({"interim": 1, "op": "device", "phase": "intent", "da": no, "plan": format!("pl-{plan}"), "role": role, "step": index, "steps": bind.total});
+            crate::step_up::model_mark(&mut b, who);
+            b
         }) {
             Ok((no, _)) => no,
             Err(f) => {
@@ -851,6 +853,7 @@ where
                 b["key"] = json!(bind.key);
                 b["hash"] = json!(bind.hash);
             }
+            crate::step_up::model_mark(&mut b, who);
             b
         });
         match write {
@@ -919,7 +922,9 @@ where
         let digest = digest.to_owned();
         self.writer
             .device_action(&who.actor(), &self.stamp(who), rec, |no| {
-                json!({"interim": 1, "op": "device", "phase": "read", "da": no, "plan": format!("pl-{plan}"), "digest": digest, "role": role})
+                let mut b = json!({"interim": 1, "op": "device", "phase": "read", "da": no, "plan": format!("pl-{plan}"), "digest": digest, "role": role});
+                crate::step_up::model_mark(&mut b, who);
+                b
             })
             .map(|(_, c)| c.no)
             .map_err(|f| cut(&f.message))
