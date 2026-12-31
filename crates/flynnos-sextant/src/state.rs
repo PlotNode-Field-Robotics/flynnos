@@ -626,18 +626,26 @@ impl Sextant {
             ..State::default()
         };
         let mut stats = ReplayStats::default();
+        // when each session's call was last logged: without it a restart
+        // logs the next call again, a line a running server would not write
+        let mut touched = BTreeMap::new();
         store.replay(&mut |l| match Line::decode(l) {
             Some(line) => {
                 stats.lines += 1;
+                if let Line::Touch { s, t, .. } = &line {
+                    touched.insert(s.clone(), *t);
+                }
                 apply_line(&mut st, line);
             }
             None => stats.skipped += 1,
         })?;
         let now = clock.now_ms();
+        // older ones are due again anyway
+        touched.retain(|s, t| now - *t < TOUCH_LOG_MS && st.sessions.contains_key(s));
         let mut inner = Inner {
             st,
             store,
-            last_touch_logged: BTreeMap::new(),
+            last_touch_logged: touched,
             last_day: day_of(now),
             retention_days: cfg.retention_days,
             archive: cfg.archive,
@@ -1299,7 +1307,7 @@ fn status(s: &Session, now: i64) -> SessionStatus {
 #[cfg(test)]
 mod read_position_tests {
     use super::*;
-    use crate::store::{FileStore, file_name};
+    use crate::store::{FileStore, MemOpStore, file_name};
     use flynnos_items::store::{CounterRng, ManualClock};
     use std::path::Path;
 
@@ -1355,6 +1363,40 @@ mod read_position_tests {
         assert_eq!(lines_in(&dir, day), n + 2);
         drop(sx);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A restarted server logs what a running one would: no second line for
+    /// a call inside the minute, so `rl` does not move by one.
+    #[test]
+    fn ft1913_a_restart_adds_no_touch_line() {
+        let clock = Arc::new(ManualClock::new(NOON));
+        let open = |mem: &MemOpStore| {
+            Sextant::open(
+                Box::new(mem.clone()),
+                clock.clone(),
+                Arc::new(CounterRng::default()),
+                SextantConfig::default(),
+            )
+            .unwrap()
+        };
+        let mem = MemOpStore::new(clock.clone());
+        let sx = open(&mem);
+        let s = sx.mint("desk-a", Door::Ssh, "stdio").id;
+        sx.touch(&s, true);
+        let before = mem.lines();
+        // a torn tail is skipped, not an error
+        mem.push_raw(day_of(NOON), "{\"k\":\"c");
+
+        let sx = open(&mem);
+        sx.touch(&s, true);
+        sx.touch(&s, false);
+        assert_eq!(mem.lines().len(), before.len() + 1, "only the torn one");
+
+        // once the minute is over the next call is logged, restart or not
+        clock.advance(TOUCH_LOG_MS);
+        let sx = open(&mem);
+        sx.touch(&s, false);
+        assert_eq!(mem.lines().len(), before.len() + 2);
     }
 
     #[test]
