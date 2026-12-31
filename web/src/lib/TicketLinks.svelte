@@ -134,7 +134,8 @@
 
 {#snippet remove(l: ItemLink | null)}
   <span class="lx">
-    {#if l && editable && l.removable && l.link}
+    <!-- an article's page changes only its links to assets (FT-2012) -->
+    {#if l && editable && l.removable && l.link && (!item.article || l.id?.startsWith('AS-'))}
       <button class="x" type="button" title="Remove this link" aria-label="Remove link: {linkWords(l)} {l.id ?? l.ref}" disabled={busy} onclick={() => void removeLink(l)}>✕</button>
     {/if}
   </span>
@@ -147,16 +148,19 @@
     {#if canLink}
       <button class="btn" type="button" data-testid="add-link" aria-expanded={open === 'link'} disabled={busy} onclick={() => (open === 'link' ? (open = null) : openLink())}>Add link</button>
     {/if}
-    <button class="btn" type="button" data-testid="set-parent" aria-expanded={open === 'parent'} disabled={busy} onclick={() => (open === 'parent' ? (open = null) : openParent())}
-      >{item.parent ? 'Change parent epic' : 'Set parent epic'}</button
-    >
+    <!-- an asset's parent is another asset, never an epic -->
+    {#if !item.asset && !item.article}
+      <button class="btn" type="button" data-testid="set-parent" aria-expanded={open === 'parent'} disabled={busy} onclick={() => (open === 'parent' ? (open = null) : openParent())}
+        >{item.parent ? 'Change parent epic' : 'Set parent epic'}</button
+      >
+    {/if}
   </div>
 {/if}
 
 {#if canLink && open === 'link'}
   <form class="box" aria-label="Add link" data-testid="link-form" onsubmit={addLink}>
     {#if !far}
-      <ItemSearch items={linkable(items, item)} label="Ticket, article or asset" focus note={already} onpick={pick} />
+      <ItemSearch items={linkable(items, item)} label={item.article ? 'Asset' : item.link_choices?.some((c) => c.ends.includes('DV')) ? 'Ticket, article, asset or device' : 'Ticket, article or asset'} focus note={already} onpick={pick} />
     {:else}
       <div class="far" data-testid="link-far">
         <KindIcon kind={far.kind} size={14} />
