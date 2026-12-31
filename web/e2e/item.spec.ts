@@ -286,7 +286,7 @@ test('a field is edited in place and saved as one pinned command', async ({ page
   await pick.selectOption('doing');
   await expect(page.getByTestId('save-note')).toHaveText('Saved.');
   await expect(main.locator('[data-field="status"]')).toHaveText('Doing');
-  await expect(main.getByText('v:3', { exact: true })).toBeVisible();
+  await expect(main.getByTestId('item-version')).toHaveAttribute('data-version', 'v:3');
   expect(planned(state.commands)).toEqual([{ op: 'update', id: 'FT-1', expected_version: 'v:2', set: { status: 'doing' } }]);
   expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(1);
 });
@@ -347,7 +347,7 @@ test('a version conflict reloads the ticket, says so in one line and keeps what 
   // the other writer's value is named, so saving again is not a blind overwrite
   await expect(note).toContainText('Now: Replace the synthetic porch light (newer)');
   // the page shows the newer version; what was typed is still in the box
-  await expect(main.getByText('v:5', { exact: true })).toBeVisible();
+  await expect(main.getByTestId('item-version')).toHaveAttribute('data-version', 'v:5');
   await expect(main.getByRole('textbox', { name: 'Title' })).toHaveValue('Replace the porch light today');
   expect(state.commands.filter((c) => c.mode === 'apply')).toHaveLength(0);
   // saving again writes it, pinned to the version the page now shows
@@ -368,6 +368,25 @@ test('a refused save says so plainly and writes nothing', async ({ page }) => {
   expect(planned(state.commands)[0]!.set).toEqual({ tags: ['generator', 'maintenance', 'oil'] });
   // the chips still show what the server holds
   await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator', 'maintenance']);
+});
+
+test('regression_2010_the header shows no version, and waiting_on naming the owner reads "you"', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-25');
+  const fields = (state.detail['FT-25'] as { fields: { name: string; value: unknown }[] }).fields;
+  fields.find((f) => f.name === 'waiting_on')!.value = 'flynn';
+  await page.reload();
+  await expect(page.getByTestId('fields').locator('[data-field="waiting_on"]')).toHaveText('you');
+  await expect(page.getByTestId('item-version')).toBeHidden();
+});
+
+test('regression_2010_a refused status closes its list and the line carries no ticket id', async ({ page }) => {
+  await openShell(page, '/i/FT-1', { planRefuse: { status: 422, error: 'invalid_argument', problems: ['FT-1: a synthetic rule says no.'] } });
+  const main = itemArea(page);
+  await main.getByRole('button', { name: 'Edit Status' }).click();
+  await main.getByRole('combobox', { name: 'Status' }).selectOption('doing');
+  await expect(page.getByTestId('save-note')).toHaveText('The server refused it: a synthetic rule says no. Nothing was saved.');
+  await expect(main.getByRole('combobox', { name: 'Status' })).toHaveCount(0);
+  await expect(main.locator('[data-field="status"]')).toHaveText('Open');
 });
 
 test('a comment is added through the command route and shown under the ticket', async ({ page }) => {
@@ -410,7 +429,7 @@ test('Close and Reopen each send one pinned command and show the result', async 
     { op: 'close', id: 'FT-2', expected_version: 'v:1' },
     { op: 'reopen', id: 'FT-2', expected_version: 'v:2' },
   ]);
-  await expect(main.getByText('v:3', { exact: true })).toBeVisible();
+  await expect(main.getByTestId('item-version')).toHaveAttribute('data-version', 'v:3');
 });
 
 // FT-657: the ticket detail layout. A header strip on one line, the title
@@ -424,7 +443,7 @@ test('the header strip names the kind, who made it, a claim, the save state and 
   await expect(page.getByTestId('item-prov')).toHaveText('Agent · claude');
   await expect(page.getByTestId('claim-chip')).toContainText(/^claude · until \d{1,2}:\d{2}/);
   await expect(page.getByTestId('save-state')).toHaveText('● Saved');
-  await expect(page.getByRole('main').getByText('v:4', { exact: true })).toBeVisible();
+  await expect(page.getByRole('main').getByTestId('item-version')).toHaveAttribute('data-version', 'v:4');
   await expect(page.getByTestId('close-toggle')).toHaveText('Close ticket');
   // a ticket nobody holds shows no claim
   await openShell(page, '/i/FT-1');
@@ -742,7 +761,10 @@ test('on an epic with many children the tabs stay on screen on every tab', async
     expect(box.height).toBeGreaterThan(30);
     await expect(tabs.getByRole('tab', { name: /^History/ })).toBeVisible();
   }
-  await expect(page.getByRole('tabpanel').locator('[data-rel="child"]')).toHaveCount(30);
+  // the children have their own section above the tabs, not rows under Links (N12)
+  await expect(page.getByTestId('child-row')).toHaveCount(30);
+  await expect(page.getByTestId('children-count')).toHaveText('0 of 30 done');
+  await expect(page.getByRole('tabpanel').locator('[data-rel="child"]')).toHaveCount(0);
 });
 
 test('codes read as words: status, priority and kind; the category area has its space', async ({ page }) => {
