@@ -236,11 +236,22 @@ pub(super) mod tests {
         let clock = Arc::new(ManualClock::new(1_796_472_000_000));
         let zone = HomeZone::default();
         let z = zone.clone();
-        let plugins = flynnos_tickets::default_plugins(Arc::new(move |ms| z.date(ms)))
-            .expect("the tickets plugin loads");
+        // the server's set: `handoff` and `decision` are records kinds, which
+        // `default_plugins` leaves out
+        let mut plugins = flynnos_tron::Plugins::builder();
+        for p in [
+            flynnos_tickets::plugin(Arc::new(move |ms| z.date(ms))),
+            flynnos_assets::plugin(flynnos_assets::computed::utc()),
+            flynnos_tickets::blobs_plugin(),
+            flynnos_codex::plugin(),
+            flynnos_projects::plugin(),
+            flynnos_records::plugin(),
+        ] {
+            plugins.add(p).expect("the plugin loads");
+        }
         let tron = Tron::boot(
             MemStore::new(),
-            plugins,
+            plugins.build(),
             TronConfig {
                 owner_verifier: None,
                 exporter: None,
