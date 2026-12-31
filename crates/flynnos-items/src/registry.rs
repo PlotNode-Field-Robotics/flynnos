@@ -171,6 +171,11 @@ impl Schema for Registry {
             .map(|p| p.create_warnings(kind, fields, path))
             .unwrap_or_default()
     }
+    fn retract(&self, kind: &KindSpec, was: &FieldMap, now: &mut FieldMap) {
+        if let Some(p) = self.plugin_of(kind) {
+            p.retract(kind, was, now);
+        }
+    }
     fn derived_links(&self, kind: &KindSpec, fields: &FieldMap) -> Vec<(&'static str, String)> {
         self.plugin_of(kind)
             .map(|p| p.derived_links(kind, fields))
