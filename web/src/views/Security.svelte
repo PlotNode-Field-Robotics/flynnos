@@ -7,6 +7,7 @@
   // short ids only.
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
+  import { ApiFailure, confirmed, Unconfirmed } from '../lib/api';
   import {
     addPasskey,
     revokeAllExtTokens,
@@ -20,8 +21,10 @@
     signOutEverywhere,
   } from '../lib/auth';
   import { clearQueue, openQueue, queue } from '../lib/captureQueue.svelte';
+  import { clearSignedOut, noteSignOutOnPurpose } from '../lib/deviceClear.svelte';
   import { keptCounts, wipeMarks } from '../lib/markHook';
-  import { signedOutNow } from '../lib/status.svelte';
+  import { dropHeldDraft } from '../lib/notes';
+  import { signedOutNow, status } from '../lib/status.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
   import type { SecurityPage } from '../lib/types';
   import { clearHomeZone } from '../lib/zone';
@@ -112,18 +115,33 @@
    * and the app would stay signed in with its copies on the device.
    */
   function leave() {
+    // already there when the server's "sign in" answer got here first
+    const already = status.auth === 'signed_out';
+    noteSignOutOnPurpose();
     signedOutNow();
+    if (already) void clearSignedOut();
+    dropHeldDraft();
     clearHomeZone();
     // not awaited: the page must not wait on the disk
     void clearQueue();
     wipeMarks(true);
   }
 
-  const doSignOut = () =>
-    step('Signed out.', async () => {
-      await signOut();
-      leave();
-    });
+  /**
+   * Ask the server to sign out, and leave once it has. No clear answer is not
+   * one: it is said, and a second try that finds the session already gone
+   * still does everything the person asked for.
+   */
+  async function endSession(call: () => Promise<unknown>) {
+    try {
+      await confirmed(call());
+    } catch (e) {
+      if (!(e instanceof ApiFailure && e.status === 401)) throw e;
+    }
+    leave();
+  }
+
+  const doSignOut = () => step('Signed out.', () => endSession(signOut));
 
   function ask(p: Pending) {
     problem = '';
@@ -142,7 +160,12 @@
       pending = null;
       await load();
     } catch (e) {
-      problem = e instanceof NameMissing ? 'Give the new device a name first.' : sayError(e);
+      problem =
+        e instanceof NameMissing
+          ? 'Give the new device a name first.'
+          : e instanceof Unconfirmed
+            ? 'The sign-out could not be confirmed, so this device may still be signed in. Try again.'
+            : sayError(e);
     } finally {
       busy = false;
     }
@@ -161,13 +184,7 @@
         if (!name) throw new NameMissing();
         await addPasskey(name);
       }
-      else if (p.kind === 'signout') {
-        await signOut();
-        leave();
-      } else {
-        await signOutEverywhere();
-        leave();
-      }
+      else await endSession(p.kind === 'signout' ? signOut : signOutEverywhere);
     });
 
   const is = (kind: 'passkey' | 'token' | 'session', id: string) =>

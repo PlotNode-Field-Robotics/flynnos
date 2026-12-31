@@ -9,7 +9,8 @@
   import Sidebar from './lib/Sidebar.svelte';
   import TopBar from './lib/TopBar.svelte';
   import { isRail, shell, watchWidth } from './lib/shell.svelte';
-  import { clearSignedOut, finishOwedClear, onOtherTabSignedOut } from './lib/deviceClear.svelte';
+  import { clearForSignIn, clearIsOwed, clearSignedOut, finishOwedClear, onOtherTabSignedOut } from './lib/deviceClear.svelte';
+  import { dropHeldDraft } from './lib/notes';
   import { connectEvents } from './lib/events';
   import { markHook, sendKeptMarks, wipeMarks } from './lib/markHook';
   import { follow, onShow, startFollow } from './lib/follow.svelte';
@@ -18,8 +19,7 @@
   import { startQueue } from './lib/captureQueue.svelte';
   import { registerGlobalActions } from './lib/globalActions';
   import { lightNow, paintChrome, refreshLight, startLight } from './lib/light.svelte';
-  import { clearIndex, syncIndex } from './lib/localIndex.svelte';
-  import { clearKept } from './lib/offlineArticles';
+  import { syncIndex } from './lib/localIndex.svelte';
   import { splitItem } from './lib/ticketSplit.svelte';
   import { applyStart } from './lib/startPage.svelte';
   import { litKey, MENU } from './lib/menu';
@@ -65,8 +65,10 @@
     // stays "checking" and no saved copy is shown
     void finishOwedClear().then(checkSession);
     // one tab signing out drops the others' copies too
-    const stopTabs = onOtherTabSignedOut(() => {
+    const stopTabs = onOtherTabSignedOut((onPurpose) => {
       if (status.auth !== 'signed_out') signedOutNow();
+      // signed out on purpose: what an editor just put aside here goes too
+      if (onPurpose) dropHeldDraft();
     });
     // the approval page runs under its own rules, with no worker at all
     // (worker-src 'none'): it never registers one
@@ -150,10 +152,9 @@
         clearCategories();
         void clearSignedOut();
         wipeMarks(false);
-      } else if (auth === 'signed_in' && wasOut) {
+      } else if (auth === 'signed_in' && (wasOut || clearIsOwed())) {
         wasOut = false;
-        void clearIndex().then(() => syncIndex());
-        void clearKept();
+        void clearForSignIn().then(() => syncIndex());
       }
     });
   });
