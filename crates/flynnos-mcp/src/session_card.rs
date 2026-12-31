@@ -134,7 +134,7 @@ fn bound<S: disc::Store>(core: &Core<S>, actor: &Actor, who: Principal) -> Princ
 
 /// Every principal the tool core writes as goes through here.
 pub(crate) fn dress<S: disc::Store>(core: &Core<S>, actor: &Actor, who: Principal) -> Principal {
-    bound(core, actor, read_position(core, who))
+    bound(core, actor, read_position(core, actor, who))
 }
 
 /// After a write call of `session` answered: once it committed something,
@@ -207,9 +207,10 @@ pub(crate) fn describe<S: disc::Store>(
 }
 
 /// Lane 8C: `rl`, where the read log stood at this write, as `{d, n}`: the
-/// UTC day number and the lines in that day's file. A server without
-/// sessions keeps no read log and adds nothing.
-fn read_position<S: disc::Store>(core: &Core<S>, who: Principal) -> Principal {
+/// UTC day number and the lines in that day's file. Every write gets it,
+/// bound to a work order or not. A server without sessions keeps no read log
+/// and adds nothing.
+fn read_position<S: disc::Store>(core: &Core<S>, _actor: &Actor, who: Principal) -> Principal {
     match core.sextant.as_ref().and_then(|s| s.read_position()) {
         Some((d, n)) => who.with_server("rl", json!({"d": d, "n": n})),
         None => who,
@@ -225,7 +226,8 @@ mod tests {
 
     const DAY_MS: i64 = 24 * 3_600_000;
 
-    /// The `rl` on the receipt a real `capture` commits.
+    /// The `rl` on the receipt a real `capture` commits, for a session with no
+    /// work order.
     #[test]
     fn ft1913_a_writes_receipt_says_where_the_read_log_stood() {
         let zone = flynnos_platform::HomeZone::default();
@@ -296,7 +298,8 @@ mod tests {
                 before.1 <= n && n <= after.1 && n > 0,
                 "{before:?} {n} {after:?}"
             );
-            clock.advance(DAY_MS);
+            // from noon past midnight, the session still alive
+            clock.advance(13 * 3_600_000);
         }
     }
 }
