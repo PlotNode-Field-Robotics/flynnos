@@ -8,6 +8,7 @@
 use flynnos_links::{LinkBody, LinkIndex, LinkRecord, Ref, Removal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use trail::{Entry, Projection};
 
@@ -356,13 +357,49 @@ pub struct DeviceActionRec {
     pub snapshot_hash: Option<String>,
 }
 
+/// How many of the newest device actions the read model keeps whole
+/// (FT-1913). Older ones lose their long texts ([`DeviceActionState::trim`]);
+/// the ledger holds every record whole, and [`DeviceActionState::full_rec`]
+/// reads them back from it.
+pub const DEVICE_FULL: u64 = 2_000;
+
 /// A device action as the read model keeps it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceActionState {
     pub no: u64,
     pub seq: u64,
     pub meta: Meta,
+    /// Complete only while `trimmed` is false: read `args`, `why`, `summary`
+    /// and `snapshot` through [`DeviceActionState::full_rec`].
     pub rec: DeviceActionRec,
+    pub trimmed: bool,
+}
+
+impl DeviceActionState {
+    /// Let go of the long texts. The ledger still has them.
+    fn trim(&mut self) {
+        self.rec.args = None;
+        self.rec.why = String::new();
+        self.rec.summary = None;
+        self.rec.snapshot = None;
+        self.trimmed = true;
+    }
+
+    /// The record as it was written, from `ledger` when it was trimmed here.
+    /// `ledger` is the one this read model was folded from. Were its record
+    /// unreadable (it was read when folded), the trimmed one is returned.
+    pub fn full_rec(&self, ledger: &disc::State) -> Cow<'_, DeviceActionRec> {
+        if self.trimmed
+            && let Some(r) = ledger.record(self.seq)
+            && let Ok(Payload {
+                ev: Event::DeviceAction { rec, .. },
+                ..
+            }) = serde_json::from_slice(&r.payload)
+        {
+            return Cow::Owned(*rec);
+        }
+        Cow::Borrowed(&self.rec)
+    }
 }
 
 impl Event {
@@ -1640,8 +1677,17 @@ impl Projection for ItemsProjection {
                         seq: e.seq,
                         meta: m,
                         rec: (**rec).clone(),
+                        trimmed: false,
                     },
                 );
+                // numbers are handed out one by one, so each new action
+                // pushes one out of the whole ones
+                if let Some(old) = no
+                    .checked_sub(DEVICE_FULL)
+                    .and_then(|n| v.device_actions.get_mut(&n))
+                {
+                    old.trim();
+                }
                 v.next_da = v.next_da.max(no + 1);
             }
             Event::BlobRecorded {
