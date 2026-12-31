@@ -529,3 +529,54 @@ fn a_voided_order_says_who_voided_it_and_to_stop() {
         assert_eq!(v["rules"][0]["id"], "RL-1", "{v}");
     }
 }
+
+#[test]
+fn an_answer_an_agent_takes_back_is_disputed_and_stays_in_force_everywhere() {
+    let t = rig();
+    let call = |tool: &str, args: Value| {
+        let r = t.core.call(tool, args.as_object().cloned(), &who());
+        let out = r.structured_content.clone().unwrap_or(Value::Null);
+        assert_ne!(r.is_error, Some(true), "{tool} {args}: {out}");
+        out
+    };
+    call(
+        "apply",
+        json!({"ops":[{"op":"relay_answer","about":"FT-1",
+            "qs":[{"n":1,"q":"Keep the old light?","rec":"yes"}],
+            "answers":[{"n":1,"choice":"yes"}],
+            "words":"yes keep it","said_at":"2026-03-09T17:29"}],
+            "idempotency_key":"k-wake-answer-1"}),
+    );
+    let answer = t.core.store.read(|v, _| {
+        let no = v.comments.values().flatten().map(|c| c.no).max();
+        format!("cm-{}", no.expect("the answer is a comment"))
+    });
+    call(
+        "apply",
+        json!({"ops":[{"op":"comment","id":"FT-1","body":"I think that was wrong",
+            "reverses":answer}],"idempotency_key":"k-wake-takeback-1"}),
+    );
+
+    let (pack, _) = t.ok(json!({"work":"CP-1"}));
+    let reached = &pack["withdrawn"]["reached"];
+    assert_eq!(
+        reached["disputed"][0]["disputed"],
+        answer.as_str(),
+        "{pack}"
+    );
+    assert!(pack["withdrawn"].get("rows").is_none(), "{pack}");
+
+    let status = call("get", json!({"ids":["@status"]})).to_string();
+    let disputed = format!("{answer} is disputed, still in force");
+    assert!(status.contains(&disputed), "{status}");
+    assert!(!status.contains("was withdrawn"), "{status}");
+
+    // the board and `get` list nothing as withdrawn
+    for args in [
+        json!({"ids":["@now"]}),
+        json!({"ids":["FT-1"],"view":"full"}),
+    ] {
+        let got = call("get", args).to_string();
+        assert!(!got.contains("withdrawn"), "{got}");
+    }
+}
