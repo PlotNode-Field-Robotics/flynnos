@@ -6,6 +6,7 @@
   // name). "+ Note about this" writes a note of Flynn's already linked to the
   // item; it then shows here and on the Notes screen. Nothing is made up: with
   // no notes it says so (RL-16).
+  import { plainPreview } from './plain';
   import { failText, tagsOf } from './ticketEdit';
   import { byWords, createNote, getNotes, heading, whenWords, type NoteList } from './notes';
   import { hrefFor, linkClick } from './router.svelte';
@@ -110,7 +111,7 @@
                 <span class="mono dim">{n.id}</span>
                 <span class="when dim">{whenWords(n.updated_ms)}</span>
               </span>
-              {#if n.preview}<span class="preview">{n.preview.replace(/\s+/g, ' ')}</span>{/if}
+              {#if n.preview}<span class="preview">{plainPreview(n.preview)}</span>{/if}
             </a>
           </li>
         {/each}

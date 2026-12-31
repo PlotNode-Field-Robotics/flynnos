@@ -39,6 +39,7 @@ impl Default for Schedule {
             (Metric::TopProcs, 5_000, 4_000),
             (Metric::Updates, 10_000, 23_000),
             (Metric::Backup, 300_000, 31_000),
+            (Metric::ServiceLimits, 10_000, 8_000),
         ])
     }
 }
@@ -156,6 +157,7 @@ mod tests {
             "cheap: it only reads shared state"
         );
         assert_eq!(counts[&Metric::Backup], 12);
+        assert_eq!(counts[&Metric::ServiceLimits], 360);
     }
 
     #[test]

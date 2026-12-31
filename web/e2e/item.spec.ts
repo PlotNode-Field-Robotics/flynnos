@@ -20,8 +20,8 @@ test('an item address shows the fields as text, with the quiet provenance mark',
   await expect(page.getByTestId('item-prov')).toHaveAttribute('data-prov', 'agent');
   await expect(main.locator('[data-field="status"]')).toHaveText('Open');
   await expect(main.locator('[data-field="tags"] .tag')).toHaveText(['generator', 'maintenance']);
-  await expect(main.locator('[data-field="steps"]')).toContainText('[x] drain');
-  await expect(main.locator('[data-field="steps"]')).toContainText('[ ] refill');
+  await expect(main.locator('[data-field="steps"]')).toContainText('☑ drain');
+  await expect(main.locator('[data-field="steps"]')).toContainText('☐ refill');
   // text that looks like markup is shown as text and never runs
   await expect(main.locator('[data-field="body"]')).toContainText('<b>synthetic</b>');
   await expect(main.locator('[data-field="body"] b, [data-field="body"] img')).toHaveCount(0);
@@ -396,7 +396,7 @@ test('Close and Reopen each send one pinned command and show the result', async 
   const state = await openShell(page, '/i/FT-2');
   const main = itemArea(page);
   const toggle = page.getByTestId('close-toggle');
-  await expect(toggle).toHaveText('Close');
+  await expect(toggle).toHaveText('Close ticket');
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);
   await toggle.click();
   await expect(page.getByTestId('save-note')).toHaveText('Closed.');
@@ -405,7 +405,7 @@ test('Close and Reopen each send one pinned command and show the result', async 
   await toggle.click();
   await expect(page.getByTestId('save-note')).toHaveText('Reopened.');
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);
-  await expect(toggle).toHaveText('Close');
+  await expect(toggle).toHaveText('Close ticket');
   expect(planned(state.commands)).toEqual([
     { op: 'close', id: 'FT-2', expected_version: 'v:1' },
     { op: 'reopen', id: 'FT-2', expected_version: 'v:2' },
@@ -425,7 +425,7 @@ test('the header strip names the kind, who made it, a claim, the save state and 
   await expect(page.getByTestId('claim-chip')).toContainText(/^claude · until \d{1,2}:\d{2}/);
   await expect(page.getByTestId('save-state')).toHaveText('● Saved');
   await expect(page.getByRole('main').getByText('v:4', { exact: true })).toBeVisible();
-  await expect(page.getByTestId('close-toggle')).toHaveText('Close');
+  await expect(page.getByTestId('close-toggle')).toHaveText('Close ticket');
   // a ticket nobody holds shows no claim
   await openShell(page, '/i/FT-1');
   await expect(page.getByTestId('item-id')).toHaveText('FT-1');
@@ -622,7 +622,7 @@ test('moving to another ticket starts clean: no note, editor, draft or closed st
   await expect(page.getByTestId('item-id')).toHaveText('FT-2');
   await expect(page.getByTestId('closed-chip')).toHaveCount(0);
   await expect(page.getByTestId('save-note')).toHaveCount(0);
-  await expect(page.getByTestId('close-toggle')).toHaveText('Close');
+  await expect(page.getByTestId('close-toggle')).toHaveText('Close ticket');
   await expect(area.getByRole('tab', { name: /^Activity/ })).toHaveAttribute('aria-selected', 'true');
   await expect(area.getByRole('textbox', { name: 'Add a comment' })).toHaveValue('');
   // and back: FT-1 is closed (the server says so), with no stale note; Reopen works
@@ -696,7 +696,7 @@ test('buttons are sized to their words; a finger gets 44 px', async ({ page }) =
   const comment = (await itemArea(page).getByRole('button', { name: 'Comment', exact: true }).boundingBox())!;
   if ((page.viewportSize()?.width ?? 0) >= 1100) {
     expect(close.height).toBeLessThan(40);
-    expect(close.width).toBeLessThan(120);
+    expect(close.width).toBeLessThan(140);
     expect(comment.height).toBeLessThan(40);
   } else {
     expect(close.height).toBeGreaterThanOrEqual(44);
@@ -1068,4 +1068,44 @@ test('done to canceled reopens and closes again in one plan, after the confirm',
     { op: 'reopen', id: 'FT-1', expected_version: 'v:3' },
     { op: 'close', status: 'canceled', id: 'FT-1', expected_version: 'v:3' },
   ]);
+});
+
+test('ids in a comment are links, lines stay lines, and Cmd+Enter sends (FT-2010)', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  const box = area.getByPlaceholder('Add a comment…');
+  await box.fill('**Synthetic** first line about CDX-1\nsecond line about RL-16');
+  await box.press('ControlOrMeta+Enter');
+  const added = area.getByTestId('comment').last();
+  await expect(added.getByRole('link', { name: 'CDX-1' })).toHaveAttribute('href', '/i/CDX-1');
+  await expect(added.getByRole('link', { name: 'RL-16' })).toHaveAttribute('href', '/i/RL-16');
+  await expect(added.locator('strong')).toHaveText('Synthetic');
+  await expect(added).toContainText('first line about CDX-1\nsecond line', { useInnerText: true });
+  expect(state.commands.filter((c) => c.mode === 'apply').map((c) => c.ops)).toEqual([
+    [{ op: 'comment', id: 'FT-1', body: '**Synthetic** first line about CDX-1\nsecond line about RL-16' }],
+  ]);
+});
+
+test('a hostile and very long comment stays words (FT-2010)', async ({ page }) => {
+  const state = await openShell(page, '/i/FT-1');
+  const area = itemArea(page);
+  const body = [
+    '<script>window.__pwned = 1</script>',
+    '<img src=x onerror="window.__pwned = 2">',
+    '[a](javascript:window.__pwned=3)',
+    '![i](https://t.test/img.png)',
+    'x'.repeat(50_000),
+    'the last line',
+  ].join('\n');
+  const box = area.getByPlaceholder('Add a comment…');
+  await box.fill(body);
+  await box.press('ControlOrMeta+Enter');
+  const added = area.getByTestId('comment').last();
+  await expect(added).toContainText('the last line');
+  await expect(added).toContainText('<script>window.__pwned = 1</script>');
+  await expect(added.locator('img, script, iframe')).toHaveCount(0);
+  const hrefs = await added.locator('a').evaluateAll((as) => as.map((a) => a.getAttribute('href') ?? ''));
+  expect(hrefs.filter((h) => !/^(https?:\/\/|\/)/.test(h))).toEqual([]);
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  expect(state.commands.filter((c) => c.mode === 'apply').map((c) => c.ops)).toEqual([[{ op: 'comment', id: 'FT-1', body }]]);
 });
