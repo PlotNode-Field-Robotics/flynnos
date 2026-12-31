@@ -6,7 +6,7 @@ Rests on: RL-17, RL-18, RL-19, RL-23, RL-25, RL-49, RL-51, RL-86; kinds as `get 
 
 - **decision**: `title`, `status`, `question`, `words`, `words_label` (`owner`, `owner_confirmed`, `relayed`), `reading`, `options`, `outcome`, `decided_at`. Words always come with a label.
 - **open_loop**: `text` (at most 300 characters), `owes` (`owner`, `agent:<name>`, or a note), `item`, `due`, `state` (`open`, `closed`, `handed_back`). Close with `{"op":"close_loop","id":"OL-3","note":"..."}`, saying how it ended.
-- **checkpoint**: `summary` (one line), `done`, `decided`, `next`, `blocked`, `loops`, `project`, `session`. Written once, never edited.
+- **handoff** (work order): see the `checkpoint-and-handoff` procedure. Do not create checkpoints (RL-93).
 - **idea**: `subject`; statuses new, exploring, parked, promoted, dropped. Close with resolution `done` (it becomes promoted) or `dropped`.
 - **ticket** (RL-25): a category (a code from `get @categories`), at least two tags, a priority, a parent epic, and a body that says why.
 
