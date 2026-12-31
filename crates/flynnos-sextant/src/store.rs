@@ -465,6 +465,23 @@ pub enum Line {
     /// `m`: the model the session says it is (RL-77), its own line so that
     /// older lines and older readers are unaffected (they skip it).
     Model { s: String, md: String },
+    /// `w`: what the session is bound to and was served. An absent field
+    /// leaves what is on record; older readers skip the line.
+    Bind {
+        s: String,
+        /// The work order's number.
+        w: Option<u64>,
+        /// The session that issued the order.
+        p: Option<String>,
+        /// The harness's own session id.
+        cl: Option<String>,
+        /// The rules version served.
+        rv: Option<String>,
+        /// The hash of the brief served.
+        bh: Option<String>,
+    },
+    /// `d`: the session's card is on a receipt; older readers skip the line.
+    Card { s: String },
     /// `x`: retraction state change.
     Retract {
         s: String,
@@ -513,7 +530,11 @@ impl Line {
             | Line::Fail { t, .. }
             | Line::Gate { t, .. }
             | Line::GateOn { t } => Some(*t),
-            Line::Shown { .. } | Line::Snap(_) | Line::Model { .. } => None,
+            Line::Shown { .. }
+            | Line::Snap(_)
+            | Line::Model { .. }
+            | Line::Bind { .. }
+            | Line::Card { .. } => None,
         }
     }
 }
@@ -577,6 +598,29 @@ impl Line {
                 put(&mut m, "k", "m");
                 put(&mut m, "s", s.as_str());
                 put(&mut m, "md", md.as_str());
+            }
+            Line::Bind {
+                s,
+                w,
+                p,
+                cl,
+                rv,
+                bh,
+            } => {
+                put(&mut m, "k", "w");
+                put(&mut m, "s", s.as_str());
+                if let Some(w) = w {
+                    put(&mut m, "w", *w);
+                }
+                for (k, v) in [("p", p), ("cl", cl), ("rv", rv), ("bh", bh)] {
+                    if let Some(v) = v {
+                        put(&mut m, k, v.as_str());
+                    }
+                }
+            }
+            Line::Card { s } => {
+                put(&mut m, "k", "d");
+                put(&mut m, "s", s.as_str());
             }
             Line::Shown { s, i, v, m: mk } => {
                 put(&mut m, "k", "r");
@@ -714,6 +758,15 @@ impl Line {
                 s: st("s")?,
                 md: st("md")?,
             }),
+            "w" => Some(Line::Bind {
+                s: st("s")?,
+                w: u("w"),
+                p: st("p"),
+                cl: st("cl"),
+                rv: st("rv"),
+                bh: st("bh"),
+            }),
+            "d" => Some(Line::Card { s: st("s")? }),
             "r" => Some(Line::Shown {
                 s: st("s")?,
                 i: u("i")?,
