@@ -305,3 +305,31 @@ test('a typed VIN is sent alone, for the server to keep the other ids', async ({
   await expect(panel).toContainText('Saved.');
   expect(sent).toEqual([{ op: 'update', id: 'AS-1', expected_version: 'v:3', set: { external_ids: { vin: 'SYNTH-VIN-9' } } }]);
 });
+
+test('after a move to a new place the form is empty, so no second place is made', async ({ page }) => {
+  const { panel } = await openAsset(page);
+  const sent = await commands(page);
+  const move = panel.getByRole('form', { name: 'Move to' });
+  await move.getByRole('combobox').selectOption('new');
+  await move.getByLabel('Name of the new place').fill('Synthetic shed');
+  await move.getByRole('button', { name: 'Move' }).click();
+  await expect(move.getByRole('status')).toHaveText('Moved to Synthetic shed.');
+  await expect(move.getByRole('button', { name: 'Move' })).toBeDisabled();
+  await expect(move.getByLabel('Name of the new place')).toHaveCount(0);
+  expect(sent).toEqual([
+    { op: 'create', kind: 'place', as: '$place', fields: { name: 'Synthetic shed' } },
+    { op: 'locate', asset: 'AS-1', place: '$place' },
+  ]);
+});
+
+test('a new place typed with the name of a known one moves there instead', async ({ page }) => {
+  const { panel } = await openAsset(page, 'tool', [], ['PL-1']);
+  const sent = await commands(page);
+  const move = panel.getByRole('form', { name: 'Move to' });
+  await expect(move.getByRole('combobox').locator('option[value="PL-1"]')).toHaveCount(1);
+  await move.getByRole('combobox').selectOption('new');
+  await move.getByLabel('Name of the new place').fill('synthetic pl-1');
+  await move.getByRole('button', { name: 'Move' }).click();
+  await expect(move.getByRole('status')).toHaveText('Moved to Synthetic PL-1.');
+  expect(sent).toEqual([{ op: 'locate', asset: 'AS-1', place: 'PL-1' }]);
+});
