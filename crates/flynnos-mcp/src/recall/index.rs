@@ -1824,11 +1824,14 @@ mod tests {
         let built = resident();
         let (passages, counted, titles_only) = (ix.passages.len(), ix.bytes(), ix.titles_only);
         drop(ix);
+        let dropped = resident();
+        recognizer::alloc::give_back();
         // CI shows this line (.config/nextest.toml). Resident memory is of the
         // whole test process, which runs this one test.
         println!(
             "index at today's scale: {passages} passages, {counted} bytes counted; resident \
-             {empty:?} empty, {built:?} with the index, {:?} after it is dropped",
+             {empty:?} empty, {built:?} with the index, {dropped:?} after it is dropped, {:?} \
+             after the freed pages are given back",
             resident()
         );
         assert!(!titles_only, "{counted} bytes");

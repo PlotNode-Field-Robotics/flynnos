@@ -45,6 +45,9 @@ fn free_when_idle(cache: &Cache, look: Duration, idle: Duration) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if ix.as_ref().is_none_or(|i| i.used.elapsed() >= idle) {
                     *ix = None;
+                    // glibc keeps freed pages until asked (FT-1913)
+                    drop(ix);
+                    recognizer::alloc::give_back();
                     break;
                 }
             }

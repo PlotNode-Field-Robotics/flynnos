@@ -350,6 +350,7 @@ mod tests {
     use flynnos_items::store::{CounterRng, ManualClock};
     use flynnos_platform::HomeZone;
     use flynnos_sextant::Door;
+    use flynnos_tron::{Done, Principal};
     use flynnos_tron::{Tron, TronConfig};
     use std::sync::Arc;
 
@@ -705,6 +706,50 @@ mod tests {
             let out = r.search("zebrawood");
             assert_eq!(out["groups"][0]["count"], 1, "{out}");
         }
+    }
+
+    /// A mark hides like a person record: its file and its id.
+    #[test]
+    fn a_file_also_on_a_mark_is_never_searched_nor_is_the_mark() {
+        let r = Rig::new("marked-file");
+        let asset = r.create(
+            "asset",
+            json!({"name": "Zebrawood skiff", "type": "generator"}),
+        );
+        let up = r.call(
+            "upload",
+            json!({"files": [{"text": "synthetic", "filename": "a.txt"}],
+                "idempotency_key": "k-marked-upload"}),
+        );
+        let blob = up["data"]["blobs"][0]["blob"].clone();
+        r.write(json!({"op": "attach", "id": asset, "blob": blob,
+            "filename": "theodolite-notes.txt"}));
+        assert_eq!(ours(&r.search("theodolite"))["groups"][0]["count"], 1);
+        // only the owner's page makes a mark
+        let owner = Principal::web_human("flynn", "portal:s-test-1");
+        let by_owner = |ops: Value, key: &str| {
+            let done = r.core.tron.apply_inline(&owner, &ops, key);
+            assert!(matches!(done, Ok(Done::Applied(_))), "{ops}");
+        };
+        by_owner(
+            json!([{"op": "create", "kind": "mark", "fields": {
+                "target": "gem:item-kind/bug", "style": "yellow", "quote": "synthetic"}}]),
+            "k-marked-create",
+        );
+        let mark = r.last("mark").0;
+        by_owner(
+            json!([{"op": "attach", "id": mark, "blob": blob, "filename": "b.txt"}]),
+            "k-marked-attach",
+        );
+        let out = ours(&r.search("theodolite"));
+        assert_eq!(out["groups"], json!([]), "{out}");
+        r.task(&format!("see {mark} about the flange"), "synthetic");
+        let out = ours(&r.search("flange"));
+        let title = &out["groups"][0]["hits"][0]["title"];
+        assert_eq!(title, "see [hidden] about the flange", "{out}");
+        let none = ours(&r.search("MK-999"));
+        assert_eq!(none["groups"], json!([]), "{none}");
+        assert_eq!(ours(&r.search(&mark)), none);
     }
 
     #[test]

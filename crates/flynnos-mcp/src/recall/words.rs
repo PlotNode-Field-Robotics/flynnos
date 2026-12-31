@@ -17,16 +17,26 @@ pub struct Lexicon {
     letters: usize,
 }
 
-/// One word of one passage: its number and how often it is there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Count {
-    pub word: u32,
-    pub times: u32,
+/// The words of one passage, in word number order. Each is one `u32`: the
+/// word number above, how often it is there in the low [`TIMES_BITS`] bits
+/// (half the memory of two numbers).
+#[derive(Clone, Debug, Default)]
+pub struct Counts(Box<[u32]>);
+
+const TIMES_BITS: u32 = 8;
+/// A passage says a word at most this often; more counts as this, which
+/// ranking cannot tell apart.
+const MOST_TIMES: u32 = (1 << TIMES_BITS) - 1;
+/// The highest word number that fits: 16 million words.
+const LAST_WORD: u32 = u32::MAX >> TIMES_BITS;
+
+fn pack(word: u32, times: u32) -> u32 {
+    (word << TIMES_BITS) | times.min(MOST_TIMES)
 }
 
-/// The words of one passage, in word number order.
-#[derive(Clone, Debug, Default)]
-pub struct Counts(Box<[Count]>);
+fn word_of(packed: u32) -> u32 {
+    packed >> TIMES_BITS
+}
 
 impl Counts {
     /// About how much memory these counts take.
@@ -38,16 +48,16 @@ impl Counts {
     /// the old one, so the list stays sorted.
     pub fn renumber(&mut self, new: &[u32]) {
         for c in self.0.iter_mut() {
-            c.word = new[c.word as usize];
+            *c = pack(new[word_of(*c) as usize], *c & MOST_TIMES);
         }
     }
 
     /// How often word `word` is in this passage.
     pub fn times(&self, word: u32) -> Option<u32> {
         self.0
-            .binary_search_by_key(&word, |c| c.word)
+            .binary_search_by_key(&word, |&c| word_of(c))
             .ok()
-            .map(|i| self.0[i].times)
+            .map(|i| self.0[i] & MOST_TIMES)
     }
 }
 
@@ -58,16 +68,13 @@ impl Lexicon {
         let mut ids: Vec<u32> = words.into_iter().map(|w| self.id_of(&w)).collect();
         let len = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         ids.sort_unstable();
-        let mut counts: Vec<Count> = Vec::new();
-        for id in ids {
-            match counts.last_mut() {
-                Some(c) if c.word == id => c.times += 1,
-                _ => counts.push(Count { word: id, times: 1 }),
-            }
-        }
-        for c in &counts {
-            self.df[c.word as usize] += 1;
-            self.portal[c.word as usize] += u32::from(portal);
+        let counts: Vec<u32> = ids
+            .chunk_by(|a, b| a == b)
+            .map(|run| pack(run[0], u32::try_from(run.len()).unwrap_or(u32::MAX)))
+            .collect();
+        for &c in &counts {
+            self.df[word_of(c) as usize] += 1;
+            self.portal[word_of(c) as usize] += u32::from(portal);
         }
         (Counts(counts.into_boxed_slice()), len)
     }
@@ -76,7 +83,10 @@ impl Lexicon {
         if let Some(&id) = self.ids.get(word) {
             return id;
         }
-        let id = u32::try_from(self.df.len()).unwrap_or(u32::MAX);
+        // far past what the index's memory limit lets in
+        let id = u32::try_from(self.df.len())
+            .unwrap_or(LAST_WORD)
+            .min(LAST_WORD);
         self.ids.insert(word.into(), id);
         self.df.push(0);
         self.portal.push(0);
@@ -87,10 +97,10 @@ impl Lexicon {
     /// Take one passage's words off the passage counts, when it is re-indexed.
     /// A word no passage holds any more keeps its number.
     pub fn remove(&mut self, counts: &Counts, portal: bool) {
-        for c in counts.0.iter() {
-            let df = &mut self.df[c.word as usize];
+        for &c in counts.0.iter() {
+            let df = &mut self.df[word_of(c) as usize];
             *df = df.saturating_sub(1);
-            let only = &mut self.portal[c.word as usize];
+            let only = &mut self.portal[word_of(c) as usize];
             *only = only.saturating_sub(u32::from(portal));
         }
     }
@@ -190,6 +200,16 @@ mod tests {
             let id = l.get(w).unwrap();
             assert_eq!((kept.times(id), l.passages_with(id, true)), (Some(1), 1));
         }
+    }
+
+    #[test]
+    fn a_count_stops_at_the_most_it_can_hold_and_keeps_its_word() {
+        let mut l = Lexicon::default();
+        let many = std::iter::repeat_n("pump".to_owned(), 300);
+        let (c, len) = l.add(many.chain(words("valve")), false);
+        let at = |w| c.times(l.get(w).unwrap());
+        assert_eq!((len, at("pump"), at("valve")), (301, Some(255), Some(1)));
+        assert_eq!(c.bytes(), 2 * 4 + 16);
     }
 
     #[test]

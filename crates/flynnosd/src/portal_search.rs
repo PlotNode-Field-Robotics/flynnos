@@ -33,8 +33,10 @@ mod tests {
     use flynnos_tron::{Tron, TronConfig};
     use serde_json::json;
 
-    #[test]
-    fn neither_the_search_nor_the_copy_names_a_hidden_record() {
+    type Ledger = Arc<Tron<MemStore>>;
+
+    /// A ledger, its core and a way to write one op to it.
+    fn ledger() -> (Ledger, Arc<Core<MemStore>>, impl Fn(Value)) {
         let zone = HomeZone::default();
         let tron = Arc::new(
             Tron::boot(
@@ -50,7 +52,7 @@ mod tests {
             Arc::clone(&tron),
             Config {
                 read_only: false,
-                human: false,
+                human: true,
                 default_actor: None,
                 time_zone: zone,
             },
@@ -63,9 +65,11 @@ mod tests {
             door: Door::Local,
             scopes: None,
         };
-        let write = |n: u32, op: Value| {
+        let (by, n) = (Arc::clone(&core), std::cell::Cell::new(0));
+        let write = move |op: Value| {
+            n.set(n.get() + 1);
             let call = |name: &str, args: Value| {
-                let r = core.call(name, args.as_object().cloned(), &who);
+                let r = by.call(name, args.as_object().cloned(), &who);
                 let v = r.structured_content.unwrap_or_default();
                 assert!(!r.is_error.unwrap_or(false), "{name}: {v}");
                 v
@@ -73,17 +77,29 @@ mod tests {
             let p = call("plan", json!({"ops": [op]}));
             call(
                 "apply",
-                json!({"plan_id": p["plan_id"], "idempotency_key": format!("k-door-{n:05}")}),
+                json!({"plan_id": p["plan_id"], "idempotency_key": format!("k-door-{:05}", n.get())}),
             );
         };
+        (tron, core, write)
+    }
+
+    fn copy(tron: &Ledger, since: Option<u64>) -> flynnos_portal_api::IndexPage {
+        StoreIndex::with_boot(tron.reader(), [1, 2, 3, 4]).page(&IndexQuery {
+            since,
+            after: None,
+            limit: 100,
+        })
+    }
+
+    #[test]
+    fn neither_the_search_nor_the_copy_names_a_hidden_record() {
+        let (tron, core, write) = ledger();
         write(
-            1,
             json!({"op": "create", "kind": "person", "reason": "synthetic tag",
                 "fields": {"full_name": "Ottoline Synthetic"}}),
         );
         // the first person record of an empty ledger
         write(
-            2,
             json!({"op": "create", "kind": "task", "reason": "synthetic tag",
                 "fields": {"subject": "call PE-1 about the gasket", "category": "unsorted",
                     "tags": ["pe-1", "test"], "priority": "low"}}),
@@ -97,13 +113,28 @@ mod tests {
         );
         assert_eq!(search.search("PE-1", &[], None)["groups"], json!([]));
 
-        let page = StoreIndex::with_boot(tron.reader(), [1, 2, 3, 4]).page(&IndexQuery {
-            since: None,
-            after: None,
-            limit: 100,
-        });
+        let page = copy(&tron, None);
         let rows = serde_json::to_string(&page.rows).unwrap();
         assert!(rows.contains("call [hidden] about the gasket"), "{rows}");
         assert!(!rows.to_uppercase().contains("PE-1"), "{rows}");
+    }
+    #[test]
+    fn an_ignored_asset_is_not_in_the_browsers_copy() {
+        let (tron, _core, write) = ledger();
+        write(
+            json!({"op": "create", "kind": "asset", "reason": "synthetic tag",
+            "fields": {"name": "Marmalade lathe", "type": "tool"}}),
+        );
+        let first = copy(&tron, None);
+        assert_eq!(first.rows.len(), 1);
+        let (id, v) = (first.rows[0].id.clone(), first.rows[0].v.clone());
+        write(json!({"op": "update", "id": id, "expected_version": v,
+            "set": {"confirm": "ignored"}, "reason": "synthetic check"}));
+        // a copy that has it is told it is gone, with nothing about it
+        let delta = copy(&tron, Some(first.head));
+        assert_eq!(delta.rows.len(), 1);
+        assert!(delta.rows[0].gone && delta.rows[0].title.is_none());
+        // and a new copy never gets it
+        assert!(copy(&tron, None).rows.is_empty());
     }
 }
