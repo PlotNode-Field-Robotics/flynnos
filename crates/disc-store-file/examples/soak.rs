@@ -88,7 +88,7 @@ fn run(secs: u64, dir: &Path, seed: u64) -> Result<Tally, String> {
     let mut t: i64 = 1_700_000_000_000;
 
     while Instant::now() < deadline {
-        if state.records().len() > ROLLOVER_RECORDS {
+        if state.len() > ROLLOVER_RECORDS {
             drop(store);
             fs::remove_file(&path).map_err(|e| format!("rollover: {e}"))?;
             store = open(&path, Recovery::Refuse).map_err(|e| format!("rollover open: {e}"))?;
@@ -189,10 +189,10 @@ fn run(secs: u64, dir: &Path, seed: u64) -> Result<Tally, String> {
     drop(store);
     let store = reload(&path, &state)?;
     let records = store.len().map_err(|e| e.to_string())?;
-    if records != state.records().len() as u64 {
+    if records != state.len() as u64 {
         return Err("record count differs after the final reload".into());
     }
-    verify_chain(state.records(), &digest).map_err(|e| format!("chain check failed: {e:?}"))?;
+    verify_chain(&state.to_records(), &digest).map_err(|e| format!("chain check failed: {e:?}"))?;
     Ok(tally)
 }
 
@@ -208,9 +208,9 @@ fn expect_torn(path: &Path) -> Result<(), String> {
 fn verify(path: &Path) -> Result<usize, String> {
     let store = open(path, Recovery::TruncateTornTail).map_err(|e| format!("open: {e}"))?;
     let state = load(&store, &Sha256Digest).map_err(|e| format!("load failed: {e:?}"))?;
-    verify_chain(state.records(), &Sha256Digest)
+    verify_chain(&state.to_records(), &Sha256Digest)
         .map_err(|e| format!("chain check failed: {e:?}"))?;
-    Ok(state.records().len())
+    Ok(state.len())
 }
 
 /// Peak resident memory in kB (Linux only; 0 elsewhere).

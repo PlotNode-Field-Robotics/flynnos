@@ -6,7 +6,7 @@ metadata:
 ---
 # Bridge doctor
 
-Rests on: wake-1 (CLAUDE.md), RL-15, RL-28, RL-49, RL-51, RL-52, F-059, F-061.2, `docs/gem/cli/flynnos_bridge_doctor.md` (the command's help page, which is the authority on what it checks).
+Rests on: wake-1 (CLAUDE.md), RL-15, RL-49, RL-96, RL-51, RL-52, F-059, F-061.2, `docs/gem/cli/flynnos_bridge_doctor.md` (the command's help page, which is the authority on what it checks).
 
 This is the procedure form of `flynnos bridge doctor`. A broken door used to show up as an app that silently lost FlynnOS; the doctor turns it into one line that says what to fix.
 
@@ -29,7 +29,7 @@ Do not run it to explain a normal refusal: `orient_required`, `stale_generation`
    Run as the service user on ARCADE, it also reads that user's `authorized_keys` and key limits.
 4. **Read the output.** Each line is `OK`, `WARN` or `FAIL`, a surface, a check and a detail; the last line counts problems and warnings. Exit code 1 means at least one `FAIL`. What each finding means and the usual cure are in [reference.md](reference.md).
 5. **Fix or report** by the table below. Fix the worst `FAIL` first and run it again.
-6. **Write it back.** Note what was wrong and what was done (a comment on the ticket, or a capture; see `capture`). List what you could not record while the door was down (RL-28).
+6. **Write it back.** Note what was wrong and what was done (a comment on the ticket you are on, or as RL-96 says; see `capture`). Record what you could not while the door was down.
 
 ## What you may fix yourself, and what you may not
 

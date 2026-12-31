@@ -1461,7 +1461,7 @@ fn owner_writes_carry_the_owner_label_on_the_chain() {
     // who wrote what
     let state = disc::load(&store, &disc_sha256::Sha256Digest).expect("the ledger verifies");
     let labels: Vec<(u64, u8)> = state
-        .records()
+        .to_records()
         .iter()
         .filter(|r| r.header.kind != disc::SEAL_KIND)
         .map(|r| (r.header.stream, r.header.label))
@@ -1483,8 +1483,8 @@ fn owner_writes_carry_the_owner_label_on_the_chain() {
     assert_eq!(by("agent again"), disc::LABEL_AI_GUESS);
     // the basis of an owner record is in an earlier sealed batch
     let rec = state
-        .records()
-        .iter()
+        .to_records()
+        .into_iter()
         .find(|r| r.header.label == disc::LABEL_OWNER)
         .unwrap();
     assert!(rec.header.basis.is_some());
@@ -1882,5 +1882,150 @@ fn a_confirm_without_a_note_unsets_the_old_one() {
     ok(run(&t, &agent(), json!([edit])));
     ok(run(&t, &owner(&t), json!([{"op":"confirm","id":r}])));
     assert_eq!(field(&t, &r, "state"), json!("live"));
+    assert_eq!(field(&t, &r, "confirm_note"), Value::Null);
+}
+
+// ------------------------------------------- FT-2026: undo and his words
+
+/// An agent's edit, with a reason; its receipt number.
+fn edit(t: &Tron<Shared>, r: &str, set: Value) -> u64 {
+    let mut o = upd(t, r, set);
+    o["reason"] = json!("a synthetic edit");
+    ok(run(t, &agent(), json!([o]))).no
+}
+
+fn undo_op(rc: u64) -> Value {
+    json!({"op":"undo","receipt":format!("rc-{rc}")})
+}
+
+fn record(t: &Tron<Shared>, r: &str) -> Vec<Value> {
+    [
+        "state",
+        "text",
+        "decisions",
+        "goes_live",
+        "applies_to",
+        "confirm_note",
+        "label",
+    ]
+    .iter()
+    .map(|f| field(t, r, f))
+    .collect()
+}
+
+#[test]
+fn regression_2026_undo_never_brings_back_live_over_a_later_edit() {
+    for (name, later) in [
+        ("decisions", json!(["F-001"])),
+        ("goes_live", json!("on_switch")),
+    ] {
+        let t = boot();
+        let r = live(&t, "RULE-S-01", "should");
+        let a = edit(&t, &r, json!({"state":"proposed","text":"Another text."}));
+        let mut set = serde_json::Map::new();
+        set.insert(name.to_owned(), later);
+        let b = edit(&t, &r, Value::Object(set));
+        let before = record(&t, &r);
+        refused(
+            run(&t, &owner(&t), json!([undo_op(a)])),
+            &["conflict", name, &format!("changed in rc-{b}")],
+        );
+        assert_eq!(record(&t, &r), before);
+        // undoing the later edit first, then this one, works
+        ok(run(&t, &owner(&t), json!([undo_op(b)])));
+        ok(run(&t, &owner(&t), json!([undo_op(a)])));
+        assert_eq!(field(&t, &r, "state"), json!("live"));
+        assert_eq!(field(&t, &r, "confirm_note"), json!("chat: yes"));
+    }
+}
+
+#[test]
+fn regression_2026_a_batch_of_undos_is_judged_whole() {
+    let t = boot();
+    let r = live(&t, "RULE-S-01", "should");
+    let first = field(&t, &r, "decisions");
+    let a = edit(&t, &r, json!({"state":"proposed","text":"Another text."}));
+    edit(&t, &r, json!({"decisions":["F-001"]}));
+    let c = edit(&t, &r, json!({"decisions":first}));
+    // each undo alone fits what he confirmed; together they do not
+    refused(
+        run(&t, &owner(&t), json!([undo_op(a), undo_op(c)])),
+        &["conflict", "decisions is not what was confirmed"],
+    );
+    // nor does a second op in the batch get round it
+    let mut o = upd(&t, &r, json!({"applies_to":["op:create"]}));
+    o["reason"] = json!("a synthetic edit");
+    refused(
+        run(&t, &owner(&t), json!([undo_op(a), o])),
+        &["conflict", "applies_to"],
+    );
+    // and the plain undo, with the confirmed fields as they were, works
+    ok(run(&t, &owner(&t), json!([undo_op(a)])));
+    assert_eq!(field(&t, &r, "state"), json!("live"));
+}
+
+#[test]
+fn regression_2026_an_edit_after_the_plan_stops_the_undo() {
+    let t = boot();
+    let r = live(&t, "RULE-S-01", "should");
+    let a = edit(&t, &r, json!({"state":"proposed","text":"Another text."}));
+    let who = owner(&t);
+    let p = t.plan(&who, &json!([undo_op(a)]), None).unwrap();
+    edit(&t, &r, json!({"decisions":["F-001"]}));
+    let e = t.apply(&who, p.n, &key()).map(|_| ()).map_err(fail);
+    assert!(e.is_err(), "the undo went through over a later edit");
+    assert_eq!(field(&t, &r, "state"), json!("proposed"));
+}
+
+#[test]
+fn regression_2026_his_words_leave_with_the_text_they_were_about() {
+    let t = boot();
+    let r = live(&t, "RULE-S-01", "should");
+    assert_eq!(field(&t, &r, "label"), json!("owner_confirmed"));
+    let confirmed = record(&t, &r);
+    let a = edit(&t, &r, json!({"state":"proposed","text":"Another text."}));
+    assert_eq!(field(&t, &r, "confirm_note"), Value::Null);
+    assert_eq!(field(&t, &r, "label"), Value::Null);
+    // the agent's own undo does not put them back
+    refused(run(&t, &agent(), json!([undo_op(a)])), &["RC-001"]);
+    // nor does his undo of a later edit, beside the agent's text
+    let b = edit(&t, &r, json!({"decisions":["F-001"]}));
+    ok(run(&t, &owner(&t), json!([undo_op(b)])));
+    assert_eq!(field(&t, &r, "confirm_note"), Value::Null);
+    // his undo of the edit brings back text, words and label together
+    ok(run(&t, &owner(&t), json!([undo_op(a)])));
+    assert_eq!(record(&t, &r), confirmed);
+}
+
+#[test]
+fn regression_2026_the_owners_words_stay_when_nothing_confirmed_changes() {
+    let t = boot();
+    let r = propose(&t, "RULE-S-01", "should");
+    ok(run(
+        &t,
+        &owner(&t),
+        json!([{"op":"confirm","id":r,"note":"chat: yes"}]),
+    ));
+    // an agent cannot take the note or label off by itself
+    for f in ["confirm_note", "label"] {
+        let o = json!({"op":"update","id":r,"expected_version":ver(&t,&r),"unset":[f],
+            "reason":"a synthetic edit"});
+        refused(run(&t, &agent(), json!([o])), &["RC-002"]);
+    }
+}
+
+#[test]
+fn regression_2026_an_undone_void_of_an_edited_rule_stays_proposed() {
+    let t = boot();
+    let r = live(&t, "RULE-S-01", "should");
+    edit(&t, &r, json!({"state":"proposed","text":"Another text."}));
+    let v = ok(run(
+        &t,
+        &agent(),
+        json!([{"op":"void","id":r,"expected_version":ver(&t,&r),"reason":"a synthetic void"}]),
+    ))
+    .no;
+    ok(run(&t, &owner(&t), json!([undo_op(v)])));
+    assert_eq!(field(&t, &r, "state"), json!("proposed"));
     assert_eq!(field(&t, &r, "confirm_note"), Value::Null);
 }

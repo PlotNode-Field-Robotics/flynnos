@@ -89,9 +89,7 @@ fn same_prefix<S: Store>(store: &S, state: &State, n: usize) -> Result<(), Store
     if n == 0 {
         return Ok(());
     }
-    let ours = state.records()[n - 1]
-        .encode()
-        .map_err(StoreFault::Format)?;
+    let ours = state.encoded(n - 1).map_err(StoreFault::Format)?;
     match store.read(n as u64 - 1).map_err(StoreFault::Store)? {
         Some(theirs) if theirs == ours => Ok(()),
         Some(_) => Err(StoreFault::Diverged),
@@ -105,10 +103,10 @@ fn write_tail<S: Store>(
     n: usize,
     sync: bool,
 ) -> Result<(), StoreFault<S::Error>> {
-    if n < state.records().len() {
-        let mut batch = Vec::with_capacity(state.records().len() - n);
-        for r in &state.records()[n..] {
-            batch.push(r.encode().map_err(StoreFault::Format)?);
+    if n < state.len() {
+        let mut batch = Vec::with_capacity(state.len() - n);
+        for i in n..state.len() {
+            batch.push(state.encoded(i).map_err(StoreFault::Format)?);
         }
         store.append_batch(&batch).map_err(StoreFault::Store)?;
     }
@@ -127,9 +125,9 @@ pub fn persist<S: Store>(
     before: &State,
     after: &State,
 ) -> Result<(), StoreFault<S::Error>> {
-    let n = before.records().len();
+    let n = before.len();
     let have = store.len().map_err(StoreFault::Store)?;
-    if have != n as u64 || after.records().len() < n {
+    if have != n as u64 || after.len() < n {
         return Err(StoreFault::OutOfStep);
     }
     same_prefix(store, after, n)?;
@@ -168,10 +166,14 @@ fn persist_new_with<S: Store>(
 ) -> Result<(), StoreFault<S::Error>> {
     let have = store.len().map_err(StoreFault::Store)?;
     let n = usize::try_from(have).map_err(|_| StoreFault::OutOfStep)?;
-    if n > state.records().len() {
+    if n > state.len() {
         return Err(StoreFault::OutOfStep);
     }
-    if n > 0 && state.records()[n - 1].header.kind != crate::seal::SEAL_KIND {
+    if n > 0
+        && state
+            .header(n as u64 - 1)
+            .is_some_and(|h| h.kind != crate::seal::SEAL_KIND)
+    {
         return Err(StoreFault::OutOfStep);
     }
     same_prefix(store, state, n)?;
@@ -295,7 +297,7 @@ mod tests {
         assert_eq!(m.syncs, 2);
         assert_eq!(m.read(5), Ok(None));
         let flat: Vec<u8> = m.recs.concat();
-        assert_eq!(flat, encode_all(s2.records()).unwrap());
+        assert_eq!(flat, encode_all(&s2.to_records()).unwrap());
         let back = load(&m, &Sha).unwrap();
         assert_eq!(back, s2);
         assert_eq!(back.head(), s2.head());

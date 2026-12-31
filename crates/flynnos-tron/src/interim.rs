@@ -1183,6 +1183,18 @@ where
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &undos);
         }
+        if !undos.is_empty() {
+            let problems = self
+                .reader
+                .read(|v, _| crate::undo::unconfirmed_return(v, &planned.effects));
+            if !problems.is_empty() {
+                return Err(Refused {
+                    problems,
+                    lead: Some("conflict"),
+                    ..Default::default()
+                });
+            }
+        }
         planned.warnings.extend(waits_for_confirm(&added));
         if who.role() == Role::Agent {
             planned.warnings.extend(use_add_asset(ops));
@@ -1472,6 +1484,7 @@ where
         let rules = self.plugins.rules();
         let schema = &**self.plugins.schema();
         let reasons = &rec.reasons;
+        let undone = !rec.undoes.is_empty();
         match self.writer.commit_with_comments(
             &actor,
             &self.stamp(who),
@@ -1481,6 +1494,19 @@ where
             blob,
             |view, live, recs| {
                 confirm_still_as_read(view, &rec.planned, &rec.plugin_ops)?;
+                // a write since the plan may have changed a confirmed field
+                // the undo does not touch (FT-2026)
+                if undone {
+                    let problems = crate::undo::unconfirmed_return(view, &live.effects);
+                    if let Some(p) = problems.first() {
+                        return Err(Failure {
+                            code: "conflict",
+                            message: p.message.clone(),
+                            problems,
+                            ..Default::default()
+                        });
+                    }
+                }
                 if let Some(action) = approved {
                     approved_still(schema, view, who, n, &rec.ops, &rec.planned.digest, action)?;
                 }
