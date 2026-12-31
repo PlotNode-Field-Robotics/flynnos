@@ -33,6 +33,27 @@ pub const MAX_LINE_CHARS: usize = 200;
 /// The most questions one `relay_answer` carries (RL-2 rounds).
 pub const MAX_QUESTIONS: usize = 8;
 const MAX_CHOICES: usize = 8;
+/// What a yes unblocks, as a question's optional `gate`: a closed list, so
+/// answers can be grouped later.
+const GATES: &[&str] = &[
+    "merge",
+    "deploy",
+    "restart_service",
+    "install",
+    "config_change",
+    "limit_change",
+    "close_as",
+    "ui_look",
+    "design_choice",
+    "rule_change",
+    "ci_change",
+    "scope_cut",
+    "buy",
+    "delete",
+    "reboot",
+    "power",
+    "other",
+];
 
 /// Whether `op` is written as a comment and nothing else.
 pub(crate) fn is_comment_op(op: &Value) -> bool {
@@ -107,6 +128,7 @@ struct Question {
     choices: Vec<String>,
     rec: String,
     why: Option<String>,
+    gate: Option<&'static str>,
 }
 
 struct Check<'a> {
@@ -188,16 +210,30 @@ impl Check<'_> {
 
     fn question(&mut self, at: &str, v: &Value) -> Option<Question> {
         let Some(o) = v.as_object() else {
-            self.bad(at, "a question is {n, q, choices, rec, why}");
+            self.bad(at, "a question is {n, q, choices, rec, why, gate}");
             return None;
         };
-        self.known(at, o, &["n", "q", "choices", "rec", "why"]);
+        self.known(at, o, &["n", "q", "choices", "rec", "why", "gate"]);
         let n = self.number(&format!("{at}/n"), o.get("n"));
         let q = self.line(&format!("{at}/q"), o.get("q"), MAX_LINE_CHARS);
         let choices = self.choices(&format!("{at}/choices"), o.get("choices"));
         let why = match o.get("why") {
             None => None,
             Some(w) => Some(self.line(&format!("{at}/why"), Some(w), MAX_LINE_CHARS)?),
+        };
+        let gate = match o.get("gate") {
+            None => None,
+            Some(g) => {
+                let known = GATES.iter().find(|k| g.as_str() == Some(**k));
+                if known.is_none() {
+                    self.bad(
+                        &format!("{at}/gate"),
+                        format!("gate is one of {}, or left out", GATES.join(", ")),
+                    );
+                    return None;
+                }
+                known.copied()
+            }
         };
         let choices = choices?;
         let rec = o.get("rec").and_then(Value::as_str);
@@ -216,6 +252,7 @@ impl Check<'_> {
             q: q?,
             rec: rec.to_owned(),
             why,
+            gate,
             choices,
         })
     }
@@ -392,6 +429,9 @@ pub(crate) fn relay(who: &Principal, op: &Value, path: &str) -> Result<Relayed, 
             let mut v = json!({"n": q.n, "q": q.q, "choices": q.choices, "rec": q.rec});
             if let Some(why) = &q.why {
                 v["why"] = json!(why);
+            }
+            if let Some(gate) = q.gate {
+                v["gate"] = json!(gate);
             }
             v
         })
