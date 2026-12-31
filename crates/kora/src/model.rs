@@ -4,6 +4,7 @@
 
 use kora_core::wire::{Cause, IncidentEvent, Severity, Urgency, WouldHave};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The real devices' namespace.
 pub const REAL: &str = "real";
@@ -47,6 +48,11 @@ pub struct IncidentRecord {
     /// One entry per fingerprint, oldest first (capped by kora-core).
     #[serde(default)]
     pub events: Vec<IncidentEvent>,
+    /// The systemd unit of each event that has one, by the event's
+    /// fingerprint. Kept here and not on [`IncidentEvent`], which the
+    /// Tentacle is built with too. Empty in a record from before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub units: BTreeMap<String, String>,
     /// The playbooks that planned for it.
     #[serde(default)]
     pub playbooks: Vec<String>,

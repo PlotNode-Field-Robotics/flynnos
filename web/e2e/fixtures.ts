@@ -4,7 +4,7 @@ import { mockApi, newState, type MockState } from './mockapi';
 // Every test runs with a CSP-violation recorder. A violation of the page rules
 // is a crash-class failure (F-065.6, RL-44): the test fails at the end of the
 // run even if its own checks passed. Axe and screenshots are report-only.
-export const test = base.extend<{ csp: string[]; bootSeen: boolean }>({
+export const test = base.extend<{ csp: string[]; loops: string[]; bootSeen: boolean }>({
   // The boot screen (FT-52) covers the page for at least 1.8 s on a tab's first
   // load. Every test but the boot screen's own starts as if it had been seen.
   bootSeen: [true, { option: true }],
@@ -42,6 +42,21 @@ export const test = base.extend<{ csp: string[]; bootSeen: boolean }>({
       });
       await use(seen);
       expect(seen, 'securitypolicyviolation events').toEqual([]);
+    },
+    { auto: true },
+  ],
+  // An effect that runs itself until Svelte stops it fails any test it shows
+  // up in, whatever that test was checking (FT-2010).
+  loops: [
+    async ({ page }, use) => {
+      const seen: string[] = [];
+      const note = (text: string) => {
+        if (text.includes('effect_update_depth_exceeded')) seen.push(text);
+      };
+      page.on('pageerror', (e) => note(e.message));
+      page.on('console', (m) => note(m.text()));
+      await use(seen);
+      expect(seen, 'effect loops').toEqual([]);
     },
     { auto: true },
   ],
