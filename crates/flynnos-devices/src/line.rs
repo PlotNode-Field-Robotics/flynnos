@@ -350,7 +350,13 @@ impl Line {
                 let mut s = self.lock();
                 s.free_place(&w.device);
                 s.sending.retain(|j| *j != job);
-                if let Some(work) = work {
+                // closed meanwhile: it must not go back and be sent later
+                if s.closed {
+                    drop(s);
+                    if let Some(work) = work {
+                        work(Turn::Stopping);
+                    }
+                } else if let Some(work) = work {
                     let at = s.waiting.partition_point(|o| o.ticket < w.ticket);
                     s.waiting.insert(
                         at,
@@ -394,6 +400,11 @@ impl Line {
     /// Is job `no` being sent right now?
     pub fn sending(&self, no: u64) -> bool {
         self.lock().sending.contains(&no)
+    }
+
+    /// Is any job being sent, or picked to be?
+    pub fn busy(&self) -> bool {
+        !self.lock().sending.is_empty()
     }
 
     /// Take job `no` out of the line. Its work is dropped, not called.

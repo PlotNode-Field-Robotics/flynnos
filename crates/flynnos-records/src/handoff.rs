@@ -300,7 +300,7 @@ mod tests {
             let over = T0 + 3_600_000 + PAST_LIMIT_GRACE_MS + 1;
             assert_eq!(still_working(&v, "s1", over), None);
         }
-        for code in ["done", "lost", "stopped", "not_started"] {
+        for code in ["done", "lost", "stopped", "not_started", "unknown"] {
             let v = view("s1", Some(code));
             assert_eq!(still_working(&v, "s1", T0 + 1000), None, "{code}");
         }
