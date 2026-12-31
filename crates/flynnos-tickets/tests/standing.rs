@@ -87,7 +87,13 @@ impl T {
         for (k, v) in fields.as_object().unwrap() {
             f[k.as_str()] = v.clone();
         }
-        self.run(who, json!([{"op":"create","kind":"task","fields":f}]))
+        // only a build (or an epic) has acceptance lines
+        let kind = if f.get("acceptance").is_some() {
+            "build"
+        } else {
+            "task"
+        };
+        self.run(who, json!([{"op":"create","kind":kind,"fields":f}]))
             .1[0]
     }
 
@@ -217,7 +223,13 @@ fn flynns_close_is_confirmed() {
     // a person on the Portal is Flynn too, whatever word is stored
     let b = t.task(&agent(), json!({}));
     let me = Principal::web_human("flynn", "portal:s-1");
+    t.on(
+        &agent(),
+        b,
+        json!({"op":"update","set":{"known":{"how":"said","ref":"PR#1"}}}),
+    );
     t.on(&me, b, json!({"op":"close"}));
+    assert_eq!(t.stored(b), Some(json!({"how":"confirmed","ref":"PR#1"})));
     assert_eq!(t.how(b).as_deref(), Some("confirmed"));
 }
 
