@@ -474,3 +474,58 @@ fn a_small_budget_cuts_every_part_but_the_job_and_the_withdrawn() {
     assert_eq!(v["rules"][0]["text"], "Never touch the test pump.", "{v}");
     assert!(v["next"].is_object(), "{v}");
 }
+
+// ---- regressions: nothing is lost without a word
+
+#[test]
+fn a_compacted_lead_gets_the_owners_words_again() {
+    let p = push_of(2, 2);
+    let ask = |extra: bool| {
+        let mut args = json!({"session":p.lead,"budget":50000});
+        if extra {
+            args["lost_context"] = json!(true);
+        }
+        p.call("brief", args)
+    };
+    let said = |v: &Value| v["said"]["rows"].as_array().map_or(0, Vec::len);
+    assert_eq!(said(&ask(false)), 2);
+    // delivered once, so not repeated
+    assert_eq!(said(&ask(false)), 0);
+    let back = ask(true);
+    assert_eq!(said(&back), 2, "{back}");
+    assert!(back["withdrawn"]["rows"].is_array(), "{back}");
+}
+
+#[test]
+fn the_call_named_for_cut_withdrawals_returns_them() {
+    let p = push_of(8, 20);
+    let small = p.call("brief", json!({"session":p.lead,"budget":500}));
+    assert_eq!(small["withdrawn"]["rows"].as_array().unwrap().len(), 1);
+    let named = small["cut"]["withdrawn"].as_str().unwrap();
+    let args = named.strip_prefix("brief ").expect("a brief call");
+    let args: Value = serde_json::from_str(args).expect("its arguments");
+    let whole = p.call("brief", args);
+    let rows = whole["withdrawn"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 8, "{whole}");
+}
+
+#[test]
+fn a_voided_order_says_who_voided_it_and_to_stop() {
+    let t = rig();
+    let (first, _) = t.ok(json!({"work":"CP-1"}));
+    let who = Principal::mcp("setup", "s0");
+    let ops = json!([{"op":"void","id":"CP-1","expected_version":"v:1","reason":"synthetic"}]);
+    let p = t.core.tron.plan(&who, &ops, None).expect("plan");
+    let Ok(Done::Applied(_)) = t.core.tron.apply(&who, p.n, "k-wake-void") else {
+        panic!("not applied");
+    };
+    for args in [json!({"session":first["session"]}), json!({"work":"CP-1"})] {
+        let (v, _) = t.ok(args);
+        assert_eq!(v["next"]["do"], "stop", "{v}");
+        let why = v["next"]["why"].as_str().unwrap();
+        assert!(why.contains("CP-1 was voided by setup"), "{why}");
+        assert!(v["card"]["voided"]["at"].is_string(), "{v}");
+        assert!(v.get("work").is_none(), "{v}");
+        assert_eq!(v["rules"][0]["id"], "RL-1", "{v}");
+    }
+}
