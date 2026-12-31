@@ -547,7 +547,7 @@ fn failure_02_a_restart_is_said_once_and_the_resume_says_what_survived() {
     let f = fixture(2);
     let p = push(&w, &f);
     let (helper, _) = w.spawn("helper", &p.orders[0]);
-    w.accept(&helper, &p.orders[0]);
+    let claim = w.accept(&helper, &p.orders[0]);
     w.ok(
         &helper,
         "comment",
@@ -557,7 +557,7 @@ fn failure_02_a_restart_is_said_once_and_the_resume_says_what_survived() {
     w.ok(
         &helper,
         "plan",
-        json!({"ops":[{"op":"update","id":p.tickets[0],"expected_version":v,
+        json!({"claim":claim,"ops":[{"op":"update","id":p.tickets[0],"expected_version":v,
             "set":{"subject":f["unapplied"]}}]}),
     );
 
