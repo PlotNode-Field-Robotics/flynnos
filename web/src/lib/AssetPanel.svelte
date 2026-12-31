@@ -49,11 +49,14 @@
     };
   });
 
-  /** Show a message and bring it on screen (a phone's form is longer than the screen). */
+  /**
+   * Show a message and bring it on screen (a phone's form is longer than the
+   * screen). Centred: the page's comment box sticks over the bottom edge.
+   */
   async function say(bad: boolean, text: string) {
     note = { bad, text };
     await tick();
-    said?.scrollIntoView({ block: 'nearest' });
+    said?.scrollIntoView({ block: 'center' });
   }
 
   async function refuse(field: 'name' | 'price' | 'currency', text: string) {
@@ -85,7 +88,9 @@
     if (!form || !opened || busy) return;
     wrong = null;
     if (!form.name.trim()) return refuse('name', 'Give it a name.');
-    if (form.price.trim() && form.price !== opened.form.price) {
+    // a new currency alone rewrites the price too, so it is judged the same way
+    const repriced = form.price !== opened.form.price || form.currency.trim().toUpperCase() !== opened.form.currency;
+    if (form.price.trim() && repriced) {
       if (!/^[A-Za-z]{3}$/.test(form.currency.trim())) return refuse('currency', 'A currency is three letters, like USD.');
       if (!amountOf(form.price, form.currency)) return refuse('price', 'The price is not an amount like 100 or 99.95.');
     }
