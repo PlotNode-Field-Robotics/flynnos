@@ -51,6 +51,14 @@
     return () => clearInterval(tick);
   });
 
+  const when = (ms: number) =>
+    new Date(ms).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  // a title says what happened; the units say to what, unless it names them already
+  const said = (i: Incident) => {
+    const units = (i.units ?? []).filter((u) => !i.title.includes(u));
+    const what = i.what ?? i.title;
+    return units.length ? `${what} (${units.join(', ')})` : what;
+  };
   const nameOf = (id: string) => data?.devices.find((d) => d.device === id)?.name || id;
   const openOn = (d: Device) => (data?.incidents ?? []).filter((i) => i.open && i.devices.includes(d.device));
   const of = (list: Incident[], kinds: string[]) => list.filter((i) => i.playbooks?.some((p) => kinds.includes(p)));
@@ -107,7 +115,8 @@
             <li>
               <a class="card" href={`/kora?id=${i.id}`}>
                 <strong>{i.devices.map(nameOf).join(', ')}</strong>
-                <span class="hint">{i.what ?? i.title}</span>
+                <span class="hint">{said(i)}</span>
+                <span class="hint">Since {when(i.opened_ms)}</span>
               </a>
             </li>
           {/each}

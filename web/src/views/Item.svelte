@@ -42,6 +42,7 @@
   import RecordFacts from '../lib/RecordFacts.svelte';
   import { isRecord } from '../lib/record';
   import AssetPanel from '../lib/AssetPanel.svelte';
+  import { assetWord } from '../lib/assets';
   import NotesAbout from '../lib/NotesAbout.svelte';
   import ProposalCard from '../lib/ProposalCard.svelte';
   import {
@@ -1121,6 +1122,8 @@
     </span>
   {:else if f.name === 'category' && item?.category_label}
     <span data-field={f.name} data-prov={f.prov ?? undefined}>{#if item.area_label}<span class="area" data-testid="category-area">{`${item.area_label} › `}</span>{/if}{@render plain(f, item.category_label)}</span>
+  {:else if item?.asset && (f.name === 'type' || f.name === 'lifecycle' || f.name === 'confirm')}
+    <span data-field={f.name} data-code={fieldText(f)} data-prov={f.prov ?? undefined}>{@render plain(f, assetWord(fieldText(f)))}</span>
   {:else if f.name === 'waiting_on' && isOwner(f.value)}
     <span data-field={f.name} data-prov={f.prov ?? undefined}>{@render plain(f, 'you')}</span>
   {:else}

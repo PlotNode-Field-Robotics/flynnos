@@ -9,6 +9,7 @@
   import { onMount } from 'svelte';
   import { registerActions } from '../lib/actions.svelte';
   import { ApiFailure } from '../lib/api';
+  import { assetWord, writerWords } from '../lib/assets';
   import Empty from '../lib/Empty.svelte';
   import { itemHref, openItem } from '../lib/router.svelte';
   import { UNDO_MS, decide, getStack, undo, type Decision, type ReviewCard } from '../lib/review';
@@ -255,13 +256,13 @@
           <dl>
             {#each card.facts as f (f.label)}
               <dt>{f.label}</dt>
-              <dd>{f.value}</dd>
+              <dd>{card.kind === 'asset' && (f.label === 'Type' || f.label === 'Lifecycle') ? assetWord(f.value) : f.value}</dd>
             {/each}
           </dl>
         {/if}
         {#if card.note}<p class="body">{card.note}</p>{/if}
         <p class="prov">
-          Proposed by {card.proposed_by}.
+          Proposed by {writerWords(card.proposed_by)}.
           {#if card.confidence !== null}
             Assessed {pct(card.confidence)} sure{card.assessed_by ? ` by ${card.assessed_by}` : ''}{card.why ? `: ${card.why}` : '.'}
           {:else}

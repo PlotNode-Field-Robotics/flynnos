@@ -162,7 +162,7 @@ test('an alert is marked with one tap or the keyboard, and undone', async ({ pag
   // an agent's mark presses nothing and offers no undo
   await expect(mine.getByRole('button', { name: 'Wrong' })).toHaveAttribute('aria-pressed', 'false');
   await expect(mine.getByRole('button', { name: 'Undo' })).toHaveCount(0);
-  await expect(page.getByTestId('problems').getByRole('button', { name: 'Right' })).toBeVisible();
+  await expect(page.getByTestId('problems').getByRole('button', { name: 'Right' })).toHaveCount(0);
   await mine.getByRole('button', { name: 'Right' }).focus();
   await page.keyboard.press('Enter');
   await expect(mine.getByRole('button', { name: 'Right' })).toHaveAttribute('aria-pressed', 'true');
@@ -192,4 +192,57 @@ test('a phone notice that could not be sent is said on the page', async ({ page 
   );
   await page.goto('/kora');
   await expect(page.getByTestId('undelivered')).toContainText('Synthetic box: disk trouble');
+});
+
+test('each mark row is inside its problem, says which alert, and one for you is not drawn twice', async ({ page }) => {
+  const at = new Date('2030-01-02T03:04:00').getTime();
+  const row = (id: string, issue: string, time_ms = at) => ({ id, device: 'DV-1', issue, time_ms, incident: 'sinc-1' });
+  const said = 'Warn mode: Kora would have opened a ticket: Kora: DV-1: 5 updates pending';
+  const rows = [row('wh-1', said), row('wh-2', said, at + 3_600_000), row('wh-3', 'Disk nearly full'), row('wh-4', 'Marked above')];
+  await openShell(page, '/more');
+  await mockKora(page, []);
+  await page.route('**/api/v1/kora/would-haves**', (r) => r.fulfill({ json: { would_haves: [...rows, rows[2]] } }));
+  await page.route('**/api/v1/kora/for-you', (r) => r.fulfill({ json: { would_haves: [rows[3]], chosen: 1 } }));
+  await page.goto('/kora');
+  await expect(page.getByRole('heading', { name: 'Open problems' })).toBeVisible();
+  const card = page.getByTestId('problems').locator('li.card');
+  await expect(card).toHaveCount(1);
+  const marks = card.getByTestId('problem-alert');
+  await expect(marks).toHaveCount(3);
+  await expect(marks.nth(0)).toContainText('5 updates pending (');
+  await expect(marks.nth(0)).not.toContainText('Warn mode');
+  await expect(marks.nth(2)).toContainText('Disk nearly full (');
+  expect(await marks.nth(0).locator('span').first().innerText()).not.toBe(await marks.nth(1).locator('span').first().innerText());
+  await expect(marks.nth(1).getByRole('button', { name: 'Right' })).toBeVisible();
+});
+
+test('a problem whose alerts are no longer kept shows no mark buttons', async ({ page }) => {
+  await openShell(page, '/more');
+  await mockKora(page, []);
+  await page.route('**/api/v1/kora/would-haves**', (r) => r.fulfill({ json: { would_haves: [] } }));
+  await page.route('**/api/v1/kora/for-you', (r) => r.fulfill({ json: { would_haves: [], chosen: 0 } }));
+  await page.goto('/kora');
+  await expect(page.getByTestId('problems').locator('li')).toHaveCount(1);
+  await expect(page.getByTestId('problems').getByRole('button')).toHaveCount(0);
+});
+
+test('a day names the failed unit and says when each problem began', async ({ page }) => {
+  await openShell(page, '/more');
+  const opened = new Date('2030-01-02T12:00:00').getTime();
+  const one = { devices: ['DV-1'], open: false, opened_ms: opened, closed_ms: opened + 1000, alerted_ms: null };
+  const incidents = [
+    { ...one, id: 'sinc-3', title: "DV-1: Failed with result 'exit-code'.", units: ['synthetic-backup.service'] },
+    { ...one, id: 'sinc-4', title: 'DV-1: silent', what: 'Not answering' },
+  ];
+  await page.route('**/api/v1/kora/**', (r) => {
+    const path = new URL(r.request().url()).pathname;
+    if (path.endsWith('/health')) return r.fulfill({ json: { devices: [] } });
+    if (path.endsWith('/unexplained')) return r.fulfill({ json: { devices: [] } });
+    return r.fulfill({ json: { incidents, phone: false } });
+  });
+  await page.goto('/kora?view=devices');
+  await page.locator('input[type=date]').fill('2030-01-02');
+  const day = page.getByTestId('day');
+  await expect(day.getByRole('link').filter({ hasText: 'Failed with result' })).toContainText('(synthetic-backup.service)');
+  await expect(day.getByRole('link').filter({ hasText: 'Not answering' })).toContainText(/Since .*12:00/);
 });

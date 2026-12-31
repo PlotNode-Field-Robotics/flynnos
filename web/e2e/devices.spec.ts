@@ -138,3 +138,13 @@ test('an address that names no device says so', async ({ page }) => {
   await openShell(page, '/devices?d=DV-999');
   await expect(page.getByTestId('no-device')).toHaveText('There is no device DV-999.');
 });
+
+test('an off device says when it was looked at, never that it was seen', async ({ page }) => {
+  await openShell(page, '/devices');
+  const list = page.getByTestId('list');
+  const off = list.locator('[data-device="DV-2"] dl');
+  await expect(off).toContainText('Looked');
+  await expect(off).toContainText(': off');
+  await expect(off).not.toContainText('Seen');
+  await expect(list.locator('[data-device="DV-1"] dl')).toContainText('Seen');
+});
