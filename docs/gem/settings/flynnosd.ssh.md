@@ -7,9 +7,9 @@ spec_hash: b5a2985e2281f9dc
 
 # flynnosd.ssh
 
-The `[ssh]` part of the service settings (`flynnosd.toml`) holds two lists: which extra addresses the service may reach, and where an SSH key of FlynnOS may be used from. You open this part when your network changes, or when a machine the service must reach has no fixed address.
+The `[ssh]` part of the service settings (`flynnosd.toml`) holds two lists (which extra addresses the service may reach, and where an SSH key of FlynnOS may be used from) and one number for the device waiting line. You open this part when your network changes, or when a machine the service must reach has no fixed address.
 
-The `device` tool does not read these settings to log in. It has its own device list and its own key.
+The `device` tool does not read the lists to log in. It has its own device list and its own key.
 
 Five older keys, `source_address`, `known_hosts`, `run_dir`, `ops_command` and `logs_command`, belonged to a removed way of reaching machines with certificates. A file that still has them works: the service ignores them and names them in one warning line in its log at start. Delete them when you next edit the file.
 
@@ -53,6 +53,18 @@ This is a check, not a lock. `sshd` itself enforces `from=`, and this list is on
 ```toml
 [ssh]
 allowed_from = ["192.0.2.0/24", "198.51.100.0/24", "*.lan.example"]
+```
+
+### ssh.device_at_once
+<!-- gem: config-key/flynnosd.ssh.device_at_once | 390edcd5cc97c339 -->
+
+Value: number 1..4, default 2: how many commands of the device tool are sent to one device at once; more wait in line
+
+How many commands of the [device](../mcp-tool/device.md) tool are sent to one device at the same moment. The rest wait in line, in order, and the sessions take turns. It is a number from 1 to 4; the default is 2. A higher number can make a device refuse connections (`ssh ended with 255`). The service reads it at start, so a change needs a restart.
+
+```toml
+[ssh]
+device_at_once = 2
 ```
 
 ## See also

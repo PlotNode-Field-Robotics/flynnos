@@ -370,6 +370,10 @@ fn serve_mcp_socket(
             };
             runtime.block_on(hub::serve(listener, rx, opts, stop.clone()));
             stop.cancel();
+            // a server that only failed leaves the device line open
+            if shutdown.is_requested() {
+                runtime.block_on(hub::close_line(&drained));
+            }
             // calls in flight (a write) finish before the final sync
             if !runtime.block_on(hub::drain(&drained, hub::DRAIN_CAP)) {
                 logging::warn("mcp calls still running after the drain time", &[]);
@@ -554,6 +558,7 @@ fn serve_remote(
         ],
     );
     let shutdown = rt.shutdown.clone();
+    let stopping = rt.shutdown.clone();
     std::thread::Builder::new()
         .name("remote-mcp".into())
         .spawn(move || {
@@ -574,6 +579,11 @@ fn serve_remote(
                 let (stop, closed, core) = (stop.clone(), closed.clone(), Arc::clone(&core));
                 async move {
                     stop.cancelled().await;
+                    // a server error must not close the line the local
+                    // socket still uses
+                    if stopping.is_requested() {
+                        flynnos_mcp::hub::close_line(&core).await;
+                    }
                     if !flynnos_mcp::hub::drain(&core, flynnos_mcp::hub::DRAIN_CAP).await {
                         logging::warn("remote mcp calls still running after the drain time", &[]);
                     }
@@ -843,7 +853,7 @@ pub fn run(ctx: &Ctx) -> Result<(), String> {
         config_file: ctx.config_file.clone(),
         devices,
         up: flynnos_devices::health::Board::new(),
-        reach: crate::devices::open_reach(data),
+        reach: crate::devices::open_reach(data, ctx.config.ssh.at_once()),
         local_root,
         sextant,
         portal_auth,

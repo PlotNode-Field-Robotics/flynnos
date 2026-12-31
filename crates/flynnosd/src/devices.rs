@@ -117,11 +117,13 @@ const _: () = assert!(flynnos_devices::reach::STALE_LOOK_MS == 3 * LOOK_EVERY_S 
 /// The key and the known hosts of the `device` tool, under
 /// `<data>/secrets/ssh`. The key is made here on the first start. Without it
 /// the service runs on and the tool says it can't reach devices.
-pub fn open_reach(data: &Path) -> Option<Arc<flynnos_devices::reach::Reach>> {
+pub fn open_reach(data: &Path, at_once: usize) -> Option<Arc<flynnos_devices::reach::Reach>> {
     let paths = secret_paths(data);
     let made = flynnos_devices::reach::Reach::open(&paths.root.join("ssh")).and_then(|r| {
         let secrets = SecretStore::open(paths.values).map_err(|e| e.to_string())?;
-        Ok(Arc::new(r.with_secrets(Arc::new(secrets))))
+        Ok(Arc::new(
+            r.with_secrets(Arc::new(secrets)).with_at_once(at_once),
+        ))
     });
     made.inspect_err(|e| crate::logging::warn("devices cannot be reached", &[("reason", e)]))
         .ok()

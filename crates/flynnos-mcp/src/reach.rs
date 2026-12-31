@@ -5,17 +5,26 @@
 use crate::core::{Core, Ident, id_str};
 use crate::job_note;
 use crate::result::{error, read_ok};
+use flynnos_devices::line::{Cancel, Entrance, Full, RETRY_S, Turn};
 use flynnos_devices::plugin::Scope;
 use flynnos_devices::reach::Verdict;
 use flynnos_devices::reach::{
     Failed, JobReport, JobState, LIMIT_DEFAULT_MIN, LIMIT_MAX_MIN, MAX_COMMAND, Machine,
-    OUTPUT_DEFAULT, OUTPUT_MAX, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
+    OUTPUT_DEFAULT, OUTPUT_MAX, Reach, Trouble, WAIT_DEFAULT_S, WAIT_MAX_S,
 };
 use flynnos_items::model::{ItemState, View};
+use flynnos_tron::Tron;
 use flynnos_tron::device_accept::same_name;
-use flynnos_tron::interim::reach::{Command, JobOf, RESTARTING, job_id, jobs_by, parse_job};
+use flynnos_tron::interim::reach::{
+    Command, JOB_KEPT_MS, JobOf, NOT_STARTED, RESTARTING, job_id, jobs_by, parse_job,
+};
+use flynnos_tron::principal::Principal;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::time::{Duration, Instant};
 
 /// How many devices the brief names.
 const BRIEF_ROWS: usize = 20;
@@ -25,6 +34,203 @@ const JOB_ROWS: usize = 20;
 const MY_JOB_ROWS: usize = 6;
 /// The longest `why`.
 const MAX_WHY: usize = 200;
+/// How much longer than its `wait_s` a caller waits for a command that left
+/// the line while it waited (FT-2016): the connection's own overhead.
+const SENT_GRACE: Duration = Duration::from_secs(8);
+/// What the record says of a command that was stopped in line.
+const STOPPED_IN_LINE: &str = "was stopped while it waited in line: nothing was sent";
+/// What the record says of a command the stopping service never sent.
+const LEFT_IN_LINE: &str = "FlynnOS stopped before its turn in line came: nothing was sent";
+/// What the record says of a command whose device left the list in line.
+const DEVICE_GONE: &str = "the device left the list while it waited in line: nothing was sent";
+/// What the record says of a command its device knows nothing of.
+const NO_TRACE: &str = "the device has no trace of it, so it most likely never started (FlynnOS restarted before or while sending it)";
+
+/// Is it known that job `job` never reached its device? Only for what the
+/// line wrote itself. Any other `not_started` may come from a connection that
+/// failed with the command already there.
+fn never_sent(job: &JobOf) -> bool {
+    job.summary
+        .as_deref()
+        .is_some_and(|s| [STOPPED_IN_LINE, LEFT_IN_LINE, DEVICE_GONE, NO_TRACE].contains(&s))
+}
+
+/// A recorded command, everything that sending it needs.
+pub(crate) struct Queued {
+    who: Principal,
+    no: u64,
+    m: Machine,
+    command: String,
+    /// The session, for Kora's note.
+    session: String,
+    wait_s: u32,
+    limit_s: u32,
+    bytes: usize,
+    planned_dir: Option<Arc<Path>>,
+    asked: Instant,
+}
+
+/// What sending a command came to.
+pub(crate) struct Sent {
+    r: Result<JobReport, Failed>,
+    /// The device went down for the restart that was asked for (FT-782).
+    restarting: bool,
+}
+
+/// Sends a command that waited in line, from a thread of the line.
+pub(crate) type SendLater = Arc<dyn Fn(Queued, Turn) -> Sent + Send + Sync>;
+
+/// The [`SendLater`] of a kernel and its reach.
+pub(crate) fn send_later<S>(tron: Arc<Tron<S>>, reach: Arc<Reach>) -> SendLater
+where
+    S: disc::Store + Send + 'static,
+    S::Error: std::fmt::Debug,
+    Tron<S>: Send + Sync,
+{
+    Arc::new(move |mut q: Queued, turn| {
+        let never = |why: &str| {
+            let _ = tron.device_never_started(&q.who, &reach, q.no, false, why);
+            Sent {
+                r: Err(Failed {
+                    trouble: Trouble::NotNow,
+                    message: why.to_owned(),
+                }),
+                restarting: false,
+            }
+        };
+        if turn == Turn::Stopping {
+            return never(LEFT_IN_LINE);
+        }
+        // as it is now: it may have been retired or set up anew meanwhile
+        let now = tron.reader().read(|v, _| {
+            ready_items(v)
+                .map(machine)
+                .find(|m| m.id == q.m.id && !m.addresses.is_empty())
+        });
+        let Some(m) = now else {
+            return never(DEVICE_GONE);
+        };
+        q.m = m;
+        // a caller still there waits what is left of its wait_s; one who
+        // left, the command holds its place that long like any other
+        let gone = u32::try_from(q.asked.elapsed().as_secs()).unwrap_or(u32::MAX);
+        let wait_s = match q.wait_s.checked_sub(gone) {
+            Some(left) if left > 0 => left,
+            _ => q.wait_s,
+        };
+        send(&tron, &reach, &q, wait_s)
+    })
+}
+
+/// Send a recorded command and see to what belongs to sending it: Kora's
+/// planned work and note, and the record of a restart.
+fn send<S: disc::Store>(tron: &Tron<S>, reach: &Reach, q: &Queued, wait_s: u32) -> Sent
+where
+    S::Error: std::fmt::Debug,
+{
+    let (no, command) = (q.no, q.command.as_str());
+    let planned = q.planned_dir.as_deref();
+    plan_reboot(planned, &q.m.id, command);
+    // FT-1403: what the job works on, for Kora to say on a row. Words only,
+    // and never the command's text
+    let notes = job_note_dir(planned);
+    if let (Some(dir), Some(mut work)) = (&notes, job_note::work_of(command)) {
+        // a unit name that looks like a secret is not written down
+        let hide = reach.masker();
+        work.units.retain(|u| hide.text(u) == *u);
+        let now = now_ms();
+        let note = kora::jobs::JobNote {
+            job: job_id(no),
+            session: q.session.clone(),
+            device: q.m.id.clone(),
+            units: work.units.into_iter().collect(),
+            package: work.package,
+            start_ms: now,
+            // it ends by itself, whoever looks at the job or not; sooner
+            // once the job is seen to be over
+            end_ms: now + i64::from((q.limit_s / 60).min(30) + 5) * 60_000,
+        };
+        // best effort: no note is never an error for the job
+        let _ = kora::jobs::write(dir, &note, now);
+    }
+    let r = tron.device_send_run(&q.who, reach, &q.m, no, command, wait_s, q.limit_s, q.bytes);
+    match (&notes, &r) {
+        // never sent: nothing was worked on
+        (Some(dir), Err(f)) if !went_down(f) => kora::jobs::remove(dir, &job_id(no)),
+        (Some(dir), Ok(j)) if j.state != JobState::Running => {
+            kora::jobs::ended(dir, &job_id(no), now_ms());
+        }
+        _ => {}
+    }
+    // FT-782: a restart closes the connection; that is what was asked. Not
+    // recorded: say what happened, as any other dropped call
+    let restarting = r.as_ref().is_err_and(|f| went_down(f) && restarts(command))
+        && tron.device_restarting(&q.who, reach, no).is_ok();
+    Sent { r, restarting }
+}
+
+/// The answer for a command that waits its turn.
+fn queued_json(device: &str, no: u64, place: usize) -> Value {
+    json!({"device": device, "job": job_id(no), "state": "queued", "place": place,
+        "ok": null, "exit": null,
+        "hint": "the device is busy, so it waits its turn (place 1 is next). It starts by itself, also if this chat ends; do not send it again. stop takes it out of the line",
+        "next_call": {"tool": "device",
+            "arguments": {"do": "check", "job": job_id(no), "wait_s": WAIT_DEFAULT_S}}})
+}
+
+/// A job as the record has it, when its device is not asked.
+fn recorded_json(no: u64, job: &JobOf, note: &str) -> Value {
+    let mut o = json!({"device": job.device, "job": job_id(no), "state": job.state,
+        "exit": job.exit, "ok": job.ok,
+        "command": job.command.chars().take(500).collect::<String>(),
+        "hint": note});
+    if let Some(s) = &job.summary {
+        o["summary"] = json!(s);
+    }
+    let unknown = job.state == NOT_STARTED && !never_sent(job);
+    if unknown {
+        o["state"] = json!("unknown");
+        o["ok"] = Value::Null;
+        o["hint"] = json!(format!(
+            "{note}. Whether it started is not known and it may be running: do not run it again before a check reaches the device"
+        ));
+    }
+    if unknown || job.state == "running" {
+        o["next_call"] = json!({"tool": "device",
+            "arguments": {"do": "check", "job": job_id(no), "wait_s": WAIT_DEFAULT_S}});
+    }
+    o
+}
+
+/// FT-1367: a reboot asked for here is planned work. Say so in Kora's
+/// folder before it is sent, for ten minutes (it ends by itself), so the
+/// silence while the device is down is not planned for as a fault; a device
+/// still silent when it ends is. Best effort, nothing else changes: no
+/// folder, no window.
+fn plan_reboot(dir: Option<&Path>, device: &str, command: &str) {
+    let Some(dir) = dir else {
+        return;
+    };
+    if !restarts(command) {
+        return;
+    }
+    let now = now_ms();
+    let w = kora_core::planned::Window {
+        who: "device-tool".into(),
+        what: "device_job".into(),
+        device: device.to_string(),
+        units: Vec::new(),
+        start_ms: now,
+        end_ms: now + 10 * 60_000,
+    };
+    let _ = crate::fleet::real::write_planned(dir, &w);
+}
+
+/// Where the notes of this box's jobs go: beside the planned work in Kora's
+/// folder (FT-1403). `None`: no Kora here.
+fn job_note_dir(planned: Option<&Path>) -> Option<std::path::PathBuf> {
+    Some(kora::jobs::dir_of(planned?.parent()?))
+}
 
 pub(crate) fn text<'a>(it: &'a ItemState, f: &str) -> &'a str {
     it.fields.get(f).and_then(Value::as_str).unwrap_or("")
@@ -370,8 +576,13 @@ where
     /// shows the command.
     fn job_row(&self, no: u64, j: &JobOf) -> Value {
         let now = self.tron.reader().now_ms();
-        json!({"job": job_id(no), "device": j.device, "why": j.why,
-            "age": age((now - j.started_ms) / 1000), "by": j.by})
+        let mut row = json!({"job": job_id(no), "device": j.device, "why": j.why,
+            "age": age((now - j.started_ms) / 1000), "by": j.by});
+        if let Some(at) = self.reach.as_ref().and_then(|r| r.line.place(no)) {
+            row["state"] = json!("queued");
+            row["place"] = json!(at);
+        }
+        row
     }
 
     /// The device `name` means: its id, or its name in any case.
@@ -538,7 +749,7 @@ where
         let mut msg = f.message.clone();
         if let Some(no) = no {
             extra["job"] = json!(job_id(no));
-            if f.trouble == Trouble::Broke {
+            if went_down(f) {
                 msg.push_str(&format!(
                     ". The command may be running: look with {{\"do\":\"check\",\"job\":\"{}\"}} before sending it again",
                     job_id(no)
@@ -548,40 +759,10 @@ where
         error(code, msg, extra, &[])
     }
 
-    /// FT-1367: a reboot asked for here is planned work. Say so in Kora's
-    /// folder before it is sent, for ten minutes (it ends by itself), so
-    /// the silence while the device is down is not planned for as a fault;
-    /// a device still silent when it ends is. Best effort, nothing else
-    /// changes: no folder, no window.
-    fn plan_reboot(&self, device: &str, command: &str) {
-        let Some(dir) = &self.planned_dir else {
-            return;
-        };
-        if !restarts(command) {
-            return;
-        }
-        let now = now_ms();
-        let w = kora_core::planned::Window {
-            who: "device-tool".into(),
-            what: "device_job".into(),
-            device: device.to_string(),
-            units: Vec::new(),
-            start_ms: now,
-            end_ms: now + 10 * 60_000,
-        };
-        let _ = crate::fleet::real::write_planned(dir, &w);
-    }
-
-    /// Where the notes of this box's jobs go: beside the planned work in
-    /// Kora's folder (FT-1403). `None`: no Kora here.
-    fn job_note_dir(&self) -> Option<std::path::PathBuf> {
-        Some(kora::jobs::dir_of(self.planned_dir.as_ref()?.parent()?))
-    }
-
     /// FT-1403: the job is known to be over, so its note ends soon after.
     /// Best effort, nothing about the job changes.
     fn end_job_note(&self, no: u64) {
-        if let Some(dir) = self.job_note_dir() {
+        if let Some(dir) = job_note_dir(self.planned_dir.as_deref()) {
             kora::jobs::ended(&dir, &job_id(no), now_ms());
         }
     }
@@ -618,89 +799,124 @@ where
         if let Some(r) = self.not_a_shell(&m) {
             return r;
         }
-        let reach = self.reach.as_ref().expect("checked by the caller");
-        let limit = num(args, "limit_min", LIMIT_DEFAULT_MIN).clamp(1, LIMIT_MAX_MIN);
-        self.plan_reboot(&m.id, command);
-        // FT-1403: what the job works on, for Kora to say on a row. Words
-        // only, and never the command's text
-        let notes = self.job_note_dir();
-        let mut work = notes.as_ref().and_then(|_| job_note::work_of(command));
-        if let Some(w) = &mut work {
-            // a unit name that looks like a secret is not written down
-            let hide = reach.masker();
-            w.units.retain(|u| hide.text(u) == *u);
-        }
-        let session = Some(actor.session.as_str())
-            .filter(|s| kora::jobs::plain_session(s))
-            .unwrap_or_default()
-            .to_string();
-        let device = m.id.clone();
-        let note_job = |no: u64| {
-            let (Some(dir), Some(work)) = (&notes, work) else {
-                return;
-            };
-            let now = now_ms();
-            let note = kora::jobs::JobNote {
-                job: job_id(no),
-                session,
-                device,
-                units: work.units.into_iter().collect(),
-                package: work.package,
-                start_ms: now,
-                // it ends by itself, whoever looks at the job or not;
-                // sooner once the job is seen to be over
-                end_ms: now + i64::from(limit.min(30) + 5) * 60_000,
-            };
-            // best effort: no note is never an error for the job
-            let _ = kora::jobs::write(dir, &note, now);
+        let (Some(reach), Some(later)) = (&self.reach, &self.send_later) else {
+            unreachable!("checked by the caller");
         };
-        let ran = self.tron.device_run_noting(
-            &self.principal(&actor),
+        let limit = num(args, "limit_min", LIMIT_DEFAULT_MIN).clamp(1, LIMIT_MAX_MIN);
+        let full = |message: String| {
+            error(
+                "unavailable",
+                message,
+                json!({"device": m.id, "trouble": "not_now", "retry_after_s": RETRY_S}),
+                &[],
+            )
+        };
+        let turn = format!("{}/{}", actor.agent, actor.session);
+        let entrance = match reach.line.enter(&m.id, &turn) {
+            Ok(e) => e,
+            Err(Full(message)) => return full(message),
+        };
+        let wait_s = num(args, "wait_s", WAIT_DEFAULT_S).min(WAIT_MAX_S);
+        let (limit_s, bytes) = (limit * 60, bytes(args));
+        let who = self.principal(&actor);
+        let no = match self.tron.device_record_run(
+            &who,
             reach,
             &m,
-            Command {
+            &Command {
                 text: command,
                 label: None,
                 why,
-                wait_s: num(args, "wait_s", WAIT_DEFAULT_S).min(WAIT_MAX_S),
-                limit_s: limit * 60,
-                bytes: bytes(args),
+                wait_s,
+                limit_s,
+                bytes,
             },
-            note_job,
-        );
-        // never sent: nothing was worked on
-        if let (Some(dir), Ok((no, Err(f)))) = (&notes, &ran)
-            && !went_down(f)
-        {
-            kora::jobs::remove(dir, &job_id(*no));
-        }
-        if let Ok((no, Ok(j))) = &ran
-            && j.state != JobState::Running
-        {
-            self.end_job_note(*no);
-        }
-        match ran {
-            Err(e) => error(
-                "unavailable",
-                format!("the command could not be recorded ({e}), so it was not sent"),
-                json!({"device": m.id}),
-                &[],
-            ),
-            Ok((no, Ok(j))) => read_ok(job_json(&m.id, no, &j)),
-            // FT-782: a restart closes the connection; that is what was asked
-            Ok((no, Err(f))) if went_down(&f) && restarts(command) => {
-                let p = self.principal(&actor);
-                // not recorded: say what happened, as any other dropped call
-                if self.tron.device_restarting(&p, reach, no).is_err() {
-                    return self.trouble(&m, Some(no), &f);
-                }
-                read_ok(
-                    json!({"device": m.id, "job": job_id(no), "state": RESTARTING, "ok": true,
-                    "hint": "the device closed the connection as it went down, as a restart or shutdown does. Do not send it again: device list shows it up when it is back (a restart is usually a minute or two; after a shutdown or poweroff it stays off until someone turns it on)",
-                    "next_call": {"tool": "device", "arguments": {"do": "list"}}}),
-                )
+        ) {
+            Ok(no) => no,
+            Err(e) => {
+                return error(
+                    "unavailable",
+                    format!("the command could not be recorded ({e}), so it was not sent"),
+                    json!({"device": m.id}),
+                    &[],
+                );
             }
-            Ok((no, Err(f))) => self.trouble(&m, Some(no), &f),
+        };
+        let q = Queued {
+            who,
+            no,
+            m: m.clone(),
+            command: command.to_owned(),
+            session: Some(actor.session.as_str())
+                .filter(|s| kora::jobs::plain_session(s))
+                .unwrap_or_default()
+                .to_string(),
+            wait_s,
+            limit_s,
+            bytes,
+            planned_dir: self.planned_dir.clone(),
+            asked: Instant::now(),
+        };
+        let spot = match entrance {
+            Entrance::Now(mut place) => {
+                place.job(no);
+                let sent = send(&self.tron, reach, &q, wait_s);
+                return self.sent(&m, no, sent);
+            }
+            Entrance::Wait(spot) => spot,
+        };
+        let (tell, told) = sync_channel(1);
+        let later = Arc::clone(later);
+        let calls = Arc::clone(&self.calls_in_flight);
+        spot.submit(
+            no,
+            Box::new(move |turn| {
+                // a stopping service waits for it, as for any call
+                let _flight = crate::core::InFlight::new(&calls);
+                let _ = tell.send(later(q, turn));
+            }),
+        );
+        let gone = || {
+            error(
+                "unavailable",
+                format!("{} {STOPPED_IN_LINE}", job_id(no)),
+                json!({"device": m.id, "job": job_id(no), "trouble": "not_now"}),
+                &[],
+            )
+        };
+        let sent = match told.recv_timeout(Duration::from_secs(u64::from(wait_s))) {
+            Ok(s) => s,
+            Err(RecvTimeoutError::Disconnected) => return gone(),
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(at) = reach.line.place(no) {
+                    return read_ok(queued_json(&m.id, no, at));
+                }
+                // it left the line in time: its answer is on the way
+                match told.recv_timeout(SENT_GRACE) {
+                    Ok(s) => s,
+                    Err(RecvTimeoutError::Disconnected) => return gone(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        let Some(job) = self.tron.device_job(no) else {
+                            return gone();
+                        };
+                        return read_ok(recorded_json(no, &job, "it is being sent; check it"));
+                    }
+                }
+            }
+        };
+        self.sent(&m, no, sent)
+    }
+
+    /// The answer of `run` once the command was sent.
+    fn sent(&self, m: &Machine, no: u64, sent: Sent) -> CallToolResult {
+        match sent.r {
+            Ok(j) => read_ok(job_json(&m.id, no, &j)),
+            Err(_) if sent.restarting => read_ok(
+                json!({"device": m.id, "job": job_id(no), "state": RESTARTING, "ok": true,
+                "hint": "the device closed the connection as it went down, as a restart or shutdown does. Do not send it again: device list shows it up when it is back (a restart is usually a minute or two; after a shutdown or poweroff it stays off until someone turns it on)",
+                "next_call": {"tool": "device", "arguments": {"do": "list"}}}),
+            ),
+            Err(f) => self.trouble(m, Some(no), &f),
         }
     }
 
@@ -721,6 +937,33 @@ where
                 &[],
             );
         };
+        // every command run has a text: none means its record cannot be read,
+        // which is said, not shown as a blank (a stop still goes)
+        if job.command.is_empty() && what != "stop" {
+            return error(
+                "internal_error",
+                format!("the record of {} cannot be read", job_id(no)),
+                json!({"job": job_id(no)}),
+                &[],
+            );
+        }
+        let reach = self.reach.as_ref().expect("checked by the caller");
+        let p = self.principal(&actor);
+        // FT-2016: a job in line is known here; its device is not asked
+        reach.line.pump();
+        if let Some(at) = reach.line.place(no) {
+            if what != "stop" {
+                return read_ok(queued_json(&job.device, no, at));
+            }
+            if reach.line.cancel(no) == Cancel::Removed {
+                return self.never_started(&p, reach, no, true, STOPPED_IN_LINE);
+            }
+        }
+        // one the line never sent has nothing to look at; a stop, and any other
+        // "not started", goes to the device
+        if what != "stop" && job.state == NOT_STARTED && never_sent(&job) {
+            return read_ok(recorded_json(no, &job, "it never started on the device"));
+        }
         // a job that runs can be seen and stopped after its device left the list
         let known = self.store.read(|v, _| {
             v.items
@@ -738,8 +981,20 @@ where
                 Err(r) => return r,
             },
         };
-        let reach = self.reach.as_ref().expect("checked by the caller");
-        let p = self.principal(&actor);
+        // a stop always goes; a look only when the device is not busy with looks
+        let _look = match what {
+            "stop" => None,
+            _ => match reach.line.look(&m.id) {
+                Some(l) => Some(l),
+                None => {
+                    return read_ok(recorded_json(
+                        no,
+                        &job,
+                        "the device is busy with other checks, so it was not asked and no output is here; this is the last record. Check again in a moment",
+                    ));
+                }
+            },
+        };
         let r = if what == "stop" {
             self.tron.device_stop(&p, reach, &m, no, bytes(args))
         } else {
@@ -770,7 +1025,57 @@ where
                     "hint": "past its time limit, and the device does not answer now: it ended (the device stopped it at the limit, or restarted). Nothing more to check; run it again if it is still needed"}),
                 )
             }
+            // FT-2016: on its way there now, so not there yet
+            Err(f) if f.trouble == Trouble::NoSuchJob && reach.line.sending(no) => {
+                read_ok(recorded_json(
+                    no,
+                    &job,
+                    "it is being sent right now; ask again in a moment",
+                ))
+            }
+            // a stop of one the line never sent: the device agrees
+            Err(f) if f.trouble == Trouble::NoSuchJob && never_sent(&job) => {
+                read_ok(recorded_json(no, &job, "it never started on the device"))
+            }
+            // FT-2016: recorded, never heard of again, and the device has
+            // nothing: a restart took it out of the line
+            Err(f)
+                if f.trouble == Trouble::NoSuchJob
+                    && ((job.state == "running" && job.summary.is_none())
+                        || job.state == NOT_STARTED)
+                    && self.tron.reader().now_ms() - job.started_ms < JOB_KEPT_MS =>
+            {
+                self.end_job_note(no);
+                self.never_started(&p, reach, no, false, NO_TRACE)
+            }
+            // not known to have started or not, and the device cannot say now
+            Err(f) if job.state == NOT_STARTED => read_ok(recorded_json(no, &job, &f.message)),
             Err(f) => self.trouble(&m, Some(no), &f),
+        }
+    }
+
+    /// Record that job `no` never started, and say so.
+    fn never_started(
+        &self,
+        p: &Principal,
+        reach: &Reach,
+        no: u64,
+        stopped: bool,
+        why: &str,
+    ) -> CallToolResult {
+        let recorded = self.tron.device_never_started(p, reach, no, stopped, why);
+        match (recorded, self.tron.device_job(no)) {
+            (Ok(_), Some(job)) => read_ok(recorded_json(
+                no,
+                &job,
+                "it never started on the device; run it again if it is still needed",
+            )),
+            _ => error(
+                "unavailable",
+                format!("{} {why}, and that could not be recorded", job_id(no)),
+                json!({"job": job_id(no)}),
+                &[],
+            ),
         }
     }
 
@@ -836,7 +1141,9 @@ where
                 own_jobs(jobs_by(v, ledger, &a.agent, now, MY_JOB_ROWS * 4), sid)
                     .into_iter()
                     .map(|(no, j, other)| {
-                        let state = if j.state == "running" && j.past_limit(now) {
+                        let state = if reach.line.place(no).is_some() {
+                            "queued"
+                        } else if j.state == "running" && j.past_limit(now) {
                             "past_limit"
                         } else {
                             j.state.as_str()
