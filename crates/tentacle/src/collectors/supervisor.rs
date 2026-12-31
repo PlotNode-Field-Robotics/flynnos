@@ -580,12 +580,21 @@ impl Supervisor {
                 );
             }
         }
-        if read_all {
-            self.updates = now_updates.keys().cloned().collect();
-        } else {
-            self.updates.extend(now_updates.keys().cloned());
+        self.updates.retain(|k| match k.split('|').next() {
+            Some("core") => snap.core.is_none(),
+            Some("os") => snap.os.is_none(),
+            // the Supervisor's own and every app's
+            _ => snap.supervisor.is_none(),
+        });
+        self.updates.extend(now_updates.keys().cloned());
+        // Not all read: the last known count, said to be stale; with none
+        // known, no count at all (0 would say there is nothing to do).
+        if !read_all {
+            sample = sample.with_field("updates_stale", "true");
         }
-        sample = sample.with_field("updates", now_updates.len().to_string());
+        if read_all || !self.updates.is_empty() {
+            sample = sample.with_field("updates", self.updates.len().to_string());
+        }
 
         // Apps in the error state.
         if let Some(s) = &snap.supervisor {

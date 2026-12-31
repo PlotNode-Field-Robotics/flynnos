@@ -53,7 +53,9 @@ impl Engine {
     pub(super) fn supervisor_sample(&mut self, e: &Event, now_ms: i64) -> Outcome {
         let mut out = Outcome::default();
         let updates = e.field("updates").and_then(|v| v.parse::<u32>().ok());
-        if updates.is_none() && !LISTS.iter().any(|(field, _)| e.field(field).is_some()) {
+        // not all of it could be read this time (FT-2014)
+        let stale = e.field("updates_stale") == Some("true");
+        if updates.is_none() && !stale && !LISTS.iter().any(|(field, _)| e.field(field).is_some()) {
             return out;
         }
         if self
@@ -64,9 +66,7 @@ impl Engine {
             return out;
         }
         self.sampled.insert(e.device.clone(), e.time_ms);
-        if let Some(n) = updates {
-            self.updates_waiting(e, n, now_ms, &mut out);
-        }
+        self.updates_waiting(e, updates, stale, now_ms, &mut out);
         for (field, what) in LISTS {
             let Some(list) = e.field(field) else {
                 continue;
@@ -119,35 +119,56 @@ impl Engine {
         out
     }
 
-    /// One condition while the count is above none.
-    fn updates_waiting(&mut self, e: &Event, n: u32, now_ms: i64, out: &mut Outcome) {
+    /// One condition while the count is above none. A stale count never
+    /// closes it, and it says that it is stale.
+    fn updates_waiting(
+        &mut self,
+        e: &Event,
+        n: Option<u32>,
+        stale: bool,
+        now_ms: i64,
+        out: &mut Outcome,
+    ) {
+        const NOT_READ: &str = " (last known; not read this time)";
         let subject = "updates";
         let fingerprint = format!("{}{}:{UPDATE_CHECK}:{subject}", condition::PREFIX, e.device);
-        let s = if n == 1 { "" } else { "s" };
-        let said = format!("{n} Home Assistant update{s} waiting");
+        // a count of none from a stale read is no count
+        let n = n.filter(|n| !(stale && *n == 0));
+        let said = n.map(|n| {
+            let s = if n == 1 { "" } else { "s" };
+            let mark = if stale { NOT_READ } else { "" };
+            format!("{n} Home Assistant update{s} waiting{mark}")
+        });
         let open = self
             .incidents
             .values_mut()
             .find(|r| r.is_open() && r.fingerprint == fingerprint);
-        match open {
+        match (open, n, said) {
+            // nothing new is known: the last answer stays, marked
+            (Some(r), None, _) if stale => {
+                if !r.cause.message.ends_with(NOT_READ) {
+                    r.cause.message.push_str(NOT_READ);
+                    r.title = format!("{}: {}", e.device, r.cause.message);
+                    self.dirty.insert(r.id.clone());
+                }
+            }
             // a count of none closes it only when the Supervisor itself was
-            // read: a failed read also counts none
-            Some(r) if n == 0 => {
+            // read: an older Tentacle counts none for a failed read too
+            (Some(r), Some(0), _) => {
                 if e.field("healthy").is_some() {
                     r.closed_ms = Some(now_ms);
                     r.last_ms = e.time_ms.max(r.opened_ms);
                     self.dirty.insert(r.id.clone());
                 }
             }
-            Some(r) => {
+            (Some(r), Some(_), Some(said)) => {
                 r.title = format!("{}: {said}", e.device);
                 r.cause.message = said;
                 r.last_ms = r.last_ms.max(e.time_ms);
                 r.unheard = Default::default();
                 self.dirty.insert(r.id.clone());
             }
-            None if n == 0 => {}
-            None => {
+            (None, Some(1..), Some(said)) => {
                 let line = Event::new(&e.device, Source::App, e.time_ms, Severity::Info, said)
                     .with_field("check", UPDATE_CHECK)
                     .with_field("subject", subject);
@@ -155,6 +176,7 @@ impl Engine {
                 out.plans.extend(one.plans);
                 out.touched.extend(one.touched);
             }
+            _ => {}
         }
     }
 }
