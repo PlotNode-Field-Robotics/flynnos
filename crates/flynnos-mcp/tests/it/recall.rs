@@ -442,38 +442,43 @@ fn a_timeline_is_a_day_in_order() {
 }
 
 /// FT-2023: the day view hides what the rest of recall hides: a comment on a
-/// person (RL-53) or on a mark gives no entry, whatever its shape.
+/// person (RL-53) or on a mark gives no entry, whatever its shape. A batched
+/// comment op refuses such a record; the one-comment door does not, so such
+/// comments can exist.
 #[test]
 fn regression_2023_a_timeline_shows_no_comment_of_a_person_or_mark() {
     let r = rig();
     let day = HomeZone::default().date(1_796_472_000_000);
     let quote = format!("Flynn {day} 09:00: \"synthetic words\"");
     let pe = r.create("person", json!({"full_name": "Synthetic Person"}));
-    r.write(json!({"op": "comment", "id": pe, "body": quote}));
-    let flynn = Principal::web_human("flynn", "portal:s-test-1");
-    for (ops, key) in [
-        (
-            json!([{"op": "create", "kind": "mark", "fields": {
-                "target": "gem:item-kind/bug", "style": "yellow", "quote": "synthetic"}}]),
-            "k-recall-mark-1",
-        ),
-        (
-            json!([{"op": "comment", "id": "MK-1", "body": quote}]),
-            "k-recall-mark-2",
-        ),
-    ] {
-        let done = r.core.tron.apply_inline(&flynn, &ops, key);
-        assert!(matches!(done, Ok(Done::Applied(_))), "{ops}");
-    }
+    r.ok(
+        "comment",
+        json!({"id": pe, "body": quote, "idempotency_key": "k-recall-person"}),
+    );
     let merged = r.core.call(
-        "apply",
-        json!({"ops": [{"op": "comment", "id": pe, "body": "merged in a synthetic change"}],
+        "comment",
+        json!({"id": pe, "body": "merged in a synthetic change",
             "idempotency_key": "k-recall-merged"})
         .as_object()
         .cloned(),
         &common::agent("periscope"),
     );
     assert!(!merged.is_error.unwrap_or(false), "{merged:?}");
+    // a mark is Flynn's to write, and so is a comment on it
+    let flynn = Principal::web_human("flynn", "portal:s-test-1");
+    let ops = json!([{"op": "create", "kind": "mark", "fields": {
+        "target": "gem:item-kind/bug", "style": "yellow", "quote": "synthetic"}}]);
+    let made = r.core.tron.apply_inline(&flynn, &ops, "k-recall-mark-1");
+    assert!(matches!(made, Ok(Done::Applied(_))), "{ops}");
+    let mark = r.core.tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .find(|i| i.kind == "mark")
+            .map(|i| i.id)
+            .unwrap()
+    });
+    let said = r.core.tron.comment(&flynn, mark, &quote, "k-recall-mark-2");
+    assert!(matches!(said, Ok(Done::Applied(_))));
     let out = r.recall(json!({"query": "day", "intent": "timeline", "until": day}));
     assert_eq!(out["counts"], json!({}), "{out}");
     assert_eq!(out["entries"], json!([]), "{out}");
