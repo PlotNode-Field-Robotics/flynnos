@@ -295,3 +295,15 @@ test('an asset is linked to another asset and to a device', async ({ page }) => 
     { op: 'link', from: 'AS-1', type: 'relates', to: 'DV-1' },
   ]);
 });
+
+test('a move to a new place is said once done, and cannot be sent twice', async ({ page }) => {
+  const { panel } = await openAsset(page);
+  const sent = await commands(page);
+  const form = panel.getByRole('form', { name: 'Move to' });
+  await form.getByRole('combobox', { name: 'Move to' }).selectOption('new');
+  await form.getByLabel('Name of the new place').fill('Synthetic shelf');
+  await form.getByRole('button', { name: 'Move' }).click();
+  await expect(form.getByRole('status')).toHaveText('Moved to Synthetic shelf');
+  await expect(form.getByRole('button', { name: 'Move' })).toBeDisabled();
+  expect(sent.filter((o) => o['kind'] === 'place')).toHaveLength(1);
+});
