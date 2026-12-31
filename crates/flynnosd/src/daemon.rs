@@ -15,9 +15,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-// Declared here, not in lib.rs: only the service uses it.
-#[path = "journal_files.rs"]
-mod journal_files;
+use crate::journal_files;
 
 /// Everything a component of the service can use. Components run on their own
 /// threads, stop when `shutdown` is requested, and are joined at exit.
