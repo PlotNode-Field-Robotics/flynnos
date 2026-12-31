@@ -5063,7 +5063,22 @@ impl<'a> Sim<'a> {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            if known.get("how").and_then(Value::as_str) != Some(how) {
+            let typed = known.get("how").and_then(Value::as_str);
+            if typed != Some(how) {
+                // the word is replaced before the rules look (TK-020), so
+                // say so here, as a close of an existing item does
+                if let Some(t) = typed.filter(|t| !self.owner && *t != "said") {
+                    self.warnings.push(Warning {
+                        path: path.to_owned(),
+                        code: "how_is_the_servers",
+                        message: format!(
+                            "this create and close writes known how said, not {t}: a caller only says so; FlynnOS writes ran and seen, and confirmed is Flynn's"
+                        ),
+                        score: None,
+                        rule: None,
+                        gem: None,
+                    });
+                }
                 known.insert("how".into(), Value::String(how.into()));
                 after.insert("known".into(), Value::Object(known));
                 self.store_new_fields(path, idx, after)?;
