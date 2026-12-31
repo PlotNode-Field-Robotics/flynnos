@@ -128,6 +128,7 @@ impl LinkRule {
         let inward = match name {
             "needs" => "needed by".to_owned(),
             "tracks" => "tracked by".to_owned(),
+            "follows" => "followed by".to_owned(),
             _ => format!("{name} (inward)"),
         };
         // the projects pack's rules: PJ-002 (stage to stage), PJ-003 (a step
@@ -136,6 +137,7 @@ impl LinkRule {
         let (hint_from, hint_to) = match name {
             "needs" => (vec![pre("ST")], vec![pre("ST")]),
             "tracks" => (vec![pre("SP")], vec![pre("FT"), pre("CDX"), pre("AS")]),
+            "follows" => (vec![pre("SU")], vec![pre("SU")]),
             _ => (Vec::new(), Vec::new()),
         };
         LinkRule {
@@ -483,6 +485,8 @@ mod tests {
         let mut t = LinkTable::standard();
         t.declare("tracks", false, "x");
         t.declare("needs", true, "x");
+        t.declare("follows", false, "x");
+        assert_eq!(t.get("follows").unwrap().phrase(true), "followed by");
         assert_eq!(t.get("tracks").unwrap().phrase(true), "tracked by");
         assert_eq!(t.get("needs").unwrap().phrase(true), "needed by");
     }

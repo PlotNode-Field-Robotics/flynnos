@@ -126,6 +126,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "plan and apply a JSON list of ops as the owner (local root only)",
     ),
     (
+        "owner backfill-status-links",
+        "owner backfill-status-links [apply]",
+        "count, or with apply make, the links old status updates are missing to what their text names (local root only)",
+    ),
+    (
         "owner confirm",
         "owner confirm ID [DIGEST|v:N]",
         "confirm a proposed rule, instruction or procedure as the owner (local root only); a procedure needs the digest from owner show",

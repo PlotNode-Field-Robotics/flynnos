@@ -2,7 +2,7 @@
 id: handoff
 kind: item-kind
 summary: A note from one session to the next saying what to do, what is settled, what is left and what must hold
-spec_hash: 3b25808835df32ab
+spec_hash: 15d9358459bacb91
 ---
 
 # handoff
@@ -23,8 +23,28 @@ A handoff (`CP-n`, the same counter as checkpoints) is a note from one session t
 | `cursor` | The marker to wake from, a whole number |
 | `card_hash` | The orientation card it was written under, up to 16 characters |
 | `receiver` | Required. Who it is for: `desk-a`, `code`, `next-chat` or `any`, up to 80 characters |
-| `state` | `open` (the default), `accepted` or `expired` |
+| `state` | `open` (the default), `accepted`, `expired`, `returned` or `closed` |
 | `accepted_by` | The session that took it, up to 48 characters. `accept_handoff` sets it. |
+| `item` | The ticket (`FT-n`) |
+| `role` | `pm`, `builder`, `reviewer` or `research`, up to 40 characters |
+| `model` | The model assigned, up to 80 characters |
+| `paths` | Files it will touch: up to 20 of at most 200 characters, each relative to the repository: an exact path or a folder with everything under it (see below) |
+| `devices` | Devices it will touch: up to 10 of at most 40 characters |
+| `parent` | The session that issued it, up to 48 characters |
+| `orders` | The issuer's orders: up to 5 texts of at most 200 characters |
+| `understood` | What the taker understood, up to 300 characters |
+| `result` | How it came out: `done`, `partial` or `none` |
+| `returned` | Each line of `remaining`, answered: up to 30 of `{n, met, how, ref, why}`. `n` is the line, counted from 1: no higher than the number of lines in `remaining`, and each line at most once. `why` is required when `met` is false. `how` is `said`, `ran`, `seen` or `confirmed`. |
+
+Every field after `accepted_by` makes a handoff a work order, and all of them are optional.
+
+A path is exact, or ends with the two stars that mean the whole folder. No other pattern is taken, and neither is an absolute path or `..`:
+
+```
+"paths":["src/lib.rs","src/recall/**"]
+```
+
+Writing one takes one call, with no plan, because creating it touches nothing else.
 
 ## Taking it
 

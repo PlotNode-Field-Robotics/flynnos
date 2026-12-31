@@ -2,7 +2,7 @@
 id: idea
 kind: item-kind
 summary: A thought saved in one line so it is not lost, to be explored, parked, or turned into real work
-spec_hash: 24bd9d4daa7c5add
+spec_hash: 0f180ceae094e0fc
 ---
 
 # idea
@@ -11,7 +11,9 @@ An idea (`FT-n`) is a thought saved before you know if it is worth doing. It cos
 
 ## Fields
 
-An idea has only the fields every ticket has, with one difference: its `body` holds at most 4,096 characters, where other kinds allow 65,536. Only `subject` (one line, at most 80 characters) is required. The others are `status`, `category`, `tags`, `priority`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. [task](../item-kind/task.md) explains each.
+An idea has only the fields every ticket has, with one difference: its `body` holds at most 4,096 characters, where other kinds allow 65,536. Only `subject` (one line, at most 80 characters) is required. The others are `status`, `category`, `tags`, `priority`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. [task](../item-kind/task.md) explains each.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 An idea cannot be the parent of other tickets. It can sit under an epic.
 

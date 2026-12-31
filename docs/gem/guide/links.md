@@ -7,7 +7,7 @@ spec_hash: 857a476ed89d49cf
 
 # links
 
-A link joins one record to another: `from`, a type, and `to`. Links are how FlynnOS knows that a stage waits for another stage, or that a step is done by a ticket. This page covers the two link types the Projects model adds, `needs` and `tracks`. Make any link with `link` and remove it with `unlink`, or use the shortcut ops named below.
+A link joins one record to another: `from`, a type, and `to`. Links are how FlynnOS knows that a stage waits for another stage, or that a step is done by a ticket. This page covers the two link types the Projects model adds, `needs` and `tracks`, and `follows`, which joins status updates. Make any link with `link` and remove it with `unlink`, or use the shortcut ops named below.
 
 ```
 {"op":"link","from":"ST-3","type":"needs","to":"ST-1"}
@@ -38,6 +38,11 @@ Add it with `track` and remove it with `untrack`, or use `link` and `unlink` wit
 ```
 {"op":"track","step":"SP-3","item":"FT-87"}
 ```
+
+### follows
+<!-- gem: link-type/follows | 4829308bc2280311 -->
+
+`follows` joins a status update to the one it comes after: `SU-7 follows SU-6`. From the far end it reads `followed by`. Saving a status update makes it from the words "Follows SU-n" in its text.
 
 ## See also
 
