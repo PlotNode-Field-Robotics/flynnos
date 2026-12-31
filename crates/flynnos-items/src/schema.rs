@@ -427,6 +427,12 @@ pub trait Schema: Send + Sync {
     fn reopen_statuses(&self, _kind: &KindSpec) -> Vec<String> {
         Vec::new()
     }
+    /// Warnings about an item as an `update` would leave it (`fields` are the
+    /// merged ones): a state that is allowed but likely not what was meant.
+    /// Default none.
+    fn update_warnings(&self, _kind: &KindSpec, _fields: &FieldMap, _path: &str) -> Vec<Warning> {
+        Vec::new()
+    }
     /// Warnings about tags a batch adds to an item of `kind`
     /// (`similar_tag`), judged against the tags already in `view` that
     /// items of the same model carry (FT-996). `added` are the new tags;

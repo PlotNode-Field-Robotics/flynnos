@@ -246,8 +246,32 @@ pub fn names_owner(w: &str) -> bool {
     (word.eq_ignore_ascii_case("owner") || word.eq_ignore_ascii_case("flynn")) && !joined
 }
 
+/// Is this an idea that was put off for now?
+fn is_parked_idea(it: &ItemState) -> bool {
+    it.kind == kinds::IDEA && status_of(it) == Some("parked")
+}
+
+/// Is the ticket put off to a later day or time (`start` not yet reached)?
+pub fn starts_later(it: &ItemState, today: i64, now: i64) -> bool {
+    text(it, "start")
+        .and_then(parse_when)
+        .is_some_and(|s| !has_begun(s, today, now))
+}
+
 /// The lane of a ticket (§11.1), `None` for a voided ticket or a non-ticket.
+/// It reads no clock, so it cannot see that a ticket was put off; where the
+/// time is known use [`lane_on`].
 pub fn lane_of(view: &View, it: &ItemState) -> Option<&'static str> {
+    lane(view, it, false)
+}
+
+/// The lane at a time: a ticket put off with a future `start` does not wait
+/// on the owner until then (FT-2022, the bell's "Not now").
+pub fn lane_on(view: &View, it: &ItemState, today: i64, now: i64) -> Option<&'static str> {
+    lane(view, it, starts_later(it, today, now))
+}
+
+fn lane(view: &View, it: &ItemState, put_off: bool) -> Option<&'static str> {
     if it.voided {
         return None;
     }
@@ -255,7 +279,11 @@ pub fn lane_of(view: &View, it: &ItemState) -> Option<&'static str> {
     if it.closed.is_some() || g.finished() {
         return Some("done");
     }
-    if waits_on_owner(it) || (it.kind == "question" && status_of(it) == Some("asked")) {
+    // a parked idea is put off (RL-23): its `waiting_on` says what would
+    // bring it back, not that he has something to do now (FT-2022)
+    let his = (waits_on_owner(it) && !is_parked_idea(it))
+        || (it.kind == "question" && status_of(it) == Some("asked"));
+    if his && !put_off {
         return Some("needs_flynn");
     }
     if !view.open_blockers(it.id).is_empty() || g == Group::Waiting {
@@ -344,7 +372,7 @@ pub fn computed(
         }
     }
     out.insert("group".into(), json!(g.as_str()));
-    out.insert("lane".into(), json!(lane_of(view, it)));
+    out.insert("lane".into(), json!(lane_on(view, it, today, now)));
     out.insert("ready".into(), json!(ready));
     out.insert("overdue".into(), json!(overdue));
     out.insert("due_soon".into(), json!(due_soon));

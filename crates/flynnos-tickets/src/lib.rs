@@ -313,6 +313,25 @@ pub fn tag_similarity(a: &str, b: &str) -> Option<f64> {
     (d <= 2 && d * 2 < n && n >= 4 && (d < 2 || n >= 10)).then(|| 1.0 - d as f64 / n as f64)
 }
 
+/// FT-2022: a parked idea whose `waiting_on` names the owner reads as if it
+/// waits on him, and it does not (`computed::lane_of`). Say so to the writer.
+fn parked_on_owner(kind: &KindSpec, fields: &FieldMap, path: &str) -> Option<Warning> {
+    let text = |f: &str| fields.get(f).and_then(Value::as_str);
+    if kind.name != IDEA
+        || text("status") != Some("parked")
+        || !text("waiting_on").is_some_and(computed::names_owner)
+    {
+        return None;
+    }
+    Some(Warning::new(
+        format!("{path}/waiting_on"),
+        "parked_not_waiting",
+        "a parked idea does not show as waiting on Flynn. Write what would bring it back \
+         (like \"later: after the roof\"); if you need something from him now, do not park it"
+            .to_string(),
+    ))
+}
+
 impl Schema for TicketSchema {
     fn name(&self) -> &str {
         "tickets/1"
@@ -390,7 +409,13 @@ impl Schema for TicketSchema {
             .and_then(Value::as_str)
             .map(str::to_owned)
     }
+    fn update_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
+        parked_on_owner(kind, fields, path).into_iter().collect()
+    }
     fn create_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
+        if let Some(w) = parked_on_owner(kind, fields, path) {
+            return vec![w];
+        }
         let wants = matches!(kind.name.as_str(), "build" | "epic");
         let has = fields
             .get("acceptance")
