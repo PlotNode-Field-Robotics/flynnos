@@ -87,8 +87,19 @@ where
         open_visible(&self.root, hex, vis)
     }
 
+    fn unattached_page(&self, hex: &str, page: u32, width: u32) -> PageAnswer {
+        match self.render(hex, page, width, unattached_download, is_pdf) {
+            Drawn::Page(p) => PageAnswer::Png {
+                png: p.png,
+                pages: p.pages,
+            },
+            Drawn::NotFound => PageAnswer::NotFound,
+            Drawn::Unavailable => PageAnswer::Unavailable,
+        }
+    }
+
     fn variant(&self, hex: &str, width: u32) -> VariantAnswer {
-        match self.render(hex, 1, width, has_variants) {
+        match self.render(hex, 1, width, visible_blob, has_variants) {
             Drawn::Page(page) => VariantAnswer::Png(page.png),
             Drawn::NotFound => VariantAnswer::NotFound,
             Drawn::Unavailable => VariantAnswer::Unavailable,
@@ -96,7 +107,7 @@ where
     }
 
     fn page(&self, hex: &str, page: u32, width: u32) -> PageAnswer {
-        match self.render(hex, page, width, is_pdf) {
+        match self.render(hex, page, width, visible_blob, is_pdf) {
             Drawn::Page(p) => PageAnswer::Png {
                 png: p.png,
                 pages: p.pages,
@@ -118,10 +129,17 @@ impl<S: disc::Store + Send + Sync + 'static> StoreBlob<S>
 where
     S::Error: std::fmt::Debug,
 {
-    /// Page `page` of a visible blob that passes `may`, drawn `width` wide by
-    /// the jailed preview worker (through its cache).
-    fn render(&self, hex: &str, page: u32, width: u32, may: fn(&VisibleBlob) -> bool) -> Drawn {
-        let Some(vis) = self.reader.read(|v, _| visible_blob(v, hex)) else {
+    /// Page `page` of a blob that `find` may serve and that passes `may`,
+    /// drawn `width` wide by the jailed preview worker (through its cache).
+    fn render(
+        &self,
+        hex: &str,
+        page: u32,
+        width: u32,
+        find: fn(&View, &str) -> Option<VisibleBlob>,
+        may: fn(&VisibleBlob) -> bool,
+    ) -> Drawn {
+        let Some(vis) = self.reader.read(|v, _| find(v, hex)) else {
             return Drawn::NotFound;
         };
         if vis.forgotten.is_some() || !may(&vis) {

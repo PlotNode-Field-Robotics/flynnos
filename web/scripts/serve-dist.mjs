@@ -99,6 +99,23 @@ const server = createServer((req, res) => {
     });
     return res.end('synthetic zip bytes');
   }
+  // One synthetic loose picture with exactly the headers the daemon sends for a
+  // loose file (flynnos-portal-api blob.rs, `stream`): e2e/loose-view.spec.ts
+  // shows that an <img> still draws it in each browser.
+  if (p === `/api/v1/owner/files/${'3'.repeat(64)}`) {
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': png.length,
+      'Content-Disposition': 'attachment; filename="photo.png"',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cache-Control': 'private, no-store',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Referrer-Policy': 'no-referrer',
+    });
+    return res.end(png);
+  }
   if (p.startsWith('/api/v1') || p === '/events') return json(res, 401, { error: 'sign_in_required' });
 
   // the approval page (Portal stage 11): every path under /approve is the
