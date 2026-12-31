@@ -21,13 +21,15 @@ Now answers "what is happening, and what is stuck" in one look, without asking a
 
 ## Said today
 
-What agents recorded you as saying today, newest first: the time, the ticket, the question, what you chose, whether that was what was advised, and your words.
+What agents recorded you as saying, newest first: the time, the ticket, the question, what you chose, whether that was what was advised, and your words.
 
 - **Yes, I said that** confirms one line. **Wrong** marks it disputed.
 - **Yes to all** confirms every unanswered line at once. It shows when there are two or more.
 - Being signed in is enough. There is no passkey prompt.
 - If there is no clear answer, tap again: it is saved once.
-- Only today's answers are listed, at most 100. Several questions answered in one round are one line, with one yes or wrong.
+- A line you have not answered stays until you do. A judged one stays for the rest of that day. At most 100 show at once.
+- An answer covered by a standing yes is listed too, with only **Wrong**.
+- Each answer is its own line.
 
 ## Example
 

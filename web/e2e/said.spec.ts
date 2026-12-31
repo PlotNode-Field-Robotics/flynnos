@@ -3,7 +3,6 @@ import { expect, openShell, test } from './fixtures';
 
 // "Said today" on the Now screen (/now), against a mocked /api/v1/said and
 // command route. All data is synthetic.
-// needs lane 3D: the /now screen, with <SaidToday /> mounted on it
 
 const row = (n: number, q: string, label = 'relayed') => ({
   comment: `cm-${n}`,
@@ -22,8 +21,7 @@ interface Command {
 }
 
 /** Serve two answers; a command relabels them. `fail` of the first sends get 500. */
-async function mock(page: Page, fail = 0) {
-  const rows = [row(8, 'Paint it grey?'), row(7, 'Keep the old light?')];
+async function mock(page: Page, fail = 0, rows = [row(8, 'Paint it grey?'), row(7, 'Keep the old light?')]) {
   const sent: Command[] = [];
   await page.route('**/api/v1/now', (route) =>
     route.fulfill({ json: { waiting_on_you: { count: 0, frees: 0, rows: [] }, rows: [], at_ms: 1 } }),
@@ -61,6 +59,17 @@ test('each answer shows its question, the choice and his words, newest first', a
   await expect(rows.nth(0)).toContainText('yes (as advised)');
   await expect(rows.nth(0)).toContainText('yes do that');
   await expect(rows.nth(1)).toContainText('Keep the old light?');
+});
+
+test('a standing answer can only be marked wrong, and an older one shows its date', async ({ page }) => {
+  await mock(page, 0, [row(9, 'Merge it?', 'standing'), { ...row(5, 'Keep the old light?'), said_at: '2026-03-07T08:05' }]);
+  await openShell(page, '/now');
+  const standing = page.locator('[data-said="cm-9"]');
+  await expect(standing).toContainText('Covered by a standing yes');
+  await expect(standing.getByRole('button')).toHaveCount(1);
+  await expect(standing.getByRole('button', { name: 'Wrong' })).toBeEnabled();
+  await expect(page.locator('[data-said="cm-5"]')).toContainText('03-07 08:05');
+  await expect(page.getByTestId('said-all')).toHaveCount(0);
 });
 
 test('one tap writes once', async ({ page }) => {
