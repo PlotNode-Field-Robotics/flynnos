@@ -738,7 +738,9 @@ pub fn start(
             .with_decisions(Arc::new(StoreDecisions::new(rt.tron.reader())))
             // the item page (stage 5): one item, read only
             .with_items(Arc::new(
-                StoreItem::new(rt.tron.reader()).with_code_folder(cfg.code_folder.clone()),
+                StoreItem::new(rt.tron.reader())
+                    .with_code_folder(cfg.code_folder.clone())
+                    .with_blob_dir(rt.dirs.data.join("blobs")),
             ))
             // attached files (stage 8): only what the item page may show
             .with_blobs(Arc::new(

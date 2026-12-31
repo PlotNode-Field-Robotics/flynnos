@@ -1377,3 +1377,108 @@ fn a_part_added_after_the_passkey_was_checked_is_refused_by_the_apply_itself() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
     assert_eq!(pinned(&t, &id), Value::Null);
 }
+
+/// A rule an agent proposes; its id.
+fn proposed_rule(t: &Rig, code: &str) -> String {
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let ops = json!([{"op":"create","kind":"rule","fields":{"code":code,"group":"S",
+        "text":format!("Synthetic text of {code}."),"strength":"guideline","scope":"all",
+        "decisions":["F-069.3"]}}]);
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, &format!("k-rule-{code}")).unwrap();
+    tron.reader().read(|v, _| {
+        v.items
+            .values()
+            .filter(|i| i.kind == "rule")
+            .map(|i| flynnos_items::ids::display(i.id))
+            .next_back()
+            .unwrap()
+    })
+}
+
+fn rule_state(t: &Rig, id: &str) -> (String, bool, u32) {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    t.cmds.core.tron.reader().read(|v, _| {
+        let it = &v.items[&n];
+        let state = it.fields.get("state").and_then(Value::as_str);
+        (
+            state.unwrap_or("proposed").to_string(),
+            it.voided,
+            it.version,
+        )
+    })
+}
+
+fn confirms(t: &Rig, ids: &[String]) -> Value {
+    Value::Array(
+        ids.iter()
+            .map(|id| {
+                let v = format!("v:{}", rule_state(t, id).2);
+                json!({"op":"confirm","id":id,"expected_version":v})
+            })
+            .collect(),
+    )
+}
+
+/// FT-483: three proposed rules on one passkey check; a person cannot confirm
+/// them, and one that changed refuses all three.
+#[test]
+fn a_fresh_passkey_confirms_three_proposed_rules_at_the_versions_shown() {
+    let mut t = rig();
+    let ids: Vec<String> = ["RULE-Z-01", "RULE-Z-02", "RULE-Z-03"]
+        .iter()
+        .map(|c| proposed_rule(&t, c))
+        .collect();
+    let ops = confirms(&t, &ids);
+    let human = t.cmds.run_as(
+        "flynn",
+        &format!("portal:{}", t.me.session_id()),
+        t.env(ops.clone()),
+    );
+    assert_ne!(human.status, StatusCode::OK, "{}", human.body);
+
+    let mut stale = ops.clone();
+    stale[2]["expected_version"] = json!("v:9");
+    let r = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(stale))
+        .err()
+        .expect("refused");
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    assert!(ids.iter().all(|id| rule_state(&t, id).0 == "proposed"));
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-own-rules-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    for id in &ids {
+        assert_ne!(rule_state(&t, id).0, "proposed", "{id}");
+    }
+}
+
+/// FT-483: Reject voids a proposal, and only a proposal.
+#[test]
+fn a_fresh_passkey_rejects_a_proposed_rule_and_not_a_confirmed_one() {
+    let mut t = rig();
+    let id = proposed_rule(&t, "RULE-Z-04");
+    let reject = |t: &Rig| {
+        let v = format!("v:{}", rule_state(t, &id).2);
+        json!([{"op":"void","id":id,"expected_version":v}])
+    };
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(reject(&t)))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    let r = t.apply(&proof, &plan_id, "k-own-reject-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(rule_state(&t, &id).1, "voided");
+    let again = t.cmds.owner_plan(&t.stamp(), &t.cred(), t.env(reject(&t)));
+    assert!(again.is_err(), "nothing left to reject");
+}

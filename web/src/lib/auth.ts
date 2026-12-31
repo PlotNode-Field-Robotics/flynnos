@@ -63,9 +63,9 @@ export class PlanDiffers extends Error {}
  * stop it. Answers what the
  * apply answered.
  */
-export async function asOwner<R = unknown>(op: Record<string, unknown>, reason: string, shown?: string[], recheck?: (plan: object) => Promise<void>): Promise<R> {
+export async function asOwner<R = unknown>(op: Record<string, unknown> | Record<string, unknown>[], reason: string, shown?: string[], recheck?: (plan: object) => Promise<void>): Promise<R> {
   needPasskeys();
-  const env: CommandEnvelope = { v: 1, mode: 'plan', ops: [op], idempotency_key: newKey(), reason };
+  const env: CommandEnvelope = { v: 1, mode: 'plan', ops: Array.isArray(op) ? op : [op], idempotency_key: newKey(), reason };
   const p = await postJson<{ plan_id: string; preview?: { op?: string; id?: string }[]; step_up: RequestOptionsReply }>('/owner/begin', env);
   if (shown) {
     // one row per item; an op on several items also has a summary row first (op `bulk`, no id)

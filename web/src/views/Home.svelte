@@ -11,6 +11,7 @@
   import { devicesSummary, getDevices, type DevicesResponse } from '../lib/devices';
   import { ago, greeting } from '../lib/greeting';
   import Line from '../lib/Line.svelte';
+  import RulesWaiting from '../lib/RulesWaiting.svelte';
   import { getDigest, getHealth, markCaughtUp, type LookBack } from '../lib/home';
   import { hrefFor, itemHref, keepInStep, keptInStep, linkClick, openItem } from '../lib/router.svelte';
   import { buildId, status } from '../lib/status.svelte';
@@ -248,6 +249,10 @@
 
     <!-- The widgets (FT-54): only the ones turned on, real values only -->
     <Tiles {health} {healthFailed} />
+
+    {#if digest?.proposals}
+      <RulesWaiting proposals={digest.proposals} ondone={loadDigest} />
+    {/if}
 
     <section aria-labelledby="h-digest" class="block">
       <h2 id="h-digest">Since you last looked</h2>

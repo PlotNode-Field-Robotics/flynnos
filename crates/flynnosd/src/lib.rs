@@ -49,6 +49,7 @@ pub mod portal_item;
 pub mod portal_loops;
 pub mod portal_marks;
 pub mod portal_notes;
+mod portal_proposal;
 pub mod portal_registry;
 pub mod portal_review;
 pub mod portal_show;

@@ -241,6 +241,8 @@ export interface LoopRow {
 
 /** GET /api/v1/home/digest */
 export interface DigestResponse {
+  /** Proposed rules and procedures waiting for his yes (FT-483). */
+  proposals?: import('./proposal').Proposals;
   /** Where the window came from: the saved mark, a look-back, or nowhere. */
   mode: 'mark' | 'since' | 'hours' | 'none';
   /** The ledger position now; send it back to mark caught up. */

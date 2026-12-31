@@ -2,6 +2,7 @@
 // match crates/flynnosd/src/portal_item.rs) and the plain words it shows.
 
 import { BUILD_HEADER, BUILD_ID, failure, getJson, postJson } from './api';
+import type { Proposal } from './proposal';
 
 /** Who made a change, and from what kind of source (F-065.2). */
 export type Prov = 'flynn' | 'agent' | 'outside';
@@ -254,6 +255,8 @@ export interface AssetView {
 
 /** GET /api/v1/items/{id} */
 export interface ItemResponse {
+  /** A proposed rule or procedure, as it is read before a yes (FT-483). */
+  proposal?: Proposal;
   id: string;
   kind: string;
   v: string;

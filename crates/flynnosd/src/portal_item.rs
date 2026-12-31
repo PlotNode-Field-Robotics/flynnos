@@ -141,6 +141,8 @@ where
     reader: ItemReader<S>,
     /// The `[portal] code_folder`; with none, no answer has a `code_link`.
     code_folder: Option<String>,
+    /// The stored files, for a proposed procedure's text (FT-483).
+    blobs: Option<std::path::PathBuf>,
 }
 
 impl<S: disc::Store> StoreItem<S>
@@ -151,7 +153,14 @@ where
         StoreItem {
             reader,
             code_folder: None,
+            blobs: None,
         }
+    }
+
+    /// Read a proposed procedure's files from `dir`.
+    pub fn with_blob_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.blobs = Some(dir);
+        self
     }
 
     /// Add a `code_link` (FT-196) to every answer, opening Claude Code in `folder`.
@@ -170,7 +179,14 @@ where
         let Ok(n) = parse_id(&*schema, id) else {
             return ItemAnswer::NotFound;
         };
-        let found = self.reader.read(|v, now| render(&*schema, v, n, now));
+        let found = self.reader.read(|v, now| {
+            let mut page = render(&*schema, v, n, now)?;
+            let proposal = crate::portal_proposal::of_item(v, &*schema, self.blobs.as_deref(), n);
+            if let (Some(p), Some(o)) = (proposal, page.as_object_mut()) {
+                o.insert("proposal".into(), p);
+            }
+            Some(page)
+        });
         let Some(mut page) = found else {
             return ItemAnswer::NotFound;
         };
