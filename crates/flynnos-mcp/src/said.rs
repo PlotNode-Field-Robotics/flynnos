@@ -3,6 +3,7 @@
 //! written by `flynnos_tron::said`); this only reads it back.
 
 use flynnos_items::model::{Comment, View};
+use flynnos_tron::said::MAX_WORDS_CHARS;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -11,6 +12,27 @@ pub(crate) const REGISTRY: &str = "@said";
 const PAGE: usize = 50;
 /// Kept back from `max_bytes` for what stands around the rows.
 const AROUND: usize = 600;
+/// What ends words that were too long to show whole.
+const CUT: &str = " [cut]";
+
+/// His words for one row, and whether they were cut. A `relay_answer`'s are
+/// in the receipt; a plain comment's are the `span` of its body, never stored
+/// twice.
+fn words(said: &Value, body: &str) -> Option<(String, bool)> {
+    let all = match said["words"].as_str() {
+        Some(w) => w,
+        None => {
+            let at = |i: usize| usize::try_from(said["span"][i].as_u64()?).ok();
+            body.get(at(0)?..at(1)?)?
+        }
+    };
+    Some(if all.chars().count() <= MAX_WORDS_CHARS {
+        (all.to_owned(), false)
+    } else {
+        let kept: String = all.chars().take(MAX_WORDS_CHARS - CUT.len()).collect();
+        (kept + CUT, true)
+    })
+}
 
 /// The entry of receipt list `key` for the comment at place `at`.
 fn entry<'a>(blob: &'a Value, key: &str, at: u64) -> Option<&'a Value> {
@@ -35,6 +57,8 @@ fn question(q: &Value, said: &Value) -> Value {
 
 /// Every comment that keeps his words and sits on a live item, oldest first.
 fn kept(v: &View) -> Vec<(&Comment, &Value, u64)> {
+    // walks every comment on each call; once journal blobs are kept as text,
+    // `j.blob` here must go through `JournalRec`'s blob accessor
     let mut all: Vec<&Comment> = v
         .comments
         .values()
@@ -84,9 +108,15 @@ pub(crate) fn read(
     let mut last = 0;
     for &&(c, blob, at) in older.iter().rev().take(PAGE) {
         let said = entry(blob, "said", at)?;
+        let Some((words, cut)) = words(said, &c.body) else {
+            continue;
+        };
         let mut row = json!({"comment": format!("cm-{}", c.no), "item": name(c.item),
-            "label": said["label"], "said_at": said["said_at"], "words": said["words"],
-            "recorded": local(c.meta.t), "by": c.meta.agent});
+            "label": said["label"], "said_at": said["said_at"], "words": words,
+            "recorded": local(c.meta.t), "by": c.meta.agent, "session": c.meta.session});
+        if cut {
+            row["cut"] = json!(true);
+        }
         if let Some(qs) = entry(blob, "ask", at).and_then(|a| a["qs"].as_array()) {
             row["qs"] = qs.iter().map(|q| question(q, said)).collect();
         }

@@ -11,7 +11,7 @@ The comments that keep his own words, newest first. Read it to find what he answ
 
 ## What comes back
 
-`get {"ids":["@said"]}` gives `count` (all of them), `shown` and `said`, a list of rows. Each row has `comment`, `item` (the ticket), `label` (`relayed`: an agent typed it), `said_at` (his home clock), `words`, `recorded` (when it was written) and `by` (the agent).
+`get {"ids":["@said"]}` gives `count` (all of them), `shown` and `said`, a list of rows. Each row has `comment`, `item` (the ticket), `label` (`relayed`: an agent typed it), `said_at` (his home clock), `words`, `recorded` (when it was written), `by` (the agent) and `session`. `words` over 400 characters end in `[cut]` and the row has `cut`: true; the comment itself holds them all.
 
 A row made by [relay_answer](../plan-op/relay_answer.md) also has `qs`: for each question `n`, `q`, `rec`, and where he answered it `choice` and `followed` (did he choose what was recommended; `null` when nothing was). A row made from a plain `Flynn <date> <time>: "..."` comment has no `qs`.
 
