@@ -22,6 +22,7 @@ const q = new URLSearchParams(location.search); const view = q.get('view') || 'o
 const made = await (await fetch('../../../dashboards/values.example.json')).json();
 const dash = JSON.parse((await (await fetch('../../../dashboards/flynnos.json')).text()).replace(/@([A-Z][A-Z0-9_]*)@/g, (m, k) => made[k] ?? m));
 await import('../flynnos-cards.js');
+const outside = new Set((await (await fetch('../../../dashboards/outside-cards.json')).json()).map((n) => `custom:${made.HOUSE}-${n}`));
 const V = dash.views.find((v) => v.path === view);
 document.getElementById('bar').innerHTML = '<b>FLYNNOS</b>' + dash.views.map((v) => `<span class="${v.path === view ? 'on' : ''}">${v.title.toUpperCase()}</span>`).join('');
 const S = states({ topo: q.has('topo'), down: q.has('down'), dis: q.has('dis'), red: q.has('red'), eg4gone: q.has('eg4gone'), wangone: q.has('wangone'), wanmissing: q.has('wanmissing'), fo: q.get('fo') || '' });
@@ -42,7 +43,7 @@ for (const s of V.sections) {
   const el = document.createElement('div'); el.className = 'sec'; el.style.gridColumn = `span ${s.column_span || 1}`;
   for (const c of s.cards) {
     // the house's own cards come from outside this repository: draw a stand-in with the card's name
-    if (c.type.startsWith(`custom:${made.HOUSE}-`)) { const d = document.createElement('div'); d.textContent = c.type; el.appendChild(d); continue; }
+    if (outside.has(c.type)) { const d = document.createElement('div'); d.textContent = c.type; el.appendChild(d); continue; }
     const e = document.createElement(c.type.replace('custom:', '')); e.setConfig(c); e.hass = hass; el.appendChild(e); cards.push(e); }
   root.appendChild(el);
 }

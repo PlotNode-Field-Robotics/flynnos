@@ -18,10 +18,13 @@ sys.path.insert(0, folder)
 from fill import fill  # noqa: E402
 dash = json.loads(fill(open(dash_file).read(), json.load(open(os.path.join(folder, "values.example.json")))))
 # The house's own cards (custom:@HOUSE@-...) come from outside this repository,
-# so the testbench cannot render them and leaves them out.
+# so the testbench cannot render them and leaves out the ones named in
+# outside-cards.json. Any other unknown card still fails.
+house = json.load(open(os.path.join(folder, "values.example.json")))["HOUSE"]
+outside = {f"custom:{house}-{n}" for n in json.load(open(os.path.join(folder, "outside-cards.json")))}
 for view in dash["views"]:
     for section in view.get("sections", []):
-        section["cards"] = [c for c in section.get("cards", []) if not c.get("type", "").startswith("custom:house-")]
+        section["cards"] = [c for c in section.get("cards", []) if c.get("type") not in outside]
 os.makedirs(out, exist_ok=True)
 results = []
 # The url_path of the live dashboard on the owner's Home Assistant; the cards link into it.
