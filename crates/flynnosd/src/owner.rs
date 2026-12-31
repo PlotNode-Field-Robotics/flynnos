@@ -34,7 +34,8 @@ use flynnos_auth::portal_session::{LinkKind, OwnerPath, PortalError};
 use flynnos_items::ids::display;
 use flynnos_items::model::{ItemState, View};
 use flynnos_items::plan::{
-    MAX_LINKS, TEXT_LINK_KEY, TEXT_LINK_VALUE, missing_text_links, parse_id,
+    MAX_LINKS, MAX_TEXT_LINKS, TEXT_LINK_KEY, TEXT_LINK_VALUE, capped_text_links,
+    missing_text_links, parse_id,
 };
 use flynnos_items::schema::Schema;
 use flynnos_items::store::{OsRng, Rng};
@@ -265,7 +266,16 @@ fn respond(
     let mut backfill = None;
     if let Some(want) = req.get("backfill_links") {
         let schema = tron.reader().schema().clone();
-        let missing = tron.reader().read(|v, _| missing_text_links(&*schema, v));
+        let (missing, capped) = tron.reader().read(|v, _| {
+            (
+                missing_text_links(&*schema, v),
+                capped_text_links(&*schema, v),
+            )
+        });
+        let capped: Vec<Value> = capped
+            .into_iter()
+            .map(|(id, named)| json!({"id": display(id), "named": named}))
+            .collect();
         let items: BTreeSet<u64> = missing.iter().map(|m| m.0).collect();
         let ops: Vec<Value> = missing
             .iter()
@@ -278,12 +288,13 @@ fn respond(
         if want["apply"] != json!(true) || ops.is_empty() {
             return Ok(json!({
                 "ok": true, "linked": 0, "remaining": missing.len(), "items": items.len(),
+                "capped": capped,
             }));
         }
-        backfill = Some((Value::Array(ops), missing.len()));
+        backfill = Some((Value::Array(ops), missing.len(), capped));
     }
     let ops = match &backfill {
-        Some((ops, _)) => ops,
+        Some((ops, ..)) => ops,
         None => req
             .get("ops")
             .filter(|o| o.is_array())
@@ -345,7 +356,8 @@ fn respond(
                 "ok": true, "applied": a.ops, "created": created,
                 "warnings": a.warnings, "session": session,
             });
-            if let Some((batch, missing)) = &backfill {
+            if let Some((batch, missing, capped)) = &backfill {
+                reply["capped"] = json!(capped);
                 let linked = batch.as_array().map_or(0, Vec::len);
                 reply["linked"] = json!(linked);
                 reply["remaining"] = json!(missing.saturating_sub(linked));
@@ -881,6 +893,16 @@ fn backfill_status_links(socket: &Path, apply: bool) -> Result<u8, String> {
         }
         let linked = reply["linked"].as_u64().unwrap_or(0);
         let remaining = reply["remaining"].as_u64().unwrap_or(0);
+        // the same in every answer: said once, before anything else
+        if batch == 1 {
+            for c in reply["capped"].as_array().into_iter().flatten() {
+                println!(
+                    "{} names {} items; only the first {MAX_TEXT_LINKS} are linked",
+                    clean(c["id"].as_str().unwrap_or("?")),
+                    c["named"].as_u64().unwrap_or(0)
+                );
+            }
+        }
         if !apply {
             println!(
                 "{remaining} link(s) missing on {} item(s); nothing was written. To make them: sudo flynnosd owner backfill-status-links apply",

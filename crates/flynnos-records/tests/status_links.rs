@@ -5,7 +5,7 @@
 use disc_store_file::MemStore;
 use flynnos_items::ManualClock;
 use flynnos_items::ids::display;
-use flynnos_items::plan::{MAX_TEXT_LINKS, missing_text_links, parse_id};
+use flynnos_items::plan::{MAX_TEXT_LINKS, capped_text_links, missing_text_links, parse_id};
 use flynnos_items::store::CounterRng;
 use flynnos_tron::{Done, Plugins, Principal, Tron, TronConfig};
 use serde_json::{Value, json};
@@ -38,26 +38,36 @@ fn boot() -> Tron<MemStore> {
 struct Ledger {
     t: Tron<MemStore>,
     keys: u32,
+    /// the last write's receipt number
+    rc: u64,
 }
 
 impl Ledger {
     fn new() -> Self {
-        Ledger { t: boot(), keys: 0 }
+        Ledger {
+            t: boot(),
+            keys: 0,
+            rc: 0,
+        }
     }
 
     /// Plan and apply; the new ids, and the plan's warning codes.
     fn run(&mut self, ops: Value) -> (Vec<String>, Vec<&'static str>) {
+        self.run_as(&Principal::mcp("claude", "s1"), ops)
+    }
+
+    fn run_as(&mut self, who: &Principal, ops: Value) -> (Vec<String>, Vec<&'static str>) {
         self.keys += 1;
-        let who = Principal::mcp("claude", "s1");
         let p = self
             .t
-            .plan(&who, &ops, None)
+            .plan(who, &ops, None)
             .unwrap_or_else(|r| panic!("{:?}", r.problems));
         let warnings = p.planned.warnings.iter().map(|w| w.code).collect();
         let key = format!("k-status-links-{:04}", self.keys);
-        let Ok(Done::Applied(a)) = self.t.apply(&who, p.n, &key) else {
+        let Ok(Done::Applied(a)) = self.t.apply(who, p.n, &key) else {
             panic!("not applied");
         };
+        self.rc = a.committed.no;
         let ids = a.committed.created.iter().map(|c| display(c.0)).collect();
         (ids, warnings)
     }
@@ -80,9 +90,40 @@ impl Ledger {
         })
     }
 
-    fn edit(&mut self, id: &str, body: &str) {
+    fn ver(&self, id: &str) -> String {
         let n = self.id(id);
-        let v = format!("v:{}", self.t.reader().read(|v, _| v.items[&n].version));
+        format!("v:{}", self.t.reader().read(|v, _| v.items[&n].version))
+    }
+
+    fn undo(&mut self, rc: u64) {
+        self.run(json!([{"op":"undo","receipt":format!("rc-{rc}")}]));
+    }
+
+    fn void(&mut self, id: &str) {
+        let v = self.ver(id);
+        self.run(json!([{"op":"void","id":id,"expected_version":v}]));
+    }
+
+    /// The live link from `from` to `to`, as `LK-n`.
+    fn lk(&self, from: &str, to: &str) -> String {
+        let (n, to) = (self.id(from), to.to_owned());
+        self.t.reader().read(|v, _| {
+            let l = v.links_out(n).into_iter().find(|l| l.to.to_string() == to);
+            l.expect("a link").display()
+        })
+    }
+
+    fn dangling(&self) -> usize {
+        self.t.reader().read(|v, _| v.dangling().len())
+    }
+
+    fn missing(&self) -> Vec<(u64, &'static str, u64)> {
+        let schema = self.t.reader().schema().clone();
+        self.t.reader().read(|v, _| missing_text_links(&*schema, v))
+    }
+
+    fn edit(&mut self, id: &str, body: &str) {
+        let v = self.ver(id);
         self.run(json!([{"op":"update","id":id,"expected_version":v,"set":{"body":body}}]));
     }
 }
@@ -143,6 +184,9 @@ fn links_past_the_cap_are_left_out_with_a_warning() {
         .collect();
     let (_, warnings) = b.run(json!([status(&body.join(" "))]));
     assert!(warnings.contains(&"links_capped"), "{warnings:?}");
+    let schema = b.t.reader().schema().clone();
+    let capped = b.t.reader().read(|v, _| capped_text_links(&*schema, v));
+    assert_eq!(capped, [(b.id("SU-1"), MAX_TEXT_LINKS + 2)]);
     let links = b.links("SU-1");
     assert_eq!(links.len(), MAX_TEXT_LINKS);
     assert!(!links.contains(&format!("references FT-{}", MAX_TEXT_LINKS + 1)));
@@ -175,4 +219,78 @@ fn a_marked_link_needs_the_text_to_name_it() {
     assert_eq!(missing(&b), 0);
     b.edit("SU-1", "nothing named");
     assert!(b.links("SU-1").is_empty());
+}
+
+/// M1 of the FT-2023 review: the undo's own link op names the text as the
+/// undo has just put it back.
+#[test]
+fn an_edit_that_dropped_a_mention_can_be_undone() {
+    let mut b = Ledger::new();
+    b.run(tasks(1));
+    b.run(json!([status("seed")]));
+    b.run(json!([status("Follows SU-1. FT-1")]));
+    let both = ["follows SU-1", "references FT-1"];
+    assert_eq!(b.links("SU-2"), both);
+    b.edit("SU-2", "nothing");
+    assert!(b.links("SU-2").is_empty());
+    b.undo(b.rc);
+    assert_eq!(b.links("SU-2"), both);
+}
+
+#[test]
+fn an_edit_that_added_or_swapped_a_mention_can_be_undone() {
+    let mut b = Ledger::new();
+    b.run(tasks(2));
+    b.run(json!([status("FT-1")]));
+    for body in ["FT-1 FT-2", "FT-2"] {
+        b.edit("SU-1", body);
+        b.undo(b.rc);
+        assert_eq!(b.links("SU-1"), ["references FT-1"], "{body}");
+    }
+}
+
+#[test]
+fn a_void_of_either_end_leaves_no_dangling_text_link() {
+    let mut b = Ledger::new();
+    b.run(tasks(3));
+    b.run(json!([status("FT-1 FT-2")]));
+    b.void("FT-1");
+    assert_eq!(b.dangling(), 0);
+    // an edit while it is hidden keeps the link to what it still names
+    b.edit("SU-1", "FT-1, FT-2 and FT-3");
+    let all = ["references FT-1", "references FT-2", "references FT-3"];
+    assert_eq!(b.links("SU-1"), all);
+    b.void("SU-1");
+    assert_eq!(b.dangling(), 0);
+    b.undo(b.rc);
+    assert_eq!(b.links("SU-1"), all);
+}
+
+#[test]
+fn somebody_elses_mention_does_not_block_the_undo_of_a_create() {
+    let mut b = Ledger::new();
+    b.run(tasks(1));
+    let made = b.rc;
+    b.run_as(&Principal::mcp("helper", "s9"), json!([status("FT-1")]));
+    b.undo(made);
+    let n = b.id("FT-1");
+    assert!(b.t.reader().read(|v, _| v.items[&n].voided));
+    assert_eq!(b.dangling(), 0);
+}
+
+#[test]
+fn a_text_link_somebody_removed_stays_removed() {
+    let mut b = Ledger::new();
+    b.run(tasks(3));
+    b.run(json!([status("FT-1 FT-2")]));
+    let lk = b.lk("SU-1", "FT-1");
+    b.run(json!([{"op":"unlink","link":lk}]));
+    assert!(b.missing().is_empty(), "a backfill would bring it back");
+    b.edit("SU-1", "FT-1 FT-2 FT-3");
+    assert_eq!(b.links("SU-1"), ["references FT-2", "references FT-3"]);
+    assert!(b.missing().is_empty());
+    // taken out of the text and written again: asked for anew
+    b.edit("SU-1", "FT-2");
+    b.edit("SU-1", "FT-1 FT-2");
+    assert_eq!(b.links("SU-1"), ["references FT-1", "references FT-2"]);
 }

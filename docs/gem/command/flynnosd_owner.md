@@ -57,7 +57,7 @@ On success it prints `applied 2 op(s) as the owner (proof local-root); created: 
 
 Use: `flynnosd owner backfill-status-links [apply]`
 
-Links the status updates saved before FT-2023 to what their text names, the way saving one does now.
+Links the status updates saved before FT-2023 to what their text names, the way saving one does now. One update links at most 40 items: the command names each update whose text names more, and how many. A text link somebody removed with `unlink` is not counted and not made again.
 
 Changes: without `apply`, nothing; it prints how many links are missing. With `apply` it adds them, 100 at a time, with a line for each batch and a final count. The text of an update is never changed and a link that is there already is skipped, so if it stops part way, run it again.
 
