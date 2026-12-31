@@ -32,7 +32,7 @@ use flynnos_devices::health::{Board, Level, State};
 use flynnos_items::ids::display;
 use flynnos_items::model::{Event, FieldMap, ItemState, Meta, View};
 use flynnos_items::schema::{Schema, is_sensitive};
-use flynnos_mcp::waiting::{Marks, OWNER, in_lane, on_flynn};
+use flynnos_mcp::waiting::{Marks, OWNER, in_lane, on_flynn, standing_ask};
 use flynnos_portal_api::{BuildInfo, CaughtUpError, DigestQuery, HomeSource};
 use flynnos_tickets::computed::{group_of, names_owner};
 use flynnos_tickets::kinds::{self, Group, is_ticket, parent_code};
@@ -441,15 +441,9 @@ fn add_waiting_detail(v: &View, schema: &dyn Schema, marks: &Marks, row: &mut Va
     }
     if let Some(no) = v.released_for_flynn(n) {
         row["wait_no"] = json!(no);
-        let then = v
-            .claims
-            .get(&no)
-            .and_then(|c| c.ended.as_ref())
-            .and_then(|e| v.journal.get(&e.meta.rc))
-            .and_then(|j| j.blob.get("wake")?.get("then")?.as_str());
-        if let Some(then) = then {
+        if let Some(then) = standing_ask(v, n) {
             row["ask"] = json!(clip_words(
-                &flynnos_items::ids::scrub_person_ids(then),
+                &flynnos_items::ids::scrub_person_ids(&then),
                 MAX_TITLE
             ));
         }
@@ -551,14 +545,19 @@ fn needs_and_loops(v: &View, schema: &dyn Schema, marks: &Marks, now: i64) -> (V
                 .and_then(Value::as_str)
                 .is_none_or(|s| s == "open")
         })
-        .map(|(n, it)| {
+        .filter_map(|(n, it)| {
             let spec = schema.kind(&it.kind);
             let text = spec.and_then(|s| plain_str(s, it, "text")).unwrap_or("");
-            (
+            // a wake note is for the agent who picks the work up: the brief
+            // and the loops page keep it, Home leaves it out
+            if text.trim_start().starts_with("WAKE:") {
+                return None;
+            }
+            Some((
                 it.created.t,
                 *n,
                 json!({"id": display(*n), "text": clip_words(text, MAX_TITLE)}),
-            )
+            ))
         })
         .collect();
     loops.sort_by_key(|(t, n, _)| std::cmp::Reverse((*t, *n)));

@@ -607,6 +607,38 @@ pub(crate) fn typed_on_flynn(v: &View, item: u64) -> bool {
         && !answered(v, item, seq)
 }
 
+/// Does `item` wait on Flynn only through an open question that is on no
+/// list itself, because nobody asked it? Now says such a ticket waits on him.
+pub(crate) fn unasked_on_flynn(v: &View, item: u64) -> bool {
+    let Some(it) = v
+        .items
+        .get(&item)
+        .filter(|i| i.closed.is_none() && !i.voided)
+    else {
+        return false;
+    };
+    let open = open_asks(v, item);
+    let listed = |q: &u64| v.items.get(q).and_then(|q| lane_of(v, q)) == Some("needs_flynn");
+    if open.is_empty() || open.iter().any(|(q, _)| listed(q)) {
+        return false;
+    }
+    // a wait stated since (a release, a `WAKE:`) says otherwise
+    recorded(v, item, it, true).is_some_and(|s| {
+        s.wake.on == On::Flynn
+            && s.wake.then.is_empty()
+            && item_id(&s.wake.reff).is_some_and(|r| open.iter().any(|(q, _)| *q == r))
+    })
+}
+
+/// What the last release asked him to do, while that ask still stands: not
+/// once he has answered, or the ticket's wait was written again.
+pub fn standing_ask(v: &View, item: u64) -> Option<String> {
+    v.released_for_flynn(item)?;
+    let it = v.items.get(&item)?;
+    let Stated { wake, seq, .. } = recorded(v, item, it, false)?;
+    (wake.on == On::Flynn && !wake.then.is_empty() && !answered(v, item, seq)).then_some(wake.then)
+}
+
 /// The ticket's wait, its state and since when (ms). `None`: no wait.
 ///
 /// The newer of the typed or `WAKE:` wait of its last release and a `WAKE:`

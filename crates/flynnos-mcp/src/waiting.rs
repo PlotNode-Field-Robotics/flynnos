@@ -2,14 +2,16 @@
 //! `needs_flynn`, the bell and Home Assistant's count (FT-2022).
 //!
 //! A ticket waits when it is in the tickets' `needs_flynn` lane, or was
-//! released with a typed wait on him (3A) that the lane does not show. An item
+//! released with a typed wait on him (3A) that the lane does not show, or is
+//! blocked by a question nobody asked. An item
 //! of another kind waits when it names him or was released so. "Not now" (a
 //! later `start`) and a parked idea are not waits.
 //!
 //! A notice he cleared still waits: only the bell and the notifications page
 //! leave it out ([`Marks`]).
 
-use crate::wait::typed_on_flynn;
+pub use crate::wait::standing_ask;
+use crate::wait::{typed_on_flynn, unasked_on_flynn};
 use flynnos_items::ids::display;
 use flynnos_items::model::{HIDDEN_KINDS, ItemState, View};
 use flynnos_items::schema::{Schema, is_sensitive};
@@ -78,8 +80,8 @@ fn waits(v: &View, schema: &dyn Schema, it: &ItemState, now: i64) -> bool {
         return waits_on_owner(it) || typed_on_flynn(v, it.id);
     }
     in_lane(v, schema, it, now)
-        || (typed_on_flynn(v, it.id) && {
-            // the lane's own rules (put off, parked) for a typed wait too
+        || ((typed_on_flynn(v, it.id) || unasked_on_flynn(v, it.id)) && {
+            // the lane's own rules (put off, parked) for these too
             let mut as_if = it.clone();
             as_if.fields.insert("waiting_on".into(), json!("owner"));
             in_lane(v, schema, &as_if, now)

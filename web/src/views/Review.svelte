@@ -218,11 +218,11 @@
   {:else if !card}
     <Empty
       title="Nothing to review"
-      why="No unconfirmed assets, AI guesses or proposals are waiting. When an agent suggests something, it shows up here."
+      why="There are no unconfirmed assets, AI guesses or proposals. When an agent suggests something, it shows up here."
     />
   {:else}
     <p class="count" data-count={waiting}>
-      {waiting} waiting{askedCount ? `, ${askedCount} asked and waiting for an answer` : ''}
+      {waiting} not confirmed yet{askedCount ? `, ${askedCount} asked and waiting for an answer` : ''}
     </p>
 
     <!-- The pointer handlers are the swipe. They are an extra: the three buttons

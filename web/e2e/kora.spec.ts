@@ -163,6 +163,7 @@ test('an alert is marked with one tap or the keyboard, and undone', async ({ pag
   await expect(mine.getByRole('button', { name: 'Wrong' })).toHaveAttribute('aria-pressed', 'false');
   await expect(mine.getByRole('button', { name: 'Undo' })).toHaveCount(0);
   await expect(page.getByTestId('problems').getByRole('button', { name: 'Right' })).toHaveCount(0);
+  await expect(page.getByTestId('no-marks')).toHaveText('Mark it under "For you to check", above.');
   await mine.getByRole('button', { name: 'Right' }).focus();
   await page.keyboard.press('Enter');
   await expect(mine.getByRole('button', { name: 'Right' })).toHaveAttribute('aria-pressed', 'true');
@@ -198,7 +199,7 @@ test('each mark row is inside its problem, says which alert, and one for you is 
   const at = new Date('2030-01-02T03:04:00').getTime();
   const row = (id: string, issue: string, time_ms = at) => ({ id, device: 'DV-1', issue, time_ms, incident: 'sinc-1' });
   const said = 'Warn mode: Kora would have opened a ticket: Kora: DV-1: 5 updates pending';
-  const rows = [row('wh-1', said), row('wh-2', said, at + 3_600_000), row('wh-3', 'Disk nearly full'), row('wh-4', 'Marked above')];
+  const rows = [row('wh-1', said), row('wh-2', said, at + 3_600_000), row('wh-3', '5 updates pending'), row('wh-4', 'Marked above')];
   await openShell(page, '/more');
   await mockKora(page, []);
   await page.route('**/api/v1/kora/would-haves**', (r) => r.fulfill({ json: { would_haves: [...rows, rows[2]] } }));
@@ -209,9 +210,10 @@ test('each mark row is inside its problem, says which alert, and one for you is 
   await expect(card).toHaveCount(1);
   const marks = card.getByTestId('problem-alert');
   await expect(marks).toHaveCount(3);
-  await expect(marks.nth(0)).toContainText('5 updates pending (');
+  await expect(marks.nth(0)).toContainText('Would open a ticket: 5 updates pending (');
   await expect(marks.nth(0)).not.toContainText('Warn mode');
-  await expect(marks.nth(2)).toContainText('Disk nearly full (');
+  // regression_2010_two_rows_told_apart: the report and the ticket of one problem
+  await expect(marks.nth(2)).toContainText('Would report: 5 updates pending (');
   expect(await marks.nth(0).locator('span').first().innerText()).not.toBe(await marks.nth(1).locator('span').first().innerText());
   await expect(marks.nth(1).getByRole('button', { name: 'Right' })).toBeVisible();
 });
@@ -224,6 +226,8 @@ test('a problem whose alerts are no longer kept shows no mark buttons', async ({
   await page.goto('/kora');
   await expect(page.getByTestId('problems').locator('li')).toHaveCount(1);
   await expect(page.getByTestId('problems').getByRole('button')).toHaveCount(0);
+  // regression_2010_no_buttons_says_why
+  await expect(page.getByTestId('no-marks')).toHaveText('Nothing to mark: Kora keeps no alert for this one.');
 });
 
 test('a day names the failed unit and says when each problem began', async ({ page }) => {

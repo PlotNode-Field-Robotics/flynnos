@@ -104,8 +104,8 @@ test('a card shows what the server said, as plain text', async ({ page }) => {
   await expect(page.locator('[data-card] b, [data-card] img, [data-card] script')).toHaveCount(0);
   await expect(page.getByText('a <script>x</script> note')).toBeVisible();
   await expect(page.getByText('Assessed 60% sure by desk-a: name matches, model unclear')).toBeVisible();
-  await expect(page.getByText('Not confirmed')).toBeVisible();
-  await expect(page.getByText('1 waiting')).toBeVisible();
+  await expect(page.getByText('Not confirmed', { exact: true })).toBeVisible();
+  await expect(page.getByText('1 not confirmed yet')).toBeVisible();
 });
 
 test('the buttons confirm and reject, send the version the card was read at, and move on', async ({ page }) => {
@@ -137,7 +137,7 @@ test('ask sends the question and keeps the card, last in line, marked asked', as
   await expect(title(page)).toHaveText('Synthetic device 2');
   expect(m.acts[0]).toEqual(expect.objectContaining({ id: 'AS-1', action: 'ask', question: 'Which model is it?' }));
   expect(m.acts[0]).not.toHaveProperty('expected_version');
-  await expect(page.getByText('2 waiting, 1 asked and waiting for an answer')).toBeVisible();
+  await expect(page.getByText('2 not confirmed yet, 1 asked and waiting for an answer')).toBeVisible();
   // decide the other, and the asked one comes round, labelled
   await page.locator('[data-action="review.confirm"]').click();
   await expect(title(page)).toHaveText('Synthetic device 1');

@@ -22,8 +22,10 @@ use flynnos_items::plan::Refused;
 use flynnos_items::schema::{KindSpec, is_sensitive};
 use flynnos_items::store::ItemReader;
 use flynnos_mcp::recall::mask_hidden_ids as mask;
+use flynnos_mcp::waiting::on_flynn;
 use flynnos_portal_api::{CommandReply, IndexPage, IndexQuery, IndexRow, ItemIndex, StatusCode};
 use flynnos_tickets::computed::lane_of;
+use flynnos_tickets::kinds::is_ticket;
 use flynnos_tickets::kinds::{CATEGORY_KIND, parent_code};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -388,9 +390,16 @@ pub(crate) fn blockers_of(v: &View, spec: &KindSpec, n: u64, it: &ItemState) -> 
     (named, other)
 }
 
+/// Say a ticket needs him when the one list does ([`on_flynn`]): a typed
+/// wait or an unasked question changes no lane.
+pub(crate) fn mark_waiting(row: &mut IndexRow, on: &BTreeSet<u64>, n: u64, it: &ItemState) {
+    row.needs_you |= !row.gone && is_ticket(&it.kind) && on.contains(&n);
+}
+
 /// What a delta after `since` must also bring though the item itself did not
 /// change: tickets whose lane may have moved because a `blocks` link into
-/// them was added or removed, or a blocker of theirs changed; and the codes
+/// them was added or removed, or a blocker of theirs changed; tickets claimed,
+/// released or commented on, which can start or end a wait on him; and the codes
 /// of category records that changed (their tickets' labels may have).
 /// Only the record's current code is known, so tickets still filed under a
 /// renamed code are not re-sent until the next full sync (rare; accepted).
@@ -400,6 +409,16 @@ fn touched_since(v: &View, since: u64) -> (BTreeSet<u64>, BTreeSet<String>) {
         let moved = rec.seq + 1 > since || rec.removed.as_ref().is_some_and(|r| r.seq + 1 > since);
         if moved && let Some(to) = flynnos_items::model::id_of_ref(&rec.to) {
             ids.insert(to);
+        }
+    }
+    for c in v.claims.values() {
+        if c.seq + 1 > since || c.ended.as_ref().is_some_and(|e| e.seq + 1 > since) {
+            ids.extend(c.items.keys());
+        }
+    }
+    for (id, talk) in &v.comments {
+        if talk.iter().any(|c| c.seq + 1 > since) {
+            ids.insert(*id);
         }
     }
     let mut codes = BTreeSet::new();
@@ -441,13 +460,14 @@ where
 
     fn page(&self, q: &IndexQuery) -> IndexPage {
         let schema = self.reader.schema().clone();
-        self.reader.read(|v, _| {
+        self.reader.read(|v, now| {
             let head = if v.any_entry { v.last_seq + 1 } else { 0 };
             let reset = q.since.is_some_and(|s| s > head);
             let since = if reset { None } else { q.since };
             let from = q.after.map_or(Bound::Unbounded, Bound::Excluded);
             let labels = Labels::of(v, &*schema);
             let (touched, relabeled) = since.map(|s| touched_since(v, s)).unwrap_or_default();
+            let on: BTreeSet<u64> = on_flynn(v, &*schema, now).into_iter().collect();
             let mut rows = Vec::new();
             let mut more = false;
             for (n, it) in v.items.range((from, Bound::Unbounded)) {
@@ -470,7 +490,9 @@ where
                     more = true;
                     break;
                 }
-                rows.push(row_in(v, schema.kind(&it.kind), &labels, *n, it));
+                let mut row = row_in(v, schema.kind(&it.kind), &labels, *n, it);
+                mark_waiting(&mut row, &on, *n, it);
+                rows.push(row);
             }
             IndexPage {
                 head,

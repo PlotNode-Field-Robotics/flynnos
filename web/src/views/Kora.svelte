@@ -70,6 +70,12 @@
       when,
     );
   };
+  // a card with no buttons says why
+  const noMarks = (i: Incident) => {
+    const own = alertsOf(i.id);
+    if (own.length === 0) return 'Nothing to mark: Kora keeps no alert for this one.';
+    return 'Mark it under "For you to check", above.';
+  };
   const since = (i: Incident) => `${ageWords(now - i.opened_ms)} ago`;
   const stopped = (i: Incident) => (i.snoozed_until ?? 0) > now;
   const when = (ms: number) =>
@@ -186,6 +192,8 @@
               <span>{r.label}</span>
               <KoraMarks row={r.row} reload={load} />
             </div>
+          {:else}
+            <span class="hint" data-testid="no-marks">{noMarks(i)}</span>
           {/each}
         </li>
       {/each}

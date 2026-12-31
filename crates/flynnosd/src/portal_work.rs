@@ -544,6 +544,144 @@ mod tests {
         assert_eq!(bell(&tron), Vec::<String>::new());
     }
 
+    /// A ticket held by a question nobody asked, with no release: Now said it
+    /// waits on him, and no list had it. The ticket list's rows say so too.
+    #[test]
+    fn regression_2010_an_unasked_question_and_a_typed_wait_need_him_everywhere() {
+        use flynnos_portal_api::{IndexQuery, ItemIndex};
+        let tron = real();
+        let agent = Principal::mcp("claude", "s1");
+        let c = run(
+            &tron,
+            &agent,
+            json!([
+                {"op":"create","kind":"task","fields":{"subject":"synthetic held","status":"todo"}},
+                {"op":"create","kind":"question","fields":{"subject":"synthetic never asked?"}},
+                {"op":"create","kind":"task","fields":{"subject":"synthetic typed","status":"todo"}}
+            ]),
+            "key-un-0001",
+        );
+        let id = |i: usize| display(c.created[i].0);
+        let index = crate::portal_find::StoreIndex::new(tron.reader());
+        let needs = |since| {
+            let page = index.page(&IndexQuery {
+                since,
+                after: None,
+                limit: 20,
+            });
+            let mut hit: Vec<String> = page
+                .rows
+                .iter()
+                .filter(|r| r.needs_you)
+                .map(|r| r.id.clone())
+                .collect();
+            hit.sort();
+            hit
+        };
+        run(
+            &tron,
+            &agent,
+            json!([{"op":"link","from":id(1),"to":id(0),"type":"blocks"}]),
+            "key-un-0002",
+        );
+        assert_eq!(bell(&tron), vec![id(0)]);
+        assert_eq!(needs(None), vec![id(0)]);
+
+        // a release changes no item: a later page must still bring the row
+        let head = index.head();
+        let core = Arc::new(Core::new(
+            Arc::clone(&tron),
+            flynnos_mcp::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: HomeZone::default(),
+            },
+        ));
+        let who = Ident::local(Some(Actor {
+            agent: "desk-z".into(),
+            session: "desk-z-s1".into(),
+        }));
+        let call = |tool: &str, args: Value| {
+            let r = core.call(tool, args.as_object().cloned(), &who);
+            assert!(!r.is_error.unwrap_or(false), "{tool}: {r:?}");
+            r.structured_content.clone().unwrap_or(Value::Null)
+        };
+        let held = call(
+            "claim",
+            json!({"ids":[id(2)],"idempotency_key":"key-un-0003"}),
+        );
+        call(
+            "release",
+            json!({"claim": held["data"]["claim"], "token": held["data"]["token"],
+                "disposition": "waiting",
+                "wake": {"on":"flynn","ref":"a synthetic pick","then":"pick one"},
+                "idempotency_key": "key-un-0004"}),
+        );
+        assert_eq!(needs(Some(head)), vec![id(2)]);
+
+        // clearing with what the page shows (version, comment, claim) holds
+        let flynn = Principal::web_human("flynn", "portal:s-test-1");
+        let digest = home(&tron);
+        let row = digest["needs_flynn"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(id(2)))
+            .unwrap()
+            .clone();
+        let clear = |claim: u64, key: &str| {
+            let (v, no) = (row["v"].clone(), id(2));
+            let mut op = json!({"op":"mark_seen","items":{},"comments":{},"claims":{}});
+            op["items"][&no] = v;
+            op["comments"][&no] = json!(0);
+            op["claims"][&no] = json!(claim);
+            tron.mark_seen_inline(&flynn, &json!([op]), key).unwrap();
+        };
+        let wait = row["wait_no"].as_u64().unwrap();
+        clear(wait - 1, "key-un-0005");
+        assert!(bell(&tron).contains(&id(2)), "an older release was seen");
+        clear(wait, "key-un-0006");
+        assert_eq!(bell(&tron), vec![id(0)]);
+
+        // answered, then handed to him again with no ask: the old one is gone
+        tron.apply_inline(
+            &flynn,
+            &json!([{"op":"comment","id":id(2),"body":"picked, synthetic"}]),
+            "key-un-0007",
+        )
+        .unwrap();
+        run(
+            &tron,
+            &agent,
+            json!([{"op":"update","id":id(2),"expected_version":row["v"],
+                    "set":{"status":"waiting","waiting_on":"owner"}}]),
+            "key-un-0008",
+        );
+        let digest = home(&tron);
+        let rows = digest["needs_flynn"]["rows"].as_array().unwrap();
+        let again = rows.iter().find(|r| r["id"] == json!(id(2))).unwrap();
+        assert!(again.get("ask").is_none(), "{again}");
+    }
+
+    #[test]
+    fn regression_2010_a_wake_note_is_not_on_homes_open_loops() {
+        let tron = real();
+        let agent = Principal::mcp("claude", "s1");
+        run(
+            &tron,
+            &agent,
+            json!([
+                {"op":"create","kind":"open_loop","fields":{"text":"WAKE: the synthetic part arrives -> fit it"}},
+                {"op":"create","kind":"open_loop","fields":{"text":"check the synthetic charger"}}
+            ]),
+            "key-loop-0001",
+        );
+        let loops = home(&tron)["open_loops"].clone();
+        assert_eq!(loops["total"], 1);
+        assert_eq!(loops["rows"][0]["text"], "check the synthetic charger");
+    }
+
     fn home(tron: &Arc<Tron<MemStore>>) -> Value {
         crate::portal_home::StoreHome::new(
             Arc::clone(tron),

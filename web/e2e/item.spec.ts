@@ -1131,3 +1131,11 @@ test('a hostile and very long comment stays words (FT-2010)', async ({ page }) =
   expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
   expect(state.commands.filter((c) => c.mode === 'apply').map((c) => c.ops)).toEqual([[{ op: 'comment', id: 'FT-1', body }]]);
 });
+
+test('regression_2010_up_watch_says_what_it_is: an item the up/down watch added says so', async ({ page }) => {
+  const state = newState({ signedIn: true });
+  (state.detail['FT-1'] as { provenance: unknown }).provenance = { by: 'up', prov: 'outside' };
+  await mockApi(page, state);
+  await page.goto('/i/FT-1');
+  await expect(page.getByTestId('item-prov')).toHaveText('Added by the up/down watch');
+});

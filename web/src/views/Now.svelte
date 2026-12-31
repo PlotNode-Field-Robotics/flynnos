@@ -76,10 +76,11 @@
   const rows = $derived(board ? [...board.rows].sort((a, b) => Number(!!b.red) - Number(!!a.red)) : []);
   const stuck = $derived(rows.filter((r) => r.red).length);
 
-  const who = (r: NowRow) => [r.role, r.model].filter(Boolean).join(' · ') || 'A session';
+  // nothing is said of a session that told us neither
+  const who = (r: NowRow) => [r.role, r.model].filter(Boolean).join(' · ');
 
   function meta(r: NowRow): string {
-    const bits = [who(r)];
+    const bits = who(r) ? [who(r)] : [];
     // on a stuck row that waits on nothing, the line above says what is known
     if (r.state && !(r.red && !r.wait)) bits.push(r.state);
     if (r.last_write_ms) bits.push(`last change ${age(r.last_write_ms)}`);
@@ -95,7 +96,7 @@
   </span>
   <span class="wait">{waitWords(r, now)}{r.wait?.since_ms ? `, since ${age(r.wait.since_ms)}` : ''}</span>
   {#if r.wait?.then}<span class="meta">Then: {r.wait.then}</span>{/if}
-  <span class="meta">{meta(r)}</span>
+  {#if meta(r)}<span class="meta">{meta(r)}</span>{/if}
 {/snippet}
 
 <div class="page">

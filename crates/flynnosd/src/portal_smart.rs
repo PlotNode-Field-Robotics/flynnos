@@ -21,14 +21,18 @@
 //! plugin set, so a bad edit fails CI; the service skips (and logs) a filter
 //! the running schema cannot parse instead of refusing to start.
 
+use crate::portal_find::mark_waiting;
 use crate::portal_find::{HIDDEN_KINDS, Labels, row_in};
 use flynnos_items::Schema;
 use flynnos_items::model::View;
 use flynnos_items::query::{State, Where};
 use flynnos_items::store::ItemReader;
+use flynnos_mcp::waiting::on_flynn;
 use flynnos_platform::HomeZone;
 use flynnos_portal_api::SmartSource;
+use flynnos_tickets::kinds::is_ticket;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// The filters shipped in the binary.
 pub const DATA: &str = include_str!("../data/smart_filters.json");
@@ -156,6 +160,8 @@ impl Def {
     }
 }
 
+const BLOCKED_ON_ME: &str = "blocked-on-me";
+
 /// The rows a filter selects at `now`, newest change first, and the count
 /// before the cut. Pure: the read model and the clock are arguments.
 fn run_def(
@@ -167,12 +173,17 @@ fn run_def(
 ) -> Result<(Vec<flynnos_portal_api::IndexRow>, usize), String> {
     let sel = def.selector(schema, now, zone)?;
     let since = def.updated_days.map(|d| now - d * DAY_MS);
+    // "Blocked on me" is the one list's tickets, not the lane's alone
+    let on: BTreeSet<u64> = on_flynn(v, schema, now).into_iter().collect();
+    let his = |it: &flynnos_items::model::ItemState| {
+        def.id == BLOCKED_ON_ME && is_ticket(&it.kind) && on.contains(&it.id)
+    };
     let mut hits: Vec<&flynnos_items::model::ItemState> = v
         .items
         .values()
         .filter(|it| !it.voided && !HIDDEN_KINDS.contains(&it.kind.as_str()))
         .filter(|it| since.is_none_or(|s| it.updated.t >= s))
-        .filter(|it| sel.matches_in(Some(schema), v, it, now))
+        .filter(|it| sel.matches_in(Some(schema), v, it, now) || his(it))
         .collect();
     hits.sort_by(|a, b| b.updated.t.cmp(&a.updated.t).then(a.id.cmp(&b.id)));
     let total = hits.len();
@@ -180,7 +191,11 @@ fn run_def(
     let rows = hits
         .into_iter()
         .take(MAX_ROWS)
-        .map(|it| row_in(v, schema.kind(&it.kind), &labels, it.id, it))
+        .map(|it| {
+            let mut row = row_in(v, schema.kind(&it.kind), &labels, it.id, it);
+            mark_waiting(&mut row, &on, it.id, it);
+            row
+        })
         .collect();
     Ok((rows, total))
 }

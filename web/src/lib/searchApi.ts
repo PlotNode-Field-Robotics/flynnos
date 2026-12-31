@@ -70,9 +70,15 @@ export function narrowFrom(query: string): Narrow {
   };
 }
 
-/** The address that keeps a narrowing across a reload. */
-export function narrowHref(path: string, n: Narrow): string {
+/** The words an address such as `/search?q=pump` asks for. */
+export function wordsFrom(query: string): string {
+  return (new URLSearchParams(query).get('q') ?? '').slice(0, MAX_SEARCH);
+}
+
+/** The address that keeps the words and the narrowing across a reload. */
+export function narrowHref(path: string, n: Narrow, words = ''): string {
   const q = new URLSearchParams();
+  if (words) q.set('q', words.slice(0, MAX_SEARCH));
   if (n.type) q.set('in', n.type);
   if (n.state) q.set('state', n.state);
   const s = q.toString();
@@ -94,6 +100,9 @@ export function searchServer(
   const st = state ? `&state=${state}` : '';
   return getJson<SearchAnswer>(`/search?q=${encodeURIComponent(q)}${t}${st}`, signal);
 }
+
+/** A title or heading as words: no backticks, and no colon before the one the row adds. */
+export const asWords = (s: string): string => s.replaceAll('`', '').replace(/[\s:]+$/, '');
 
 /** A snippet cut into plain and found pieces, to show without any HTML. */
 export function pieces(snippet: string, marks: [number, number][]): { text: string; mark: boolean }[] {

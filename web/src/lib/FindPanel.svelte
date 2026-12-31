@@ -5,15 +5,16 @@
   // commands) and as the Search screen (without). Nothing here invents a row:
   // every row is from the local index or the server's answer, and the footer
   // says how fresh the copy is.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { isPlace, reveal } from './anchor';
   import { isEnabled, actions, shortcutLabel, type ActionSpec } from './actions.svelte';
   import { ApiFailure, confirmed, postJson } from './api';
   import { keyFor, markUncertain, MAX_SUBJECT, maybeFiled, settle } from './captureKeys.svelte';
   import { day, parseQuery, searchItems } from './find';
-  import { itemHref, navigateHref, openItem } from './router.svelte';
+  import { itemHref, navigateHref, openItem, route } from './router.svelte';
   import { allItems, localIndex, openIndex, syncIndex, type IndexItem } from './localIndex.svelte';
   import {
+    asWords,
     groupLabel,
     MAX_SEARCH,
     narrowFrom,
@@ -24,6 +25,7 @@
     type Narrow,
     type SearchAnswer,
     type SearchHit,
+    wordsFrom,
   } from './searchApi';
 
   let {
@@ -37,7 +39,7 @@
     /** Called just before a command runs (the palette closes itself). */
     onrun?: () => void;
     inputLabel?: string;
-    /** Keep the chosen filters in the address, so a reload keeps them. */
+    /** Keep the words and the chosen filters in the address, so a link or a reload runs them. */
     keep?: boolean;
   } = $props();
 
@@ -65,8 +67,18 @@
   });
   function choose(next: Partial<Narrow>) {
     narrow = { ...narrow, ...next };
-    if (keep) history.replaceState(history.state, '', narrowHref(location.pathname, narrow));
+    if (keep) keepAddress();
   }
+
+  // replaced, never pushed: Back leaves the screen, not one letter
+  const keepAddress = () => history.replaceState(history.state, '', narrowHref(location.pathname, narrow, query));
+
+  // a link, a reload or a step to this screen: the box takes the address's words
+  $effect(() => {
+    void route.n;
+    void route.search;
+    if (keep) untrack(() => (query = wordsFrom(location.search)));
+  });
 
   // ---- the server's search ----
   let found = $state<{ key: string; answer: SearchAnswer } | null>(null);
@@ -274,6 +286,7 @@
     <input
       bind:this={input}
       bind:value={query}
+      oninput={() => keep && keepAddress()}
       type="search"
       placeholder={commands ? 'Find, capture, or > for commands' : 'Find an item'}
       autocomplete="off"
@@ -307,7 +320,7 @@
           <span class="chip">{card.kind}</span>
           {#if card.status}<span class="chip live">{card.status}</span>{/if}
         </div>
-        <h2>{card.title || card.id}</h2>
+        <h2>{asWords(card.title) || card.id}</h2>
         <dl>
           {#if day(card.updated)}
             <div><dt>Updated</dt><dd>{day(card.updated)}</dd></div>
@@ -331,7 +344,7 @@
             openItem(e, jump.id);
           }}>
             <span class="id mono">{jump.id}</span>
-            <span class="t">{jump.title || jump.id}</span>
+            <span class="t">{asWords(jump.title) || jump.id}</span>
             {#if jump.status}<span class="chip">{jump.status}</span>{/if}
           </a>
         </li>
@@ -347,7 +360,7 @@
               openItem(e, h.id);
             }}>
               <span class="id mono">{h.id}</span>
-              <span class="t">{h.title || h.id}</span>
+              <span class="t">{asWords(h.title) || h.id}</span>
               {#if h.status}<span class="chip">{h.status}</span>{/if}
             </a>
           </li>
@@ -379,12 +392,12 @@
               }}>
                 <span class="line">
                   {#if !h.href}<span class="id mono">{h.id}</span>{/if}
-                  <span class="t">{h.title || h.id}</span>
+                  <span class="t">{asWords(h.title) || h.id}</span>
                   {#if h.status}<span class="chip">{h.status}</span>{/if}
                   {#if h.unconfirmed}<span class="chip">unconfirmed</span>{/if}
                 </span>
                 {#if h.snippet}
-                  <span class="snippet">{#if h.where}<span class="where">{`${h.where}: `}</span>{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
+                  <span class="snippet">{#if h.where}<span class="where">{`${asWords(h.where)}: `}</span>{/if}{#each pieces(h.snippet, h.marks) as p, i (i)}{#if p.mark}<mark>{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
                 {/if}
               </a>
             </li>

@@ -47,7 +47,12 @@ test('regression_2022_rules_wait_on_him: Home, the bell and Now count the rules 
   const main = page.getByRole('main');
   await expect(main.getByRole('heading', { name: 'Waiting on you: 1' })).toBeVisible();
   await main.getByRole('link', { name: '3 rules wait for your yes' }).click();
-  await expect(page.getByRole('heading', { name: /Rules waiting for you/ })).toBeInViewport();
+  const heading = page.getByRole('heading', { name: /Rules waiting for you/ });
+  await expect(heading).toBeInViewport();
+  // regression_2010_rules_link_lands_on_the_heading: not under the sticky top bar
+  await expect
+    .poll(() => heading.evaluate((h) => h.getBoundingClientRect().top - document.querySelector('header')!.getBoundingClientRect().bottom))
+    .toBeGreaterThanOrEqual(0);
 
   await page.goto('/work');
   const waitingBlock = page.getByRole('region', { name: 'Waiting on Flynn' });
