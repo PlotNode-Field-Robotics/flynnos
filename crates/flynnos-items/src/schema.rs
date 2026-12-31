@@ -269,6 +269,13 @@ pub trait Schema: Send + Sync {
     fn create_warnings(&self, _kind: &KindSpec, _fields: &FieldMap, _path: &str) -> Vec<Warning> {
         Vec::new()
     }
+    /// The links an item of `kind` gets from its own fields, as `(type,
+    /// id as written)`, most wanted first: the planner makes those whose
+    /// item exists, at create, and keeps them in step when an update changes
+    /// the item (FT-2023). Default: none.
+    fn derived_links(&self, _kind: &KindSpec, _fields: &FieldMap) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
     /// Warnings for a created item judged against the live state (a meter
     /// reading lower than the last one: `meter_went_backwards`). Default
     /// none.
