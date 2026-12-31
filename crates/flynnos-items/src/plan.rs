@@ -1703,6 +1703,19 @@ impl<'a> Parser<'a> {
         } else {
             o
         };
+        // FT-336: `link` names its source `from` and `unlink` `id`: the ends
+        // form takes either word
+        let renamed;
+        let o = if name == "unlink" && !o.contains_key("id") && !o.contains_key("link") {
+            let mut m = o.clone();
+            if let Some(from) = m.remove("from") {
+                m.insert("id".into(), from);
+            }
+            renamed = m;
+            &renamed
+        } else {
+            o
+        };
         let op = match name {
             "capture" => {
                 self.captures.insert(path.to_owned());
@@ -2293,7 +2306,7 @@ impl<'a> Parser<'a> {
                                 Problem::new(
                                     format!("{path}/from"),
                                     "invalid_argument",
-                                    "an unlink names its source with id, not from (only link uses from)",
+                                    "id and from name the same end; send one of them",
                                 )
                                 .fix("{\"op\":\"unlink\",\"id\":\"FT-1\",\"expected_version\":\"v:1\",\"type\":\"blocks\",\"to\":\"FT-2\"} or by record {\"op\":\"unlink\",\"link\":\"LK-4\"}"),
                             );
@@ -5381,6 +5394,10 @@ impl<'a> Sim<'a> {
         if self.r.problems.len() > n0 {
             return;
         }
+        self.warnings.extend(
+            self.schema
+                .update_warnings(&ks, &merged, &format!("{path}/set")),
+        );
         // start after due, planned outside start..due: a warning (FT-964)
         if ["start", "planned", "due"]
             .iter()
@@ -8288,10 +8305,13 @@ mod tests {
         // FT-609: say which end each op names
         let p = one(json!({"op":"link","id":"FT-1","type":"blocks","to":"FT-2"}));
         assert!(p.message.contains("not id") && p.fix.is_some());
-        let p = one(
-            json!({"op":"unlink","from":"FT-1","expected_version":"v:1","type":"blocks","to":"FT-2"}),
-        );
-        assert!(p.message.contains("not from") && p.fix.is_some());
+        parse_ops(
+            &s,
+            &json!([{"op":"unlink","from":"FT-1","type":"blocks","to":"FT-2"}]),
+        )
+        .unwrap();
+        let p = one(json!({"op":"unlink","id":"FT-1","from":"FT-3","type":"blocks","to":"FT-2"}));
+        assert!(p.message.contains("same end") && p.fix.is_some());
         // FT-638: the unknown-op hint names the ops outside the parser too
         let p = one(json!({"op":"no_such_op"}));
         let fix = p.fix.unwrap();

@@ -1,7 +1,7 @@
 //! Who last changed an article's text, and whether anyone did after Flynn
 //! pinned it (FT-1878).
 //!
-//! The text is the fields (not the marks `pinned`, `favorite`, `reviewed`
+//! The text is the fields (not the marks `pinned`, `favorite`, `reviewed`, `cover`
 //! and `tags`) and, for a `words` article, its attached parts: attaching or
 //! detaching one moves neither the item's version nor its last editor.
 //!
@@ -14,7 +14,7 @@ use crate::util::{flag, text};
 use flynnos_items::model::{ATTACHMENT, Event, ItemState, View, id_of_ref};
 use serde_json::{Value, json};
 
-const MARKS: &[&str] = &["pinned", "favorite", "reviewed", "tags"];
+const MARKS: &[&str] = &["pinned", "favorite", "reviewed", "tags", "cover"];
 
 /// One change to the text.
 #[derive(Debug, Clone, PartialEq)]
