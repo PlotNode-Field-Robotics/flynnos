@@ -12,7 +12,8 @@
 #   same security headers as Caddy (read from deploy/caddy/Caddyfile.template).
 #   Any securitypolicyviolation fails the run (F-065.6, crash-class). Axe and
 #   screenshots are report-only (F-040).
-# - `audit`: npm audit and OSV over the lockfile, report only.
+# - audit: npm audit and OSV over the lockfile, the last two steps of `check`,
+#   report only.
 #
 # This workflow is called by ci.yml when web/** or deploy/caddy/** changes, so
 # `check` and `e2e` are part of the required `ci` check (RL-44: a CSP violation
@@ -95,6 +96,32 @@ jobs:
           path: web/dist
           if-no-files-found: error
           retention-days: 7
+
+      # npm audit and OSV over the lockfile, report only (FT-2013: was its own
+      # job). Last, so the build and its upload never depend on them.
+      - name: npm audit (report)
+        if: ${{ !cancelled() }}
+        continue-on-error: true # report only, never blocks (RL-37)
+        timeout-minutes: 4
+        run: |
+          {
+            echo "### npm audit"
+            echo
+            echo '```'
+            npm audit --package-lock-only 2>&1 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: OSV (report)
+        if: ${{ !cancelled() }}
+        continue-on-error: true # report only, never blocks (RL-37)
+        timeout-minutes: 4
+        run: |
+          {
+            echo "### OSV"
+            echo
+            node scripts/osv-report.mjs
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # One job per Playwright project, so they run side by side. Pull requests run
   # chromium-1440 and chromium-390; `full` (the merge queue, nightly and runs by
@@ -243,34 +270,3 @@ jobs:
           else
             gh issue create --repo "$repo" --title "$title" --label nightly --body "$body"
           fi
-
-  audit:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    continue-on-error: true # report only, never blocks (RL-37)
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-
-      - name: npm audit (report)
-        run: |
-          {
-            echo "### npm audit"
-            echo
-            echo '```'
-            npm audit --package-lock-only 2>&1 || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: OSV (report)
-        run: |
-          {
-            echo "### OSV"
-            echo
-            node scripts/osv-report.mjs
-          } >> "$GITHUB_STEP_SUMMARY"
