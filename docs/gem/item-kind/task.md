@@ -2,7 +2,7 @@
 id: task
 kind: item-kind
 summary: One job to do, the everyday ticket, with the fields every ticket has and seven statuses
-spec_hash: 6b52d5703588a2b3
+spec_hash: 703b655e0e42d97c
 ---
 
 # task
@@ -26,6 +26,7 @@ A task has only the fields every ticket has. Only `subject` is required.
 | `planned` | When you mean to do it. |
 | `due` | The hard deadline. Once it has passed, the task shows as overdue. |
 | `waiting_on` | What it waits for, up to 80 characters. Needed while the status is `waiting`. |
+| `known` | How the outcome is known: `{"how":"seen","ref":"..."}`. `how` is `said` (an agent says so), `ran` (FlynnOS ran a check), `seen` (somebody has seen it) or `confirmed` (Flynn says so). `ref` is optional, up to 200 characters. |
 
 ## Example
 
