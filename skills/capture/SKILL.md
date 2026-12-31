@@ -21,9 +21,9 @@ Everything Flynn says about FlynnOS is captured into FlynnOS in the same session
 | Work passed to another agent or session | a work order (`handoff`, `CP-n`) | see `checkpoint-and-handoff` |
 | You stop and are waiting | `release` with a typed wait | see `work-ticket` |
 | A thought, a possible feature, "what if" | `idea` (`FT-n`) | `{"op":"capture","subject":"..."}` through `apply`, no plan needed |
-| Work to be done (bug, task, chore) | a ticket with category, 2+ tags, priority, parent epic and a why-body (RL-25) |
+| Work to be done (bug, task, chore) | a ticket with category, 2+ tags, priority, parent epic and a why-body (RL-25) | `capture` with `kind`, or `create` |
 | A plan | one epic, its steps as lines in it; a step becomes a ticket only when work starts and it needs its own claim, blocker or owner (RL-98) | `create` |
-| Findings of an audit, review or sweep | one ticket per theme, each finding a checklist line; none for a finding fixed in the same push; urgent, safety, data-loss or needs-Flynn findings get their own (RL-97) | `create` | `capture` with `kind`, or `create` |
+| Findings of an audit, review or sweep | one ticket per theme, each finding a checklist line; none for a finding fixed in the same push; urgent, safety, data-loss or needs-Flynn findings get their own (RL-97) | `create` |
 | A note on an existing item | a comment | `comment`, never locked |
 | A problem with the FlynnOS MCP | one comment on that tool's standing ticket under FT-336, "MCP friction, standing: <tool>": what you did, what happened, what would fix it. Already there: add nothing. A new bug only when something is broken or loses data (RL-96) | `comment` |
 
