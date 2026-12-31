@@ -66,8 +66,6 @@
     narrow = { ...narrow, ...next };
     if (keep) history.replaceState(history.state, '', narrowHref(location.pathname, narrow));
   }
-  const card = $derived<IndexItem | null>(hits[0] ?? null);
-  const others = $derived(hits.slice(1));
 
   // ---- the server's search ----
   let found = $state<{ key: string; answer: SearchAnswer } | null>(null);
@@ -84,6 +82,8 @@
     void localIndex.version;
     return narrowed ? [] : searchItems(allItems(), parsed);
   });
+  const card = $derived<IndexItem | null>(hits[0] ?? null);
+  const others = $derived(hits.slice(1));
 
   $effect(() => {
     const q = ask;
