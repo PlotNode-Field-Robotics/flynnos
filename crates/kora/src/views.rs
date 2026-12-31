@@ -488,7 +488,10 @@ impl Kora {
                 limit: Some(5),
                 ..WouldHaveQuery::default()
             })),
-            id if ["inc-", "xinc-", "sinc-"].iter().any(|p| id.starts_with(p)) => {
+            // anything else is an incident id. Every id a list shows opens,
+            // whatever its prefix: inc-, rinc- (repeating errors), kinc-,
+            // uinc- and the rest (FT-336)
+            id => {
                 let g = lock(&self.inner);
                 // the id as listed, then `inc-<listed id>`, then the bare hash
                 // of a silence or cross incident (FT-1422)
@@ -503,7 +506,6 @@ impl Kora {
                 v["provenance"] = json!(PROVENANCE);
                 Some(v)
             }
-            _ => None,
         }
     }
 

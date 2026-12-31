@@ -637,6 +637,7 @@ impl Engine {
                 .map(|r| r.returned_ms.clone())
                 .unwrap_or_default(),
             unheard: Unheard::default(),
+            units: Default::default(),
         };
         if old.is_some() {
             rec.came_back(now_ms);

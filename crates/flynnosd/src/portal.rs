@@ -726,6 +726,10 @@ pub fn start(
             )))
             // the work overview (stage 6): one index over the ledger
             .with_work(Arc::new(StoreWork::new(rt.tron.reader())))
+            // the asset list (FT-2012)
+            .with_assets(Arc::new(crate::portal_assets::StoreAssets::new(
+                rt.tron.reader(),
+            )))
             // checkpoints and open loops per project (stage 6)
             .with_loops(Arc::new(crate::portal_loops::StoreLoops::new(
                 rt.tron.reader(),

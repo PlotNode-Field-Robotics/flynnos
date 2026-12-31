@@ -1111,6 +1111,16 @@ fn an_app_failing_for_31_hours_is_one_suggestion_across_a_restart_and_closes() {
         "it counts up: {before:?} {after:?}"
     );
     assert_eq!(open_with_prefix(&kora, "repeat:"), 1);
+    // FT-336: the id a list shows (`rinc-...`) opens with get @kora/<id>
+    let listed = kora
+        .with_real(|e| {
+            e.incidents()
+                .find(|r| r.fingerprint.starts_with("repeat:"))
+                .map(|r| r.id.clone())
+        })
+        .expect("listed");
+    let one = kora.mcp_view(&listed, T0 + 32 * HOUR).expect("opens");
+    assert_eq!(one["id"], serde_json::json!(listed));
 
     assert_eq!(after[0].0, before[0].0, "the words do not change");
 
@@ -1464,4 +1474,384 @@ fn a_clock_that_ran_ahead_once_does_not_block_later_samples() {
         next,
     );
     assert_eq!(open_with_prefix(&kora, SUPERVISOR_PREFIX), 0);
+}
+
+// ---- FT-2014: phone notices, through `phone_tick` and a made-up phone ----
+
+#[derive(Default)]
+struct Phone {
+    got: Mutex<Vec<serde_json::Value>>,
+    down: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl kora::phone::PhoneSink for Phone {
+    fn send(&self, service: &str, data: &serde_json::Value) -> Result<(), String> {
+        assert_eq!(service, "notify.mobile_app_test");
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("made-up outage".into());
+        }
+        self.got.lock().unwrap().push(data.clone());
+        Ok(())
+    }
+}
+
+impl Phone {
+    fn titles(&self) -> Vec<String> {
+        let got = self.got.lock().unwrap();
+        got.iter()
+            .map(|n| n["title"].as_str().unwrap().to_string())
+            .collect()
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn phone_on(c: &mut KoraConfig) {
+    c.phone = true;
+    c.phone_service = Some("notify.mobile_app_test".into());
+}
+
+/// A day boundary after `T0`, so local hours are easy to say.
+const MIDNIGHT: i64 = (T0 / DAY + 1) * DAY;
+
+fn alerted(kora: &Kora) -> Vec<Option<i64>> {
+    kora.with_real(|e| e.incidents().map(|r| r.alerted_ms).collect())
+}
+
+fn disk_trouble(kora: &Kora, at: i64) {
+    let k = enrol(kora, "DV-4", at);
+    send(
+        kora,
+        &k,
+        "DV-4",
+        vec![disk_error("DV-4", Severity::Error, at)],
+        at,
+    );
+}
+
+#[test]
+fn with_the_phone_off_nothing_is_sent() {
+    let t = Tmp::new("phoneoff");
+    let kora = open(t.path(), |_| {}, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    assert_eq!(phone.calls(), 0);
+    assert_eq!(alerted(&kora), [None]);
+}
+
+#[test]
+fn a_notice_taken_is_marked_and_not_sent_again_after_a_restart() {
+    let t = Tmp::new("phonerestart");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    assert_eq!(phone.titles(), ["bench: disk trouble"]);
+    assert_eq!(alerted(&kora), [Some(noon)]);
+    drop(kora);
+    let kora = open(t.path(), phone_on, noon + MIN);
+    kora.phone_tick(noon + 2 * MIN, &phone);
+    assert_eq!(phone.calls(), 1);
+}
+
+#[test]
+fn an_unconfirmed_send_marks_nothing_and_is_tried_again_later() {
+    let t = Tmp::new("phonefail");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let phone = Phone::default();
+    phone.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    kora.phone_tick(noon, &phone);
+    assert_eq!((phone.calls(), alerted(&kora)), (1, vec![None]));
+    kora.phone_tick(noon + MIN, &phone);
+    assert_eq!(phone.calls(), 1, "waits before the next try");
+    phone
+        .down
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    kora.phone_tick(noon + 5 * MIN, &phone);
+    assert_eq!(phone.titles(), ["bench: disk trouble"]);
+    assert_eq!(alerted(&kora), [Some(noon + 5 * MIN)]);
+}
+
+#[test]
+fn quiet_hours_follow_the_clock_when_it_changes_for_summer() {
+    let t = Tmp::new("phonedst");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    // the clocks go forward at 13:15 UTC: -7 h before, -6 h after
+    let change = MIDNIGHT + 13 * HOUR + 15 * MIN;
+    kora.set_home_offset(Arc::new(
+        move |at| {
+            if at < change { -7 * 3600 } else { -6 * 3600 }
+        },
+    ));
+    let at = MIDNIGHT + 12 * HOUR + 50 * MIN;
+    let k = enrol(&kora, "DV-4", at);
+    let full = Event::new("DV-4", Source::Metrics, at, Severity::Warning, "/ 95% full")
+        .with_field("condition", "disk_full")
+        .with_field("state", "over")
+        .with_field("subject", "/");
+    send(&kora, &k, "DV-4", vec![full], at);
+    let phone = Phone::default();
+    // 06:00 local: quiet
+    kora.phone_tick(MIDNIGHT + 13 * HOUR, &phone);
+    assert_eq!(phone.calls(), 0);
+    // 07:30 local; without the change it would be 06:30
+    kora.phone_tick(MIDNIGHT + 13 * HOUR + 30 * MIN, &phone);
+    assert_eq!(phone.titles(), ["bench: a disk is nearly full"]);
+}
+
+#[test]
+fn the_digest_leaves_out_what_is_over() {
+    let t = Tmp::new("phonedigest");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let k = enrol(&kora, "DV-4", MIDNIGHT);
+    let at = MIDNIGHT + 8 * HOUR;
+    let waiting = updates("DV-4", "1 macOS update(s) waiting: A", at);
+    send(&kora, &k, "DV-4", vec![waiting], at);
+    // while it is open, the digest says it
+    let phone = Phone::default();
+    kora.phone_tick(MIDNIGHT + 9 * HOUR, &phone);
+    assert_eq!(phone.titles(), ["Kora today"]);
+    kora.with_real_mut(|e| {
+        let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
+        for id in ids {
+            e.incident_mut(&id).unwrap().closed_ms = Some(at);
+        }
+    });
+    // the next morning it is over, and is not said again
+    kora.phone_tick(MIDNIGHT + DAY + 9 * HOUR, &phone);
+    assert_eq!(phone.calls(), 1, "{:?}", phone.titles());
+}
+
+#[test]
+fn with_the_phone_on_the_old_alert_count_stays_at_none() {
+    for (on, want) in [(false, 1), (true, 0)] {
+        let t = Tmp::new("phonealerts");
+        let kora = open(
+            t.path(),
+            |c| {
+                if on {
+                    phone_on(c)
+                }
+            },
+            T0,
+        );
+        let k = enrol(&kora, "DV-4", T0);
+        beat(&kora, &k, "DV-4", T0);
+        kora.tick(T0 + 10 * MIN, None);
+        assert_eq!(kora.take_alerts(), want, "phone on: {on}");
+    }
+}
+
+#[test]
+fn a_reopened_incident_stands_on_its_own_again() {
+    let t = Tmp::new("phonecross");
+    let kora = open(t.path(), |_| {}, T0);
+    let a = enrol(&kora, "DV-4", T0);
+    let b = enrol(&kora, "DV-13", T0);
+    fail(&kora, &a, "DV-4", "a.service", T0);
+    fail(&kora, &b, "DV-13", "a.service", T0 + MIN);
+    let next = T0 + 2 * DAY;
+    kora.with_real_mut(|e| e.close_stale(next - HOUR));
+    fail(&kora, &a, "DV-4", "a.service", next);
+    let again: Vec<(u32, Option<String>)> = kora.with_real(|e| {
+        e.incidents()
+            .filter(|r| r.is_open())
+            .map(|r| (r.reopens, r.cross.clone()))
+            .collect()
+    });
+    assert_eq!(again, [(1, None)]);
+}
+
+#[test]
+fn an_urgent_problem_off_the_list_still_reaches_the_phone() {
+    let t = Tmp::new("phoneurgent");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    let k = enrol(&kora, "DV-4", noon);
+    fail(&kora, &k, "DV-4", "a.service", noon);
+    let phone = Phone::default();
+    // a failed unit alone is not on the list
+    kora.phone_tick(noon, &phone);
+    kora.phone_tick(noon + 10 * MIN, &phone);
+    assert_eq!(phone.calls(), 0, "{:?}", phone.titles());
+    kora.with_real_mut(|e| {
+        let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
+        for id in ids {
+            e.incident_mut(&id).unwrap().urgency = kora_core::wire::Urgency::Urgent;
+        }
+    });
+    kora.phone_tick(noon + 20 * MIN, &phone);
+    kora.phone_tick(noon + 30 * MIN, &phone);
+    assert_eq!(phone.titles(), ["bench: urgent problem"]);
+}
+
+#[test]
+fn the_flynnos_service_looping_wakes_at_night_and_another_service_waits() {
+    for (unit, told) in [("flynnosd.service", true), ("a.service", false)] {
+        let t = Tmp::new("phonecore");
+        let kora = open(t.path(), phone_on, MIDNIGHT);
+        let night = MIDNIGHT + 23 * HOUR;
+        let k = enrol(&kora, "DV-4", night);
+        let msg = format!("{unit}: Start request repeated too quickly.");
+        let e = Event::new("DV-4", Source::Systemd, night, Severity::Error, msg).with_unit(unit);
+        send(&kora, &k, "DV-4", vec![e], night);
+        let phone = Phone::default();
+        kora.phone_tick(night, &phone);
+        kora.phone_tick(night + 10 * MIN, &phone);
+        let want: &[&str] = if told {
+            &["bench: FlynnOS may be out of reach"]
+        } else {
+            &[]
+        };
+        assert_eq!(phone.titles(), want, "{unit}");
+    }
+}
+
+/// The Tentacle's own poll line: the unit is not in its words.
+fn loop_line(unit: &str, at: i64) -> Event {
+    let msg = "restart loop: 3 restarts in 600s";
+    Event::new("DV-4", Source::Systemd, at, Severity::Warning, msg).with_unit(unit)
+}
+
+#[test]
+fn a_polled_loop_wakes_for_the_listed_units_only() {
+    for (unit, told) in [
+        ("flynnosd.service", true),
+        ("caddy.service", true),
+        ("flynnos-resolver.service", true),
+        ("flynnos-periscope.service", false),
+        ("flynnos-preview.service", false),
+    ] {
+        let t = Tmp::new("phonepoll");
+        let kora = open(t.path(), phone_on, MIDNIGHT);
+        let night = MIDNIGHT + 23 * HOUR;
+        let k = enrol(&kora, "DV-4", night);
+        send(&kora, &k, "DV-4", vec![loop_line(unit, night)], night);
+        let phone = Phone::default();
+        kora.phone_tick(night, &phone);
+        kora.phone_tick(night + 10 * MIN, &phone);
+        assert_eq!(phone.calls(), usize::from(told), "{unit}");
+    }
+}
+
+#[test]
+fn a_loop_wakes_only_if_it_is_still_failing_when_the_hold_ends() {
+    for still in [false, true] {
+        let t = Tmp::new("phonerecovered");
+        let kora = open(t.path(), phone_on, MIDNIGHT);
+        let night = MIDNIGHT + 23 * HOUR;
+        let k = enrol(&kora, "DV-4", night);
+        let unit = "flynnosd.service";
+        for at in [night, night + MIN] {
+            send(&kora, &k, "DV-4", vec![loop_line(unit, at)], at);
+        }
+        let phone = Phone::default();
+        kora.phone_tick(night + MIN, &phone);
+        if still {
+            let at = night + 9 * MIN;
+            send(&kora, &k, "DV-4", vec![loop_line(unit, at)], at);
+        }
+        kora.phone_tick(night + 11 * MIN, &phone);
+        assert_eq!(phone.calls(), usize::from(still), "still failing: {still}");
+    }
+}
+
+#[test]
+fn a_unit_systemd_gave_up_on_wakes_however_quiet_it_is() {
+    let t = Tmp::new("phonegaveup");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let night = MIDNIGHT + 23 * HOUR;
+    let k = enrol(&kora, "DV-4", night);
+    let unit = "caddy.service";
+    let msg = format!("{unit}: Start request repeated too quickly.");
+    for at in [night, night + MIN] {
+        let e = Event::new("DV-4", Source::Systemd, at, Severity::Error, msg.clone());
+        send(&kora, &k, "DV-4", vec![e.with_unit(unit)], at);
+    }
+    let phone = Phone::default();
+    kora.phone_tick(night + MIN, &phone);
+    kora.phone_tick(night + 11 * MIN, &phone);
+    assert_eq!(phone.calls(), 1, "{:?}", phone.titles());
+}
+
+#[test]
+fn a_listed_unit_that_is_expected_and_down_wakes_at_once() {
+    let t = Tmp::new("phonedown");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let night = MIDNIGHT + 23 * HOUR;
+    let k = enrol(&kora, "DV-4", night);
+    fail(&kora, &k, "DV-4", "caddy.service", night);
+    let phone = Phone::default();
+    // one failure alone does not wake
+    kora.phone_tick(night, &phone);
+    kora.phone_tick(night + 10 * MIN, &phone);
+    assert_eq!(phone.calls(), 0, "{:?}", phone.titles());
+    // the map expects it, and the reports have not had it running
+    kora.with_real_mut(|e| {
+        let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
+        for id in ids {
+            let r = e.incident_mut(&id).unwrap();
+            r.playbooks.push("expected_missing".into());
+        }
+    });
+    kora.phone_tick(night + 11 * MIN, &phone);
+    assert_eq!(phone.titles(), ["bench: FlynnOS may be out of reach"]);
+}
+
+#[test]
+fn an_urgent_problem_off_the_list_waits_at_night() {
+    let t = Tmp::new("phoneurgentnight");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let night = MIDNIGHT + 23 * HOUR;
+    let k = enrol(&kora, "DV-4", night);
+    fail(&kora, &k, "DV-4", "a.service", night);
+    kora.with_real_mut(|e| {
+        let ids: Vec<String> = e.incidents().map(|r| r.id.clone()).collect();
+        for id in ids {
+            e.incident_mut(&id).unwrap().urgency = kora_core::wire::Urgency::Urgent;
+        }
+    });
+    let phone = Phone::default();
+    kora.phone_tick(night, &phone);
+    kora.phone_tick(night + 10 * MIN, &phone);
+    assert_eq!(phone.calls(), 0, "{:?}", phone.titles());
+    // 07:00
+    kora.phone_tick(MIDNIGHT + 31 * HOUR, &phone);
+    assert_eq!(phone.titles(), ["bench: urgent problem"]);
+}
+
+#[test]
+fn the_same_unit_on_a_device_that_is_not_the_server_does_not_wake() {
+    for (units, told) in [
+        (["caddy.service", "flynnosd.service"], true),
+        (["caddy.service", "other.service"], false),
+    ] {
+        let t = Tmp::new("phoneserver");
+        let kora = open(t.path(), phone_on, MIDNIGHT);
+        let night = MIDNIGHT + 23 * HOUR;
+        let k = enrol(&kora, "DV-4", night);
+        let names: std::collections::BTreeSet<String> =
+            units.iter().map(|u| u.to_string()).collect();
+        let mut h = hb("DV-4", 1, night);
+        h.units = Some(kora_core::reality::UnitReport {
+            digest: kora_core::reality::units_digest(&names),
+            names: Some(names.into_iter().collect()),
+        });
+        let events = vec![loop_line("caddy.service", night)];
+        let b = batch_of("DV-4", "u-1", events, vec![h], night);
+        assert_eq!(post(&kora, &k, &b, night).status, 200);
+        let phone = Phone::default();
+        kora.phone_tick(night, &phone);
+        kora.phone_tick(night + 10 * MIN, &phone);
+        assert_eq!(phone.calls(), usize::from(told), "{units:?}");
+    }
 }

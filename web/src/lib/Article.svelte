@@ -27,9 +27,12 @@
   // above the text.
   import type { Snippet } from 'svelte';
   import ArticleHistory from './ArticleHistory.svelte';
+  import CoverSheet from './CoverSheet.svelte';
   import FileMore from './FileMore.svelte';
   import ForgetFile from './ForgetFile.svelte';
   import Lightbox from './Lightbox.svelte';
+  import LooseView from './LooseView.svelte';
+  import { viewKind } from './looseKind';
   import PdfViewer from './PdfViewer.svelte';
   import PhotoSheet from './PhotoSheet.svelte';
   import PinArticle from './PinArticle.svelte';
@@ -42,6 +45,7 @@
   import { filesByName, findPicture, hexOf, isPicture, originalHref, pagePictures, type Pictures } from './codex';
   import { ApiFailure, postJson } from './api';
   import { newKey } from './bulk';
+  import { saveOp } from './ticketEdit';
   import { MARK, PROV, forgottenText, sizeText, type ArticleApplies, type ArticleClaim, type ArticleFile, type ArticleView, type ClaimMark, type ItemLink, type Prov } from './item';
 
   let {
@@ -129,7 +133,7 @@
 
   // pictures: the hero, the figures the text shows, then the other attached pictures
   const figures = $derived(list.flatMap((b): Figure[] => (b.t === 'figs' || b.t === 'gallery' ? b.items : [])));
-  const pics = $derived(pagePictures(article.files, figures, attachOrder));
+  const pics = $derived(pagePictures(article.files, figures, attachOrder, article.cover));
   const byName = $derived(filesByName(article.files));
   const otherFiles = $derived(article.files.filter((f) => !isPicture(f) || f.forgotten));
   /** The sheet of 'Forget this file' (FT-1554), offered on the item page only. */
@@ -146,6 +150,19 @@
   const moreThumbs = $derived(Math.max(0, pics.all.length - 1 - THUMBS));
 
   let lightAt = $state(-1);
+  /** The sheet of 'Change picture' (the live item page only). */
+  let choosingCover = $state(false);
+  const canCover = $derived(pinnable && version !== '');
+  /** 'Use as cover' (the live item page only): one update at the version on screen. */
+  async function useAsCover(name: string) {
+    try {
+      await saveOp({ op: 'update', id, expected_version: version, set: { cover: name } }, 'Flynn chose the cover picture in the Portal');
+    } finally {
+      // refused or not, the page is read again: a retry then has the current version
+      onchanged?.();
+    }
+    lightAt = -1;
+  }
   const openAt = (name: string) => {
     const i = pics.all.findIndex((p) => p.name.toLowerCase() === name.trim().toLowerCase());
     if (i >= 0) lightAt = i;
@@ -402,7 +419,7 @@
             >
             <span class="rv-state" data-testid="review-state">
               {#if r.state === 'checked'}
-                {#if r.read}Checked: you read version {r.read}{#if r.read_at}&nbsp;on {day.format(new Date(r.read_at))}{/if}{#if r.read < r.v}, and only you have changed it since{/if}.{:else}Checked: every version is yours.{/if}
+                {#if r.read}Checked: you read version {r.read}{#if r.read_at}&nbsp;on {day.format(new Date(r.read_at))}{/if}{#if r.read < r.v}, and no one else has changed the text since{/if}.{:else}Checked: all the text is yours.{/if}
               {:else if r.read}
                 <strong>Changed since you read it</strong>: you read version {r.read}; {(r.agents ?? []).join(', ') || 'someone else'} changed it from version {r.since ?? r.read + 1}.
               {:else}
@@ -472,6 +489,11 @@
         {:else}
           <!-- no picture is attached: a plain tile says so, so the gap is visible (RL-16) -->
           <div class="nopic" data-testid="no-picture"><span class="glyph" aria-hidden="true">▣</span>No pictures attached</div>
+        {/if}
+        {#if canCover}
+          <div class="change">
+            <button type="button" class="btn btn-quiet" data-testid="change-picture" onclick={() => (choosingCover = true)}>{pics.hero ? 'Change picture' : 'Add a picture'}</button>
+          </div>
         {/if}
         <table>
           <tbody>
@@ -551,6 +573,13 @@
                     {/if}
                     {#if f.forgotten}<span class="hint">{forgottenText(f.forgotten.at)}</span>{/if}
                     {#if f.caption}<span class="cap">{f.caption}</span>{/if}
+                    {#if hex}
+                      {@const kind = viewKind(f.mime, f.name, f.size)}
+                      {#if kind === 'text' || kind === 'markdown'}
+                        <!-- a new version of the same name is a new viewer: never the old words -->
+                        {#key hex}<LooseView {hex} name={f.name} {kind} attached />{/key}
+                      {/if}
+                    {/if}
                     {#if hex && isPdf(f)}<button type="button" class="linkish read" data-testid="pdf-read" onclick={() => openPdf(f)}>Read it here</button>{/if}
                     <span class="hint">
                       {sizeText(f.size)} ·
@@ -661,7 +690,7 @@
   </div>
 </div>
 
-<Lightbox pics={pics.all} bind:at={lightAt} />
+<Lightbox pics={pics.all} bind:at={lightAt} oncover={canCover ? useAsCover : undefined} />
 <PdfViewer bind:file={pdfOpen} bind:page={pdfPage} why={pdfWhy} />
 
 <!-- the phone bar (C8): contents, claims, files and the camera, in thumb reach -->
@@ -695,6 +724,9 @@
     />
   {/if}
 </nav>
+{#if canCover}
+  {#key id}<CoverSheet bind:open={choosingCover} {id} {version} files={article.files} pics={pics.all} cover={article.cover ?? null} onchanged={() => onchanged?.()} />{/key}
+{/if}
 {#if version}
   <PhotoSheet {id} {version} body={article.body ?? ''} bind:file={photo} onadded={onreviewed} />
 {/if}
@@ -1017,6 +1049,16 @@
     outline-offset: -2px;
   }
 
+  .change {
+    display: grid;
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .change button {
+    min-height: 44px;
+  }
+
   .nopic {
     display: grid;
     place-items: center;
@@ -1133,12 +1175,23 @@
     list-style: none;
   }
 
+  /* the text's list indent (.body ul) would else beat the `padding: 0` above */
+  .body .files {
+    padding-left: 0;
+  }
+
   .file {
     display: grid;
     grid-template-columns: 3rem minmax(0, 1fr);
     gap: var(--sp-3);
     padding: var(--sp-2) var(--sp-3);
     max-width: none;
+    min-width: 0;
+  }
+
+  /* an opened file takes the whole row, not one narrow card of it */
+  .file:has(:global([data-testid='loose-view'])) {
+    grid-column: 1 / -1;
   }
 
   /* the phone bar: only on a phone-sized screen, fixed at the bottom */

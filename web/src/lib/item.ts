@@ -183,6 +183,8 @@ export interface ArticleView {
   claims: ArticleClaim[];
   pinned: boolean;
   favorite: boolean;
+  /** The file name of the picture chosen as the cover; absent or null: the first attached. */
+  cover?: string | null;
   label: string | null;
   /** Who changed the text after Flynn pinned it (FT-1878), else null. */
   changed_since_pin?: string | null;

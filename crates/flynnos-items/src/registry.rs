@@ -291,6 +291,11 @@ impl Schema for Registry {
             None => Vec::new(),
         }
     }
+    fn update_warnings(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Warning> {
+        self.plugin_of(kind)
+            .map(|p| p.update_warnings(kind, fields, path))
+            .unwrap_or_default()
+    }
     fn reopen_status(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.reopen_status(kind, fields)
     }

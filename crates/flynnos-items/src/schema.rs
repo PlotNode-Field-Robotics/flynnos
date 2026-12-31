@@ -434,6 +434,12 @@ pub trait Schema: Send + Sync {
     fn reopen_statuses(&self, _kind: &KindSpec) -> Vec<String> {
         Vec::new()
     }
+    /// Warnings about an item as an `update` would leave it (`fields` are the
+    /// merged ones): a state that is allowed but likely not what was meant.
+    /// Default none.
+    fn update_warnings(&self, _kind: &KindSpec, _fields: &FieldMap, _path: &str) -> Vec<Warning> {
+        Vec::new()
+    }
     /// Warnings about tags a batch adds to an item of `kind`
     /// (`similar_tag`), judged against the tags already in `view` that
     /// items of the same model carry (FT-996). `added` are the new tags;
@@ -1129,8 +1135,14 @@ fn too_long(name: &str, s: &str, max: usize, path: &str) -> Problem {
         format!("{name} must be at most {max} characters"),
     )
     .fix(format!(
-        "{name} is {n} characters, {} over; shorten it, or move the detail to a longer field such as body",
-        n - max
+        "{name} is {n} characters, {} over; {}",
+        n - max,
+        // body is the long field already: there is nowhere longer to move to
+        if name == "body" {
+            "shorten it, or split it into two (a second item, or a comment on this one)"
+        } else {
+            "shorten it, or move the detail to a longer field such as body"
+        }
     ))
 }
 

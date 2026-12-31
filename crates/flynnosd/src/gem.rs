@@ -303,7 +303,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "sextant.retention_days",
-        "1..3650, default 90: day files of the operational store older than this are pruned",
+        "1..3650, default 90: day files of the operational store older than this leave the live set (replayed at start)",
+    ),
+    (
+        "sextant.archive",
+        "bool, default true: keep the day files that leave the live set in sextant/archive/; false deletes them",
     ),
     (
         "sextant.budget_default",
@@ -688,8 +692,20 @@ pub const KEYS: &[(&str, &str)] = &[
         "integer 2 to 64, default 2; devices with the same problem at once that make one cross-device incident",
     ),
     (
+        "kora.phone",
+        "true or false, default false; send Kora's short list of problems to the phone as Home Assistant companion app notices (needs phone_service)",
+    ),
+    (
+        "kora.phone_service",
+        "a notify.mobile_app_... service, required with phone; the Home Assistant companion app service of the phone that gets Kora's notices",
+    ),
+    (
+        "kora.portal_url",
+        "https address, optional; the Portal's address, so a phone notice opens the incident's page",
+    ),
+    (
         "kora.alerts",
-        "true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event",
+        "true or false, default true; urgent incidents and silences go to the phone through the Home Assistant alert event; not raised while phone is on",
     ),
     (
         "kora.alert_cooldown_min",
