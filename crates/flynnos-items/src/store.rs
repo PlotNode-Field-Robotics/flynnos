@@ -1077,7 +1077,7 @@ where
         // one entry at a time: a list of them all would be a second copy of
         // every payload while the read model is built (FT-1913)
         // the projection's own start, not a default: numbers begin at 1
-        let mut view = ItemsProjection::empty();
+        let mut view = <ItemsProjection as trail::Projection>::empty();
         for r in state.records() {
             if r.header.kind == disc::SEAL_KIND {
                 continue;
