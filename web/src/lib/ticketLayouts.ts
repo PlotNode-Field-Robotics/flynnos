@@ -6,7 +6,7 @@
 
 import type { IndexItem } from './localIndex.svelte';
 import { idCompare } from './registry';
-import { PRIORITIES, STATUS_GROUP_WORDS, areaOf, dueOf, statusGroup, statusesOf, type StatusGroup } from './tickets';
+import { PRIORITIES, STATUS_GROUP_WORDS, areaOf, dueOf, makerOf, statusGroup, statusesOf, type StatusGroup } from './tickets';
 
 export const LAYOUTS = [
   { id: 'list', label: 'List' },
@@ -51,6 +51,7 @@ export const TABLE_COLUMNS = [
   { id: 'id', label: 'ID' },
   { id: 'kind', label: 'Kind' },
   { id: 'title', label: 'Title' },
+  { id: 'by', label: 'Made by' },
   { id: 'status', label: 'Status' },
   { id: 'priority', label: 'Priority' },
   { id: 'area', label: 'Area' },
@@ -99,6 +100,8 @@ export function sortTickets(rows: readonly IndexItem[], s: TableSort, epicTitle:
         return sign * a.kind.localeCompare(b.kind);
       case 'title':
         return sign * textCmp(a.title, b.title);
+      case 'by':
+        return textCmp(makerOf(a), makerOf(b)) * (makerOf(a) && makerOf(b) ? sign : 1);
       case 'status': {
         const ga = statusGroup(a.kind, a.status);
         const gb = statusGroup(b.kind, b.status);
