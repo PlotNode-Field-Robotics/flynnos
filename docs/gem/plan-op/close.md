@@ -85,6 +85,11 @@ An item made in the same plan, no version:
 - [update](../plan-op/update.md): version rules
 - [bug](../item-kind/bug.md): its closing statuses
 
+## An untick
+
+Unticking a checked line holds until something newer happens (a later merge or
+run) or the line is ticked again.
+
 ## What stands
 
 A reopen turns `confirmed` back to `said`; only Flynn's own close sets it

@@ -207,6 +207,20 @@ fn written_ms(it: &ItemState, line: &Value) -> i64 {
         .map_or(it.created.t, |h| h.meta.t)
 }
 
+/// When the line was last taken from done back to open (ms), by anyone.
+fn unticked_ms(it: &ItemState, line: &Value) -> i64 {
+    let (mut was, mut at) = (false, 0);
+    for (h, x) in standing::line_history(it, line) {
+        let Some(x) = x else { continue };
+        let done = x.get("done").and_then(Value::as_bool) == Some(true);
+        if was && !done {
+            at = h.meta.t;
+        }
+        was = done;
+    }
+    at
+}
+
 /// The open tickets with a line whose check still has to be run.
 fn candidates(v: &View, now: i64) -> Vec<Candidate> {
     let mut out = Vec::new();
@@ -238,7 +252,8 @@ fn candidates(v: &View, now: i64) -> Vec<Candidate> {
                 {
                     return None;
                 }
-                let mut since = reopened;
+                // an untick wins until something newer happens
+                let mut since = reopened.max(unticked_ms(it, l));
                 // a CI result says something only about runs after the line
                 // was written, and is judged on its date
                 if let Check::CiGreen(_) = check {
@@ -473,15 +488,15 @@ mod tests {
                 repo["main_runs"] = main_runs;
             }
             let state = json!({"periscope": 2,
-            "repos": [{"repo": REPO, "team": "t", "main": "main"}],
-            "state": {REPO: repo}, "tracks": tracks});
+                "repos": [{"repo": REPO, "team": "t", "main": "main"}],
+                "state": {REPO: repo}, "tracks": tracks});
             std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
         }
 
         fn create(&self, lines: Value) -> String {
             let who = Principal::mcp("desk-a", "desk-a-s1");
             let ops = json!([{"op":"create","kind":"build",
-            "fields":{"subject":"Ship the pump page","acceptance":lines}}]);
+                "fields":{"subject":"Ship the pump page","acceptance":lines}}]);
             let p = self.tron.plan(&who, &ops, None).unwrap();
             self.keys.set(self.keys.get() + 1);
             let key = format!("k-desk-{:06}", self.keys.get());
@@ -505,7 +520,7 @@ mod tests {
 
     fn track(ticket: &str, pr: u64, live: Option<i64>) -> Value {
         json!({"ticket": ticket, "repo": REPO, "pr": pr, "sha": "0123456789abcdef0123456789abcdef01234567",
-        "merged": noon() - 1000, "live": live})
+            "merged": noon() - 1000, "live": live})
     }
 
     #[test]
@@ -597,5 +612,34 @@ mod tests {
         );
         assert_eq!(task.pass(), 1);
         assert_eq!(t.lines(&id)[0]["how"], json!("ran"));
+    }
+
+    #[test]
+    fn regression_1913_an_untick_wins_until_something_new_happens() {
+        let t = boot("untick");
+        let id = t.create(json!([line("merged")]));
+        let mut task = t.task();
+        t.saw(json!([track(&id, 12, None)]), json!([]), Value::Null);
+        assert_eq!(task.pass(), 1);
+
+        let flynn = Principal::web_human("flynn", "portal:s-1");
+        let version = t.tron.reader().read(|v, _| {
+            let it = v.items.values().find(|i| display(i.id) == id).unwrap();
+            it.version
+        });
+        let ops = json!([{"op":"update","id":id,"expected_version":format!("v:{version}"),
+            "set":{"acceptance":[line("merged")]}}]);
+        let p = t.tron.plan(&flynn, &ops, None).unwrap();
+        assert!(matches!(
+            t.tron.apply(&flynn, p.n, "k-flynn-000001"),
+            Ok(Done::Applied(_))
+        ));
+        assert_eq!(task.pass(), 0, "the same merge does not tick it again");
+
+        let mut newer = track(&id, 13, None);
+        newer["merged"] = json!(noon() + 10);
+        t.saw(json!([track(&id, 12, None), newer]), json!([]), Value::Null);
+        assert_eq!(task.pass(), 1);
+        assert_eq!(t.lines(&id)[0]["ref"], json!("example/app#13"));
     }
 }
