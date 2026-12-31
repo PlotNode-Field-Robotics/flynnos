@@ -53,6 +53,11 @@ pub const SETTLE_MS: i64 = 10 * 60 * 1000;
 pub const PER_HOUR: usize = 6;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
+/// The day Flynn decides whether to keep Kora, by the alerts marked on her
+/// page (F-149).
+pub const DECIDE_ON: &str = "2027-01-14";
+/// Most alerts kept for the page; the oldest go first.
+const ALERTS_KEPT: usize = 500;
 /// A send that was not confirmed is tried again after this, then after twice
 /// as long each time, up to an hour.
 const RETRY_MS: i64 = 5 * 60 * 1000;
@@ -323,6 +328,20 @@ impl Class {
         }
     }
 
+    /// The one short thing to do, on the row of the Portal page. Advice from
+    /// the kind of problem, never a guessed cause.
+    fn first_step(self) -> &'static str {
+        match self {
+            Class::Silent => "Check it has power and network",
+            Class::Disk => "Check the disk and its cable",
+            Class::Service => "Check the service on it",
+            Class::Full => "Free up space on it",
+            Class::Several => "Check the router and internet",
+            Class::Core => "Check it on this device",
+            Class::Urgent => "Check the device",
+        }
+    }
+
     /// What to do, as the Portal page says it: the reader is already there,
     /// so it does not send them to Kora or FlynnOS.
     fn on_the_page(self) -> &'static str {
@@ -330,7 +349,7 @@ impl Class {
             Class::Disk => "Storage reported a fault. Check the disk and its cable.",
             Class::Service => "Something that should be running is not.",
             Class::Several => "Check the router and internet first.",
-            Class::Urgent => "Kora rates this urgent. The line from the device says what it saw.",
+            Class::Urgent => "Kora rates this urgent. Check the device.",
             other => other.what_to_do(),
         }
     }
@@ -417,6 +436,36 @@ struct Sent {
     at_ms: i64,
 }
 
+/// One problem notice Home Assistant took, kept for the page: what it was
+/// about, how long it lasted, and whether Flynn says it was worth it. A
+/// reminder, a "cleared", a summary and the digest are not alerts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Alert {
+    id: String,
+    /// The problem, as [`State::sent`] names it.
+    key: String,
+    incident: String,
+    class: Class,
+    who: String,
+    /// When it was handed over.
+    at_ms: i64,
+    /// When the problem was first seen.
+    since_ms: i64,
+    /// When it was first seen to be over.
+    #[serde(default)]
+    ended_ms: Option<i64>,
+    /// The end shows the problem gone. A hardware fault's lines stopping
+    /// does not.
+    #[serde(default)]
+    cleared: bool,
+    /// It was over before Home Assistant took the notice.
+    #[serde(default)]
+    late: bool,
+    /// Flynn's own mark. Kora's scoring and agents do not touch it.
+    #[serde(default)]
+    worth: Option<bool>,
+}
+
 /// What the phone has been told; `phone.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -448,6 +497,59 @@ pub(crate) struct State {
     crashes: Vec<i64>,
     /// When the crash loop's notice was last tried.
     crash_tried_ms: i64,
+    /// The alerts handed over, oldest first.
+    alerts: Vec<Alert>,
+    /// The number of the next one.
+    next_alert: u64,
+}
+
+impl State {
+    /// Keep one alert. A problem has one while it lasts: telling it again
+    /// adds none.
+    fn keep(&mut self, mut a: Alert) {
+        if self
+            .alerts
+            .iter()
+            .any(|x| x.key == a.key && x.ended_ms.is_none())
+        {
+            return;
+        }
+        self.next_alert += 1;
+        a.id = format!("al-{}", self.next_alert);
+        self.alerts.push(a);
+        let over = self.alerts.len().saturating_sub(ALERTS_KEPT);
+        self.alerts.drain(..over);
+    }
+
+    /// Notices sent before alerts were kept are alerts too.
+    fn keep_sent(&mut self) {
+        if self.next_alert > 0 {
+            return;
+        }
+        let mut sent: Vec<(String, Sent)> = self.sent.clone().into_iter().collect();
+        sent.sort_by_key(|(_, s)| s.at_ms);
+        for (key, s) in sent {
+            self.keep(Alert::of(key, &s, s.at_ms));
+        }
+    }
+}
+
+impl Alert {
+    fn of(key: String, s: &Sent, since_ms: i64) -> Alert {
+        Alert {
+            id: String::new(),
+            key,
+            incident: s.incident.clone(),
+            class: s.class,
+            who: s.who.clone(),
+            at_ms: s.at_ms,
+            since_ms,
+            ended_ms: None,
+            cleared: false,
+            late: false,
+            worth: None,
+        }
+    }
 }
 
 /// A notice that was due and has not gone.
@@ -469,9 +571,12 @@ impl State {
         }
         let read = files::read_capped(&path, 1 << 20)
             .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+            .and_then(|b| serde_json::from_slice::<State>(&b).map_err(|e| e.to_string()));
         match read {
-            Ok(s) => (s, None),
+            Ok(mut s) => {
+                s.keep_sent();
+                (s, None)
+            }
             Err(e) => (State::default(), Some(e)),
         }
     }
@@ -576,6 +681,12 @@ fn plan(
         .retain(|k, s| alive(k) || s.class.can_clear() || now.ms.saturating_sub(s.at_ms) < DAY_MS);
     st.owed
         .retain(|_, o| now.ms.saturating_sub(o.since_ms) < DAY_MS);
+    for a in &mut st.alerts {
+        if a.ended_ms.is_none() && !alive(&a.key) {
+            a.ended_ms = Some(now.ms);
+            a.cleared = a.class.can_clear();
+        }
+    }
     let night = now.day_s >= QUIET_FROM_H * 3600 || now.day_s < QUIET_TO_H * 3600;
     let mut out = Vec::new();
 
@@ -734,6 +845,8 @@ fn went(st: &mut State, done: Done, now_ms: i64) {
     st.hour.push(now_ms);
     match done {
         Done::Sent(key, s) => {
+            let since = st.seen.get(&key).copied().unwrap_or(now_ms);
+            st.keep(Alert::of(key.clone(), &s, since));
             st.owed.remove(&key);
             st.sent.insert(key, s);
         }
@@ -744,7 +857,18 @@ fn went(st: &mut State, done: Done, now_ms: i64) {
         Done::More => st.more_ms = now_ms,
         Done::Digest(day) => st.digest_day = day,
         Done::Late(key) => {
-            st.owed.remove(&key);
+            if let Some(o) = st.owed.remove(&key) {
+                let s = Sent {
+                    incident: o.incident,
+                    class: o.class,
+                    who: o.who,
+                    at_ms: now_ms,
+                };
+                let mut a = Alert::of(key, &s, o.since_ms);
+                a.ended_ms = Some(now_ms);
+                a.late = true;
+                st.keep(a);
+            }
         }
     }
 }
@@ -761,7 +885,11 @@ fn not_confirmed(st: &mut State, now_ms: i64) {
 impl Kora {
     /// The problems the phone may be told about, the digest's lines, and the
     /// fingerprints of every open incident.
-    fn phone_facts(&self, now_ms: i64) -> (Vec<Fact>, Vec<String>, BTreeSet<String>) {
+    fn phone_facts(
+        &self,
+        now_ms: i64,
+        state: &std::sync::Mutex<State>,
+    ) -> (Vec<Fact>, Vec<String>, BTreeSet<String>) {
         let name = |d: &str| {
             let n = self
                 .directory
@@ -858,7 +986,7 @@ impl Kora {
             .filter(|r| r.is_open())
             .map(|r| r.fingerprint.clone())
             .collect();
-        let mut st = lock_state(&self.phone);
+        let mut st = lock_state(state);
         for (key, u) in &units {
             let new = st.over.get(key).is_none_or(|t| u.now.last_ms > *t);
             if u.failing && new && !st.loops.contains_key(key) {
@@ -1011,7 +1139,7 @@ impl Kora {
             }
             return;
         };
-        let (facts, digest, alive) = self.phone_facts(now_ms);
+        let (facts, digest, alive) = self.phone_facts(now_ms, &self.phone);
         let busy = self.worked_on(now_ms);
         let offset = self.home_offset.get().map_or(0, |f| f(now_ms));
         let day = (self.day)(now_ms);
@@ -1098,6 +1226,103 @@ impl Kora {
         server: bool,
     ) -> Option<(&'static str, &'static str)> {
         Class::of(r, &self.cfg.sleepy_devices, server).map(|c| (c.what_is_wrong(), c.on_the_page()))
+    }
+
+    /// Kora's page: what is wrong now, by the very rule that picks what may
+    /// go to the phone, and the alerts that went. Reading it changes nothing:
+    /// the facts are worked out on a copy of the phone's state.
+    pub fn page_view(&self, now_ms: i64) -> Value {
+        let copy = std::sync::Mutex::new(lock_state(&self.phone).clone());
+        let (facts, _, mut alive) = self.phone_facts(now_ms, &copy);
+        let st = lock_state(&copy);
+        alive.extend(facts.iter().map(|f| f.key.clone()));
+        let on = self.phone_on();
+        let (heard, mut wrong) = {
+            let g = lock(&self.inner);
+            let wrong: Vec<(i64, Value)> = facts
+                .iter()
+                .map(|f| {
+                    let since = g
+                        .real
+                        .incident(&f.incident)
+                        .map(|r| r.opened_ms)
+                        .or_else(|| st.seen.get(&f.key).copied())
+                        .or_else(|| st.crashes.first().copied())
+                        .unwrap_or(now_ms);
+                    let snoozed = st
+                        .snoozed
+                        .get(&f.key)
+                        .filter(|s| {
+                            on && s.until_ms > now_ms
+                                && f.urgency <= s.urgency
+                                && f.devices.len() <= s.devices
+                        })
+                        .map(|s| s.until_ms);
+                    let row = json!({
+                        "key": tag_of(&f.key),
+                        "incident": f.incident,
+                        "who": f.who,
+                        "what": f.class.what_is_wrong(),
+                        "first": f.class.first_step(),
+                        "todo": f.class.on_the_page(),
+                        "since_ms": since,
+                        "snoozed_until": snoozed,
+                    });
+                    (since, row)
+                })
+                .collect();
+            (g.hb.values().map(|h| h.last_ms).max(), wrong)
+        };
+        wrong.sort_by_key(|(since, _)| std::cmp::Reverse(*since));
+        let alerts: Vec<Value> = st
+            .alerts
+            .iter()
+            .rev()
+            .map(|a| {
+                json!({
+                    "id": a.id,
+                    "incident": a.incident,
+                    "who": a.who,
+                    "what": a.class.what_is_wrong(),
+                    "at_ms": a.at_ms,
+                    "since_ms": a.since_ms,
+                    "ongoing": a.ended_ms.is_none() && alive.contains(&a.key),
+                    "ended_ms": a.ended_ms,
+                    "cleared": a.cleared,
+                    "late": a.late,
+                    "worth": a.worth,
+                })
+            })
+            .collect();
+        let ingest_off = self
+            .ingest_off
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        json!({
+            "now_ms": now_ms,
+            "heard_ms": heard,
+            "ingest": if ingest_off { "off" } else { "on" },
+            "phone": on,
+            "wrong": wrong.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+            "alerts": alerts,
+            "decide_on": DECIDE_ON,
+            "undelivered": self.phone_owed(),
+        })
+    }
+
+    /// Flynn's mark on one alert: worth it, not, or (`None`) no mark.
+    pub fn phone_mark(&self, id: &str, worth: Option<bool>) -> Result<(), String> {
+        let find = |st: &mut State, worth| {
+            let a = st.alerts.iter_mut().find(|a| a.id == id)?;
+            Some(std::mem::replace(&mut a.worth, worth))
+        };
+        let before = find(&mut lock_state(&self.phone), worth).ok_or("no such alert")?;
+        if let Err(e) = self.phone_save() {
+            find(&mut lock_state(&self.phone), before);
+            return Err(format!("could not be saved, so nothing changed: {e}"));
+        }
+        Ok(())
     }
 
     /// Are phone notices switched on?

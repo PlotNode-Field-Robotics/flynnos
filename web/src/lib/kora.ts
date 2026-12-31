@@ -25,22 +25,6 @@ export interface Incident {
   playbooks?: string[];
 }
 
-export type Verdict = 'agreed' | 'wrong' | 'noise';
-
-/** One alert: what Kora would have done, as `/kora/would-haves` says it. */
-export interface WouldHave {
-  id: string;
-  device: string;
-  issue: string;
-  time_ms: number;
-  incident?: string | null;
-  /** What she would have done: `record:…` only reports. */
-  actions?: string[];
-  /** Which return of the problem this row is in; absent is the first. */
-  occurrence?: number;
-  score?: { verdict: string; who: 'flynn' | 'agent' } | null;
-}
-
 /** A notice that was due and could not be sent. */
 export interface Undelivered {
   incident: string;
@@ -57,88 +41,109 @@ export interface Kora {
   names: Record<string, string>;
   /** Are phone notices switched on? */
   phone: boolean;
-  alerts: WouldHave[];
-  /** The alerts chosen for the person to check, and how many are no longer kept. */
-  forYou: WouldHave[];
-  forYouGone: number;
   undelivered: Undelivered[];
 }
 
+/** The old list: what Kora noted in the logs. */
 export async function getKora(): Promise<Kora> {
   // the open ones by themselves, so that old open ones are never pushed out
   // by newer closed ones; the others for a link to a problem that is over
-  const [open, recent, health, alerts, chosen] = await Promise.all([
+  const [open, recent, health] = await Promise.all([
     getJson<{ incidents: Incident[]; phone: boolean; undelivered?: Undelivered[] }>('/kora/incidents?open=1&limit=500'),
     getJson<{ incidents: Incident[] }>('/kora/incidents?limit=500'),
     getJson<Health>('/kora/health'),
-    getJson<{ would_haves?: WouldHave[] }>('/kora/would-haves?limit=500'),
-    getJson<{ would_haves?: WouldHave[]; chosen?: number }>('/kora/for-you'),
   ]);
-  const forYou = chosen.would_haves ?? [];
   const names: Record<string, string> = {};
   for (const d of health.devices) if (d.name) names[d.device] = d.name;
   const seen = new Set(open.incidents.map((i) => i.id));
   const incidents = [...open.incidents, ...recent.incidents.filter((i) => !seen.has(i.id))];
-  return {
-    incidents,
-    names,
-    phone: open.phone,
-    undelivered: open.undelivered ?? [],
-    alerts: alerts.would_haves ?? [],
-    forYou,
-    forYouGone: Math.max(0, (chosen.chosen ?? 0) - forYou.length),
-  };
+  return { incidents, names, phone: open.phone, undelivered: open.undelivered ?? [] };
 }
+
+/** One thing that is wrong now: only what may go to the phone (the server's rule). */
+export interface Wrong {
+  key: string;
+  incident: string;
+  who: string;
+  what: string;
+  /** The one short thing to do. */
+  first: string;
+  todo: string;
+  since_ms: number;
+  snoozed_until: number | null;
+}
+
+/** One notice Home Assistant took. */
+export interface Alert {
+  id: string;
+  incident: string;
+  who: string;
+  what: string;
+  at_ms: number;
+  since_ms: number;
+  ongoing: boolean;
+  ended_ms: number | null;
+  /** The end shows the problem gone, not only its lines stopping. */
+  cleared: boolean;
+  late: boolean;
+  worth: boolean | null;
+}
+
+export interface KoraPage {
+  now_ms: number;
+  /** The newest word from any device. */
+  heard_ms: number | null;
+  ingest: 'on' | 'off';
+  phone: boolean;
+  wrong: Wrong[];
+  alerts: Alert[];
+  /** `YYYY-MM-DD`. */
+  decide_on: string;
+  undelivered: Undelivered[];
+}
+
+export function getPage(): Promise<KoraPage> {
+  return getJson<KoraPage>('/kora/page');
+}
+
+/** `null` takes the mark back. */
+export function markAlert(id: string, worth: boolean | null): Promise<unknown> {
+  return postJson('/kora/alert', { id, worth });
+}
+
+/** Older than this, the devices' last word proves nothing about now. */
+const HEARD_OLD_MS = 15 * 60_000;
+/** Older than this, what the page holds proves nothing about now. */
+const READ_OLD_MS = 5 * 60_000;
 
 /**
- * The alerts of one problem as rows: what each is, in words, and when. The same
- * alert (id and occurrence) is one row. Two that would read the same are told
- * apart by the second, then by a number. `names` adds the device's name, for a
- * problem on several devices.
+ * The one status line. It says fine only for a fresh answer, from a server
+ * that is taking data, with a recent word from a device and nothing wrong.
  */
-export function alertLabels(
-  rows: WouldHave[],
-  names: Record<string, string> | null,
-  when: (ms: number) => string,
-): { key: string; label: string; row: WouldHave }[] {
-  const once = new Map(rows.map((r) => [`${r.id}#${r.occurrence ?? 0}`, r]));
-  // one problem may hold both what she would report and the ticket she would
-  // open: the same words, two alerts, so each says which it is (FT-2010)
-  const ticket = /^(Warn mode: )?Kora would have opened a ticket: /;
-  const tickets = [...once.values()].filter((r) => ticket.test(r.issue)).length;
-  const both = tickets > 0 && tickets < once.size;
-  const list = [...once].map(([key, row]) => {
-    const words = row.issue
-      .replace(/^Warn mode: /, '')
-      .replace(/^Kora would have opened a ticket: /, '')
-      .replace(/^Kora: /, '')
-      .replace(/^DV-\d+: /, '');
-    const named = names ? `${names[row.device] ?? row.device}: ${words}` : words;
-    const other = (row.actions ?? []).every((a) => a.startsWith('record:')) ? 'Would report' : 'Would act';
-    const what = both ? `${ticket.test(row.issue) ? 'Would open a ticket' : other}: ${named}` : named;
-    return { key, row, label: `${what} (${when(row.time_ms)})` };
-  });
-  const count = (label: string) => list.filter((x) => x.label === label).length;
-  const twice = new Set(list.filter((x) => count(x.label) > 1).map((x) => x.key));
-  for (const x of list) {
-    if (twice.has(x.key)) x.label += `, at second ${new Date(x.row.time_ms).getSeconds()}`;
-  }
-  const seen = new Map<string, number>();
-  for (const x of list) {
-    const n = (seen.get(x.label) ?? 0) + 1;
-    seen.set(x.label, n);
-    if (n > 1) x.label += `, number ${n}`;
-  }
-  return list;
+export function statusOf(
+  page: KoraPage | null,
+  failed: boolean,
+  readAgoMs: number,
+): { text: string; trouble: boolean; fine: boolean } {
+  const say = (text: string, trouble = true, fine = false) => ({ text, trouble, fine });
+  if (!page) return failed ? say('Can\u2019t read Kora') : say('Loading', false);
+  if (failed || readAgoMs > READ_OLD_MS) return say('Can\u2019t reach Kora. This is out of date');
+  if (page.ingest !== 'on') return say('Kora is not taking new data');
+  if (page.heard_ms === null) return say('No word from your devices');
+  if (page.now_ms - page.heard_ms + readAgoMs > HEARD_OLD_MS) return say('Kora\u2019s data is old');
+  const need = page.wrong.filter((w) => w.snoozed_until === null).length;
+  if (need) return say(need === 1 ? '1 thing needs you' : `${need} things need you`);
+  if (page.wrong.length) return say(`Nothing new. ${page.wrong.length} snoozed`, false);
+  if (page.undelivered.length) return say('Phone notices are not getting through');
+  return say('All good', false, true);
 }
 
-export function markRow(row: WouldHave, verdict: Verdict): Promise<unknown> {
-  return postJson('/kora/score', { target: row.id, verdict, occurrence: row.occurrence ?? 0 });
-}
-
-/** Take back the person's newest mark of this row. */
-export function unmarkRow(row: WouldHave): Promise<unknown> {
-  return postJson('/kora/score', { target: row.id, undo: true, occurrence: row.occurrence ?? 0 });
+/** How long an alert's problem lasted, as far as can be told. */
+export function lasted(a: Alert, nowMs: number, age: (ms: number) => string): string {
+  if (a.late) return 'over before the notice was sent';
+  if (a.ongoing) return `still going, ${age(nowMs - a.since_ms)}`;
+  if (a.ended_ms === null) return 'over';
+  return a.cleared ? `lasted ${age(a.ended_ms - a.since_ms)}` : `not seen again after ${age(a.ended_ms - a.since_ms)}`;
 }
 
 /** `hours`: null is as long as it lasts (30 days at most), 0 is tell me again. */

@@ -15,6 +15,7 @@ struct Fake {
     scores: Mutex<Vec<(String, String, String, String)>>,
     occurrences: Mutex<Vec<Option<i64>>>,
     snoozes: Mutex<Vec<(String, Option<u32>)>>,
+    marks: Mutex<Vec<(String, Option<bool>)>>,
 }
 
 impl KoraSource for Fake {
@@ -48,6 +49,10 @@ impl KoraSource for Fake {
         self.snoozes.lock().unwrap().push((incident.into(), hours));
         Ok(json!({"incident": incident}))
     }
+    fn mark_alert(&self, id: &str, worth: Option<bool>) -> Result<Value, String> {
+        self.marks.lock().unwrap().push((id.into(), worth));
+        Ok(json!({"id": id}))
+    }
 }
 
 #[tokio::test]
@@ -59,6 +64,7 @@ async fn signed_out_every_kora_route_is_401() {
         ("GET", "/api/v1/kora/incidents?open=1"),
         ("POST", "/api/v1/kora/score"),
         ("POST", "/api/v1/kora/snooze"),
+        ("POST", "/api/v1/kora/alert"),
         ("GET", "/api/v1/kora/nope"),
     ] {
         let r = send(&app, rq(m, p).body(Body::empty()).unwrap()).await;
@@ -83,6 +89,7 @@ async fn signed_in_the_views_are_served_with_checked_parameters() {
         "grants",
         "unexplained",
         "for-you",
+        "page",
     ] {
         let r = send(&app, get(&format!("/api/v1/kora/{v}"), Some(&cookie))).await;
         assert_eq!(r.status, StatusCode::OK, "{v}");
@@ -244,5 +251,43 @@ async fn a_snooze_is_a_same_origin_post_about_a_known_incident() {
     assert_eq!(
         *fake.snoozes.lock().unwrap(),
         [("sinc-1".to_string(), Some(24))]
+    );
+}
+
+#[tokio::test]
+async fn a_mark_on_an_alert_says_worth_and_is_same_origin() {
+    let rig = Rig::new();
+    let fake = Arc::new(Fake::default());
+    let app = router(
+        rig.state()
+            .with_kora(Arc::clone(&fake) as Arc<dyn KoraSource>),
+    );
+    let cookie = rig.first_session(&app, &phone()).await;
+    let url = "/api/v1/kora/alert";
+    let mut req = post(url, &json!({"id": "al-1", "worth": true}), Some(&cookie));
+    req.headers_mut()
+        .insert("origin", "https://other.example.test".parse().unwrap());
+    req.headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(send(&app, req).await.status, StatusCode::FORBIDDEN);
+    for bad in [
+        json!({"id": "al-1"}),
+        json!({"id": "al-1", "worth": "yes"}),
+        json!({"id": "a b", "worth": true}),
+    ] {
+        let r = send(&app, post(url, &bad, Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    for worth in [json!(true), json!(null)] {
+        let r = send(
+            &app,
+            post(url, &json!({"id": "al-1", "worth": worth}), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    assert_eq!(
+        *fake.marks.lock().unwrap(),
+        [("al-1".to_string(), Some(true)), ("al-1".to_string(), None)]
     );
 }

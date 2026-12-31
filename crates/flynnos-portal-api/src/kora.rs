@@ -1,6 +1,10 @@
 //! Kora's Portal routes (FT-793): device health, incidents, "What Kora
 //! would have done", and the warn-mode scorecard.
 //!
+//! * `GET /api/v1/kora/page`: what is wrong now (only what may go to the
+//!   phone) and the phone alerts that went.
+//! * `POST /api/v1/kora/alert` with `{"id","worth"}`: the signed-in person's
+//!   mark on one alert (`true`, `false`, or `null` to take it back).
 //! * `GET /api/v1/kora/health`: each Tentacle's state and the keys waiting.
 //! * `GET /api/v1/kora/incidents?open=1&ns=real&limit=50`
 //! * `GET /api/v1/kora/would-haves?ns=real&device=DV-13&day=2026-12-15&playbook=oom_kill&unscored=1&limit=100`
@@ -76,9 +80,14 @@ pub trait KoraSource: Send + Sync + 'static {
     fn snooze(&self, _incident: &str, _hours: Option<u32>) -> Result<Value, String> {
         Err("there are no phone notices here".into())
     }
+    /// Flynn's mark on one phone alert (`None` takes it back).
+    fn mark_alert(&self, _id: &str, _worth: Option<bool>) -> Result<Value, String> {
+        Err("there are no phone notices here".into())
+    }
 }
 
-const VIEWS: [&str; 7] = [
+const VIEWS: [&str; 8] = [
+    "page",
     "for-you",
     "health",
     "incidents",
@@ -298,6 +307,52 @@ pub(crate) async fn snooze(State(s): State<ApiState>, req: Request) -> Response 
         })
         .await
         .unwrap_or_else(|_| internal()),
+    };
+    crate::gate::with_cookie(r, &access)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertBody {
+    id: String,
+    /// Must be said: `null` takes the mark back.
+    worth: serde_json::Value,
+}
+
+/// `POST /api/v1/kora/alert`.
+pub(crate) async fn alert(State(s): State<ApiState>, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return crate::routes::gated_unknown(State(s), req).await;
+    }
+    let access = match admit(&s, req.headers()).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let Some(src) = s.kora.clone() else {
+        return crate::gate::with_cookie(not_impl(), &access);
+    };
+    let bad = |m: String| {
+        reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_request", "message": m}),
+        )
+    };
+    let body = axum::body::to_bytes(req.into_body(), MAX_BODY).await;
+    let r = match body.map(|b| serde_json::from_slice::<AlertBody>(&b)) {
+        Err(_) => bad("the body is too large".into()),
+        Ok(Err(e)) => bad(format!("not a mark: {e}")),
+        Ok(Ok(b)) if !value_ok(&b.id) => bad("id is an alert id".into()),
+        Ok(Ok(b)) if !(b.worth.is_boolean() || b.worth.is_null()) => {
+            bad("worth is true, false or null".into())
+        }
+        Ok(Ok(b)) => {
+            tokio::task::spawn_blocking(move || match src.mark_alert(&b.id, b.worth.as_bool()) {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => bad(e),
+            })
+            .await
+            .unwrap_or_else(|_| internal())
+        }
     };
     crate::gate::with_cookie(r, &access)
 }

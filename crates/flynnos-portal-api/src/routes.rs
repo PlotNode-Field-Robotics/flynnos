@@ -558,6 +558,7 @@ pub fn router(state: ApiState) -> Router {
         // Kora (FT-793): device health, incidents, would-haves, scorecard
         .route("/api/v1/kora/score", any(crate::kora::score))
         .route("/api/v1/kora/snooze", any(crate::kora::snooze))
+        .route("/api/v1/kora/alert", any(crate::kora::alert))
         .route("/api/v1/kora/{view}", any(crate::kora::view))
         // the help pages: same gate, read only, compiled in
         .route("/api/v1/gem", any(crate::gem::list))
