@@ -1852,12 +1852,18 @@ where
             Some(m) => crate::undo::remap_refused(r, m),
             None => r,
         };
-        let parsed = flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
-            ApplyErr::Refused(back(Refused {
-                problems,
-                ..Default::default()
-            }))
-        })?;
+        // a design-level answer relayed again makes no record: comments are
+        // all there is, and the parser takes no empty list
+        let parsed = if !comments.is_empty() && expanded.as_array().is_some_and(Vec::is_empty) {
+            Vec::new()
+        } else {
+            flynnos_items::plan::parse_ops(schema, &expanded).map_err(|problems| {
+                ApplyErr::Refused(back(Refused {
+                    problems,
+                    ..Default::default()
+                }))
+            })?
+        };
         for so in &parsed {
             let safe = match &so.op {
                 flynnos_items::plan::Op::Create { .. } => {
