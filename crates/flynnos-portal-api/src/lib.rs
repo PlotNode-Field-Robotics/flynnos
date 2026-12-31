@@ -120,6 +120,9 @@ mod review;
 #[cfg(test)]
 mod review_tests;
 mod routes;
+mod said;
+#[cfg(test)]
+mod said_tests;
 mod serve;
 mod setup;
 #[cfg(test)]
@@ -181,6 +184,7 @@ pub use review::{
     ReviewSource,
 };
 pub use routes::{ApiState, BuildInfo, PeerAddr, router};
+pub use said::SaidSource;
 pub use serve::{Limits, serve};
 pub use setup::SetupDesk;
 pub use show::ShowRequest;

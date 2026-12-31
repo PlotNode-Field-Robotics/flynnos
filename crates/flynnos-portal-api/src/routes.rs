@@ -163,6 +163,8 @@ pub struct ApiState {
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
+    /// The day's answers behind `GET /api/v1/said` (`None`: 501 after the gate).
+    pub(crate) said: Option<Arc<dyn crate::said::SaidSource>>,
     /// Flynn's devices behind `GET /api/v1/devices` (`None`: 501 after the gate).
     pub(crate) devices: Option<Arc<dyn crate::devices::DeviceSource>>,
     /// The decision register behind `GET /api/v1/decisions` (`None`: 501 after the gate).
@@ -226,6 +228,7 @@ impl ApiState {
             assets: None,
             work: None,
             loops: None,
+            said: None,
             devices: None,
             decisions: None,
             github: None,
@@ -390,6 +393,12 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/said` reads the day's answers from.
+    pub fn with_said(mut self, said: Arc<dyn crate::said::SaidSource>) -> ApiState {
+        self.said = Some(said);
+        self
+    }
+
     /// Where `GET /api/v1/decisions` reads the decision register from.
     pub fn with_decisions(
         mut self,
@@ -514,6 +523,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/work", any(crate::work::work))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
+        // "Said today" (FT-1913): read only; yes and wrong use /command
+        .route("/api/v1/said", any(crate::said::said))
         // Flynn's devices (FT-745): read only
         .route("/api/v1/devices", any(crate::devices::devices))
         // the decision register (stage 6): read only

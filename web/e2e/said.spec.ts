@@ -1,0 +1,114 @@
+import type { Page } from '@playwright/test';
+import { expect, openShell, test } from './fixtures';
+
+// "Said today" on the Now screen (/now), against a mocked /api/v1/said and
+// command route. All data is synthetic.
+// needs lane 3D: the /now screen, with <SaidToday /> mounted on it
+
+const row = (n: number, q: string, label = 'relayed') => ({
+  comment: `cm-${n}`,
+  item: 'FT-1',
+  title: 'Synthetic shed',
+  said_at: '2026-03-09T17:29',
+  label,
+  words: 'yes do that',
+  qs: [{ n: 1, q, rec: 'yes', choice: 'yes' }],
+});
+
+interface Command {
+  mode: string;
+  idempotency_key: string;
+  ops: { op: string; to: string }[];
+}
+
+/** Serve two answers; a command relabels them. `fail` of the first sends get 500. */
+async function mock(page: Page, fail = 0) {
+  const rows = [row(8, 'Paint it grey?'), row(7, 'Keep the old light?')];
+  const sent: Command[] = [];
+  await page.route('**/api/v1/now', (route) =>
+    route.fulfill({ json: { waiting_on_you: { count: 0, frees: 0, rows: [] }, rows: [], at_ms: 1 } }),
+  );
+  await page.route('**/api/v1/said', (route) => {
+    const open = rows.filter((r) => r.label === 'relayed').length;
+    return route.fulfill({ json: { day: '2026-03-09', total: rows.length, open, more: false, rows } });
+  });
+  await page.route('**/api/v1/command', (route) => {
+    const env = route.request().postDataJSON() as Command;
+    sent.push(env);
+    if (sent.length <= fail) return route.fulfill({ status: 500, json: { error: 'unavailable' } });
+    for (const o of env.ops) {
+      const r = rows.find((x) => x.comment === o.to);
+      if (r) r.label = o.op === 'confirm_said' ? 'owner_confirmed' : 'disputed';
+    }
+    return route.fulfill({ json: { ok: true } });
+  });
+  return sent;
+}
+
+async function open(page: Page, fail = 0) {
+  const sent = await mock(page, fail);
+  await openShell(page, '/now');
+  await expect(page.getByTestId('said')).toBeVisible();
+  return sent;
+}
+
+test('each answer shows its question, the choice and his words, newest first', async ({ page }) => {
+  await open(page);
+  const rows = page.getByTestId('said').locator('li');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText('17:29');
+  await expect(rows.nth(0)).toContainText('Paint it grey?');
+  await expect(rows.nth(0)).toContainText('yes (as advised)');
+  await expect(rows.nth(0)).toContainText('yes do that');
+  await expect(rows.nth(1)).toContainText('Keep the old light?');
+});
+
+test('one tap writes once', async ({ page }) => {
+  const sent = await open(page);
+  const one = page.locator('[data-said="cm-7"]');
+  await one.getByRole('button', { name: 'Yes, I said that' }).click();
+  await expect(one.getByRole('button', { name: 'Confirmed' })).toBeDisabled();
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.mode).toBe('apply');
+  expect(sent[0]!.ops).toEqual([{ op: 'confirm_said', to: 'cm-7' }]);
+});
+
+test('wrong marks it disputed', async ({ page }) => {
+  const sent = await open(page);
+  const one = page.locator('[data-said="cm-8"]');
+  await one.getByRole('button', { name: 'Wrong' }).click();
+  await expect(one).toHaveAttribute('data-label', 'disputed');
+  expect(sent.map((c) => c.ops)).toEqual([[{ op: 'dispute_said', to: 'cm-8' }]]);
+});
+
+test('one tap confirms the whole day in one command', async ({ page }) => {
+  const sent = await open(page);
+  await page.getByTestId('said-all').click();
+  await expect(page.getByRole('button', { name: 'Confirmed' })).toHaveCount(2);
+  await expect(page.getByTestId('said-all')).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.ops).toEqual([
+    { op: 'confirm_said', to: 'cm-8' },
+    { op: 'confirm_said', to: 'cm-7' },
+  ]);
+});
+
+test('a try with no clear answer is sent again with the same key', async ({ page }) => {
+  const sent = await open(page, 1);
+  const yes = page.locator('[data-said="cm-7"]').getByRole('button', { name: 'Yes, I said that' });
+  await yes.click();
+  await expect(page.getByRole('alert')).toContainText('only saved once');
+  await yes.click();
+  await expect(page.locator('[data-said="cm-7"]')).toHaveAttribute('data-label', 'owner_confirmed');
+  expect(sent).toHaveLength(2);
+  expect(sent[1]!.idempotency_key).toBe(sent[0]!.idempotency_key);
+});
+
+test('controls are at least 44 px tall and nothing runs off a phone', async ({ page }) => {
+  await open(page);
+  for (const button of await page.getByTestId('said').getByRole('button').all()) {
+    expect((await button.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+  }
+  const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  expect(over).toBeLessThanOrEqual(0);
+});
