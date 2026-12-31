@@ -4,8 +4,10 @@
 use disc_store_file::MemStore;
 use flynnos_items::TestSchema;
 use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::brief::BriefCfg;
 use flynnos_mcp::{Config, Core, Ident};
 use flynnos_platform::HomeZone;
+use flynnos_sextant::card::{CardKey, Seed};
 use flynnos_tron::{Plugins, Tron, TronConfig};
 use recognizer::schedule::Schedule;
 use recognizer::{FakeSource, SystemStatus};
@@ -82,6 +84,7 @@ fn output_shape() {
         "updates",
         "backup",
         "knowledge",
+        "service_limits",
         "devices",
         "history",
         "collector",
@@ -208,4 +211,54 @@ fn devices_are_counted_for_callers_who_may_read_them() {
     );
     let f = r.structured_content.unwrap()["items"][0]["fields"].clone();
     assert_eq!(f["devices"], Value::Null);
+}
+
+#[test]
+fn brief_says_when_the_service_is_close_to_a_limit() {
+    use recognizer::limits::{Limit, ServiceLimits};
+
+    let health = |tasks: u64, shared: bool, args: Value| {
+        let mut source = FakeSource::arcade();
+        source.limits = Some(ServiceLimits {
+            tasks_current: Some(tasks),
+            tasks_max: Some(Limit::At(64)),
+            ..Default::default()
+        });
+        let system = Arc::new(SystemStatus::new(
+            Box::new(source),
+            Schedule::default(),
+            Arc::new(|| T0),
+        ));
+        system.refresh();
+        let mut cfg = BriefCfg::default();
+        cfg.card_key = Some(Arc::new(
+            CardKey::from_seed(&Seed::from_bytes([7; 32])).unwrap(),
+        ));
+        let c = core(false, Arc::new(AtomicU64::new(T0)))
+            .with_system(system, shared)
+            .with_brief_cfg(cfg);
+        let r = c.call("brief", args.as_object().cloned(), &Ident::default());
+        r.structured_content.unwrap()["health"].clone()
+    };
+    let line = "FlynnOS is using 52 of 64 tasks: close to its limit";
+    assert!(
+        health(52, true, json!({}))["why"]
+            .to_string()
+            .contains(line)
+    );
+    assert!(
+        !health(39, true, json!({}))["why"]
+            .to_string()
+            .contains("close to its limit")
+    );
+    // a session-only brief sends health for the line alone
+    let h = health(52, true, json!({"mode": "session"}));
+    assert_eq!(h["safe"], "yes", "{h}");
+    assert_eq!(h["why"], json!([line]));
+    // a server with its own collector says nothing about FlynnOS
+    assert!(
+        !health(52, false, json!({}))["why"]
+            .to_string()
+            .contains(line)
+    );
 }
