@@ -31,10 +31,15 @@
 //! caller, the item and the words), and a retry under the same idempotency key
 //! replays the stored result.
 //!
+//! A second use is written and switched off ([`ASK_FORMS`]): `ask_round` with
+//! `form: true` puts the round itself to him, and the picks come back labelled
+//! `relayed_form_yes`, with no words, because he typed none.
+//!
 //! Only this module's allowlisted schemas are ever sent ([`check_schema`]).
 
 use crate::core::{Core, Ident, arg_refused, vtok};
 use crate::result::{read_ok, write_done, write_refused};
+use flynnos_tron::said::ASK_OP;
 use rmcp::model::{
     CallToolResult, ClientResult, ElicitRequest, ElicitRequestParams, ElicitResult,
     ElicitationAction, InputRequest, InputRequiredResult, InputResponses, ProtocolVersion,
@@ -54,6 +59,13 @@ pub const OP: &str = "confirm_words";
 pub const LABEL: &str = flynnos_records::kinds::FORM_LABEL;
 /// Why the form write was made, as the ledger keeps it.
 pub const REASON: &str = "the calling agent's client returned yes to the form \"is this what you said?\"; not signed, not owner proof; words unchanged";
+/// Whether `ask_round` may show its round as a form. Off until it is known
+/// that his app shows forms from this server.
+pub const ASK_FORMS: bool = false;
+/// The most questions one form holds.
+const FORM_QUESTIONS: usize = 4;
+/// Question properties: a form's property names are letters only.
+const PROPS: [&str; FORM_QUESTIONS] = ["q_a", "q_b", "q_c", "q_d"];
 /// How long a session-mode form waits for Flynn before it counts as no answer.
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -569,11 +581,58 @@ fn confirm_form(display: &str, title: &str, words: &str, key: String) -> FormReq
     }
 }
 
-/// Is this an apply call that holds a `confirm_words` op?
+/// Is this an apply call that may put a form: one that holds a
+/// `confirm_words` op, or an `ask_round` with `form: true`?
 pub fn is_confirm_call(args: &Value) -> bool {
     args.get("ops")
         .and_then(Value::as_array)
         .is_some_and(|ops| ops.iter().any(|o| o.get("op") == Some(&json!(OP))))
+        || asks_in_a_form(args)
+}
+
+fn asks_in_a_form(args: &Value) -> bool {
+    args.get("ops")
+        .and_then(Value::as_array)
+        .is_some_and(|ops| {
+            ops.iter()
+                .any(|o| o["op"] == ASK_OP && o["form"] == json!(true))
+        })
+}
+
+/// The form of a registered round (its receipt's `ask` entry) and the
+/// property that holds each question's answer. `None` when the round cannot
+/// be a form: too many questions, or choices or text a form may not carry.
+fn round_form(ask: &Value, key: String) -> Option<(FormRequest, Vec<(&'static str, u64)>)> {
+    let qs = ask["qs"].as_array()?;
+    if !(1..=FORM_QUESTIONS).contains(&qs.len()) {
+        return None;
+    }
+    let lead = "Please answer what the agent asks:".to_owned();
+    let mut message = lead.clone();
+    let mut props = serde_json::Map::new();
+    let mut names = Vec::new();
+    for (name, q) in PROPS.iter().zip(qs) {
+        let n = q["n"].as_u64()?;
+        let rec = q["rec"].as_str()?;
+        message.push_str(&format!("\n{n}. {} (recommended: {rec})", q["q"].as_str()?));
+        props.insert(
+            (*name).to_owned(),
+            json!({"type": "string", "title": format!("Question {n}"), "enum": q["choices"]}),
+        );
+        names.push((*name, n));
+    }
+    let schema = json!({"type": "object", "properties": props,
+        "required": names.iter().map(|(p, _)| *p).collect::<Vec<_>>()});
+    check_schema(&lead, &message, &schema).ok()?;
+    Some((
+        FormRequest {
+            key,
+            message,
+            lead,
+            schema,
+        },
+        names,
+    ))
 }
 
 fn not_applied(reason: &str, said: &str, extra: Value) -> CallToolResult {
@@ -608,6 +667,9 @@ where
     /// words of a decision an agent relayed, and when the client returns yes
     /// records `words_label: relayed_form_yes`: not signed, not owner proof.
     pub(crate) fn confirm_words(&self, args: &Value, who: &Ident) -> CallToolResult {
+        if asks_in_a_form(args) {
+            return self.ask_in_a_form(args, who);
+        }
         let op = "apply";
         let actor = match self.writer(op, who, true) {
             Ok(a) => a,
@@ -823,6 +885,76 @@ where
         }
     }
 
+    /// `ask_round` with `form: true`, alone in its call: the round is written
+    /// as any round is, then put to him, and his picks are relayed by the
+    /// server. No answer, or a client that cannot show it (only a session
+    /// client can, so far), leaves the round open with its text to show him.
+    fn ask_in_a_form(&self, args: &Value, who: &Ident) -> CallToolResult {
+        let op = "apply";
+        let actor = match self.writer(op, who, true) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let refused = |code: &'static str, message: &str| {
+            write_refused(op, code, message.to_owned(), json!({}), json!({}))
+        };
+        if !ASK_FORMS {
+            return refused(
+                "not_supported",
+                "forms for ask_round are switched off; nothing was written. Send ask_round without form, show him the text and relay his answer with relay_answer.",
+            );
+        }
+        let ops = args["ops"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let [one] = ops else {
+            return refused(
+                "invalid_argument",
+                "ask_round with form goes alone: one op in its own apply call; nothing was written",
+            );
+        };
+        let mut round = one.clone();
+        if let Some(o) = round.as_object_mut() {
+            o.remove("form");
+        }
+        let asked = self.apply_core(&form_args(&round, args), who, false);
+        let written = asked
+            .structured_content
+            .as_ref()
+            .and_then(|s| s["data"]["comments"][0].as_str())
+            .and_then(|c| Some((c.to_owned(), c.strip_prefix("cm-")?.parse::<u64>().ok()?)));
+        let Some((cm, no)) = written else {
+            return asked;
+        };
+        // the answer's own key, so a retry of this call asks nothing twice
+        let idem = args["idempotency_key"].as_str().unwrap_or("");
+        let key = format!("{}.answer", idem.chars().take(112).collect::<String>());
+        if self.tron.key_used(&actor.agent, &key).is_some() {
+            return asked;
+        }
+        let entry = self.store.read(|v, _| flynnos_tron::said::ask_entry(v, no));
+        let form = entry.and_then(|a| round_form(&a, format!("{ASK_OP}-{cm}")));
+        let ctx = current();
+        let (Some((form, names)), Some(Mode::Session(ask))) =
+            (form, ctx.as_deref().map(|c| &c.mode))
+        else {
+            return asked;
+        };
+        let Ok(Reply::Accept(content)) = ask(&form) else {
+            return asked;
+        };
+        if !answer_fits(&form.schema, &content) {
+            return asked;
+        }
+        let answers: Vec<Value> = names
+            .iter()
+            .map(|(p, n)| json!({"n": n, "choice": content[*p]}))
+            .collect();
+        let now = self.store.read(|_, now| now);
+        let said_at: String = self.local(now).chars().take(16).collect();
+        let relay = json!({"ops": [{"op": "relay_answer", "to": cm, "answers": answers,
+            "said_at": said_at}], "idempotency_key": key});
+        self.apply_core(&relay, who, true)
+    }
+
     /// A client with no form to show: the existing way, a question for Flynn.
     fn no_form_fallback(&self, display: &str, title: &str) -> CallToolResult {
         write_refused(
@@ -960,6 +1092,24 @@ mod tests {
             schema: json!({"type": "object", "properties": {"password": {"type": "boolean"}}}),
         };
         assert!(params_of(&req).is_err());
+    }
+
+    #[test]
+    fn a_round_becomes_a_form_only_when_a_form_can_hold_it() {
+        let q = |n: u64, choices: Value| json!({"n": n, "q": "Paint it?", "rec": "yes", "choices": choices});
+        let two = json!({"qs": [q(1, json!(["yes", "no"])), q(2, json!(["yes", "no"]))]});
+        let (f, names) = round_form(&two, "k".into()).unwrap();
+        assert_eq!(names, vec![("q_a", 1), ("q_b", 2)]);
+        assert!(answer_fits(&f.schema, &json!({"q_a": "yes", "q_b": "no"})));
+        assert!(!answer_fits(&f.schema, &json!({"q_a": "yes"})));
+        let five: Vec<Value> = (1..=5).map(|n| q(n, json!(["yes", "no"]))).collect();
+        assert!(round_form(&json!({"qs": five}), "k".into()).is_none());
+        let long = json!({"qs": [q(1, json!(["yes", "n".repeat(65)]))]});
+        assert!(round_form(&long, "k".into()).is_none());
+        assert!(is_confirm_call(
+            &json!({"ops": [{"op": ASK_OP, "form": true}]})
+        ));
+        assert!(!is_confirm_call(&json!({"ops": [{"op": ASK_OP}]})));
     }
 
     #[test]
