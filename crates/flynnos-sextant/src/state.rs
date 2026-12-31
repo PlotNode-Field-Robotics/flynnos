@@ -782,6 +782,14 @@ impl Sextant {
         true
     }
 
+    /// True when this session has no model on record and has not been told
+    /// so since its last brief (or this start); it now has.
+    pub fn tell_no_model(&self, handle: &str) -> bool {
+        let mut g = self.lock();
+        let unnamed = g.st.sessions.get(handle).is_some_and(|s| s.model.is_none());
+        unnamed && g.st.told_no_model.insert(handle.to_owned())
+    }
+
     /// Binds the session to a work order, its parent session and the
     /// harness's own session id. `None` keeps what is on record, except that
     /// another `work` also drops the old parent and the card mark. Written
@@ -865,14 +873,6 @@ impl Sextant {
             .filter(|s| s.agent == agent && s.client.as_deref() == Some(client))
             .max_by_key(|s| (s.last_call_ms, parse_handle(&s.id)))
             .cloned()
-    }
-
-    /// True when this session has no model on record and has not been told
-    /// so since its last brief (or this start); it now has.
-    pub fn tell_no_model(&self, handle: &str) -> bool {
-        let mut g = self.lock();
-        let unnamed = g.st.sessions.get(handle).is_some_and(|s| s.model.is_none());
-        unnamed && g.st.told_no_model.insert(handle.to_owned())
     }
 
     /// A brief was DELIVERED to this session: cursor, `last_brief_ms`,

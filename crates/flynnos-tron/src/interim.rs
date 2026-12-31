@@ -879,17 +879,27 @@ where
         key: &str,
     ) -> Result<Done<crate::settings::SeenOut>, Failure> {
         let actor = who.actor();
-        let hash = hash_value(&json!({"op": "apply", "ops": ops}));
+        let hash = crate::step_up::request_hash(json!({"op": "apply", "ops": ops}), who);
         let marks = self.inline_marks(ops)?;
         let mut im = self.im();
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let mut extra = Map::new();
-        extra.insert("interim".into(), json!(1));
-        extra.insert("op".into(), json!("apply"));
-        extra.insert("key".into(), json!(key));
-        extra.insert("hash".into(), json!(hash));
+        // the marks' own members are held while the caller's are added, so
+        // none of those can stand in for one of them
+        const OWN: [&str; 4] = ["settings", "ns", "user", "marks"];
+        let mut blob = json!({"interim": 1, "op": "apply", "key": key, "hash": hash});
+        for k in OWN {
+            blob[k] = Value::Null;
+        }
+        crate::step_up::model_mark(&mut blob, who);
+        let mut extra = match blob {
+            Value::Object(o) => o,
+            _ => Map::new(),
+        };
+        for k in OWN {
+            extra.remove(k);
+        }
         // One batch for the whole request, so it is all or nothing and the
         // key binds to the one receipt that holds every mark.
         let out = self.mark_seen_with(who, &marks, crate::settings::MAX_SEEN_BATCH, extra)?;

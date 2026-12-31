@@ -399,3 +399,89 @@ fn ft1913_an_asked_extra_is_in_the_hash_and_a_server_extra_is_not() {
         Some(Done::Reused { .. })
     ));
 }
+
+#[test]
+fn ft1913_claim_release_and_apply_hash_asked_extras_too() {
+    let t = boot();
+    seed(&t, &plain());
+    let asked = |v: &str| plain().with_asked("paths", json!([v]));
+    let (a, b) = (asked("a/**"), asked("b/**"));
+    /// The same call again replays; with another value, or none, the key is
+    /// used up.
+    macro_rules! only_its_own_replays {
+        ($call:ident) => {
+            assert!(matches!($call(&a), Done::Replay { .. }));
+            assert!(matches!($call(&b), Done::Reused { .. }));
+            assert!(matches!($call(&plain()), Done::Reused { .. }));
+        };
+    }
+
+    let claim = |who: &Principal| t.claim(who, &[1], 60_000, None, "k1").unwrap();
+    let g = applied(claim(&a));
+    only_its_own_replays!(claim);
+
+    let renew = |who: &Principal| t.renew(who, g.claim, &g.token, 60_000, None, "k2").unwrap();
+    applied(renew(&a));
+    only_its_own_replays!(renew);
+
+    let release = |who: &Principal| t.release(who, g.claim, Some(&g.token), None, "k3").unwrap();
+    applied(release(&a));
+    only_its_own_replays!(release);
+
+    let g = applied(t.claim(&plain(), &[1], 60_000, None, "k4").unwrap());
+    let release_many = |who: &Principal| {
+        t.release_many(who, &[(g.claim, Some(g.token.clone()))], None, "k5")
+            .unwrap()
+    };
+    applied(release_many(&a));
+    only_its_own_replays!(release_many);
+
+    let p = t
+        .plan(
+            &plain(),
+            &json!([{"op": "create", "kind": "task", "fields": {"title": "Two"}}]),
+            None,
+        )
+        .unwrap();
+    let apply = |who: &Principal| t.apply(who, p.n, "k6").unwrap();
+    applied(apply(&a));
+    only_its_own_replays!(apply);
+
+    let ops = json!([{"op": "capture", "title": "three"}]);
+    let inline = |who: &Principal| t.apply_inline(who, &ops, "k7").unwrap();
+    applied(inline(&a));
+    only_its_own_replays!(inline);
+
+    let ops = json!([{"op": "mark_seen", "ids": ["FT-1"]}]);
+    let seen = |who: &Principal| t.mark_seen_inline(who, &ops, "k8").unwrap();
+    applied(seen(&a));
+    only_its_own_replays!(seen);
+}
+
+#[test]
+fn ft1913_a_mark_seen_receipt_carries_the_model_and_the_extras() {
+    let t = boot();
+    seed(&t, &plain());
+    let who = dressed()
+        .with_model(Some("test-model".into()))
+        .with_server("marks", json!("other"))
+        .with_server("user", json!("other"));
+    let ops = json!([{"op": "mark_seen", "ids": ["FT-1"]}]);
+    applied(t.mark_seen_inline(&who, &ops, "k1").unwrap());
+    has_extras(&t, "mark_seen");
+    let b = blob(&t);
+    assert_eq!(b["model"], json!("test-model"));
+    assert_eq!(b["user"], json!("claude"));
+    assert_eq!(b["marks"], json!([["FT-1", 1]]));
+}
+
+#[test]
+fn ft1913_on_one_key_the_servers_value_wins() {
+    let t = boot();
+    seed(&t, &plain());
+    let who = plain()
+        .with_asked("w", json!("asked"))
+        .with_server("w", json!("server"));
+    applied(t.comment(&who, 1, "a note", "k1").unwrap());
+    assert_eq!(blob(&t)["w"], json!("server"));
+}

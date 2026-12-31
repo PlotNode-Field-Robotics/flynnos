@@ -141,7 +141,8 @@ impl Principal {
     /// The same caller, whose writes also carry `key` in their journal blob.
     /// For what the server knows by itself: it is not part of the request
     /// hash, so a retry replays even when the value has moved. A key the
-    /// engine writes itself keeps the engine's value.
+    /// engine writes itself keeps the engine's value, and a key also given to
+    /// [`Principal::with_asked`] keeps this one.
     pub fn with_server(mut self, key: &'static str, v: Value) -> Self {
         self.server.insert(key, v);
         self
@@ -150,15 +151,20 @@ impl Principal {
     /// The same caller, whose writes carry `key` in their journal blob and in
     /// their request hash. For what the caller sent: the same key with another
     /// value is a reused idempotency key. A call without it hashes as if this
-    /// did not exist. The device and forget ops do not hash it.
+    /// did not exist.
+    ///
+    /// Hashed by: comment, upload, claim, renew, release, apply (of a plan or
+    /// inline, `mark_seen` included). Not hashed by the apply of a device plan
+    /// or of a forget plan, though their receipts carry it.
     pub fn with_asked(mut self, key: &'static str, v: Value) -> Self {
         self.asked.insert(key, v);
         self
     }
 
-    /// What goes into the journal blob beside the engine's own keys.
+    /// What goes into the journal blob beside the engine's own keys. The
+    /// server's come first: the first value of a key is the one written.
     pub(crate) fn extras(&self) -> impl Iterator<Item = (&'static str, &Value)> {
-        self.asked.iter().chain(&self.server).map(|(k, v)| (*k, v))
+        self.server.iter().chain(&self.asked).map(|(k, v)| (*k, v))
     }
 
     /// What goes into the request hash.
