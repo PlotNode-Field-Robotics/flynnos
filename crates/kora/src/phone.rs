@@ -714,9 +714,11 @@ fn plan(
 }
 
 /// A problem notice that could not be handed over: kept until it is, should
-/// the problem end first.
+/// the problem end first. Not a reminder: that problem was told.
 fn owe(st: &mut State, done: &Done, now_ms: i64) {
-    if let Done::Sent(key, s) = done {
+    if let Done::Sent(key, s) = done
+        && !st.sent.contains_key(key)
+    {
         st.owed.entry(key.clone()).or_insert_with(|| Owed {
             incident: s.incident.clone(),
             class: s.class,
@@ -940,21 +942,26 @@ impl Kora {
         let looping = st.crashes.len() >= CRASHES
             || (st.sent.contains_key(SELF_KEY) && !st.crashes.is_empty());
         if looping {
+            // fewer than that, after the notice: not proven again, so no
+            // reminder from the count
+            let proven = st.crashes.len() >= CRASHES;
             let f = facts.entry(SELF_KEY.to_string()).or_insert_with(|| Fact {
                 key: SELF_KEY.to_string(),
                 incident: String::new(),
                 class: Class::Core,
                 at_once: true,
-                unsure: false,
+                unsure: !proven,
                 who: "The server".to_string(),
                 devices: Vec::new(),
                 urgency: Urgency::Normal,
             });
             // the count shows it now, whatever the lines can tell, and it
             // goes during planned work too
-            f.at_once = true;
-            f.unsure = false;
-            f.devices.clear();
+            if proven {
+                f.at_once = true;
+                f.unsure = false;
+                f.devices.clear();
+            }
             alive.insert(SELF_KEY.to_string());
         }
         drop(st);
@@ -1279,6 +1286,21 @@ mod tests {
                 n["title"].as_str().unwrap().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_reminder_that_could_not_be_sent_is_not_owed() {
+        let mut st = State::default();
+        let f = [fact("a", Class::Disk)];
+        let out = look(&mut st, &f, T0, NOON);
+        assert_eq!(send_all(&mut st, out, T0), ["box: disk trouble"]);
+        // the reminder falls due while Home Assistant is not taking notices
+        let later = T0 + 4 * HOUR_MS;
+        not_confirmed(&mut st, later);
+        assert!(look(&mut st, &f, later, NOON).is_empty());
+        // it ends before the retry: it was told, so nothing is "Earlier"
+        let out = look(&mut st, &[], later + HOUR_MS, NOON);
+        assert!(send_all(&mut st, out, later + HOUR_MS).is_empty());
     }
 
     #[test]
