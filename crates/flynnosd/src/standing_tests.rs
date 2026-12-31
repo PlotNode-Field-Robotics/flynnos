@@ -69,7 +69,7 @@ impl T {
 
     fn create(&self, lines: Value) -> String {
         let who = Principal::mcp("desk-a", "desk-a-s1");
-        let ops = json!([{"op":"create","kind":"task",
+        let ops = json!([{"op":"create","kind":"build",
             "fields":{"subject":"Ship the pump page","acceptance":lines}}]);
         let p = self.tron.plan(&who, &ops, None).unwrap();
         self.keys.set(self.keys.get() + 1);
@@ -173,6 +173,12 @@ fn ci_green_needs_enough_runs_after_the_line_was_written() {
         json!([run(noon() + 20, "failure"), run(noon() + 10, "success")]),
     );
     assert_eq!(task.pass(), 0);
+    t.saw(
+        json!([]),
+        json!([]),
+        json!([run(noon() + 30, "pending"), run(noon() + 20, "success")]),
+    );
+    assert_eq!(task.pass(), 0, "an unfinished run is not green");
     t.saw(
         json!([]),
         json!([]),

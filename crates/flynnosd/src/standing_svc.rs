@@ -142,10 +142,15 @@ fn ci_green(seen: &Seen, line: &Line, n: usize) -> Option<String> {
         None if state.len() == 1 => state.keys().next()?,
         None => return None,
     };
-    // needs lane PERISCOPE: `main_runs` is not in the saved state yet, so
-    // until it is this check never holds
-    let mut runs: Vec<(i64, &str)> = state
-        .get(repo)?
+    let saved = state.get(repo)?;
+    // a repository PERISCOPE could not read says nothing
+    if saved.get("error").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    // seam: lane X1 (ledger/x1-periscope-state) saves `main_runs`, newest
+    // first, at most 20, `pending` for a run not finished. Without it this
+    // check never holds.
+    let mut runs: Vec<(i64, &str)> = saved
         .get("main_runs")?
         .as_array()?
         .iter()
