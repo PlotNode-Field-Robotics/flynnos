@@ -2,7 +2,7 @@
 id: relay_answer
 kind: plan-op
 summary: Write down what Flynn was asked and what he answered, as one comment on a ticket
-spec_hash: e35e75dab51ada53
+spec_hash: 2e398e5e84ad38d9
 ---
 
 # relay_answer
