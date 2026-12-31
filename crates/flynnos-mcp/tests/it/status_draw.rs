@@ -399,10 +399,15 @@ fn regression_review_disputed_words_are_not_listed_as_decided() {
 #[test]
 fn regression_review_an_asked_question_waits_on_flynn() {
     let w = world();
-    let q = w.make(
-        "question",
-        json!({"subject": "which colour", "status": "asked"}),
-    );
+    w.write(json!([{"op": "ask",
+        "fields": {"subject": "which colour", "choices": ["green", "blue"]}}]));
+    let found = w
+        .door()
+        .ok("find", json!({"queries":[{"kinds":["question"]}]}));
+    let q = found["results"][0]["rows"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no question: {found}"))
+        .to_owned();
     let s = w.get("@status");
     assert!(
         texts(row(&s, "waiting_on_flynn", &q)).starts_with("an open question"),
