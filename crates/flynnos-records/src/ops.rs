@@ -501,6 +501,34 @@ fn is_procedure_ref(s: &str) -> bool {
     })
 }
 
+/// A rule id as a `retired_by` names it: `RL-12`.
+fn is_rule_ref(s: &str) -> bool {
+    s.strip_prefix("RL-").is_some_and(|n| {
+        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// A rule retired by a rule names another one that is live at the time.
+fn replaced_by_live_rule(ctx: &OpCtx<'_>, it: &ItemState, by: &str) -> Result<(), Vec<Problem>> {
+    let live = flynnos_items::plan::parse_id(ctx.schema, by)
+        .ok()
+        .and_then(|n| ctx.view.items.get(&n))
+        .is_some_and(|x| {
+            !x.voided && x.id != it.id && x.kind == RULE && text(x, "state") == Some("live")
+        });
+    if live {
+        return Ok(());
+    }
+    Err(vec![
+        Problem::new(
+            format!("{}/by", ctx.path),
+            "not_found",
+            format!("{by} is not another live rule"),
+        )
+        .fix("name the live rule that replaces it (RL-n) or a decision (F-n)"),
+    ])
+}
+
 /// A decision id as a record names it: `F-069`, `D-174`, `F-069.3`.
 fn is_decision_ref(s: &str) -> bool {
     let Some((p, rest)) = s.split_once('-') else {
@@ -523,11 +551,12 @@ fn retire(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
     let mut errs = only_keys(&o, &["op", "id", "expected_version", "by"], path);
     let by = o.get("by").and_then(Value::as_str).unwrap_or("");
     let by_version = ctx.kind == PROCEDURE && is_procedure_ref(by);
-    if !(is_decision_ref(by) || by_version) || by.chars().count() > 40 {
+    let by_rule = ctx.kind == RULE && is_rule_ref(by);
+    if !(is_decision_ref(by) || by_version || by_rule) || by.chars().count() > 40 {
         errs.push(
             bad(
                 format!("{path}/by"),
-                "by is the decision that retires it, like F-069 or F-069.3 (or, for a procedure, the newer version PRC-n)",
+                "by is the decision that retires it, like F-069 or F-069.3 (or, for a rule, the live rule that replaces it, RL-n; for a procedure, the newer version PRC-n)",
             )
             .fix("{\"op\":\"retire\",\"id\":\"RL-4\",\"by\":\"F-069.3\"}"),
         );
@@ -555,6 +584,9 @@ fn retire(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Problem>> {
             "illegal_state",
             format!("{} is retired already", display(it.id)),
         )]);
+    }
+    if it.kind == RULE && is_rule_ref(by) {
+        replaced_by_live_rule(ctx, it, by)?;
     }
     Ok(update(
         &o,

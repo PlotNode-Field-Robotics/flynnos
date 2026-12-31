@@ -2076,6 +2076,14 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           state.ownerPlans.set(id, { op: 'proposals', list: env.ops });
           return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: env.ops.map((o) => ({ op: o.op, id: o.id })), step_up: requestOptions() });
         }
+        if (op.op === 'retire') {
+          // FT-483: a live rule at the version that was shown
+          const d = detailOf(state, op.id) as { retire?: { v: string } } | undefined;
+          if (d?.retire?.v !== op.expected_version) return json(route, 409, { error: 'conflict' });
+          const id = `pl-own-${state.ownerPlans.size + 1}`;
+          state.ownerPlans.set(id, op);
+          return json(route, 200, { ok: true, plan_id: id, action: 'a'.repeat(64), preview: [{ op: 'update', id: op.id }], step_up: requestOptions() });
+        }
         if (op.op === 'forget_files') {
           const id = `pl-own-${state.ownerPlans.size + 1}`;
           state.ownerPlans.set(id, op);
@@ -2161,6 +2169,11 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
           }
           state.ownerApplied.push(...list);
           return json(route, 200, { ok: true, applied: list.length, receipt: 'rc-own-1' });
+        }
+        if (op.op === 'retire') {
+          delete (detailOf(state, op.id) as { retire?: unknown }).retire;
+          state.ownerApplied.push(op);
+          return json(route, 200, { ok: true, applied: 1, receipt: 'rc-own-1' });
         }
         if (op.op === 'forget_files') {
           // what is on the list still and not in use goes; the rest is named

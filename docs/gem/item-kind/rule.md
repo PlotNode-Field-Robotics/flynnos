@@ -28,7 +28,7 @@ A rule (`RL-n`) is one short standing statement that agents follow, such as "nev
 | `confirmed_hash` | `c-` and 8 hex digits of the content: `code`, `text`, `strength`, `scope` and, when it has one, `applies_to`. Only the owner writes it. |
 | `confirm_note` | The owner's words of the yes, quoted, up to 500 characters. Only the owner writes it. |
 | `label` | Who stands behind the words: `owner`, `owner_confirmed` or `relayed` |
-| `retired_by` | The decision that retired it, up to 40 characters |
+| `retired_by` | The decision that retired it, or the live rule that replaced it, up to 40 characters |
 | `import_key`, `import_hash` | Set by an importer |
 | `applies_to` | Where the rule applies: up to 10 entries of at most 80 characters. Each is `op:<op>`, `kind:<kind>`, `field:<name>` or `tag:<tag>`, or several joined by `+`, such as `op:close+kind:build`. All parts of an entry must match; any one entry is enough. |
 

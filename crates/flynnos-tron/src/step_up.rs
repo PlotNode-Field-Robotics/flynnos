@@ -20,6 +20,7 @@
 //! | `pin` / `unpin` | `{"op":"update","id":"CDX-n","expected_version":"v:n","set":{"pinned":true}}` (+ `reason`) | pin or unpin a Codex article (CLU CDX-002, FT-1557): the article is live, `set` holds `pinned` and nothing else, and the version is the one the page showed. Any other `update` is refused |
 //! | `confirm` | `{"op":"confirm","id":"RL-n","expected_version":"v:n"}` (+ `digest` for a `PRC-n`, `reason`) | confirm a proposed rule or procedure at the version shown (FT-483) |
 //! | `void` | `{"op":"void","id":"RL-n","expected_version":"v:n"}` (+ `reason`) | reject a proposed rule or procedure that was never confirmed (FT-483) |
+//! | `retire` | `{"op":"retire","id":"RL-n","expected_version":"v:n","by":"RL-m"}` (+ `reason`) | retire a live rule at the version shown; `by` is another live rule or a decision Flynn decided himself (FT-483). The action digest also holds both versions |
 //! | `unarchive_category` | `{"op":"unarchive_category","code":"home"}` (+ `reason`) | show a hidden area again, the area alone (TK-014) |
 //!
 //! **Many records on one check** (FT-2012, Flynn's yes 2026-12-30; FT-483).
@@ -38,7 +39,7 @@
 //! sub-category, and `kind` and `parent` are refused like any other extra key.
 //!
 //! Every other owner-only power stays out of reach: closing a question
-//! unanswered, confirming an instruction, retiring a rule, instruction or
+//! unanswered, confirming an instruction, retiring an instruction or
 //! procedure, any other write to a category record (a raw
 //! `create`, `update`, `void` or restore), releasing another's claim,
 //! any other change of an article, undoing the owner's or a person's own write, and
@@ -71,6 +72,7 @@ pub const STEP_UP_OPS: &[&str] = &[
     "pin",
     "unpin",
     "void",
+    "retire",
 ];
 
 /// The kinds a step-up may also confirm or reject, each at the version shown.
@@ -119,6 +121,8 @@ fn op_target(op: &Value) -> Option<(&'static str, Vec<String>)> {
         "unarchive_category" => ("unarchive_category", &["code"]),
         // the question, the version read and the pick: all three are approved
         "answer" => ("answer", &["id", "expected_version", "answer"]),
+        // the rule, the version shown and what replaces it
+        "retire" => ("retire", &["id", "expected_version", "by"]),
         _ => return None,
     };
     let extra = o
@@ -255,10 +259,29 @@ pub fn accept_shape(ops: &Value) -> Option<(String, Option<String>)> {
     }
 }
 
+/// The versions of the two records of a retire, the rule and what replaces it:
+/// a change to either after the passkey check was asked for is another action,
+/// judged again under the writer lock. `None` for any other batch.
+fn retire_versions(schema: &dyn Schema, view: &View, ops: &Value) -> Option<String> {
+    let [op] = ops.as_array()?.as_slice() else {
+        return None;
+    };
+    let ("retire", target) = op_target(op)? else {
+        return None;
+    };
+    let version = |i: usize| {
+        let id = flynnos_items::plan::parse_id(schema, target.get(i)?).ok()?;
+        Some(flynnos_items::engine::version_token(
+            view.items.get(&id)?.version,
+        ))
+    };
+    Some(format!("{}+{}", version(0)?, version(2)?))
+}
+
 /// The action of plan `n` over the view as it is: [`action_digest`], with the
-/// stored parts of a `words` article a pin names (FT-1557) added to the plan
-/// digest, so a part added after the passkey check was asked for is another
-/// action.
+/// stored parts of a `words` article a pin names (FT-1557), or the versions of
+/// a retire's two records (FT-483), added to the plan digest, so a change
+/// there after the passkey check was asked for is another action.
 pub(crate) fn action_now(
     schema: &dyn Schema,
     view: &View,
@@ -267,7 +290,7 @@ pub(crate) fn action_now(
     ops: &Value,
     plan_digest: &str,
 ) -> String {
-    match words_parts(schema, view, ops) {
+    match words_parts(schema, view, ops).or_else(|| retire_versions(schema, view, ops)) {
         Some(parts) => action_digest(session, n, ops, &format!("{plan_digest}+{parts}")),
         None => action_digest(session, n, ops, plan_digest),
     }
@@ -309,7 +332,7 @@ fn named_ops(ops: &Value) -> Vec<Value> {
 
 fn not_permitted(path: String, message: impl Into<String>) -> Problem {
     Problem::new(path, "not_permitted", message)
-        .fix("a passkey step-up confirms an asset, confirms or rejects a proposed rule or procedure, undoes an agent's change, answers a question, pins or unpins an article (set holds pinned alone, with expected_version), or adds, hides or shows a top-level category; plan anything else as yourself")
+        .fix("a passkey step-up confirms an asset, confirms or rejects a proposed rule or procedure, retires a live rule, undoes an agent's change, answers a question, pins or unpins an article (set holds pinned alone, with expected_version), or adds, hides or shows a top-level category; plan anything else as yourself")
 }
 
 /// Refuse a step-up owner's batch unless every op is one of
@@ -386,7 +409,7 @@ pub(crate) fn check(
     }
 }
 
-/// The conflict of a pin, unpin, answer, confirm or reject whose item is no
+/// The conflict of a pin, unpin, answer, confirm, reject or retire whose item is no
 /// longer at the version that was shown. In a list of confirms one such record
 /// is the conflict of the whole list.
 pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option<Problem> {
@@ -397,7 +420,8 @@ pub(crate) fn stale_pin(schema: &dyn Schema, view: &View, ops: &Value) -> Option
 }
 
 fn stale_op(schema: &dyn Schema, view: &View, i: usize, op: &Value) -> Option<Problem> {
-    let ("pin" | "unpin" | "answer" | "confirm" | "void", target) = op_target(op)? else {
+    let ("pin" | "unpin" | "answer" | "confirm" | "void" | "retire", target) = op_target(op)?
+    else {
         return None;
     };
     let [id, shown, ..] = target.as_slice() else {
@@ -575,6 +599,7 @@ fn refuse_target(
                 )
             })
         }
+        "retire" => refuse_retire(schema, view, targets, &path),
         "answer" => refuse_answer(schema, view, targets, &path),
         "pin" | "unpin" => {
             let live = flynnos_items::plan::parse_id(schema, target)
@@ -640,6 +665,58 @@ fn refuse_proposal(
         not_permitted(
             format!("{path}/digest"),
             format!("{id}: a procedure is confirmed with its digest, a rule without one"),
+        )
+    })
+}
+
+/// Is decision `it` one Flynn decided himself? It is `decided`, and the write
+/// that last set that status was his (the owner, or him signed in on the
+/// Portal). An agent can write a decision, its title and `decided` too, so the
+/// status alone says nothing (FT-483). A decided decision is frozen to agents
+/// (RC-016). A legacy decision has no status, so it never counts here.
+pub fn flynn_decided(view: &View, it: &flynnos_items::model::ItemState) -> bool {
+    !it.voided
+        && it.kind == "decision"
+        && it.fields.get("status").and_then(Value::as_str) == Some("decided")
+        && clu::set_by_owner(view, it.id, "status")
+}
+
+/// Why a step-up may not retire this (`targets`: id, version and what
+/// replaces it): the id must be a live rule, and `by` another live rule or a
+/// decision Flynn decided ([`flynn_decided`]).
+fn refuse_retire(
+    schema: &dyn Schema,
+    view: &View,
+    targets: &[String],
+    path: &str,
+) -> Option<Problem> {
+    let [id, _version, by] = targets else {
+        return Some(not_permitted(
+            path.into(),
+            "a retire names a rule, its version and what replaces it",
+        ));
+    };
+    let item = |s: &str| {
+        flynnos_items::plan::parse_id(schema, s)
+            .ok()
+            .and_then(|n| view.items.get(&n))
+            .filter(|it| !it.voided)
+    };
+    let live_rule = |it: &flynnos_items::model::ItemState| {
+        it.kind == RULE_KIND && it.fields.get("state").and_then(Value::as_str) == Some("live")
+    };
+    let Some(rule) = item(id).filter(|it| live_rule(it)) else {
+        return Some(not_permitted(
+            format!("{path}/id"),
+            format!("a passkey step-up retires only a live rule; {id} is not one"),
+        ));
+    };
+    let replaces =
+        item(by).is_some_and(|it| it.id != rule.id && (live_rule(it) || flynn_decided(view, it)));
+    (!replaces).then(|| {
+        not_permitted(
+            format!("{path}/by"),
+            format!("{by} is neither another live rule nor a decision Flynn decided"),
         )
     })
 }

@@ -193,6 +193,95 @@ fn procedure(v: &View, schema: &dyn Schema, blobs: &Path, it: &ItemState) -> Val
     })
 }
 
+/// The most decisions a retire card offers, newest first.
+const MAX_DECISIONS: usize = 500;
+
+fn live_rules(v: &View) -> impl Iterator<Item = &ItemState> {
+    v.items
+        .values()
+        .filter(|o| !o.voided && o.kind == RULE && text(o, "state") == Some("live"))
+}
+
+/// Who wrote the record: the agent or person of its first write.
+fn written_by(it: &ItemState) -> String {
+    let first = it.history.first().map(|h| &h.meta).unwrap_or(&it.created);
+    seen(&first.agent).0
+}
+
+/// A rule offered as a replacement, with how hard it binds, where, and who
+/// wrote it.
+fn offered_rule(o: &ItemState) -> Value {
+    let field = |f: &str| seen(text(o, f).unwrap_or("")).0;
+    json!({"id": display(o.id), "text": field("text"), "strength": field("strength"),
+        "scope": field("scope"), "by": written_by(o),
+        "confirmed": matches!(text(o, "label"), Some("owner" | "owner_confirmed"))})
+}
+
+/// What retiring live rule `it` needs (FT-483): the version his passkey check
+/// will name, how hard it binds, what can replace it (live rules, and the
+/// decisions he decided himself), and the newest live rule that says it
+/// replaces this one.
+fn retiring(v: &View, it: &ItemState) -> Value {
+    let id = display(it.id);
+    let others = || live_rules(v).filter(|o| o.id != it.id);
+    let said_by = others()
+        .filter(|o| replaced_ids(text(o, "text").unwrap_or("")).contains(&id))
+        .map(|o| o.id)
+        .max()
+        .map(display);
+    let rules: Vec<Value> = others().map(offered_rule).collect();
+    let mut decisions: Vec<&ItemState> = v
+        .items
+        .values()
+        .filter(|o| flynnos_tron::step_up::flynn_decided(v, o))
+        .collect();
+    decisions.sort_unstable_by_key(|o| std::cmp::Reverse(o.id));
+    let decisions: Vec<Value> = decisions
+        .into_iter()
+        .take(MAX_DECISIONS)
+        .map(|o| {
+            json!({"id": display(o.id), "title": seen(text(o, "title").unwrap_or("")).0,
+                "by": written_by(o)})
+        })
+        .collect();
+    json!({"v": format!("v:{}", it.version), "safety": text(it, "strength") == Some("safety"),
+        "scope": seen(text(it, "scope").unwrap_or("")).0,
+        "by": said_by, "rules": rules, "decisions": decisions})
+}
+
+/// The rules a confirmed or live rule says it replaces that are still live,
+/// and whether it is in effect itself. A confirm never retires them.
+fn still_replaced(v: &View, schema: &dyn Schema, it: &ItemState) -> Option<Value> {
+    let live = match text(it, "state") {
+        Some("live") => true,
+        Some("confirmed") => false,
+        _ => return None,
+    };
+    let ids: Vec<String> = replaced_ids(text(it, "text").unwrap_or(""))
+        .iter()
+        .filter_map(|id| parse_id(schema, id).ok())
+        .filter(|n| *n != it.id)
+        .filter_map(|n| live_rules(v).find(|o| o.id == n))
+        .map(|o| display(o.id))
+        .collect();
+    (!ids.is_empty()).then(|| json!({"ids": ids, "in_effect": live}))
+}
+
+/// Put what a confirmed or live rule's page offers on it: `retire` and
+/// `replaces_live`.
+pub(crate) fn add_rule_actions(page: &mut Value, v: &View, schema: &dyn Schema, n: u64) {
+    let rule = v.items.get(&n).filter(|it| !it.voided && it.kind == RULE);
+    let (Some(it), Some(page)) = (rule, page.as_object_mut()) else {
+        return;
+    };
+    if text(it, "state") == Some("live") {
+        page.insert("retire".into(), retiring(v, it));
+    }
+    if let Some(still) = still_replaced(v, schema, it) {
+        page.insert("replaces_live".into(), still);
+    }
+}
+
 /// The proposal of item `n`, when it is a proposed rule or procedure.
 pub(crate) fn of_item(
     v: &View,

@@ -45,6 +45,8 @@
   import { assetWord } from '../lib/assets';
   import NotesAbout from '../lib/NotesAbout.svelte';
   import ProposalCard from '../lib/ProposalCard.svelte';
+  import RetireCard from '../lib/RetireCard.svelte';
+  import StillLive from '../lib/StillLive.svelte';
   import {
     categoryName,
     fieldText,
@@ -1422,6 +1424,16 @@
       {#if item.proposal}
         {#key item.id}
           <ProposalCard proposal={item.proposal} ondone={() => reload(item.id)} />
+        {/key}
+      {/if}
+
+      {#if item.replaces_live}
+        <StillLive of={item.id} replaces={item.replaces_live} />
+      {/if}
+
+      {#if item.retire}
+        {#key item.id}
+          <RetireCard id={item.id} retiring={item.retire} ondone={() => reload(item.id)} />
         {/key}
       {/if}
 

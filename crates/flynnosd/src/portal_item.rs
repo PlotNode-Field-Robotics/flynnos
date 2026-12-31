@@ -181,6 +181,7 @@ where
         };
         let found = self.reader.read(|v, now| {
             let mut page = render(&*schema, v, n, now)?;
+            crate::portal_proposal::add_rule_actions(&mut page, v, &*schema, n);
             let proposal = crate::portal_proposal::of_item(v, &*schema, self.blobs.as_deref(), n);
             if let (Some(p), Some(o)) = (proposal, page.as_object_mut()) {
                 o.insert("proposal".into(), p);

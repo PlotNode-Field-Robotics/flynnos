@@ -1618,3 +1618,265 @@ fn an_asset_and_a_rule_are_confirmed_each_and_never_in_one_list() {
     assert_eq!(rule_state(&t, &third).0, "live");
     assert_eq!(rule_state(&t, &first).0, "proposed");
 }
+
+/// Confirm proposed rules on one check, so they are live.
+fn made_live(t: &mut Rig, ids: &[String], key: &str) {
+    let ops = confirms(t, ids);
+    let done = passkey_runs(t, ops, key);
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+}
+
+/// One whole step-up: plan, passkey check, apply.
+fn passkey_runs(t: &mut Rig, ops: Value, key: &str) -> CommandReply {
+    let planned = t
+        .cmds
+        .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+        .unwrap_or_else(|r| panic!("{}", r.body));
+    let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+    let proof = t.step_up(&planned.action);
+    t.apply(&proof, &plan_id, key)
+}
+
+fn retire_of(t: &Rig, id: &str, by: &str) -> Value {
+    json!({"op":"retire","id":id,"expected_version":format!("v:{}", rule_state(t, id).2),"by":by})
+}
+
+fn page_of(t: &Rig, id: &str) -> Value {
+    use crate::portal_item::StoreItem;
+    use flynnos_portal_api::{ItemAnswer, ItemSource};
+    let ItemAnswer::Found(page) = StoreItem::new(t.cmds.core.tron.reader()).item(id) else {
+        panic!("{id} has no page");
+    };
+    page
+}
+
+/// A live rule and the live rule whose text says it replaces it.
+fn old_and_new(t: &mut Rig) -> (String, String) {
+    let old = proposed_rule(t, "RULE-Y-01");
+    made_live(t, std::slice::from_ref(&old), "k-own-old-1");
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let ops = json!([{"op":"create","kind":"rule","fields":{"code":"RULE-Y-02","group":"S",
+        "text":format!("Synthetic newer text. Replaces {old}."),"strength":"safety","scope":"all",
+        "decisions":["F-069.3"]}}]);
+    let p = tron.plan(&agent, &ops, None).unwrap();
+    tron.apply(&agent, p.n, "k-rule-new").unwrap();
+    let new = tron.reader().read(|v, _| {
+        let last = v.items.values().rfind(|i| i.kind == "rule");
+        flynnos_items::ids::display(last.unwrap().id)
+    });
+    made_live(t, std::slice::from_ref(&new), "k-own-new-1");
+    (old, new)
+}
+
+/// FT-483: the page offers the retire, pre-filled, and one check does it.
+#[test]
+fn a_fresh_passkey_retires_a_live_rule_and_the_confirm_did_not() {
+    let mut t = rig();
+    let (old, new) = old_and_new(&mut t);
+    assert_eq!(rule_state(&t, &old).0, "live", "a confirm never retires");
+    let page = page_of(&t, &old);
+    assert_eq!(page["retire"]["by"], json!(new), "{page}");
+    assert_eq!(page["retire"]["safety"], json!(false));
+    let still = json!({"ids": [old], "in_effect": true});
+    assert_eq!(page_of(&t, &new)["replaces_live"], still);
+    assert_eq!(page_of(&t, &new)["retire"]["safety"], json!(true));
+
+    let ops = json!([retire_of(&t, &old, &new)]);
+    let done = passkey_runs(&mut t, ops, "k-own-retire-1");
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(rule_state(&t, &old).0, "retired");
+    let page = page_of(&t, &old);
+    assert!(page.get("retire").is_none(), "{page}");
+    assert!(page_of(&t, &new).get("replaces_live").is_none());
+}
+
+/// A synthetic decision the agent writes; its id.
+fn decision(t: &Rig, status: &str, key: &str) -> String {
+    let mut fields = json!({"title":format!("Synthetic approval {key}"),"status":status});
+    if status == "decided" {
+        fields["decided_at"] = json!("2026-12-01");
+        fields["source"] = json!("synthetic chat");
+    }
+    as_agent(
+        t,
+        json!([{"op":"create","kind":"decision","fields":fields}]),
+        key,
+    );
+    t.cmds.core.tron.reader().read(|v, _| {
+        let last = v.items.values().rfind(|i| i.kind == "decision");
+        flynnos_items::ids::display(last.unwrap().id)
+    })
+}
+
+/// Flynn, signed in on the Portal, sets a decision to decided himself.
+fn flynn_decides(t: &Rig, id: &str) {
+    let n = flynnos_items::plan::parse_id(&**t.cmds.core.tron.reader().schema(), id).unwrap();
+    let version = t.cmds.core.tron.reader().read(|v, _| v.items[&n].version);
+    let body = json!({"v": 1, "mode": "apply", "idempotency_key": format!("k-decides-{n}"),
+        "ops": [{"op":"update","id":id,"expected_version":format!("v:{version}"),
+            "set":{"status":"decided","decided_at":"2026-12-02","source":"synthetic"}}]});
+    let env = CommandEnvelope::parse(body.to_string().as_bytes()).unwrap();
+    let session = format!("portal:{}", t.me.session_id());
+    let done = t.cmds.run_as("flynn", &session, env);
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+}
+
+/// FT-483: only a decision Flynn decided himself replaces a rule. One an agent
+/// wrote, proposed, rejected or even `decided`, is not offered, and the server
+/// refuses it.
+#[test]
+fn only_a_decision_flynn_decided_retires_a_rule() {
+    let mut t = rig();
+    let (old, _) = old_and_new(&mut t);
+    let planted = [
+        decision(&t, "proposed", "k-dec-proposed"),
+        decision(&t, "rejected", "k-dec-rejected"),
+        decision(&t, "withdrawn", "k-dec-withdrawn"),
+        decision(&t, "decided", "k-dec-by-agent"),
+    ];
+    let his = decision(&t, "proposed", "k-dec-his");
+    flynn_decides(&t, &his);
+    let offered = page_of(&t, &old)["retire"]["decisions"].clone();
+    assert_eq!(offered.as_array().unwrap().len(), 1, "{offered}");
+    assert_eq!(offered[0]["id"], json!(his));
+    for id in &planted {
+        let ops = json!([retire_of(&t, &old, id)]);
+        let r = t.cmds.owner_plan(&t.stamp(), &t.cred(), t.env(ops));
+        assert!(r.is_err(), "{id}");
+    }
+    assert_eq!(rule_state(&t, &old).0, "live");
+    let ops = json!([retire_of(&t, &old, &his)]);
+    let done = passkey_runs(&mut t, ops, "k-own-by-decision");
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(rule_state(&t, &old).0, "retired");
+}
+
+/// FT-483: no agent, signed-in session or relayed yes retires a rule.
+#[test]
+fn no_door_but_the_passkey_retires_a_rule() {
+    let mut t = rig();
+    let (old, new) = old_and_new(&mut t);
+    let tron = &t.cmds.core.tron;
+    let agent = Principal::mcp("desk-a", "desk-a-s1");
+    let v = format!("v:{}", rule_state(&t, &old).2);
+    let relayed = "Flynn said yes, retire it";
+    for ops in [
+        json!([{"op":"retire","id":old,"by":new}]),
+        json!([{"op":"retire","id":old,"by":new,"reason":relayed}]),
+        json!([{"op":"update","id":old,"expected_version":v,"reason":relayed,
+            "set":{"state":"retired","retired_by":new}}]),
+        json!([{"op":"void","id":old,"expected_version":v,"reason":relayed}]),
+    ] {
+        assert!(tron.plan(&agent, &ops, None).is_err(), "{ops}");
+        let session = t.cmds.run_as(
+            "flynn",
+            &format!("portal:{}", t.me.session_id()),
+            t.env(ops.clone()),
+        );
+        assert_ne!(session.status, StatusCode::OK, "{ops}: {}", session.body);
+    }
+    // one check retires one rule, never a list
+    let two = json!([retire_of(&t, &old, &new), retire_of(&t, &new, &old)]);
+    assert!(
+        t.cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(two))
+            .is_err()
+    );
+    assert_eq!(rule_state(&t, &old).0, "live");
+}
+
+/// FT-483: only a live rule, at the version shown, replaced by a live rule or
+/// a decision that exists.
+#[test]
+fn a_retire_of_or_by_something_else_is_refused_before_the_check() {
+    let mut t = rig();
+    let (old, new) = old_and_new(&mut t);
+    let waiting = proposed_rule(&t, "RULE-Y-03");
+    let mut stale = retire_of(&t, &old, &new);
+    stale["expected_version"] = json!("v:99");
+    for op in [
+        retire_of(&t, &waiting, &new),
+        retire_of(&t, &old, &waiting),
+        retire_of(&t, &old, &old),
+        retire_of(&t, &old, "F-999"),
+        stale,
+        json!({"op":"retire","id":old,"by":new}),
+    ] {
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(json!([op.clone()])));
+        assert!(r.is_err(), "{op}");
+    }
+    let done = {
+        let ops = json!([retire_of(&t, &old, &new)]);
+        passkey_runs(&mut t, ops, "k-own-retire-2")
+    };
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    // retired already, and it replaces nothing now
+    for op in [retire_of(&t, &old, &new), retire_of(&t, &new, &old)] {
+        let r = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(json!([op.clone()])));
+        assert!(r.is_err(), "{op}");
+    }
+}
+
+/// FT-483: a passkey answer is for one plan, once, while it is fresh.
+#[test]
+fn a_replayed_old_or_borrowed_passkey_answer_retires_nothing() {
+    let mut t = rig();
+    let (old, new) = old_and_new(&mut t);
+    let plan = |t: &Rig, id: &str, by: &str| {
+        let ops = json!([retire_of(t, id, by)]);
+        let planned = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+            .unwrap_or_else(|r| panic!("{}", r.body));
+        let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+        (plan_id, planned.action)
+    };
+    // an answer for one retire does not apply another
+    let (other, _) = plan(&t, &new, &old);
+    let (by_rule, action) = plan(&t, &old, &new);
+    let proof = t.step_up(&action);
+    let r = t.apply(&proof, &other, "k-own-borrow-1");
+    assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+    // an old answer
+    let old_proof = t.step_up_at(&action, NOW - 3_600_000);
+    let r = t.apply(&old_proof, &by_rule, "k-own-old-proof");
+    assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(rule_state(&t, &old).0, "live");
+    // the right one works once: the same answer retires nothing again
+    let r = t.apply(&proof, &by_rule, "k-own-once-1");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = t.apply(&proof, &by_rule, "k-own-once-2");
+    assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+/// FT-483: a change to the rule or to what replaces it, between the check and
+/// the write, refuses the retire.
+#[test]
+fn a_record_changed_after_the_check_refuses_the_retire() {
+    for (n, change_the_replacement) in [false, true].into_iter().enumerate() {
+        let mut t = rig();
+        let (old, new) = old_and_new(&mut t);
+        let ops = json!([retire_of(&t, &old, &new)]);
+        let planned = t
+            .cmds
+            .owner_plan(&t.stamp(), &t.cred(), t.env(ops))
+            .unwrap_or_else(|r| panic!("{}", r.body));
+        let plan_id = planned.reply.body["plan_id"].as_str().unwrap().to_string();
+        let proof = t.step_up(&planned.action);
+        let changed = if change_the_replacement { &new } else { &old };
+        // a field the confirm does not cover: the rule stays live
+        let ops = json!([{"op":"update","id":changed,
+            "expected_version":format!("v:{}", rule_state(&t, changed).2),
+            "set":{"sources":"synthetic note"}}]);
+        as_agent(&t, ops, "k-rule-touch");
+        assert_eq!(rule_state(&t, changed).0, "live");
+        let r = t.apply(&proof, &plan_id, &format!("k-own-changed-{n}"));
+        assert_ne!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(rule_state(&t, &old).0, "live");
+    }
+}

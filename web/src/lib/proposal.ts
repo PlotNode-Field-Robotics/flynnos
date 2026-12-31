@@ -52,6 +52,46 @@ export function rejectProposal(p: Proposal): Promise<unknown> {
   return asOwner({ op: 'void', id: p.id, expected_version: p.v }, 'Flynn rejected it in the Portal', [p.id]);
 }
 
+/** What retiring a live rule needs, as the page shows it. */
+export interface Retiring {
+  v: string;
+  safety: boolean;
+  scope: string;
+  /** The live rule that says it replaces this one. */
+  by: string | null;
+  /** `by`: who wrote it. */
+  rules: { id: string; text: string; strength: string; scope: string; by: string; confirmed: boolean }[];
+  /** Only the decisions he decided himself. */
+  decisions: { id: string; title: string; by: string }[];
+}
+
+export interface ReplacesLive {
+  ids: string[];
+  /** False while the new rule waits for the switch-over. */
+  in_effect: boolean;
+}
+
+/** Retire exactly this rule at this version, replaced by `by`, on one passkey check. */
+export function retireRule(id: string, v: string, by: string): Promise<unknown> {
+  return asOwner({ op: 'retire', id, expected_version: v, by }, 'Flynn retired it in the Portal', [id]);
+}
+
+/** What a rule just confirmed says it replaces and leaves live. */
+export function replacedBy(p: Proposal): { of: string; replaces: ReplacesLive }[] {
+  const ids = p.replaces.filter((r) => r.state === 'live').map((r) => r.id);
+  if (p.kind !== 'rule' || ids.length === 0) return [];
+  const later = p.fields?.some((f) => f.name === 'goes_live' && f.value === 'on_switch');
+  return [{ of: p.id, replaces: { ids, in_effect: !later } }];
+}
+
+/** As `sayProposal`; a 403 here is mostly a record that changed during the check. */
+export function sayRetire(e: unknown): string {
+  if (e instanceof ApiFailure && e.status === 403 && e.code !== 'reauth_required' && e.code !== 'sign_in_required') {
+    return 'The check no longer matches what is here now. Nothing was written. Read it again.';
+  }
+  return sayProposal(e);
+}
+
 /** The one line for everything that waits for his yes, for the bell, Home and Now. */
 export function proposalWords(p: Proposals): string {
   const what = p.procedures.length === 0 ? 'rule' : p.rules.length === 0 ? 'procedure' : 'rules and procedure';

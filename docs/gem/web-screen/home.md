@@ -21,7 +21,7 @@ Home answers three questions in one look: is everything fine, what changed since
 - **Check health.** Health shows ARCADE, the machine FlynnOS runs on (CPU, memory, disk, temperature, updates waiting, last backup), and the Portal. A reading nobody took is left out, not guessed. Under them one line, such as "Devices: 5 up, 5 off, 3 screens.", gives the same counts as [Devices](../web-screen/devices.md), read the same way, and opens it. If they cannot be read, the line says so.
 - **Show tiles.** Settings, Home tiles, turns on small tiles such as power, ARCADE and Portal health. All are off at first, and the choice is kept on this device.
 
-Rules waiting for you lists each proposed rule in full. Tick the ones you agree with and press Confirm with Face ID / Touch ID: one passkey check confirms exactly those ids and versions, at most 25. If any of them changed, none is confirmed. A proposed procedure is linked there and is read and confirmed on its own page.
+Rules waiting for you lists each proposed rule in full. Tick the ones you agree with and press Confirm with Face ID / Touch ID: one passkey check confirms exactly those ids and versions, at most 25. If any of them changed, none is confirmed. A proposed procedure is linked there and is read and confirmed on its own page. If a rule you confirmed says it replaces one that is still live, Home says so and links to retiring the old one (after the switch-over, for a rule that waits for it).
 
 ## Example
 

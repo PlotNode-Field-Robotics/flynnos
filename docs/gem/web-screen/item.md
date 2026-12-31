@@ -33,6 +33,8 @@ Forget this file deletes one stored file for good. Open More beside a file on th
 
 A rule or procedure that is proposed shows a Waiting for your yes card: the whole text (every file, for a procedure) and what it replaces. For a rule it also shows every field the yes covers, when it goes live among them; what a rule says it replaces is the agent's own words, and the old rule stays live until you retire it. For a procedure it shows the work it is named for. Press Confirm or Reject with Face ID / Touch ID and pass the passkey check. It confirms exactly the version on screen; if it changed meanwhile nothing is written and the new text is shown first. A text with hidden characters, or a file that cannot be shown in full, has Confirm off. Reject removes the proposal; something confirmed before cannot be rejected here.
 
+A live rule has a Retire this rule button. It says what happens (agents stop following it, the text stays on record), and you choose what replaces it: another live rule, or a decision you decided yourself. Each choice says who wrote it; a safety rule replaced by something weaker or narrower says so. A rule whose text says it replaces this one is already chosen. A safety rule shows one more warning. Then press Retire with Face ID / Touch ID. A rule that says it replaces a rule that is still live says so, with a link to retire the old one; confirming never retires by itself.
+
 ## Example
 
 You open `/i/FT-21`, a bug. You press the status, pick Fixing, and the strip says Saving, then Saved. You then type "Reproduced on the second try" in the box and press Comment.
