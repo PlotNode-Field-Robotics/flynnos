@@ -34,6 +34,7 @@ pub mod kora_svc;
 pub mod logging;
 pub mod owner;
 pub mod portal;
+pub mod portal_assets;
 pub mod portal_blob;
 pub mod portal_categories;
 pub mod portal_changes;
