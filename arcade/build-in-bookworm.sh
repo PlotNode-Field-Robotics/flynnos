@@ -7,7 +7,7 @@
 # Result: OUT_DIR/release/deps/<name>-<hash> (one per test executable, the same
 # layout cargo uses: tests find sibling binaries and the worker by their own path),
 # OUT_DIR/release/<bin> (workspace binaries) and OUT_DIR/soak.
-set -eux
+set -euxo pipefail
 src=$1 out=$2
 t0=$(date +%s)
 # One line per phase with the seconds so far, so a slow build says where it is.
@@ -45,4 +45,6 @@ phase "soak built"
 du -sh /tmp/target
 cp /tmp/target/release/examples/soak "$out/soak"
 ls -l "$out/release/deps" "$out/release" "$out/soak"
-ldd --version | head -n 1
+# sed reads to the end: head would close the pipe early and, with pipefail,
+# could fail the script.
+ldd --version | sed -n 1p
