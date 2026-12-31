@@ -163,7 +163,17 @@
   }
 
   td.c-title {
-    max-width: 24rem;
+    max-width: 20rem;
+  }
+
+  /* the long-word columns give way, so Due stays on screen on a laptop */
+  td.c-by,
+  td.c-area {
+    max-width: 8rem;
+  }
+
+  td.c-epic {
+    max-width: 10rem;
   }
 
   .c-kind {
