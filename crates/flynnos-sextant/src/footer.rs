@@ -379,6 +379,7 @@ mod tests {
                 focus_ms: None,
                 wake: None,
                 key_fp: None,
+                model: None,
                 briefs: 1,
                 calls: 1,
                 writes: 0,

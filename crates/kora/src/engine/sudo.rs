@@ -306,6 +306,7 @@ impl Engine {
                 reopens: 0,
                 returned_ms: Vec::new(),
                 unheard: Default::default(),
+                units: Default::default(),
             });
         if rec.closed_ms.take().is_some() {
             rec.came_back(now_ms);

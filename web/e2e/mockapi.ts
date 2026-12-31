@@ -1606,6 +1606,7 @@ export async function mockApi(page: Page, state: MockState = newState()): Promis
       const set = (op.set ?? {}) as Record<string, unknown>;
       if (typeof set.title === 'string') d.title = set.title;
       if ('why' in set) d.article.why = set.why as string;
+      if ('cover' in set) (d.article as Record<string, unknown>).cover = set.cover;
       if ('body' in set) d.article.body = set.body as string;
       if (Array.isArray(set.claims)) {
         // the server numbers a new claim after the highest id it has had

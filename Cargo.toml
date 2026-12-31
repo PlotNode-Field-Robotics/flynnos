@@ -9,3 +9,17 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 publish = false
+
+# Tests run on the dev profile, which compiles without optimization by default.
+# The log scrubber and its regexes are heavy in that form: Kora's tests were 63%
+# of the test time of every CI run (FT-2013). Libraries are built once and cached
+# by CI, so optimizing them costs a run nothing; Kora's own code is small. Debug
+# assertions and overflow checks stay on, and release builds are not affected.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.kora-core]
+opt-level = 2
+
+[profile.dev.package.kora]
+opt-level = 1

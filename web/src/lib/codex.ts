@@ -59,7 +59,8 @@ export function findPicture(byName: Map<string, ArticleFile>, name: string): Art
 }
 
 /**
- * Every picture on the page, in reading order, each once: the hero first, then
+ * Every picture on the page, in reading order, each once: the hero first (the
+ * chosen cover, else the first picture attached), then
  * the pictures the text shows (figures and galleries, in order), then the
  * attached pictures the text does not show (in the order they were attached).
  */
@@ -67,6 +68,7 @@ export function pagePictures(
   files: readonly ArticleFile[],
   figures: readonly Figure[],
   attachOrder: readonly string[],
+  cover?: string | null,
 ): { hero: Pic | null; all: Pic[] } {
   const byName = filesByName(files);
   const seen = new Set<string>();
@@ -90,8 +92,8 @@ export function pagePictures(
     .map((f, i) => ({ f, r: rank.get(key(f.name)) ?? attachOrder.length + i }))
     .sort((a, b) => a.r - b.r)
     .map((x) => x.f);
-  // the hero: no hero field yet, so the first picture attached (the brief's fallback)
-  const heroFile = attached[0] ?? null;
+  // the hero: the chosen cover when it is still an attached picture, else the first one
+  const heroFile = attached.find((f) => key(f.name) === key(cover ?? '')) ?? attached[0] ?? null;
   if (heroFile) add(heroFile);
   for (const f of figures) {
     const file = findPicture(byName, f.file);
