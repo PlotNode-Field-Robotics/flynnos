@@ -76,7 +76,7 @@ fn released(s: &FileStore, whole: &State) -> State {
 
 fn assert_reads_back(st: &State, whole: &State) {
     assert_eq!(st.len(), whole.len());
-    for r in whole.records() {
+    for r in &whole.to_records() {
         let seq = r.header.seq;
         assert_eq!(st.payload(seq, &D).unwrap().as_ref(), r.payload, "{seq}");
     }
@@ -88,14 +88,14 @@ fn regression_ft_1913_every_payload_reads_back_equal() {
     let path = dir.0.join("a.seg");
     let (s, whole) = ledger(&path);
     let st = released(&s, &whole);
-    let held = |st: &State| st.records().iter().map(|r| r.payload.len()).sum::<usize>();
+    let held = |st: &State| st.held_payload_bytes() as usize;
     // only the newest record (the last seal) keeps its payload
-    assert_eq!(held(&st), whole.records().last().unwrap().payload.len());
+    assert_eq!(held(&st), whole.to_records().last().unwrap().payload.len());
     assert_reads_back(&st, &whole);
     assert_eq!(st.head(), whole.head());
     // released records refuse to be written or replayed, not written wrong
-    assert!(st.records()[1].encode().is_err());
-    assert!(replay(st.records(), &D).is_err());
+    assert!(st.to_records()[1].encode().is_err());
+    assert!(replay(&st.to_records(), &D).is_err());
     let e = st.payload(whole.len() as u64, &D).unwrap_err();
     assert_eq!(e.kind, PayloadFault::Missing);
     // a restart sees the same history
@@ -121,13 +121,13 @@ fn regression_ft_1913_nothing_is_released_before_it_is_synced() {
     assert_eq!(src.durable_len(), 0);
     st.release_payloads(src.clone());
     assert!(
-        st.records()
+        st.to_records()
             .iter()
             .all(|r| r.payload.len() == r.header.plen as usize)
     );
     s.sync().unwrap();
     st.release_payloads(src);
-    assert!(st.records()[0].payload.is_empty() && st.records()[1].payload.is_empty());
+    assert!(st.to_records()[0].payload.is_empty() && st.to_records()[1].payload.is_empty());
     assert_eq!(st.payload(1, &D).unwrap().as_ref(), body(1));
     // the store still takes the next batch
     batch(&mut st, 5, 5);
@@ -152,7 +152,7 @@ fn regression_ft_1913_a_cut_or_changed_file_is_an_error_not_data() {
     assert!(e.to_string().contains("record 7"));
     assert_eq!(
         st.payload(8, &D).unwrap().as_ref(),
-        whole.records()[8].payload
+        whole.to_records()[8].payload
     );
     // the file cut short under the reader
     fs::write(&path, &good[..good.len() / 2]).unwrap();
@@ -173,7 +173,7 @@ fn regression_ft_1913_reads_run_beside_appends() {
                 for _ in 0..50 {
                     for seq in (0..first as u64).step_by(7) {
                         let want = old.payload(seq, &D).unwrap();
-                        assert_eq!(want.len(), old.records()[seq as usize].header.plen as usize);
+                        assert_eq!(want.len(), old.header(seq).unwrap().plen as usize);
                     }
                 }
             });
@@ -196,7 +196,7 @@ fn regression_ft_1913_cutting_back_a_batch_equals_a_replay() {
     assert!(!st.truncate_to_batch(st.len() + 1));
     assert_eq!(st.len(), whole.len());
     assert!(st.truncate_to_batch(keep));
-    let mut want = replay(&whole.records()[..keep], &D).unwrap();
+    let mut want = replay(&whole.to_records()[..keep], &D).unwrap();
     want.release_payloads(s.payload_source().unwrap());
     // `==` covers the indexes; the newest record differs only in being held
     assert_eq!(st.head(), want.head());
@@ -206,7 +206,36 @@ fn regression_ft_1913_cutting_back_a_batch_equals_a_replay() {
     // from a state holding everything, the two are equal
     let mut full = whole.clone();
     assert!(full.truncate_to_batch(keep));
-    assert_eq!(full, replay(&whole.records()[..keep], &D).unwrap());
+    assert_eq!(full, replay(&whole.to_records()[..keep], &D).unwrap());
     assert!(full.truncate_to_batch(0));
     assert_eq!(full, State::new());
+}
+
+/// Restart: the file is not touched, the rows rebuilt from it give the same
+/// headers and hashes, and the next batch after a restart is written as one
+/// appended to the state that never stopped would be.
+#[test]
+fn regression_ft_1913_a_restart_keeps_the_file_and_every_header() {
+    let dir = Dir::new("restart");
+    let path = dir.0.join("a.seg");
+    let (s, mut whole) = ledger(&path);
+    drop(s);
+    let before = fs::read(&path).unwrap();
+    let mut s = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+    let mut st = load_released(&s, &D).unwrap();
+    persist_new(&mut s, &st).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(st.headers().eq(whole.headers()));
+    for seq in 0..whole.len() as u64 {
+        assert_eq!(st.hash_of(seq), whole.hash_of(seq));
+    }
+    batch(&mut st, 60, 20);
+    batch(&mut whole, 60, 20);
+    persist_new(&mut s, &st).unwrap();
+    let after = fs::read(&path).unwrap();
+    assert_eq!(&after[..before.len()], before);
+    assert_eq!(st.head(), whole.head());
+    drop(s);
+    let s = FileStore::open(&path, SyncPolicy::Always, Recovery::Refuse).unwrap();
+    assert_eq!(load(&s, &D).unwrap(), whole);
 }

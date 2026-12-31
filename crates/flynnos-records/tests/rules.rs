@@ -1461,7 +1461,7 @@ fn owner_writes_carry_the_owner_label_on_the_chain() {
     // who wrote what
     let state = disc::load(&store, &disc_sha256::Sha256Digest).expect("the ledger verifies");
     let labels: Vec<(u64, u8)> = state
-        .records()
+        .to_records()
         .iter()
         .filter(|r| r.header.kind != disc::SEAL_KIND)
         .map(|r| (r.header.stream, r.header.label))
@@ -1483,8 +1483,8 @@ fn owner_writes_carry_the_owner_label_on_the_chain() {
     assert_eq!(by("agent again"), disc::LABEL_AI_GUESS);
     // the basis of an owner record is in an earlier sealed batch
     let rec = state
-        .records()
-        .iter()
+        .to_records()
+        .into_iter()
         .find(|r| r.header.label == disc::LABEL_OWNER)
         .unwrap();
     assert!(rec.header.basis.is_some());

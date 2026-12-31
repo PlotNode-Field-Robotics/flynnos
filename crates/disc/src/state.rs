@@ -9,12 +9,15 @@
 
 use crate::digest::{Digest, payload_hash};
 use crate::header::{
-    FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_OUTSIDE, LABEL_OWNER, Record,
+    FLAG_BASIS, FLAG_CLAMPED, FLAG_CREDENTIAL, FormatError, Header, LABEL_OUTSIDE, LABEL_OWNER,
+    Record,
 };
+use crate::index::{SeqIndex, Seqs};
 use crate::seal::{SEAL_KIND, SEAL_SV, Seal};
 use crate::store::PayloadSource;
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -30,29 +33,45 @@ pub struct Head {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct StreamEntry {
     version: u32,
-    seqs: Vec<u64>,
+    seqs: Seqs,
 }
 
-/// Which records have left their payload in the store, and where to read it.
-/// Not part of the ledger's value: two states compare by their records.
+/// What is held of one header. The rest is not stored because it is fixed:
+/// `seq` is the row's place, `prev` is the chain hash of the row before (both
+/// are checked before a record is taken), and few records have a basis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Row {
+    t: i64,
+    stream: u64,
+    phash: [u8; 32],
+    plen: u32,
+    sver: u32,
+    /// How many entries of `bases` there are up to and with this record: if
+    /// the record has a basis, it is the last of them.
+    bases: u32,
+    epoch: u16,
+    kind: u16,
+    sv: u16,
+    label: u8,
+    flags: u8,
+}
+
+/// Where the payloads that left memory are read from. Not part of the
+/// ledger's value.
 #[derive(Clone, Default)]
-struct Released {
-    /// `records[..upto]` hold no payload.
-    upto: usize,
-    source: Option<Arc<dyn PayloadSource>>,
-}
+struct Source(Option<Arc<dyn PayloadSource>>);
 
-impl PartialEq for Released {
-    fn eq(&self, _: &Released) -> bool {
+impl PartialEq for Source {
+    fn eq(&self, _: &Source) -> bool {
         true
     }
 }
 
-impl Eq for Released {}
+impl Eq for Source {}
 
-impl core::fmt::Debug for Released {
+impl core::fmt::Debug for Source {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Released({})", self.upto)
+        write!(f, "Source({})", self.0.is_some())
     }
 }
 
@@ -86,28 +105,44 @@ impl core::fmt::Display for PayloadError {
 
 impl core::error::Error for PayloadError {}
 
+/// Make room for one more, growing by a sixteenth: doubling would leave as
+/// much spare room as the ledger itself after the first write.
+fn grow<T>(v: &mut Vec<T>) {
+    if v.len() == v.capacity() {
+        v.reserve_exact(v.len() / 16 + 8);
+    }
+}
+
 /// The ledger as a value. Always ends on a batch seal (or is empty).
 ///
-/// Besides the records the state keeps indexes, all maintained by `push` and
-/// undone by `rollback_to`, and all a pure function of the records (so a
-/// replayed state equals the state that was appended):
-/// the chain hash of every record (`seq` -> hash and hash -> `seq`), the `seq`
-/// list of every kind and of every stream, and the first `seq` of every sealed
-/// payload hash. Lookups are `O(log n)`; nothing is rebuilt per append.
+/// It holds each header in a compact row and gives it back as a [`Header`];
+/// payloads are held only until they are released to the store. Besides the
+/// rows the state keeps indexes, all maintained by `push` and undone by
+/// `rollback_to`, and all a pure function of the records (so a replayed state
+/// equals the state that was appended): the chain hash of every record (`seq`
+/// -> hash and hash -> `seq`), the `seq` list of every kind and of every
+/// stream, and the first `seq` of every sealed payload hash. Nothing is
+/// rebuilt per append.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
-    records: Vec<Record>,
-    /// Chain hash of `records[i]`.
+    rows: Vec<Row>,
+    /// Chain hash of record `i`.
     hashes: Vec<[u8; 32]>,
+    /// Every basis in record order, a run of equal ones once.
+    bases: Vec<[u8; 32]>,
+    /// The payloads of the newest records; the older ones are in the store.
+    tail: VecDeque<Box<[u8]>>,
     head: Option<Head>,
     t_prev: Option<i64>,
     epoch: u16,
     streams: BTreeMap<u64, StreamEntry>,
     by_kind: BTreeMap<u16, Vec<u64>>,
-    by_hash: BTreeMap<[u8; 32], u64>,
-    /// Payload hash of a non-seal record in a sealed batch -> its first `seq`.
-    sealed: BTreeMap<[u8; 32], u64>,
-    released: Released,
+    /// Keyed by `hashes`.
+    by_hash: SeqIndex,
+    /// The first non-seal record of each payload hash in a sealed batch,
+    /// keyed by its `phash`.
+    sealed: SeqIndex,
+    source: Source,
 }
 
 impl Default for State {
@@ -129,36 +164,106 @@ impl State {
     /// The empty ledger, writer epoch 1.
     pub fn new() -> State {
         State {
-            records: Vec::new(),
+            rows: Vec::new(),
             hashes: Vec::new(),
+            bases: Vec::new(),
+            tail: VecDeque::new(),
             head: None,
             t_prev: None,
             epoch: 1,
             streams: BTreeMap::new(),
             by_kind: BTreeMap::new(),
-            by_hash: BTreeMap::new(),
-            sealed: BTreeMap::new(),
-            released: Released::default(),
+            by_hash: SeqIndex::default(),
+            sealed: SeqIndex::default(),
+            source: Source::default(),
         }
-    }
-
-    /// Every record, in `seq` order.
-    ///
-    /// After [`State::release_payloads`] the released records have an empty
-    /// `payload` (`plen` still says its length, so they do not encode or
-    /// replay): read a payload with [`State::payload`].
-    pub fn records(&self) -> &[Record] {
-        &self.records
     }
 
     /// Number of records (the next `seq`).
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.rows.len()
     }
 
     /// Is the ledger empty?
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.rows.is_empty()
+    }
+
+    /// How many of the oldest records have left their payload in the store.
+    fn released(&self) -> usize {
+        self.rows.len() - self.tail.len()
+    }
+
+    fn header_at(&self, i: usize, r: &Row) -> Header {
+        Header {
+            seq: i as u64,
+            epoch: r.epoch,
+            t: r.t,
+            kind: r.kind,
+            sv: r.sv,
+            stream: r.stream,
+            sver: r.sver,
+            label: r.label,
+            flags: r.flags,
+            plen: r.plen,
+            phash: r.phash,
+            prev: match i {
+                0 => [0u8; 32],
+                _ => self.hashes[i - 1],
+            },
+            basis: (r.flags & FLAG_BASIS != 0).then(|| self.bases[r.bases as usize - 1]),
+        }
+    }
+
+    /// The header of the record with this `seq`.
+    pub fn header(&self, seq: u64) -> Option<Header> {
+        let i = usize::try_from(seq).ok()?;
+        self.rows.get(i).map(|r| self.header_at(i, r))
+    }
+
+    /// Every header, in `seq` order.
+    pub fn headers(&self) -> impl DoubleEndedIterator<Item = Header> + ExactSizeIterator + '_ {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| self.header_at(i, r))
+    }
+
+    /// A copy of every record as it is held: a whole copy of the ledger, for
+    /// tests and tools. A released record has an empty `payload` (`plen` still
+    /// says its length, so it does not encode or replay): read it with
+    /// [`State::payload`].
+    pub fn to_records(&self) -> Vec<Record> {
+        let released = self.released();
+        self.headers()
+            .enumerate()
+            .map(|(i, header)| Record {
+                header,
+                payload: i
+                    .checked_sub(released)
+                    .map_or_else(Vec::new, |k| self.tail[k].to_vec()),
+            })
+            .collect()
+    }
+
+    /// Record `i`'s canonical bytes, for the store. A released record is
+    /// refused (`PayloadLen`) rather than written short.
+    pub(crate) fn encoded(&self, i: usize) -> Result<Vec<u8>, FormatError> {
+        let header = self.header(i as u64).ok_or(FormatError::Short)?;
+        let payload: &[u8] = i
+            .checked_sub(self.released())
+            .map_or(&[], |k| &self.tail[k]);
+        if usize::try_from(header.plen) != Ok(payload.len()) {
+            return Err(FormatError::PayloadLen);
+        }
+        let mut o = header.encode()?;
+        o.extend_from_slice(payload);
+        Ok(o)
+    }
+
+    /// The bytes of payload held in memory.
+    pub fn held_payload_bytes(&self) -> u64 {
+        self.tail.iter().map(|p| p.len() as u64).sum()
     }
 
     /// An estimate of the heap the records and their indexes take: each
@@ -175,20 +280,26 @@ impl State {
         fn btree<T>(len: usize) -> u64 {
             len.div_ceil(7) as u64 * block(16 + 11 * size_of::<T>())
         }
-        let lists = |v: &Vec<u64>| block(v.capacity() * size_of::<u64>());
-        block(self.records.capacity() * size_of::<Record>())
-            + self
-                .records
-                .iter()
-                .map(|r| block(r.payload.capacity()))
-                .sum::<u64>()
+        let lists = |n: usize| block(n * size_of::<u64>());
+        block(self.rows.capacity() * size_of::<Row>())
             + block(self.hashes.capacity() * size_of::<[u8; 32]>())
+            + block(self.bases.capacity() * size_of::<[u8; 32]>())
+            + block(self.tail.capacity() * size_of::<Box<[u8]>>())
+            + self.tail.iter().map(|p| block(p.len())).sum::<u64>()
             + btree::<(u64, StreamEntry)>(self.streams.len())
-            + self.streams.values().map(|s| lists(&s.seqs)).sum::<u64>()
+            + self
+                .streams
+                .values()
+                .map(|s| lists(s.seqs.block_len()))
+                .sum::<u64>()
             + btree::<(u16, Vec<u64>)>(self.by_kind.len())
-            + self.by_kind.values().map(lists).sum::<u64>()
-            + btree::<([u8; 32], u64)>(self.by_hash.len())
-            + btree::<([u8; 32], u64)>(self.sealed.len())
+            + self
+                .by_kind
+                .values()
+                .map(|v| lists(v.capacity()))
+                .sum::<u64>()
+            + block(self.by_hash.table_bytes())
+            + block(self.sealed.table_bytes())
     }
 
     /// `(seq, h)` of the newest record; `None` for the empty ledger.
@@ -196,31 +307,22 @@ impl State {
         self.head
     }
 
-    /// The record with this `seq`.
-    pub fn record(&self, seq: u64) -> Option<&Record> {
-        self.records.get(usize::try_from(seq).ok()?)
-    }
-
     /// The payload of record `seq`: from memory, or read back from the store
     /// and checked against the header this state holds.
     pub fn payload<D: Digest>(&self, seq: u64, d: &D) -> Result<Cow<'_, [u8]>, PayloadError> {
         let fault = |kind| PayloadError { seq, kind };
         let i = usize::try_from(seq).map_err(|_| fault(PayloadFault::Missing))?;
-        let r = self.records.get(i).ok_or(fault(PayloadFault::Missing))?;
-        if i >= self.released.upto {
-            return Ok(Cow::Borrowed(&r.payload));
+        let header = self.header(seq).ok_or(fault(PayloadFault::Missing))?;
+        if let Some(k) = i.checked_sub(self.released()) {
+            return Ok(Cow::Borrowed(&self.tail[k]));
         }
-        let bytes = self
-            .released
-            .source
-            .as_ref()
-            .and_then(|s| s.record_bytes(seq));
+        let bytes = self.source.0.as_ref().and_then(|s| s.record_bytes(seq));
         let bytes = bytes.ok_or(fault(PayloadFault::Read))?;
         match Record::decode(&bytes) {
             Ok((got, used))
                 if used == bytes.len()
-                    && got.header == r.header
-                    && payload_hash(d, &got.payload) == r.header.phash =>
+                    && got.header == header
+                    && payload_hash(d, &got.payload) == header.phash =>
             {
                 Ok(Cow::Owned(got.payload))
             }
@@ -234,12 +336,15 @@ impl State {
     /// state is persisted to. Costs the records newly released.
     pub fn release_payloads(&mut self, source: Arc<dyn PayloadSource>) {
         let durable = usize::try_from(source.durable_len()).unwrap_or(usize::MAX);
-        let upto = durable.min(self.records.len().saturating_sub(1));
-        for r in self.records.iter_mut().take(upto).skip(self.released.upto) {
-            r.payload = Vec::new();
+        let upto = durable.min(self.rows.len().saturating_sub(1));
+        for _ in self.released()..upto {
+            self.tail.pop_front();
         }
-        self.released.upto = self.released.upto.max(upto);
-        self.released.source = Some(source);
+        // a big batch, or a load without release, leaves a long ring behind
+        if self.tail.capacity() > self.tail.len() * 4 + 64 {
+            self.tail.shrink_to_fit();
+        }
+        self.source.0 = Some(source);
     }
 
     /// Cut the ledger back to its first `len` records, which must end a
@@ -249,19 +354,21 @@ impl State {
     pub fn truncate_to_batch(&mut self, len: usize) -> bool {
         let last = match len.checked_sub(1) {
             None => None,
-            Some(i) => match self.records.get(i).map(|r| r.header) {
+            Some(i) => match self.header(i as u64) {
                 Some(h) if h.kind == SEAL_KIND => Some((h, self.hashes[i])),
                 _ => return false,
             },
         };
+        // newest first, as the index needs, while the rows are still there
+        for i in (len..self.rows.len()).rev() {
+            self.sealed.remove_newest(i as u64, &self.rows[i].phash);
+        }
         self.rollback_to(Checkpoint {
             len,
             head: last.map(|(hd, h)| Head { seq: hd.seq, h }),
             t_prev: last.map(|(hd, _)| hd.t),
             epoch: last.map_or(1, |(hd, _)| hd.epoch),
         });
-        self.sealed.retain(|_, seq| *seq < len as u64);
-        self.released.upto = self.released.upto.min(len);
         true
     }
 
@@ -270,9 +377,9 @@ impl State {
         self.hashes.get(usize::try_from(seq).ok()?)
     }
 
-    /// The record whose chain hash is `h`.
-    pub fn record_by_hash(&self, h: &[u8; 32]) -> Option<&Record> {
-        self.record(*self.by_hash.get(h)?)
+    /// The header of the record whose chain hash is `h`.
+    pub fn header_by_hash(&self, h: &[u8; 32]) -> Option<Header> {
+        self.header(self.by_hash.get(h, |i| &self.hashes[i])?)
     }
 
     /// The `seq` of every record of this kind, ascending (kind 0 lists the seals).
@@ -280,28 +387,18 @@ impl State {
         self.by_kind.get(&kind).map_or(&[], |v| v.as_slice())
     }
 
-    /// The records of this kind, oldest first.
-    pub fn records_of_kind(&self, kind: u16) -> impl Iterator<Item = &Record> + '_ {
-        self.seqs_of_kind(kind)
-            .iter()
-            .filter_map(|&s| self.record(s))
-    }
-
     /// The `seq` of every record of this stream, ascending.
     pub fn stream_seqs(&self, stream: u64) -> &[u64] {
         self.streams.get(&stream).map_or(&[], |e| e.seqs.as_slice())
     }
 
-    /// The records of this stream, oldest first (the stream's versions in order).
-    pub fn stream_records(&self, stream: u64) -> impl Iterator<Item = &Record> + '_ {
-        self.stream_seqs(stream)
-            .iter()
-            .filter_map(|&s| self.record(s))
+    fn sealed_seq(&self, phash: &[u8; 32]) -> Option<u64> {
+        self.sealed.get(phash, |i| &self.rows[i].phash)
     }
 
     /// The first record, in a sealed batch, whose payload hash is `phash`.
-    pub fn sealed_record(&self, phash: &[u8; 32]) -> Option<&Record> {
-        self.record(*self.sealed.get(phash)?)
+    pub fn sealed_header(&self, phash: &[u8; 32]) -> Option<Header> {
+        self.header(self.sealed_seq(phash)?)
     }
 
     /// The `prev` the next record must carry: zeros for seq 0.
@@ -328,7 +425,7 @@ impl State {
 
     /// Is this payload hash that of a non-seal record in a sealed batch?
     pub(crate) fn is_sealed(&self, phash: &[u8; 32]) -> bool {
-        self.sealed.contains_key(phash)
+        self.sealed_seq(phash).is_some()
     }
 
     /// Test setup: pretend `stream` already has `v` records.
@@ -340,48 +437,74 @@ impl State {
     /// Add a validated record whose chain hash is `h`.
     pub(crate) fn push(&mut self, r: Record, h: [u8; 32]) {
         let hd = r.header;
-        let seq = self.records.len() as u64;
+        let seq = self.rows.len() as u64;
+        // neither is stored, so a wrong one must never get this far
+        assert!(
+            hd.seq == seq && hd.prev == self.prev_hash(),
+            "ledger record {seq} does not follow the chain"
+        );
         if hd.kind != SEAL_KIND {
             let e = self.streams.entry(hd.stream).or_default();
             e.version = hd.sver;
             e.seqs.push(seq);
         }
-        self.by_kind.entry(hd.kind).or_default().push(seq);
-        self.by_hash.insert(h, seq);
+        let kind = self.by_kind.entry(hd.kind).or_default();
+        grow(kind);
+        kind.push(seq);
+        if let Some(b) = hd.basis
+            && self.bases.last() != Some(&b)
+        {
+            grow(&mut self.bases);
+            self.bases.push(b);
+        }
+        grow(&mut self.hashes);
         self.hashes.push(h);
+        self.by_hash.insert(seq, |i| &self.hashes[i]);
         self.head = Some(Head { seq: hd.seq, h });
         self.t_prev = Some(hd.t);
         self.epoch = hd.epoch;
-        self.records.push(r);
+        grow(&mut self.rows);
+        self.rows.push(Row {
+            t: hd.t,
+            stream: hd.stream,
+            phash: hd.phash,
+            plen: hd.plen,
+            sver: hd.sver,
+            bases: u32::try_from(self.bases.len()).expect("fewer bases than records"),
+            epoch: hd.epoch,
+            kind: hd.kind,
+            sv: hd.sv,
+            label: hd.label,
+            flags: hd.flags,
+        });
+        self.tail.push_back(r.payload.into_boxed_slice());
     }
 
     /// A seal was pushed: the batch from index `first` is now in the ledger.
     pub(crate) fn commit(&mut self, first: usize) {
-        for (i, r) in self.records.iter().enumerate().skip(first) {
-            if r.header.kind != SEAL_KIND {
-                self.sealed.entry(r.header.phash).or_insert(i as u64);
+        for i in first..self.rows.len() {
+            let r = &self.rows[i];
+            if r.kind != SEAL_KIND && self.sealed_seq(&r.phash).is_none() {
+                self.sealed.insert(i as u64, |k| &self.rows[k].phash);
             }
         }
     }
 
-    /// Pack the indexes after a whole replay (FT-1913): filling a map key by
-    /// key leaves its nodes partly empty. Nothing they hold changes.
+    /// Drop the spare room of the lists a load grew.
     fn compact(&mut self) {
-        fn pack<K: Ord, V>(m: &mut BTreeMap<K, V>) {
-            *m = core::mem::take(m).into_iter().collect();
-        }
-        pack(&mut self.by_hash);
-        pack(&mut self.sealed);
+        self.bases.shrink_to_fit();
+        self.by_kind.values_mut().for_each(Vec::shrink_to_fit);
     }
 
     fn reserve(&mut self, n: usize) {
-        self.records.reserve(n);
-        self.hashes.reserve(n);
+        // room for the writes to come, so the first one copies nothing
+        self.rows.reserve_exact(n + n / 16);
+        self.hashes.reserve_exact(n + n / 16);
     }
 
     pub(crate) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
-            len: self.records.len(),
+            len: self.rows.len(),
             head: self.head,
             t_prev: self.t_prev,
             epoch: self.epoch,
@@ -391,31 +514,34 @@ impl State {
     /// Undo every `push` since `cp` (never past a `commit`: a sealed batch is
     /// final). Costs the size of the undone batch, not of the ledger.
     pub(crate) fn rollback_to(&mut self, cp: Checkpoint) {
-        while self.records.len() > cp.len {
-            let Some(r) = self.records.pop() else { break };
-            let seq = self.records.len() as u64;
+        while self.rows.len() > cp.len {
+            // the payload first: it is there unless the record was released
+            self.tail.pop_back();
+            let Some(r) = self.rows.pop() else { break };
+            let seq = self.rows.len() as u64;
             if let Some(h) = self.hashes.pop() {
-                self.by_hash.remove(&h);
+                self.by_hash.remove_newest(seq, &h);
             }
-            let hd = r.header;
-            if let Some(v) = self.by_kind.get_mut(&hd.kind) {
+            if let Some(v) = self.by_kind.get_mut(&r.kind) {
                 v.pop();
                 if v.is_empty() {
-                    self.by_kind.remove(&hd.kind);
+                    self.by_kind.remove(&r.kind);
                 }
             }
-            if hd.kind != SEAL_KIND
-                && let Some(e) = self.streams.get_mut(&hd.stream)
+            if r.kind != SEAL_KIND
+                && let Some(e) = self.streams.get_mut(&r.stream)
             {
-                if e.seqs.last() == Some(&seq) {
+                if e.seqs.as_slice().last() == Some(&seq) {
                     e.seqs.pop();
                 }
-                e.version = hd.sver - 1;
-                if e.version == 0 && e.seqs.is_empty() {
-                    self.streams.remove(&hd.stream);
+                e.version = r.sver - 1;
+                if e.version == 0 && e.seqs.as_slice().is_empty() {
+                    self.streams.remove(&r.stream);
                 }
             }
         }
+        self.bases
+            .truncate(self.rows.last().map_or(0, |r| r.bases as usize));
         self.head = cp.head;
         self.t_prev = cp.t_prev;
         self.epoch = cp.epoch;
@@ -640,7 +766,7 @@ mod tests {
         cred.credential = true;
         let s = append(&s, &[cred], &ctx(500), &Sha).unwrap();
         let mut j = draft(3, 9, 1, 4, b"ok");
-        j.basis = Some(s.records()[0].header.phash);
+        j.basis = Some(s.header(0).unwrap().phash);
         append(&s, &[j], &ctx(3000), &Sha).unwrap()
     }
 
@@ -693,10 +819,10 @@ mod tests {
     #[test]
     fn replay_rebuilds_the_exact_state_and_head() {
         let s = history();
-        assert_eq!(s.records().len(), 7);
-        let r = replay(s.records(), &Sha).unwrap();
+        assert_eq!(s.len(), 7);
+        let r = replay(&s.to_records(), &Sha).unwrap();
         assert_eq!(r, s);
-        assert_eq!(verify_chain(s.records(), &Sha), Ok(s.head()));
+        assert_eq!(verify_chain(&s.to_records(), &Sha), Ok(s.head()));
         assert_eq!(s.head().unwrap().seq, 6);
         assert_eq!(r.t_prev(), Some(3000));
     }
@@ -704,22 +830,22 @@ mod tests {
     #[test]
     fn history_replays_byte_identical() {
         let s = history();
-        let bytes = encode_all(s.records()).unwrap();
+        let bytes = encode_all(&s.to_records()).unwrap();
         let decoded = decode_all(&bytes).unwrap();
-        assert_eq!(decoded, s.records());
+        assert_eq!(decoded, s.to_records());
         let r = replay(&decoded, &Sha).unwrap();
-        assert_eq!(encode_all(r.records()).unwrap(), bytes);
+        assert_eq!(encode_all(&r.to_records()).unwrap(), bytes);
         assert_eq!(r.head(), s.head());
         // every prefix that ends on a seal also verifies, with its own head
         for n in [3usize, 5, 7] {
-            let p = replay(&s.records()[..n], &Sha).unwrap();
+            let p = replay(&s.to_records()[..n], &Sha).unwrap();
             assert_eq!(p.head().unwrap().seq, (n - 1) as u64);
         }
         // appending after a replay equals appending to the original
         let next = [draft(1, 7, 3, 1, b"more")];
         let a = append(&s, &next, &ctx(4000), &Sha).unwrap();
         let b = append(&r, &next, &ctx(4000), &Sha).unwrap();
-        assert_eq!(encode_all(a.records()), encode_all(b.records()));
+        assert_eq!(encode_all(&a.to_records()), encode_all(&b.to_records()));
         assert_eq!(a.head(), b.head());
     }
 
@@ -732,13 +858,13 @@ mod tests {
         assert_eq!(s.prev_hash(), s.head().unwrap().h);
         assert_eq!(s.epoch(), 1);
         // sealed phashes are queryable; unknown ones are not
-        assert!(s.is_sealed(&s.records()[0].header.phash));
+        assert!(s.is_sealed(&s.header(0).unwrap().phash));
         assert!(!s.is_sealed(&[0xee; 32]));
     }
 
     #[test]
     fn decode_all_refuses_junk_and_truncation() {
-        let bytes = encode_all(history().records()).unwrap();
+        let bytes = encode_all(&history().to_records()).unwrap();
         assert_eq!(decode_all(&[]), Ok(Vec::new()));
         assert_eq!(
             decode_all(&bytes[..bytes.len() - 1]),
@@ -754,7 +880,7 @@ mod tests {
 
     #[test]
     fn encode_all_refuses_a_bad_record() {
-        let mut rs = history().records().to_vec();
+        let mut rs = history().to_records();
         rs[1].header.epoch = 0;
         assert_eq!(encode_all(&rs), Err(FormatError::Epoch));
         assert_eq!(encode_all(&[]), Ok(Vec::new()));
@@ -763,7 +889,7 @@ mod tests {
     /// Flip every byte of every payload: the payload hash catches it.
     #[test]
     fn payload_tamper_is_caught_at_that_record() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         for i in 0..good.len() {
             for p in 0..good[i].payload.len() {
                 let mut rs = good.clone();
@@ -778,7 +904,7 @@ mod tests {
     /// last record, ends in a different head.
     #[test]
     fn every_header_field_tamper_is_detected() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         let head = verify_chain(&good, &Sha).unwrap();
         for i in 0..good.len() {
             let h = good[i].header;
@@ -853,7 +979,7 @@ mod tests {
 
     #[test]
     fn dropped_reordered_and_foreign_records_are_refused() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         // drop the first record
         assert_eq!(err(&good[1..]), at(0, VerifyKind::Seq));
         // drop a middle record
@@ -879,7 +1005,7 @@ mod tests {
 
     #[test]
     fn a_batch_without_its_seal_is_incomplete() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         assert_eq!(err(&good[..6]), at(6, VerifyKind::Incomplete));
         assert_eq!(err(&good[..1]), at(1, VerifyKind::Incomplete));
         assert_eq!(err(&good[..4]), at(4, VerifyKind::Incomplete));
@@ -888,7 +1014,7 @@ mod tests {
 
     #[test]
     fn seal_coverage_must_match_the_batch() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         let forge = |f: &dyn Fn(&mut Seal)| {
             let mut rs = good.clone();
             let mut s = Seal::decode(&rs[2].payload).unwrap();
@@ -925,14 +1051,14 @@ mod tests {
 
     #[test]
     fn a_malformed_seal_payload_is_refused() {
-        let mut rs = history().records().to_vec();
+        let mut rs = history().to_records();
         rs[2].payload.pop();
         rechain(&mut rs);
         assert_eq!(
             err(&rs),
             at(2, VerifyKind::Format(FormatError::SealPayload))
         );
-        let mut rs = history().records().to_vec();
+        let mut rs = history().to_records();
         rs[2].payload[43] = 5;
         rechain(&mut rs);
         assert_eq!(
@@ -943,7 +1069,7 @@ mod tests {
 
     #[test]
     fn non_canonical_headers_are_refused_before_anything_else() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         let f = |c: &dyn Fn(&mut Header)| {
             let mut rs = good.clone();
             c(&mut rs[1].header);
@@ -964,7 +1090,7 @@ mod tests {
 
     #[test]
     fn time_may_not_go_backwards_and_b2_needs_a_clamp() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         // record 3 is the clamped batch (t 1000 kept); lower it below record 2
         let mut rs = good.clone();
         rs[3].header.t = 999;
@@ -986,7 +1112,7 @@ mod tests {
 
     #[test]
     fn seal_headers_must_be_plain() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         let forge = |f: &dyn Fn(&mut Header)| {
             let mut rs = good.clone();
             f(&mut rs[2].header);
@@ -1013,7 +1139,7 @@ mod tests {
 
     #[test]
     fn a_batch_shares_one_time_clamp_flag_and_epoch() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         // record 1 and the seal 2 share record 0's t
         let mut rs = good.clone();
         rs[1].header.t += 1;
@@ -1039,7 +1165,7 @@ mod tests {
 
     #[test]
     fn epoch_may_rise_but_never_fall() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         let mut up = good.clone();
         for r in up[3..].iter_mut() {
             r.header.epoch = 2;
@@ -1062,7 +1188,7 @@ mod tests {
 
     #[test]
     fn stream_versions_must_count_up() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         for (i, v) in [(0usize, 0u32), (0, 2), (1, 2), (3, 1), (3, 3), (5, 2)] {
             let mut rs = good.clone();
             rs[i].header.sver = v;
@@ -1073,7 +1199,7 @@ mod tests {
 
     #[test]
     fn owner_needs_a_basis_in_an_earlier_sealed_batch() {
-        let good = history().records().to_vec();
+        let good = history().to_records();
         assert_eq!(good[5].header.label, 4);
         // a basis nobody sealed
         let mut rs = good.clone();
@@ -1137,8 +1263,8 @@ mod tests {
             }
             s = append(&s, &batch, &c, &Sha).unwrap();
             t += if round % 2 == 0 { 50 } else { -80 };
-            assert_eq!(replay(s.records(), &Sha).unwrap(), s);
+            assert_eq!(replay(&s.to_records(), &Sha).unwrap(), s);
         }
-        assert_eq!(s.head().unwrap().seq as usize, s.records().len() - 1);
+        assert_eq!(s.head().unwrap().seq as usize, s.len() - 1);
     }
 }
