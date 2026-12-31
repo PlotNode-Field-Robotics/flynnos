@@ -5,8 +5,11 @@
 //! the journal, and the plan's answer stays as it was. Lane 5E decides
 //! whether to show it.
 //!
-//! A part returns a list or an object, or `None`. An entry that names an item
-//! or a record names it under `id`: the journal takes its ids from there.
+//! A part returns a list or an object, or `None`. It reads the `View` it is
+//! given and never the store, whose lock is already held. An entry that names
+//! an item or a record names it under `id`.
+//!
+//! The journal line names the parts that spoke and the rules, nothing else.
 
 mod changed;
 mod cites;
@@ -17,14 +20,14 @@ mod rules;
 mod unticked;
 
 use crate::budget::estimate_tokens;
-use crate::core::{Core, Ident, id_str};
+use crate::core::{Core, Ident};
 use crate::journal::{Kind, Note};
 use crate::scope::{Scope, scope_of};
 use flynnos_items::model::View;
 use flynnos_items::plan::{MAX_OPS, parse_id, subst_template};
 use flynnos_sextant::{Session, Shown};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Whether the agent is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +43,6 @@ pub const MODE: Mode = Mode::Shadow;
 
 /// The most a block may cost, by the estimate of [`crate::budget`].
 pub const CAP_TOKENS: u64 = 300;
-
-/// The most ids a journal line names.
-const NOTE_IDS: usize = 40;
 
 /// The list parts, the first to lose entries first. `risk` is not one: it is
 /// four short answers and is kept.
@@ -188,7 +188,7 @@ fn compute<S: disc::Store>(
     session: Option<&str>,
     ops: &Value,
     targets: &[u64],
-) -> (Map<String, Value>, Option<Session>, Vec<String>, i64)
+) -> (Map<String, Value>, Option<Session>, i64)
 where
     S::Error: std::fmt::Debug,
 {
@@ -199,7 +199,7 @@ where
         .map(|(sx, s)| sx.shown(&s.id))
         .unwrap_or_default();
     let planned = planned(core, ops, targets);
-    let (block, ids, now) = core.store.read(|v, now| {
+    let (block, now) = core.store.read(|v, now| {
         let scope = session
             .as_ref()
             .map_or_else(Scope::default, |s| scope_of(v, now, s, &shown));
@@ -216,14 +216,9 @@ where
         };
         let mut block = gather(core, &cx);
         cap(&mut block);
-        let mut ids: BTreeSet<String> = targets.iter().map(|i| id_str(core, v, *i)).collect();
-        for part in block.values() {
-            let entries = part.as_array().into_iter().flatten();
-            ids.extend(entries.filter_map(|e| e["id"].as_str().map(str::to_owned)));
-        }
-        (block, ids.into_iter().take(NOTE_IDS).collect(), now)
+        (block, now)
     });
-    (block, session, ids, now)
+    (block, session, now)
 }
 
 /// The block a plan of `ops` over `targets` gets, shown or not. `None`: there
@@ -249,8 +244,23 @@ fn deliver(mode: Mode, block: Map<String, Value>, answer: &mut Value) {
     }
 }
 
+/// The line's result code: the parts that spoke, in the journal's alphabet and
+/// short enough for it.
+fn code_of(block: &Map<String, Value>) -> String {
+    let short = |k: &str| {
+        match k {
+            "held_by" => "held",
+            "dead_ends" => "dead",
+            k => k,
+        }
+        .to_owned()
+    };
+    block.keys().map(|k| short(k)).collect::<Vec<_>>().join("_")
+}
+
 /// After a good plan of item ops, before the gate. The journal gets the shape
-/// of what there was to say: the parts and the ids, never a word of the ops.
+/// of what there was to say: the parts and the rule ids, never a word of the
+/// ops.
 pub(crate) fn for_plan<S: disc::Store>(
     core: &Core<S>,
     who: &Ident,
@@ -262,11 +272,17 @@ pub(crate) fn for_plan<S: disc::Store>(
     S::Error: std::fmt::Debug,
 {
     let started = std::time::Instant::now();
-    let (block, session, ids, now) = compute(core, who, session, ops, targets);
+    let (block, session, now) = compute(core, who, session, ops, targets);
     if block.is_empty() {
         return;
     }
-    let parts: Vec<&str> = block.keys().map(String::as_str).collect();
+    let ids = block
+        .get("rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
     core.journal.note(Note {
         t: now,
         s: session.as_ref().map(|s| s.id.clone()),
@@ -276,7 +292,7 @@ pub(crate) fn for_plan<S: disc::Store>(
             .map(|n| format!("CP-{n}")),
         tool: "plan".to_owned(),
         ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        code: Some(parts.join("+")),
+        code: Some(code_of(&block)),
         ids,
         kind: Kind::Advice,
     });
@@ -303,6 +319,18 @@ mod tests {
         assert_eq!(answer, json!({"plan_id":"pl-1"}));
         deliver(Mode::On, block.clone(), &mut answer);
         assert_eq!(answer["advice"], Value::Object(block));
+    }
+
+    #[test]
+    fn the_code_of_every_part_fits_the_journal() {
+        let all: Map<String, Value> = CUT_ORDER
+            .iter()
+            .chain(&["risk"])
+            .map(|k| ((*k).to_owned(), json!(1)))
+            .collect();
+        let code = code_of(&all);
+        assert!(code.len() <= 48, "{code}");
+        assert!(code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
     }
 
     #[test]

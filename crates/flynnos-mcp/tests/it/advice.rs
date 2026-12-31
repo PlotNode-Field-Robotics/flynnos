@@ -238,12 +238,10 @@ fn the_journal_line_holds_shape_only() {
     assert_eq!(n.kind, Kind::Advice);
     assert_eq!(n.tool, "plan");
     assert_eq!(n.s.as_deref(), Some(sid.as_str()));
-    assert_eq!(n.code.as_deref(), Some("cites+rules"));
-    for id in [&task, &rule, &"FT-999".to_owned()] {
-        assert!(n.ids.contains(id), "{id} in {:?}", n.ids);
-    }
+    assert_eq!(n.code.as_deref(), Some("cites_rules"));
+    assert_eq!(n.ids, [rule]);
     let line = format!("{n:?}");
-    for word in ["zebrawood", "latch", "Weigh"] {
+    for word in ["zebrawood", "latch", "Weigh", "FT-999"] {
         assert!(!line.contains(word), "{line}");
     }
 }
