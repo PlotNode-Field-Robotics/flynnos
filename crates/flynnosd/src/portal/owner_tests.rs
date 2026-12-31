@@ -1383,7 +1383,7 @@ fn proposed_rule(t: &Rig, code: &str) -> String {
     let tron = &t.cmds.core.tron;
     let agent = Principal::mcp("desk-a", "desk-a-s1");
     let ops = json!([{"op":"create","kind":"rule","fields":{"code":code,"group":"S",
-        "text":format!("Synthetic text of {code}."),"strength":"guideline","scope":"all",
+        "text":format!("Synthetic text of {code}."),"strength":"should","scope":"all",
         "decisions":["F-069.3"]}}]);
     let p = tron.plan(&agent, &ops, None).unwrap();
     tron.apply(&agent, p.n, &format!("k-rule-{code}")).unwrap();

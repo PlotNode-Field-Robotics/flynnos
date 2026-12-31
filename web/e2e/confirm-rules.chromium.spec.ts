@@ -12,7 +12,7 @@ const rule = (n: number) => ({
   v: 'v:1',
   code: `ZZ-00${n}`,
   text: `Synthetic rule ${n}: keep the made-up lamp off. Replaces RL-90${n + 5}.`,
-  strength: 'guideline',
+  strength: 'should',
   scope: 'all',
   replaces: [{ id: `RL-90${n + 5}`, state: 'live', text: `Older synthetic rule ${n}.` }],
   rejectable: true,
