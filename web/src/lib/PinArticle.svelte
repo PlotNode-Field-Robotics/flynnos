@@ -42,7 +42,7 @@
 
   /** Who last changed the text, and when: pins, stars and read marks are not text. */
   function lastText(a: ArticleView): { by: string; t: number | null } {
-    const marks = ['pinned', 'favorite', 'reviewed', 'tags'];
+    const marks = ['pinned', 'favorite', 'reviewed', 'tags', 'cover'];
     const v = a.versions.find((x) => x.what === 'created' || x.fields.some((f) => !marks.includes(f)));
     let last = { by: v?.by ?? 'unknown', t: v?.t ?? null };
     if (a.type === 'words') for (const f of a.files) if (f.at > (last.t ?? 0)) last = { by: f.by, t: f.at };
