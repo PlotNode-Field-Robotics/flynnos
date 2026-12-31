@@ -34,10 +34,22 @@ const WAKE_WAIT: Duration = Duration::from_secs(4);
 /// first try, and the whole show.
 const FILE_FIRST_TRY: Duration = Duration::from_secs(45);
 const FILE_LIMIT: Duration = Duration::from_secs(55);
+/// After the TV was asked to open pairing, before its log is read for the pin.
+const PIN_WAIT: Duration = Duration::from_secs(3);
 /// How long Home Assistant may take, all its requests together.
 const HA_LIMIT: Duration = Duration::from_secs(30);
 /// ... and to wake a screen in the middle of a show.
 const HA_WAKE_LIMIT: Duration = Duration::from_secs(6);
+
+impl<S: disc::Store> crate::core::Core<S> {
+    fn pin_wait(&self) -> Duration {
+        #[cfg(debug_assertions)]
+        if let Some(wait) = self.test_pin_wait {
+            return wait;
+        }
+        PIN_WAIT
+    }
+}
 
 fn bad(m: impl Into<String>) -> CallToolResult {
     error("invalid_argument", m, json!({}), &[])
@@ -616,7 +628,7 @@ where
                 .to_owned())
         };
         let _ = adb(format!("logcat -c; {}", tv::open_pairing(code)));
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(self.pin_wait());
         let log = match adb(tv::READ_PIN.to_owned()) {
             Ok(l) => l,
             Err(e) => {
