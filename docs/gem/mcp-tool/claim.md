@@ -29,7 +29,7 @@ For a new lease: `claim` (like `cl-3`), `token`, `generations` (one number per i
 
 If you sent `paths` or `devices` and somebody else names the same ones, `overlap` lists them: a live claim of another session (`claim`, `agent`, `session`, `items`) or a work order that is open or accepted (`order`, `item`, `role`), each with the `paths` (`yours`, `theirs`) or `devices` you share. At most 10 are listed, and `overlap_more` counts the rest. Your own claims and the work order your session is bound to are left out. It is a warning: the claim is made all the same. A retry with the same key returns the claim without the list.
 
-For a renew: `claim` and the new `expires_in_s`.
+For a renew: `claim` and the new `expires_in_s`. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 To change a claimed item, give the claim to `plan` (or to an inline `update` in `apply`), then pass `release_after` to `apply` to let go.
 

@@ -9,7 +9,7 @@ use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident, tools};
 use flynnos_platform::HomeZone;
 use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
-use flynnos_tron::{Plugins, Tron, TronConfig};
+use flynnos_tron::{Plugin, Plugins, RulePack, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -21,10 +21,33 @@ struct T {
 }
 
 fn t(with_sextant: bool) -> T {
+    t_on(
+        with_sextant,
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+    )
+}
+
+/// The same box with the blob store plugin, which `upload` needs.
+fn blob_plugins() -> Plugins {
+    let mut b = Plugins::builder();
+    b.add(Plugin {
+        schema: Arc::new(TestSchema::default()),
+        ops: vec![],
+        rules: RulePack {
+            plugin: "test",
+            rules: vec![],
+        },
+    })
+    .unwrap();
+    b.add(flynnos_tickets::blobs_plugin()).unwrap();
+    b.build()
+}
+
+fn t_on(with_sextant: bool, plugins: Plugins) -> T {
     let clock = Arc::new(ManualClock::new(10_000_000));
     let tron = Tron::boot(
         MemStore::new(),
-        Plugins::schema_only(Arc::new(TestSchema::default())),
+        plugins,
         TronConfig::default(),
         clock.clone(),
         Arc::new(CounterRng::default()),
@@ -556,6 +579,133 @@ fn ft1913_the_model_brief_names_is_on_the_session_and_on_its_writes() {
         Some("test-model-1")
     );
     assert_eq!(t.lines("m"), 1, "written only when it changes");
+}
+
+fn new_session(t: &T, args: Value, who: &Ident) -> String {
+    t.ok("brief", args, who)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn name_model(t: &T, session: &str, model: &str, who: &Ident) {
+    t.ok(
+        "brief",
+        json!({"mode":"session","session":session,"model":model}),
+        who,
+    );
+}
+
+#[test]
+fn ft1913_a_model_named_between_a_write_and_its_retry_still_replays() {
+    let t = t(true);
+    let a = who("desk-a");
+    let s = new_session(&t, json!({}), &a);
+    let plan = t.ok(
+        "plan",
+        json!({"ops":[{"op":"create","kind":"task","fields":{"title":"one"}}],"session":s}),
+        &a,
+    );
+    let apply = json!({"plan_id":plan["plan_id"],"idempotency_key":"key-retry-0001","session":s});
+    t.ok("apply", apply.clone(), &a);
+    let comment = json!({"id":"FT-1","body":"x","idempotency_key":"key-retry-0002","session":s});
+    t.ok("comment", comment.clone(), &a);
+    name_model(&t, &s, "test-model-1", &a);
+    for (tool, args) in [("apply", apply), ("comment", comment)] {
+        let r = t.ok(tool, args, &a);
+        assert_eq!(r["mws"]["replayed"], true, "{tool}: {r}");
+    }
+}
+
+#[test]
+fn ft1913_claim_and_release_carry_the_latest_model_and_a_foreign_handle_none() {
+    let t = t(true);
+    let a = who("desk-a");
+    let s = new_session(&t, json!({"model":"test-model-1"}), &a);
+    t.create("one", "key-carry-0001", Some(&s), &a);
+    let claim = t.ok(
+        "claim",
+        json!({"ids":["FT-1"],"idempotency_key":"key-carry-0002","session":s}),
+        &a,
+    );
+    assert_eq!(t.journal_model().as_deref(), Some("test-model-1"));
+    name_model(&t, &s, "test-model-2", &a);
+    let out = t.ok(
+        "release",
+        json!({"claim":claim["data"]["claim"],"token":claim["data"]["token"],
+            "disposition":"done","idempotency_key":"key-carry-0003","session":s}),
+        &a,
+    );
+    assert_eq!(t.journal_model().as_deref(), Some("test-model-2"));
+    // the receipt reads it back
+    let rc = out["data"]["ledger"]["receipt"].clone();
+    let got = t.ok("get", json!({"ids":[rc],"session":s}), &a);
+    assert_eq!(got["items"][0]["model"], "test-model-2", "{got}");
+    // another agent naming this handle is not stamped with its model
+    let b = who("desk-b");
+    t.create("two", "key-carry-0004", Some(&s), &b);
+    assert_eq!(t.journal_model(), None);
+}
+
+#[test]
+fn ft1913_a_call_that_wrote_nothing_keeps_the_warning_for_one_that_does() {
+    let t = t(true);
+    let a = who("desk-a");
+    let s = new_session(&t, json!({}), &a);
+    t.create("one", "key-quiet-0001", Some(&s), &a);
+    let claim = t.ok(
+        "claim",
+        json!({"ids":["FT-1"],"idempotency_key":"key-quiet-0002","session":s}),
+        &a,
+    );
+    let release = |key: &str| {
+        t.ok(
+            "release",
+            json!({"claim":claim["data"]["claim"],"token":claim["data"]["token"],
+                "disposition":"done","idempotency_key":key,"session":s}),
+            &a,
+        )
+    };
+    let comment = |key: &str| {
+        t.ok(
+            "comment",
+            json!({"id":"FT-1","body":"x","idempotency_key":key,"session":s}),
+            &a,
+        )
+    };
+    release("key-quiet-0003");
+    comment("key-quiet-0004");
+    // a full brief arms the warning again
+    t.ok("brief", json!({"session":s}), &a);
+    let replay = comment("key-quiet-0004");
+    assert_eq!(replay["mws"]["replayed"], true, "{replay}");
+    assert!(replay.get("model_warning").is_none(), "{replay}");
+    let again = release("key-quiet-0005");
+    assert_eq!(again["mws"]["outcome"], "no_change", "{again}");
+    assert!(again.get("model_warning").is_none(), "{again}");
+    let fresh = comment("key-quiet-0006");
+    assert_eq!(fresh["model_warning"]["rule"], "RL-77", "{fresh}");
+}
+
+#[test]
+fn ft1913_an_upload_record_carries_the_model() {
+    use flynnos_mcp::blobs::{DEFAULT_QUOTA, Uploads};
+    let dir = std::env::temp_dir().join(format!("fmsx-up-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut t = t_on(true, blob_plugins());
+    t.core = t
+        .core
+        .with_uploads(Uploads::new(dir.join("blobs"), &[], None, DEFAULT_QUOTA).unwrap());
+    let a = who("desk-a");
+    let s = new_session(&t, json!({"model":"test-model-1"}), &a);
+    t.ok(
+        "upload",
+        json!({"files":[{"text":"synthetic","filename":"a.md"}],
+            "idempotency_key":"key-upload-001","session":s}),
+        &a,
+    );
+    assert_eq!(t.journal_model().as_deref(), Some("test-model-1"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

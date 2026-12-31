@@ -23,7 +23,7 @@ Send `claim`, or `claims`, not both.
 `waiting` needs a `wake`, or a wake note in the `reason`: `WAKE: <condition> -> <next step>`. `blocked` and `yielded` need a `reason` that says what is left and what comes next. The tool's schema lists the four values.
 - `wake`: a typed wait, `{on, ref, then, by}`. See below.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
-- `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `release` is never gated. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 ## A typed wait
 

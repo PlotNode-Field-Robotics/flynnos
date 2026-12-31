@@ -21,7 +21,7 @@ Stores files as blobs. Nothing is deleted automatically. Only Flynn can forget a
     The file name is taken from the path unless `filename` is sent too.
   - `{"base64": "...", "filename": "pic.png"}`: other bytes inline, at most 1 MiB, with a name of 1 to 255 characters. The name is one plain name, not a path. An empty file (0 bytes) is refused.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
-- `session`: your session handle, see [brief](../mcp-tool/brief.md). `upload` is not gated.
+- `session`: your session handle, see [brief](../mcp-tool/brief.md). `upload` is not gated. A session with no model on record gets `model_warning` once, see [brief](../mcp-tool/brief.md).
 
 ## What comes back
 

@@ -869,11 +869,14 @@ where
                         l.push(json!(id_str(self, v, *id)));
                     }
                 });
-                Some(
-                    json!({"id": format!("rc-{n}"), "what": "receipt", "agent": j.meta.agent,
+                let mut row = json!({"id": format!("rc-{n}"), "what": "receipt", "agent": j.meta.agent,
                     "session": j.meta.session, "t": j.meta.t, "t_local": self.local(j.meta.t),
-                    "items": items}),
-                )
+                    "items": items});
+                // RL-77: what the writer said it was, when it said
+                if let Some(x) = j.blob.get("model") {
+                    row["model"] = x.clone();
+                }
+                Some(row)
             }
             "cl" => {
                 let c = v.claims.get(&n)?;
