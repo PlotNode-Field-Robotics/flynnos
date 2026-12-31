@@ -255,6 +255,9 @@ fn report(f: &mut McpFlynn, key: &str) {
         .expect("filed");
 }
 
+/// (These ledgers have no `flynnos.devices` category, so every ticket here is
+/// also a report filed under `unsorted` and not lost.)
+///
 /// FT-2007: a new release failing the same way on the same device is not a
 /// new ticket while the old one is open.
 #[test]
@@ -315,7 +318,7 @@ fn an_older_ticket_with_the_same_subject_is_not_filed_once_more() {
         "k-door-old-1",
         json!([{"op":"create","kind":"task","fields":{
             "subject": format!("synthetic {key}"), "body": "as filed before",
-            "category": "flynnos.devices", "tags": ["tentacle","auto-update"],
+            "category": "unsorted", "tags": ["tentacle","auto-update"],
             "priority": "high"}}]),
     );
     report(&mut f, key);

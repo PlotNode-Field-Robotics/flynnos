@@ -848,12 +848,17 @@ impl Flynn for McpFlynn {
             return Ok(());
         }
         let body = format!("{problem}\n{KEY_LINE}{key}\n\n{body}");
-        self.write(
-            key,
+        let ops = |category: &str| {
             json!([{"op":"create","kind":"task","fields":{
-                "subject": subject, "body": body, "category": "flynnos.devices",
-                "tags": TICKET_TAGS, "priority": "high"}}]),
-        )
+                "subject": subject, "body": body, "category": category,
+                "tags": TICKET_TAGS, "priority": "high"}}])
+        };
+        match self.write(key, ops("flynnos.devices")) {
+            // refused before anything was written, as when the category is
+            // archived: a report is never lost for where it would be filed
+            Err(e) if e.starts_with("plan: ") => self.write(key, ops("unsorted")),
+            done => done,
+        }
     }
 
     fn status_update(&mut self, key: &str, title: &str, body: &str) -> Result<(), String> {
