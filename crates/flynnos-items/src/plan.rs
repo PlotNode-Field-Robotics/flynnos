@@ -3817,6 +3817,8 @@ impl<'a> Sim<'a> {
                             self.view.is_open(**c)
                                 && !self.closed(**c)
                                 && !self.cur.get(c).is_some_and(|x| x.voided)
+                                // moved elsewhere by this plan (FT-2006)
+                                && self.parent_of(Tgt::Item(**c)) == Some(Tgt::Item(parent))
                         })
                         .map(|c| self.id_s(*c))
                         .collect()
