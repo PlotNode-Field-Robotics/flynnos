@@ -1387,3 +1387,28 @@ fn a_session_idle_past_retention_is_dropped() {
     r.sx.maintain();
     assert_eq!(r.sx.session(&s.id), None);
 }
+
+#[test]
+fn ft1913_a_model_outlives_the_mint_day_and_an_older_line_has_none() {
+    let line = Line::Model {
+        s: "s-1-abcd".into(),
+        md: "test-model".into(),
+    };
+    assert_eq!(Line::decode(&line.encode()), Some(line));
+    let r = rig();
+    let s = r.sx.mint("desk-a", Door::Ssh, "stdio");
+    assert_eq!(s.model, None);
+    r.sx.record_brief(&s.id, 1, None, None);
+    assert!(r.sx.set_model(&s.id, "test-model"));
+    assert!(!r.sx.set_model("s-9-zzzz", "test-model"));
+    // in use every 12 hours for 92 days, so its first day file is gone
+    for _ in 0..184 {
+        r.clock.advance(12 * H);
+        assert!(r.sx.touch(&s.id, false));
+    }
+    let again = open_over(&r.clock, &r.mem);
+    assert_eq!(
+        again.session(&s.id).unwrap().model.as_deref(),
+        Some("test-model")
+    );
+}

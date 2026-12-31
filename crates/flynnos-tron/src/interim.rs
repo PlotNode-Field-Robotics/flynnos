@@ -561,6 +561,7 @@ where
         // a comment (Flynn, agent, outside) from these, never from the writer
         let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "item": item, "role": who.role().as_str(), "channel": who.channel().as_str()});
         said::record(&mut blob, who, &[(item, body.to_owned())], &[]);
+        crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
             .comment(&actor, &self.stamp(who), item, body, blob)?;
@@ -601,6 +602,7 @@ where
         }
         let mut blob = json!({"interim": 1, "op": "comment", "key": key, "hash": hash, "items": list.iter().map(|(i, _)| *i).collect::<Vec<_>>(), "role": who.role().as_str(), "channel": who.channel().as_str()});
         said::record(&mut blob, who, list, relayed);
+        crate::step_up::model_mark(&mut blob, who);
         let c = self
             .writer
             .comment_many(&actor, &self.stamp(who), list, blob)?;
@@ -670,6 +672,7 @@ where
         if !named.is_empty() {
             blob["names"] = Value::Object(named);
         }
+        crate::step_up::model_mark(&mut blob, who);
         let (existed, c) = self
             .writer
             .record_blobs(&actor, &self.stamp(who), blobs, blob)?;
@@ -699,8 +702,9 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob =
+        let mut blob =
             json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": Value::Null});
+        crate::step_up::model_mark(&mut blob, who);
         let g = self
             .writer
             .claim(&actor, &self.stamp(who), ids, ttl_ms, note, blob)?;
@@ -737,7 +741,9 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": claim});
+        let mut blob =
+            json!({"interim": 1, "op": "claim", "key": key, "hash": hash, "claim": claim});
+        crate::step_up::model_mark(&mut blob, who);
         let r = self
             .writer
             .renew(&actor, &self.stamp(who), claim, token, ttl_ms, blob)?;
@@ -772,7 +778,8 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claim": claim, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claim": claim, "role": who.role().as_str()});
+        crate::step_up::model_mark(&mut blob, who);
         let how = Self::release_as(who, reason);
         let c = self
             .writer
@@ -803,7 +810,8 @@ where
         if let Some(d) = gate(&im, im.check(&actor.agent, key, &hash)) {
             return Ok(d);
         }
-        let blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claims": ids, "role": who.role().as_str()});
+        let mut blob = json!({"interim": 1, "op": "release", "key": key, "hash": hash, "claims": ids, "role": who.role().as_str()});
+        crate::step_up::model_mark(&mut blob, who);
         let how = Self::release_as(who, reason);
         let c = self
             .writer
