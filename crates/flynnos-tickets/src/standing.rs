@@ -92,8 +92,9 @@ pub fn of_close(view: &View, it: &ItemState) -> Option<Standing> {
         .rfind(|h| wrote(h).is_some_and(|f| f.contains_key("known")))
         .map(|h| by_of(view, h));
     let how: String = match (closer, writer) {
-        (Some(By::Flynn), _) | (_, Some(By::Flynn)) => "confirmed".into(),
-        (_, Some(By::FlynnOs)) => text(known.get("how"))?,
+        // the store writes `confirmed` on his close (`confirm_his_closes`)
+        (Some(By::Flynn), _) => "confirmed".into(),
+        (_, Some(By::Flynn | By::FlynnOs)) => text(known.get("how"))?,
         (_, Some(By::Agent)) => "said".into(),
         (_, None) => return Some(unknown),
     };
