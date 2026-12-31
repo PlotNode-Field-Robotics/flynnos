@@ -19,6 +19,24 @@ Finishes an item. The kind picks the closed status that fits, and the item stops
 
 An idea closes with `done` (status `promoted`) or `dropped`; a bug closes as `fixed` or `wont_fix`. A ticket that was waiting loses its `waiting_on`. Closing a question, even as dropped, also ends the waits its `ask` set on other tickets, unless another open question still blocks them; the row lists them under `knock_ons`, `still_waiting` and `kept` (set to wait by hand, so left as it is). An agent's close of a question is refused (`locked`) when it would change a ticket another session has claimed; the owner is never refused. A `duplicate` close needs a `duplicates` link in the same plan.
 
+## How "done" is known
+
+A `done` close of a ticket writes `known`, so a later reader can tell a claim from a checked result.
+
+| `how` | Means | Who writes it |
+|---|---|---|
+| `said` | an agent says so | the close, for an agent |
+| `ran` | a check FlynnOS ran passed | FlynnOS |
+| `seen` | a watcher saw the result | FlynnOS |
+| `confirmed` | Flynn says so | Flynn |
+
+- To name what shows it, set `known` (`{"how":"said","ref":"PR#12"}`) in an [update](../plan-op/update.md) before the close, in the same plan. The `ref` is kept.
+- An agent's update that types another word, on `known` or on an acceptance line, is refused (rule TK-019). On a ticket being created it is only a warning (rule TK-020), and the close writes `said` (`how_is_the_servers`).
+- What FlynnOS wrote is kept by the close. After a reopen it no longer counts: the next close starts again.
+- The same holds for a ticked acceptance line: who ticked it is read from the history, and an agent's tick only says so.
+- A close made before `known` existed reads as `unknown`. Nothing is filled in backwards.
+- A canceled close writes nothing.
+
 ## What comes back
 
 A plan row with the final `resolution`, a `status` change when the close moves it, `open_children` (children stay open, with a warning) and `unblocks`, the items that stop being blocked. After `apply`, the new version is in `items`.

@@ -5057,6 +5057,21 @@ impl<'a> Sim<'a> {
             after.extend(set);
             self.store_new_fields(path, idx, after)?;
         }
+        // as `known_at_close` does for an item that already exists
+        if res.as_deref() == Some("done") && ks.field("known").is_some() {
+            let how = if self.owner { "confirmed" } else { "said" };
+            let mut after = self.new[idx].fields.clone();
+            let mut known = after
+                .get("known")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if known.get("how").and_then(Value::as_str) != Some(how) {
+                known.insert("how".into(), Value::String(how.into()));
+                after.insert("known".into(), Value::Object(known));
+                self.store_new_fields(path, idx, after)?;
+            }
+        }
         self.new_closed.insert(idx);
         self.effects.push(Effect::CloseNew {
             idx,
@@ -7239,6 +7254,90 @@ impl<'a> Sim<'a> {
         self.link_problems(probs);
     }
 
+    /// What a done close writes into `known` (how the outcome is known), for
+    /// a kind that has the field; `None` when nothing is to be written. A
+    /// caller only ever says so (`said`; the owner `confirmed`): a stronger
+    /// word the caller typed is written back as that, with a warning. What
+    /// FlynnOS settled since the last reopen is kept, and what Flynn wrote is
+    /// never rewritten (TK-019 warns at the write that types a word).
+    fn known_at_close(
+        &mut self,
+        path: &str,
+        id: u64,
+        resolution: &Option<String>,
+    ) -> Option<Value> {
+        if resolution.as_deref() != Some("done") {
+            return None;
+        }
+        let it = self.cur.get(&id)?;
+        self.schema.kind(&it.kind)?.field("known")?;
+        let held = it.fields.get("known").cloned();
+        // who wrote the value the ledger holds, when no earlier step of this
+        // plan changed it, and whether a reopen came after (this plan's own
+        // reopen included)
+        let stored = self.view.items.get(&id);
+        let mut reopened = stored.is_some_and(|s| s.closed.is_some());
+        let writer = stored
+            .filter(|s| s.fields.get("known") == held.as_ref())
+            .and_then(|s| {
+                for h in s.history.iter().rev() {
+                    match &h.ev {
+                        crate::model::Event::Reopened { .. } => {
+                            reopened = true;
+                            continue;
+                        }
+                        crate::model::Event::Created { fields, .. }
+                            if fields.contains_key("known") => {}
+                        crate::model::Event::Patched { set, .. }
+                        | crate::model::Event::KindChanged { set, .. }
+                            if set.contains_key("known") => {}
+                        _ => continue,
+                    }
+                    let blob = &self.view.journal.get(&h.meta.rc)?.blob;
+                    let get = |k: &str| blob.get(k).and_then(Value::as_str);
+                    return Some((get("role")?, get("channel")));
+                }
+                None
+            });
+        if let Some((role, channel)) = writer {
+            let flynn = role == "owner" || (role == "human" && channel == Some("web"));
+            if (flynn && !self.owner) || (role == "connector" && !reopened) {
+                return None;
+            }
+        }
+        let how = if self.owner { "confirmed" } else { "said" };
+        let mut new = serde_json::Map::new();
+        new.insert("how".into(), Value::String(how.into()));
+        if let Some(r) = held.as_ref().and_then(|k| k.get("ref")) {
+            new.insert("ref".into(), r.clone());
+        }
+        let new = Value::Object(new);
+        if held.as_ref() == Some(&new) {
+            return None;
+        }
+        let typed = held
+            .as_ref()
+            .and_then(|k| k.get("how"))
+            .and_then(Value::as_str);
+        // a value FlynnOS wrote before a reopen is only stale, not typed
+        let from_flynnos = writer.is_some_and(|(role, _)| role == "connector");
+        if !self.owner && !from_flynnos && typed.is_some_and(|t| t != "said") {
+            self.warnings.push(Warning {
+                path: path.to_owned(),
+                code: "how_is_the_servers",
+                message: format!(
+                    "{} closes with known how said, not {}: a caller only says so; FlynnOS writes ran and seen, and confirmed is Flynn's",
+                    self.id_s(id),
+                    typed.unwrap_or_default()
+                ),
+                score: None,
+                rule: None,
+                gem: None,
+            });
+        }
+        Some(new)
+    }
+
     fn close(
         &mut self,
         i: usize,
@@ -7378,6 +7477,7 @@ impl<'a> Sim<'a> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.closed_from.insert(id, had);
+        let known = self.known_at_close(path, id, resolution);
         if let Some((_, st)) = &status_set {
             let ks = self
                 .cur
@@ -7399,7 +7499,23 @@ impl<'a> Sim<'a> {
             for u in &unset {
                 c.fields.remove(u);
             }
+            if let Some(k) = &known {
+                c.fields.insert("known".into(), k.clone());
+                set.insert("known".into(), k.clone());
+            }
             self.effects.push(Effect::Patch { id, set, unset });
+        } else if let Some(k) = known {
+            self.cur
+                .get_mut(&id)
+                .unwrap()
+                .fields
+                .insert("known".into(), k.clone());
+            let set = FieldMap::from_iter([("known".to_owned(), k)]);
+            self.effects.push(Effect::Patch {
+                id,
+                set,
+                unset: Vec::new(),
+            });
         }
         self.cur.get_mut(&id).unwrap().closed = Some(crate::model::Closed {
             resolution: resolution.clone(),

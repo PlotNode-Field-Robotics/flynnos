@@ -492,13 +492,82 @@ fn security_kept_by_non_owner(l: &Look<'_>, id: ItemId) -> Option<Witness> {
     ((was_tagged || is_tagged) && to_backlog).then(|| Witness::at("status"))
 }
 
+/// TK-019 (A6): an agent only says so. `ran` and `seen` are FlynnOS's words
+/// and `confirmed` is Flynn's, on `known` and on an acceptance line alike,
+/// so an agent's update cannot type one (as `return_work` refuses it too).
+pub const TK_019: Rule = Rule {
+    id: "TK-019",
+    rev: 1,
+    says: "An agent says how it knows only as said; ran and seen are written by FlynnOS and confirmed is Flynn's",
+    fix: "send how said (or leave how out) and put what shows it in ref",
+    gem: "rules/TK-019",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Enforce,
+    watch: watch(TICKETS, &["known", "acceptance"]),
+    check: Check::Change(agent_update_only_says),
+};
+
+/// TK-020: the same on an item made in this batch, as a warning only: the
+/// close writes `said` and the reads judge by who wrote
+/// ([`crate::standing`]), so the typed word counts for nothing.
+pub const TK_020: Rule = Rule {
+    id: "TK-020",
+    rev: 1,
+    says: "A new ticket an agent makes says how it knows only as said",
+    fix: "send how said (or leave how out) and put what shows it in ref",
+    gem: "rules/TK-020",
+    code: RuleCode::NotPermitted,
+    mode: Mode::Shadow,
+    watch: watch(TICKETS, &["known", "acceptance"]),
+    check: Check::Change(agent_create_only_says),
+};
+
+fn agent_update_only_says(c: &Change<'_>) -> Option<Witness> {
+    agent_only_says(c).filter(|_| c.created_kind.is_none())
+}
+
+fn agent_create_only_says(c: &Change<'_>) -> Option<Witness> {
+    agent_only_says(c).filter(|_| c.created_kind.is_some())
+}
+
+fn agent_only_says(c: &Change<'_>) -> Option<Witness> {
+    if c.role.gate() != Role::Agent || c.writer_is_flynn {
+        return None;
+    }
+    let value = c.value?;
+    let stronger = |v: &Value| {
+        v.get("how")
+            .and_then(Value::as_str)
+            .is_some_and(|h| h != "said")
+    };
+    let held = c
+        .before
+        .items
+        .get(&c.item)
+        .and_then(|it| it.fields.get(c.field));
+    let typed = match c.field {
+        "known" => stronger(value) && held.and_then(|h| h.get("how")) != value.get("how"),
+        // a line that already held that word is only being carried along
+        "acceptance" => value.as_array().is_some_and(|lines| {
+            lines.iter().filter(|l| stronger(l)).any(|l| {
+                !held.and_then(Value::as_array).is_some_and(|old| {
+                    old.iter()
+                        .any(|o| o.get("text") == l.get("text") && o.get("how") == l.get("how"))
+                })
+            })
+        }),
+        _ => false,
+    };
+    typed.then(|| Witness::at(c.field))
+}
+
 /// The tickets plugin's rule pack.
 pub fn pack() -> RulePack {
     RulePack {
         plugin: "tickets",
         rules: vec![
             TK_001, TK_002, TK_003, TK_005, TK_006, TK_010, TK_011, TK_012, TK_013, TK_014, TK_015,
-            TK_016, TK_017, TK_018,
+            TK_016, TK_017, TK_018, TK_019, TK_020,
         ],
     }
 }
