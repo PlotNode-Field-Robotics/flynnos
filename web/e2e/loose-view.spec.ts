@@ -22,7 +22,7 @@ async function openList(page: Page, file: ReturnType<typeof row>) {
 
 const drawn = (img: ReturnType<Page['locator']>) => expect.poll(() => img.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
 /** A PDF page is on its canvas at the picture's own width (an untouched canvas is 300 wide). */
-const painted = (canvas: ReturnType<Page['locator']>) => expect.poll(() => canvas.evaluate((el) => (el as HTMLCanvasElement).width)).toBe(1);
+const painted = (frame: ReturnType<Page['locator']>) => expect.poll(() => frame.locator('canvas').evaluate((el) => (el as HTMLCanvasElement).width)).toBe(1);
 
 test('a loose picture is drawn although the server sends it as a download', async ({ page }) => {
   const list = await openList(page, row(PICTURE, 'photo.png', 'image/png'));
