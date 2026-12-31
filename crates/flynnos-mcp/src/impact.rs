@@ -286,7 +286,10 @@ pub(crate) fn dress<S: disc::Store>(
     core: &Core<S>,
     args: &Value,
     who: Principal,
-) -> Result<Principal, Box<CallToolResult>> {
+) -> Result<Principal, Box<CallToolResult>>
+where
+    S::Error: std::fmt::Debug,
+{
     let Some(v) = args.get("reverses") else {
         return Ok(who);
     };
