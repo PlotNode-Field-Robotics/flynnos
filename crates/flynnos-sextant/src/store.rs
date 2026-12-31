@@ -97,6 +97,10 @@ pub trait OpStore: Send {
     /// (files, bytes) in the archive; (0, 0) when there is none or it cannot
     /// be read.
     fn archive_totals(&self) -> (u64, u64);
+    /// Where the log stands now (FT-1913): today's UTC day number and how
+    /// many lines that day's file holds, so the last line written is line
+    /// `n` of it (0: nothing yet today). A restart does not reset it.
+    fn position(&mut self) -> io::Result<(i64, u64)>;
     /// Make everything appended so far durable (day roll, shutdown).
     fn sync(&mut self) -> io::Result<()> {
         Ok(())
@@ -109,6 +113,8 @@ pub struct FileStore {
     dir: PathBuf,
     clock: Arc<dyn Clock>,
     cur: Option<(i64, File)>,
+    /// The lines in `cur`'s file.
+    lines: u64,
 }
 
 impl FileStore {
@@ -120,6 +126,7 @@ impl FileStore {
             dir,
             clock,
             cur: None,
+            lines: 0,
         })
     }
 
@@ -168,25 +175,58 @@ impl FileStore {
         }
         Ok(f)
     }
-}
 
-impl OpStore for FileStore {
-    fn append(&mut self, line: &str) -> io::Result<()> {
+    /// Today's file, opened and counted when it is not the one at hand.
+    fn today(&mut self) -> io::Result<i64> {
         let day = day_of(self.clock.now_ms());
         if self.cur.as_ref().map(|(d, _)| *d) != Some(day) {
             if let Some((_, old)) = self.cur.take() {
                 old.sync_all()?;
             }
-            self.cur = Some((day, self.open_day(day)?));
+            let mut f = self.open_day(day)?;
+            self.lines = count_lines(&mut f)?;
+            self.cur = Some((day, f));
         }
+        Ok(day)
+    }
+}
+
+/// How many newlines `f` holds, read in pieces so a big day costs no memory.
+fn count_lines(f: &mut File) -> io::Result<u64> {
+    f.seek(SeekFrom::Start(0))?;
+    let mut buf = [0u8; 8192];
+    let mut n = 0;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(n),
+            Ok(len) => n += buf[..len].iter().filter(|b| **b == b'\n').count() as u64,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+impl OpStore for FileStore {
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        self.today()?;
         let Some((_, f)) = self.cur.as_mut() else {
             return Err(io::Error::other("no open day file"));
         };
         let mut buf = String::with_capacity(line.len() + 1);
         buf.push_str(line);
         buf.push('\n');
-        f.write_all(buf.as_bytes())?;
-        f.flush()
+        let written = f.write_all(buf.as_bytes()).and_then(|()| f.flush());
+        match written {
+            Ok(()) => self.lines += 1,
+            // part of the line may be there: open, mend and count again
+            Err(_) => self.cur = None,
+        }
+        written
+    }
+
+    fn position(&mut self) -> io::Result<(i64, u64)> {
+        let day = self.today()?;
+        Ok((day, self.lines))
     }
 
     fn replay(&self, f: &mut dyn FnMut(&str)) -> io::Result<()> {
@@ -358,6 +398,12 @@ impl OpStore for MemOpStore {
             a.entry(day).or_default().extend(lines);
         }
         Ok(n)
+    }
+
+    fn position(&mut self) -> io::Result<(i64, u64)> {
+        let day = day_of(self.clock.now_ms());
+        let n = self.lock().get(&day).map_or(0, |v| v.len() as u64);
+        Ok((day, n))
     }
 
     fn archive_totals(&self) -> (u64, u64) {

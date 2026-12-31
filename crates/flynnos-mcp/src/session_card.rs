@@ -134,8 +134,7 @@ fn bound<S: disc::Store>(core: &Core<S>, actor: &Actor, who: Principal) -> Princ
 
 /// Every principal the tool core writes as goes through here.
 pub(crate) fn dress<S: disc::Store>(core: &Core<S>, actor: &Actor, who: Principal) -> Principal {
-    // lane 8C: read_position(core, who)
-    bound(core, actor, who)
+    bound(core, actor, read_position(core, who))
 }
 
 /// After a write call of `session` answered: once it committed something,
@@ -204,5 +203,100 @@ pub(crate) fn describe<S: disc::Store>(
         && a != c
     {
         row.insert("model_mismatch".into(), json!(true));
+    }
+}
+
+/// Lane 8C: `rl`, where the read log stood at this write, as `{d, n}`: the
+/// UTC day number and the lines in that day's file. A server without
+/// sessions keeps no read log and adds nothing.
+fn read_position<S: disc::Store>(core: &Core<S>, who: Principal) -> Principal {
+    match core.sextant.as_ref().and_then(|s| s.read_position()) {
+        Some((d, n)) => who.with_server("rl", json!({"d": d, "n": n})),
+        None => who,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    const DAY_MS: i64 = 24 * 3_600_000;
+
+    /// The `rl` on the receipt a real `capture` commits.
+    #[test]
+    fn ft1913_a_writes_receipt_says_where_the_read_log_stood() {
+        let zone = flynnos_platform::HomeZone::default();
+        let start = 1_796_472_000_000;
+        let clock = Arc::new(ManualClock::new(start));
+        let tron = flynnos_tron::Tron::boot(
+            disc_store_file::MemStore::new(),
+            crate::default_plugins(&zone).unwrap(),
+            flynnos_tron::TronConfig::default(),
+            clock.clone(),
+            Arc::new(CounterRng::default()),
+        )
+        .unwrap();
+        let sx = Arc::new(
+            flynnos_sextant::Sextant::open(
+                Box::new(flynnos_sextant::MemOpStore::new(clock.clone())),
+                clock.clone(),
+                Arc::new(CounterRng::default()),
+                flynnos_sextant::SextantConfig::default(),
+            )
+            .unwrap(),
+        );
+        let core = Core::new(
+            Arc::new(tron),
+            crate::Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        )
+        .with_sextant(sx.clone());
+        let who = crate::Ident {
+            actor: Some(Actor {
+                agent: "desk-a".into(),
+                session: "desk-a-conn".into(),
+            }),
+            door: crate::core::Door::Local,
+            scopes: None,
+        };
+        let call = |name: &str, args: Value| {
+            let r = core.call(name, args.as_object().cloned(), &who);
+            let body = r.structured_content.unwrap_or(Value::Null);
+            assert_ne!(r.is_error, Some(true), "{name}: {body}");
+            body
+        };
+        let session = call("brief", json!({}))["session"].clone();
+        let capture = |key: &str| {
+            let before = sx.read_position().unwrap();
+            call(
+                "apply",
+                json!({"ops":[{"op":"capture","subject":"Shed light"}],
+                       "idempotency_key":key, "session":session}),
+            );
+            let after = sx.read_position().unwrap();
+            let rl = core.store.read(|v, _| {
+                let j = v.journal.values().next_back().unwrap();
+                j.blob["rl"].clone()
+            });
+            (before, rl, after)
+        };
+        let day = start / DAY_MS;
+        for (key, day) in [("key-rl-0001", day), ("key-rl-0002", day + 1)] {
+            let (before, rl, after) = capture(key);
+            assert_eq!(rl["d"].as_i64(), Some(day), "{rl}");
+            let n = rl["n"].as_u64().unwrap_or_else(|| panic!("{rl}"));
+            assert!(
+                before.1 <= n && n <= after.1 && n > 0,
+                "{before:?} {n} {after:?}"
+            );
+            clock.advance(DAY_MS);
+        }
     }
 }
