@@ -294,8 +294,9 @@ fn cites_names_only_the_ids_that_do_not_stand_up() {
         &t.owner(),
         json!({"op":"void","id":gone,"expected_version":t.version(&gone)}),
     );
-    let other = t.task("paint the toy shelf");
     let sid = t.session("claude");
+    // made after the brief, which would else count as having shown it
+    let other = t.task("paint the toy shelf");
     let body = format!("see {target}, {gone}, {other} and FT-999; `FT-998` is code");
     let ops = json!([{"op":"comment","id":target,"body":body}]);
     let block = t.block(Some(&sid), ops.clone(), &[&target]).unwrap();

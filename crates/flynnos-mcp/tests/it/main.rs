@@ -131,6 +131,7 @@ mod safe_one_answer;
 mod scope;
 mod scopes;
 mod screen;
+mod seam;
 mod sensitive;
 mod session_card;
 mod session_sheet;
