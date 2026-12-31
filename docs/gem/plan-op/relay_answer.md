@@ -20,7 +20,7 @@ Records his answer together with the questions and what you recommended. When he
   - `why`: optional, one line of reason, up to 200 characters;
   - `gate`: optional, what a yes unblocks, one of `merge`, `deploy`, `restart_service`, `install`, `config_change`, `limit_change`, `close_as`, `ui_look`, `design_choice`, `rule_change`, `ci_change`, `scope_cut`, `buy`, `delete`, `reboot`, `power`, `other`. Give it: it is how answers are grouped later.
 - `answers`: at least one `{n, choice}`. `choice` is one of that question's choices or `"other"`. A question he did not answer is left out.
-- `words`: his own words, at most 400 characters. Keep only the deciding sentences; never a transcript.
+- `words`: his own words, at most 400 characters. Keep only the deciding sentences; never a transcript. In the comment's text line breaks become spaces; the receipt keeps them.
 - `said_at`: when he said it, on his home clock, as `YYYY-MM-DDTHH:MM` with no offset.
 
 Send it to `apply` in `ops` (with or without other merge-safe ops), or in `plan` beside other ops.
@@ -29,7 +29,7 @@ Send it to `apply` in `ops` (with or without other merge-safe ops), or in `plan`
 
 One comment (`cm-7`) with the question, your recommendation, what he chose, his words and the time. For each answer the server works out `followed`: did he choose what you recommended, or nothing when `rec` is `none`. [@said](../registry/said.md) lists them.
 
-A plain comment that starts `Flynn 2026-03-09 17:29: "his words"` is also kept, with his words and the time but no question.
+A plain comment that starts `Flynn 2026-03-09 17:29: "his words"` is also listed, with his words and the time but no question.
 
 ## When it fails
 
