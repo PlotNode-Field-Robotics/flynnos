@@ -859,7 +859,7 @@ mod tests {
     #[test]
     fn safety_rules_and_the_job_are_never_cut() {
         let mut o = pack_of(60);
-        cut(&mut o, BUDGET_MIN, "s-1-aaaa", None);
+        cut(&mut o, 100, "s-1-aaaa", None); // under what is never cut
         assert_eq!(o.get("rules"), Some(&rows(4)));
         assert_eq!(o.get("work"), Some(&json!({"done_when": rows(6)})));
         assert_eq!(o.get("next"), Some(&json!({"do": "claim"})));
