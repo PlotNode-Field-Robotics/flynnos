@@ -72,10 +72,29 @@ fn counts_what_the_store_holds() {
     assert!(h["ledger_records"]["bytes"].as_u64().unwrap() > 0, "{m}");
     assert_eq!(h["journal_entries"]["count"], 1, "{m}");
     assert_eq!(h["idempotency_keys"]["count"], 1, "{m}");
-    assert_eq!(h["comments"], json!({"count": 0, "bytes": 0}), "{m}");
+    assert_eq!(
+        h["comments"],
+        json!({"count": 0, "bytes": 0, "heap_bytes": 0}),
+        "{m}"
+    );
+    // memory is never less than the text it holds
+    for name in [
+        "ledger_records",
+        "journal_entries",
+        "items",
+        "idempotency_keys",
+    ] {
+        let of = |k: &str| h[name][k].as_u64().unwrap();
+        assert!(
+            of("bytes") > 0 && of("heap_bytes") >= of("bytes"),
+            "{name}: {m}"
+        );
+    }
+    assert!(m["accounted_heap_bytes"].as_u64().unwrap() > 0, "{m}");
     assert_eq!(h["device_actions"]["count"], 0, "{m}");
     assert!(m["search_index"]["copies"].is_u64(), "{m}");
     if cfg!(target_os = "linux") {
+        assert!(m["unexplained_bytes"].is_i64(), "{m}");
         assert!(m["process"]["resident_bytes"].as_u64().unwrap() > 0, "{m}");
     }
     if cfg!(all(target_os = "linux", target_env = "gnu")) {

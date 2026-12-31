@@ -36,7 +36,9 @@ A health check of the box FlynnOS runs on: CPU, memory, disk, temperature, power
 |---|---|
 | `process` | from the operating system: `resident_bytes`, `peak_resident_bytes`, `anon_bytes` (made while running), `file_bytes` (the program and mapped files), `shmem_bytes`, `swap_bytes`, `proportional_bytes`, `private_dirty_bytes`, `threads`. `null` off Linux. |
 | `allocator` | from the C library: `arena_bytes` taken from the system, `in_use_bytes`, `free_kept_bytes` (freed but not given back) and `mapped_bytes` (large blocks of their own). `null` with another C library. |
-| `holders` | counts and bytes of the big things: `ledger_records` (bytes of record contents), `journal_entries`, `device_actions`, `items` (current fields), `item_history_entries`, `comments`, `articles` (a part of `items`), `idempotency_keys`. Bytes are the size of the text kept, not of the memory around it, which is larger. |
+| `holders` | the big things: `ledger_records`, `journal_entries`, `device_actions`, `items` (current fields), `item_history_entries`, `comments`, `articles` (a part of `items` and their history), `idempotency_keys`, `other_view` (links, claims and the like). `count`; `bytes`, the size of the text kept; `heap_bytes`, an estimate of the memory that holds it, which is larger. |
+| `accounted_heap_bytes` | every `heap_bytes` added up (`articles` once), and the search index's text. |
+| `unexplained_bytes` | resident memory less `accounted_heap_bytes`: the program itself, stacks, memory the allocator keeps, and whatever nothing above counts. |
 | `holders_age_s` | how old that count is. It is taken again at most every 5 minutes. |
 | `scrubber` | `cache_sets`: how many sets of the secret scrubber's working memory have been made. |
 | `search_index` | `copies` built now, their `passages` and `text_bytes`. |
