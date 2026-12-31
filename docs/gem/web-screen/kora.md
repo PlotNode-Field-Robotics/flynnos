@@ -1,7 +1,7 @@
 ---
 id: kora
 kind: web-screen
-summary: What is wrong on your devices, which one, what to do and since when, with a snooze for the phone notices
+summary: Is everything fine, what is wrong now, which phone alerts were worth it, and your devices
 spec_hash: b65641d600b8dfbf
 ---
 
@@ -9,28 +9,24 @@ spec_hash: b65641d600b8dfbf
 
 Address: `/kora`
 
-Kora is the watcher of your devices. This page lists the problems she has open, and shows problems only: it does not say how every device is doing. A phone notice from her opens the one it is about. Open the page from Kora under More in the side menu.
+Kora is the watcher of your devices. This page is made to be read in one glance. Open it from Kora under More in the side menu. A phone notice from her lands on that alert.
 
 ## What you can do
 
-- **See what is open.** Under "Open problems", each card says what is wrong, which device and since when. The ones she has advice for are first.
-- **Open one.** It says what to do, since when, and the line that came from the device. That line is shown as plain text and is never followed.
-- **Stop the notices.** "Got it" stops phone notices about it while it lasts, 30 days at most. "Snooze 1 day" and "Snooze 1 week" stop them for that long. If the problem gets worse you are told again. "Tell me again" undoes a stop. For a problem that is part of a notice about several devices, that notice stops too. Nothing on any device changes. With phone notices off there is nothing to stop, and the page says so.
-
-- **Mark an alert.** Inside a problem's card, each of its alerts has a line saying what it is and when, then "Right", "Wrong" and "Not worth telling me" record your mark with one tap. It is stored as yours, apart from any agent's, and yours wins. "Undo" takes back your last tap. A problem with no alert still kept has no buttons and says so. An alert that is under "For you to check" is shown only there, and the card says to mark it there. Where one problem has both what she would report and the ticket she would open, each line starts with "Would report", "Would act" (a fix she would try) or "Would open a ticket". The page reads only the newest 500 alerts, and says so where that may be why a card has nothing to mark.
-- **For you to check.** A short list of chosen alerts, at most 20, when one has been set.
-
-- **See all devices.** "All devices" lists each device Kora knows: up or not, its Tentacle version, updates waiting, disk trouble, expected services, other open problems and unexplained errors. "None reported" means Kora holds nothing, not that all is well. Pick a day to see what was wrong then, since when and, for a failed unit, which one; only the newest 500 problems are searched, and the page says when a day may be incomplete. It only reads.
-
-Phone notices that are due and that Home Assistant did not take are listed at the top until they are sent.
+- **Read the status line.** One calm "All good", or how many things need you, with when she last heard from your devices. It never says fine when her data is old, when she is not taking new data, or when the page cannot read her.
+- **See what is wrong now.** Plain facts only, by the same rule that decides what may go to your phone ([flynnosd.kora](../settings/flynnosd.kora.md)): an always-on device gone quiet, a drive or file system fault, an expected service not running, a disk nearly full, one problem on several devices, and what she rates urgent. Each row says the device and what is wrong, for how long, and the one thing to do first. With nothing wrong there is no such list. No line from a log is in a row.
+- **Open a row.** It says what to do and since when. "Got it" stops phone notices about it while it lasts, 30 days at most. "Snooze 1 day" and "Snooze 1 week" stop them for that long. If it gets worse you are told again. "Tell me again" undoes a stop. Nothing on any device changes.
+- **Say which alerts were worth it.** "Sent to your phone" lists the notices Home Assistant took, newest first: when, device, what and how long it lasted. A reminder, a "cleared" or the daily digest is not another alert. Tap "Worth it" or "Not worth it"; "Undo" takes it back. The count above says how many marked ones were worth it, and that the decision is on January 14. The mark is yours alone: only a signed-in person can set it.
+- **Look at your devices.** One line each, trouble first and those asleep or off on purpose last and dimmed: the name and on, off or asleep, then disk trouble or updates waiting only when there are some. Updates show here and do not buzz the phone. Tap a device for its Tentacle version, services, other open problems and unexplained errors. "What was wrong on a day" lists the problems of a chosen day. "None reported" means Kora holds nothing, not that all is well. Kora does not know how full a disk is until it is nearly full.
+- **Read what she noted in the logs.** The link at the bottom opens the list of everything she has open, guesses from log lines included. A problem there shows the line that came from the device, as plain text.
 
 ## Example
 
-Your phone says a box is not answering. You tap it, read "Check its power and network", and press "Snooze 1 day" because you know it is unplugged.
+Your phone says a box is not answering. You tap it, read "Check its power and network", press "Snooze 1 day" because you know it is unplugged, and mark it "Not worth it".
 
 ## When something goes wrong
 
-- **Offline or the server is down:** with an earlier answer the page says what you see is out of date and offers Try again. With none it shows nothing.
+- **Offline or the server is down:** with an earlier answer the status line says what you see is out of date and offers Try again. With none it says it cannot read Kora.
 - **"Kora no longer keeps this one":** the notice is old and the record has been dropped from memory.
 
 ## See also

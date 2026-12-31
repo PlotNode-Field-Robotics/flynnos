@@ -2233,3 +2233,107 @@ fn an_urgent_incident_is_not_hidden_by_a_loop() {
         ]
     );
 }
+
+fn whats(page: &serde_json::Value, list: &str) -> Vec<String> {
+    page[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            format!(
+                "{}: {}",
+                r["who"].as_str().unwrap(),
+                r["what"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_page_shows_what_may_go_to_the_phone_and_nothing_else() {
+    let t = Tmp::new("pagesame");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    let k = enrol(&kora, "DV-4", noon);
+    let update = Event::new(
+        "DV-4",
+        Source::Metrics,
+        noon,
+        Severity::Warning,
+        "5 updates",
+    )
+    .with_field("condition", "security_updates_waiting")
+    .with_field("state", "over");
+    let events = vec![disk_error("DV-4", Severity::Error, noon), update];
+    send(&kora, &k, "DV-4", events, noon);
+    // on the page before anything was sent, and reading it changes nothing
+    let page = kora.page_view(noon);
+    assert_eq!(whats(&page, "wrong"), ["bench: Disk trouble"]);
+    assert_eq!(page["alerts"], serde_json::json!([]));
+    assert_eq!(page, kora.page_view(noon));
+    assert!(page["heard_ms"].is_null() || page["heard_ms"].is_i64());
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    assert_eq!(phone.titles(), ["bench: disk trouble"]);
+    assert_eq!(
+        whats(&kora.page_view(noon), "alerts"),
+        ["bench: Disk trouble"]
+    );
+}
+
+#[test]
+fn only_a_notice_home_assistant_took_is_an_alert_and_the_mark_is_kept() {
+    let t = Tmp::new("pagemark");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let phone = Phone::default();
+    phone.down.store(true, std::sync::atomic::Ordering::Relaxed);
+    kora.phone_tick(noon, &phone);
+    assert_eq!(kora.page_view(noon)["alerts"], serde_json::json!([]));
+    phone
+        .down
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    kora.phone_tick(noon + 5 * MIN, &phone);
+    let page = kora.page_view(noon + 5 * MIN);
+    let id = page["alerts"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(page["alerts"][0]["at_ms"], noon + 5 * MIN);
+    assert!(page["alerts"][0]["worth"].is_null());
+    assert_eq!(page["alerts"][0]["incident"], page["wrong"][0]["incident"]);
+    assert!(kora.phone_mark("al-999", Some(true)).is_err());
+    kora.phone_mark(&id, Some(false)).unwrap();
+    drop(kora);
+    let kora = open(t.path(), phone_on, noon + 6 * MIN);
+    assert_eq!(kora.page_view(noon + 6 * MIN)["alerts"][0]["worth"], false);
+    // a reminder is not a second alert
+    kora.phone_tick(noon + 6 * HOUR, &phone);
+    let page = kora.page_view(noon + 6 * HOUR);
+    assert_eq!(page["alerts"].as_array().unwrap().len(), 1);
+    kora.phone_mark(&id, None).unwrap();
+    assert!(kora.page_view(noon + 6 * HOUR)["alerts"][0]["worth"].is_null());
+}
+
+#[test]
+fn a_mark_lands_on_its_own_alert() {
+    let t = Tmp::new("pagetwo");
+    let kora = open(t.path(), phone_on, MIDNIGHT);
+    let noon = MIDNIGHT + 12 * HOUR;
+    disk_trouble(&kora, noon);
+    let k = enrol(&kora, "DV-6", noon);
+    send(
+        &kora,
+        &k,
+        "DV-6",
+        vec![disk_error("DV-6", Severity::Error, noon)],
+        noon,
+    );
+    let phone = Phone::default();
+    kora.phone_tick(noon, &phone);
+    let alerts = kora.page_view(noon)["alerts"].as_array().unwrap().clone();
+    assert_eq!(alerts.len(), 2);
+    kora.phone_mark(alerts[1]["id"].as_str().unwrap(), Some(true))
+        .unwrap();
+    let after = kora.page_view(noon)["alerts"].clone();
+    assert!(after[0]["worth"].is_null());
+    assert_eq!(after[1]["worth"], true);
+}

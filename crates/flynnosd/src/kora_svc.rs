@@ -541,6 +541,7 @@ impl flynnos_portal_api::KoraSource for PortalKora {
                 limit: Some(num(p, "limit", 100, kora::views::MAX_ROWS)),
                 ..kora::views::WouldHaveQuery::default()
             }),
+            "page" => self.0.page_view(now),
             "for-you" => self.0.for_you_view(),
             "scorecard" => self.0.scorecard(ns, num(p, "days", 14, 90)),
             "grants" => self.0.grants_view(now),
@@ -575,6 +576,11 @@ impl flynnos_portal_api::KoraSource for PortalKora {
     ) -> Result<Value, String> {
         let m = self.0.unmark(ns, target, by, occurrence, now_ms())?;
         serde_json::to_value(m).map_err(|e| e.to_string())
+    }
+
+    fn mark_alert(&self, id: &str, worth: Option<bool>) -> Result<Value, String> {
+        self.0.phone_mark(id, worth)?;
+        Ok(json!({"id": id, "worth": worth}))
     }
 
     fn snooze(&self, incident: &str, hours: Option<u32>) -> Result<Value, String> {
