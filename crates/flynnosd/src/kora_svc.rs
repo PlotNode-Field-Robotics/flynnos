@@ -46,6 +46,26 @@ fn now_ms() -> i64 {
     crate::up::now_ms()
 }
 
+/// Kora's phone notices through Home Assistant (FT-2014).
+struct Phone<S: disc::Store> {
+    tron: Arc<Tron<S>>,
+    key: std::path::PathBuf,
+    shutdown: Shutdown,
+}
+
+impl<S: disc::Store> kora::phone::PhoneSink for Phone<S>
+where
+    S::Error: std::fmt::Debug,
+{
+    fn send(&self, service: &str, data: &Value) -> Result<(), String> {
+        flynnos_mcp::kora_phone::send(&self.tron, &self.key, service, data)
+    }
+
+    fn stopping(&self) -> bool {
+        self.shutdown.is_requested()
+    }
+}
+
 /// Device records, read from the ledger.
 pub struct Directory {
     tron: Arc<Tron<FileStore>>,
@@ -273,7 +293,13 @@ pub fn start(rt: &Runtime) -> Result<Vec<JoinHandle<()>>, String> {
     let Some(k) = rt.kora.clone() else {
         return Ok(Vec::new());
     };
-    spawn(k, &rt.config.kora, &rt.shutdown, Arc::clone(&rt.tron))
+    spawn(
+        k,
+        &rt.config.kora,
+        &rt.shutdown,
+        Arc::clone(&rt.tron),
+        crate::devices::ha_key(&rt.dirs.data),
+    )
 }
 
 fn spawn<S>(
@@ -281,6 +307,7 @@ fn spawn<S>(
     cfg: &kora::KoraConfig,
     shutdown: &Shutdown,
     tron: Arc<Tron<S>>,
+    phone_key: std::path::PathBuf,
 ) -> Result<Vec<JoinHandle<()>>, String>
 where
     S: disc::Store + Send + Sync + 'static,
@@ -307,6 +334,11 @@ where
     }
     {
         let (k, stop) = (Arc::clone(&k), shutdown.clone());
+        let phone = Phone {
+            tron: Arc::clone(&tron),
+            key: phone_key,
+            shutdown: shutdown.clone(),
+        };
         let sink = Tickets::new(tron);
         let tickets = cfg.tickets;
         handles.push(
@@ -317,6 +349,8 @@ where
                         let s: Option<&dyn kora::TicketSink> =
                             if tickets { Some(&sink) } else { None };
                         k.tick(now_ms(), s);
+                        // nothing unless `[kora] phone` is on
+                        k.phone_tick(now_ms(), &phone);
                     }
                 })
                 .map_err(|e| format!("cannot start the kora tick: {e}"))?,
@@ -666,7 +700,14 @@ mod tests {
             .unwrap(),
         );
         let shutdown = Shutdown::new();
-        let handles = spawn(Arc::clone(&k), &cfg, &shutdown, boot()).expect("starts");
+        let handles = spawn(
+            Arc::clone(&k),
+            &cfg,
+            &shutdown,
+            boot(),
+            "/nonexistent".into(),
+        )
+        .expect("starts");
         assert_eq!(handles.len(), 2, "the listener and the tick");
         assert_eq!(k.health_view(now_ms())["ingest"], "off");
         drop(blocker);
