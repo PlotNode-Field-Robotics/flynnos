@@ -133,3 +133,8 @@ test('only a device marked always on is drawn Down, in words, and says it is mar
   await tile.locator('a').click();
   await expect(page.getByTestId('pane').getByTestId('always-on')).toHaveText('Yes: silence means down');
 });
+
+test('an address that names no device says so', async ({ page }) => {
+  await openShell(page, '/devices?d=DV-999');
+  await expect(page.getByTestId('no-device')).toHaveText('There is no device DV-999.');
+});

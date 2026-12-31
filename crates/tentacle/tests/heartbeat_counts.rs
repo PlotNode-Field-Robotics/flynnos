@@ -3,7 +3,7 @@
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -22,8 +22,8 @@ struct Beat {
 }
 
 /// A Kora on loopback that refuses the items saying so, takes the rest and
-/// passes heartbeats on. While `down`, it hangs up.
-fn kora(seen: mpsc::Sender<Beat>, down: Arc<AtomicBool>) -> String {
+/// passes heartbeats on, counting its refusals. While `down`, it hangs up.
+fn kora(seen: mpsc::Sender<Beat>, down: Arc<AtomicBool>, refusals: Arc<AtomicU32>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -39,6 +39,7 @@ fn kora(seen: mpsc::Sender<Beat>, down: Arc<AtomicBool>) -> String {
             if let Ok(b) = serde_json::from_slice::<push::Batch>(&req.body) {
                 if b.events.iter().any(|e| e.message.starts_with("refused")) {
                     status = 400;
+                    refusals.fetch_add(1, Ordering::Relaxed);
                 } else {
                     for h in b.heartbeats {
                         let _ = seen.send(Beat {
@@ -118,7 +119,7 @@ fn the_agent_fills_the_parked_and_held_counts_in_its_heartbeat() {
         s.set_shape("event/journal", held);
     }
     let (tx, rx) = mpsc::channel();
-    let url = kora(tx, Arc::default());
+    let url = kora(tx, Arc::default(), Arc::default());
     let (stop, agent) = start(&dir, &url);
     let beat = rx.recv_timeout(Duration::from_secs(60)).unwrap();
     stop.store(true, Ordering::Relaxed);
@@ -136,12 +137,15 @@ fn a_refused_item_tried_again_is_not_a_push_failure() {
     drop(spool_refused(&dir, 1));
     let (tx, rx) = mpsc::channel();
     let down = Arc::new(AtomicBool::new(false));
-    let url = kora(tx, Arc::clone(&down));
+    let refusals = Arc::new(AtomicU32::new(0));
+    let url = kora(tx, Arc::clone(&down), Arc::clone(&refusals));
     let (stop, agent) = start(&dir, &url);
     let next = || rx.recv_timeout(Duration::from_secs(60)).unwrap();
-    // ten beats with it parked, the item tried again more than once meanwhile
+    // beats with it parked until the item was tried again more than once
+    // meanwhile (refused: the send that parked it and two tries)
     let mut parked = 0;
-    while parked < 10 {
+    while parked < 5 || refusals.load(Ordering::Relaxed) < 3 {
+        assert!(parked < 60, "the parked item was not tried again");
         let beat = next();
         parked += u32::from(beat.parked == 1);
         // the first few may still tell of the search for it

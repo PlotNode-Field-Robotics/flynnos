@@ -179,6 +179,10 @@ pub struct Core<S: disc::Store> {
     /// The ports the `tv` tool tries Home Assistant on; `None`: its own two.
     /// Tests set one, for a made-up Home Assistant.
     pub ha_ports: Option<Arc<[u16]>>,
+    /// Tests only, never in a release build: the `tv` tool's wait for a
+    /// pairing pin ([`Core::with_test_pin_wait`]).
+    #[cfg(debug_assertions)]
+    pub(crate) test_pin_wait: Option<std::time::Duration>,
     /// The blob store and upload roots (`upload`, WP-8a). `None`: this
     /// server has no blob store and `upload` is `not_supported`.
     pub uploads: Option<Arc<crate::blobs::Uploads>>,
@@ -353,6 +357,8 @@ where
             planned_dir: None,
             ha_key: None,
             ha_ports: None,
+            #[cfg(debug_assertions)]
+            test_pin_wait: None,
             uploads: None,
             viewer: None,
             previews: None,
@@ -392,6 +398,8 @@ where
             planned_dir: self.planned_dir.clone(),
             ha_key: self.ha_key.clone(),
             ha_ports: self.ha_ports.clone(),
+            #[cfg(debug_assertions)]
+            test_pin_wait: self.test_pin_wait,
             uploads: self.uploads.clone(),
             viewer: self.viewer.clone(),
             previews: self.previews.clone(),
@@ -569,6 +577,14 @@ where
     pub fn with_ha_on(mut self, file: std::path::PathBuf, ports: &[u16]) -> Self {
         self.ha_ports = Some(ports.into());
         self.with_ha_key(file)
+    }
+
+    /// Tests only, never in a release build: the `tv` tool's wait for a
+    /// pairing pin, in place of its 3 seconds.
+    #[cfg(debug_assertions)]
+    pub fn with_test_pin_wait(mut self, wait: std::time::Duration) -> Self {
+        self.test_pin_wait = Some(wait);
+        self
     }
 
     pub fn instructions(&self) -> String {
