@@ -461,7 +461,10 @@ fn shape(t: &crate::schema::FieldType) -> String {
         T::Slug => "slug".into(),
         T::When => "date or datetime".into(),
         T::Money => "{amount,currency}".into(),
-        T::Checklist { max_items } => format!("list<={max_items} of {{text<=200,done:bool}}"),
+        T::Checklist { max_items } => format!(
+            "list<={max_items} of {{text<=200,done:bool,check?:merged|live|ci_green:<n>|kora_quiet:<kind>:<days>,due?:date,how?:{},ref?:text<=200}}",
+            crate::schema::HOWS.join("|")
+        ),
         T::Ref { namespaces } => format!("id {}", namespaces.join("|")),
         T::Object { fields } => {
             let f: Vec<String> = fields

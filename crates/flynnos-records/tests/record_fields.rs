@@ -203,6 +203,13 @@ fn a_work_order_takes_its_fields_within_their_limits() {
         (json!({"paths":["src/*.rs"]}), "/paths/0"),
         (json!({"paths":["src/**/a"]}), "/paths/0"),
         (json!({"paths":["/**"]}), "/paths/0"),
+        (json!({"paths":["/etc/hosts"]}), "/paths/0"),
+        (json!({"paths":["~/notes"]}), "/paths/0"),
+        (json!({"paths":["C:/x"]}), "/paths/0"),
+        (json!({"paths":["../x"]}), "/paths/0"),
+        (json!({"paths":["src/../../x"]}), "/paths/0"),
+        (json!({"paths":["src/../**"]}), "/paths/0"),
+        (json!({"paths":["src\\..\\x"]}), "/paths/0"),
         (json!({"devices":many(11)}), "/devices"),
         (json!({"devices":[long(41)]}), "/devices"),
         (json!({"parent":long(49)}), "/parent"),
@@ -217,6 +224,12 @@ fn a_work_order_takes_its_fields_within_their_limits() {
         ),
         (json!({"returned":[{"n":0,"met":true}]}), "/returned/0/n"),
         (json!({"returned":[{"n":31,"met":true}]}), "/returned/0/n"),
+        // the handoff has two lines
+        (json!({"returned":[{"n":3,"met":true}]}), "/returned/0/n"),
+        (
+            json!({"returned":[{"n":1,"met":true},{"n":1,"met":true}]}),
+            "/returned/1/n",
+        ),
         (json!({"returned":[{"met":true}]}), "/returned/0/n"),
         (json!({"returned":[{"n":1}]}), "/returned/0/met"),
         (
@@ -231,6 +244,25 @@ fn a_work_order_takes_its_fields_within_their_limits() {
     ] {
         refused(&t, create("handoff", with(handoff(), bad)), at);
     }
+}
+
+#[test]
+fn returned_lines_are_held_to_what_remains_on_an_update_too() {
+    let t = boot();
+    let h = ok(&t, create("handoff", handoff()))[0].clone();
+    let answer = json!({"returned":[{"n":2,"met":true}]});
+    ok(&t, update(&t, &h, answer, json!([])));
+    refused(
+        &t,
+        update(&t, &h, json!({"returned":[{"n":3,"met":true}]}), json!([])),
+        "/returned/0/n",
+    );
+    // nor may the lines shrink from under an answer
+    refused(
+        &t,
+        update(&t, &h, json!({"remaining":["the index"]}), json!([])),
+        "/returned/0/n",
+    );
 }
 
 #[test]

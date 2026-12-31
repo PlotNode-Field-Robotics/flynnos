@@ -49,6 +49,7 @@ use kinds::{
     PROCEDURE, PROCEDURE_STATES, RULE, RULE_STATES, SERVICE, STATUS_UPDATE, STATUS_UPDATE_PREFIX,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub mod promises;
@@ -325,15 +326,21 @@ fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
     out
 }
 
-/// A path of a work order: an exact path, or a folder and everything under it
-/// (`dir/**`). No other pattern.
+/// A path of a work order, relative to the repository: an exact path, or a
+/// folder and everything under it (`dir/**`). No other pattern, nothing
+/// absolute and no `..`.
 fn order_path_ok(p: &str) -> bool {
     let p = p.strip_suffix("/**").unwrap_or(p);
-    !p.trim().is_empty() && !p.contains(['*', '?', '[', ']', '{', '}', '\n', '\r'])
+    !p.trim().is_empty()
+        && !p.starts_with(['/', '~'])
+        && p.as_bytes().get(1) != Some(&b':')
+        && p.split('/').all(|part| part != "..")
+        && !p.contains(['*', '?', '[', ']', '{', '}', '\\', '\n', '\r'])
 }
 
 /// A handoff's own checks, on whatever of its fields the map holds: its paths,
-/// and a reason for every returned line that was not met.
+/// and each returned line once, within `remaining` when the map has it, with a
+/// reason if it was not met.
 fn validate_handoff(fields: &FieldMap, path: &str) -> Vec<Problem> {
     let mut out = Vec::new();
     let list = |k: &str| {
@@ -348,13 +355,33 @@ fn validate_handoff(fields: &FieldMap, path: &str) -> Vec<Problem> {
             out.push(
                 bad(
                     format!("{path}/paths/{i}"),
-                    "a path is an exact path or dir/**, with no other pattern",
+                    "a path is relative to the repository: an exact path or dir/**, with no .. and no other pattern",
                 )
                 .fix("src/lib.rs, or src/recall/**"),
             );
         }
     }
+    let lines = fields.get("remaining").and_then(Value::as_array);
+    let mut answered = BTreeSet::new();
     for (i, line) in list("returned").enumerate() {
+        if let Some(n) = line.get("n").and_then(Value::as_u64) {
+            if !answered.insert(n) {
+                out.push(bad(
+                    format!("{path}/returned/{i}/n"),
+                    format!("line {n} is answered twice"),
+                ));
+            } else if let Some(l) = lines
+                && (n == 0 || n > l.len() as u64)
+            {
+                out.push(bad(
+                    format!("{path}/returned/{i}/n"),
+                    format!(
+                        "there is no line {n}: remaining has {} lines, counted from 1",
+                        l.len()
+                    ),
+                ));
+            }
+        }
         let why = line.get("why").and_then(Value::as_str);
         if line.get("met") == Some(&Value::Bool(false)) && why.is_none_or(|w| w.trim().is_empty()) {
             out.push(bad(
@@ -810,7 +837,7 @@ impl Schema for RecordSchema {
     }
     fn describe(&self) -> String {
         format!(
-            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N (applies_to) and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: files as blobs; op propose, live on the owner's confirm; get @skill/<name>), checkpoint and handoff CP-N (a handoff: objective*, remaining*/receiver*, established/constraints as lists of strings, claim, worktree, branch, cursor, state; a work order adds item, role, model, paths, orders, returned; link it to its ticket with references), mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), note NT-N (title, body*, tags, for; an agent never edits Flynn's title or body), status_update SU-N (title*, body* unless from_m and to_m, judgement, health, items; when Flynn says \"update status\", cover what is new since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields; get @kinds shows each kind's fields.",
+            "Model {}. Records, read with find {{kinds:[..]}}: decision F-N (title*, status, words, words_label, reading, body; keeps its number, shown F-058), legacy_decision D-N (append-only), rule RL-N (applies_to) and instruction IN-N (proposed until the owner confirms), procedure PRC-N (a skill: files as blobs; op propose, live on the owner's confirm; get @skill/<name>), checkpoint and handoff CP-N (a handoff: objective*, remaining*/receiver*, established/constraints as lists of strings, claim, worktree, branch, cursor, state; a work order adds item, role, model, paths, orders, returned; link it to its ticket with references), mark MK-N (Flynn's own highlights and notes on GEM pages: target*, style*, quote, before, after, section, note; only Flynn writes one, never shown in changes or the brief; read with find {{kinds:[\"mark\"]}}), note NT-N (title, body*, tags, for; an agent never edits Flynn's title or body), status_update SU-N (title*, body*, health, items, judgement, from_m, to_m; send body for now; when Flynn says \"update status\", cover what is new since the newest in status_updates, in one call: apply {{\"ops\":[{{\"op\":\"create\",\"kind\":\"status_update\",\"fields\":{{..}}}}]}}), open_loop OL-N, person PE-N, service SV-N, device DV-N. Flat fields; get @kinds shows each kind's fields.",
             self.name()
         )
     }

@@ -14,7 +14,7 @@ A status update (`SU-n`) is a short, high-level note of what was done since the 
 | Field | What goes in it |
 |---|---|
 | `title` | Required. One line, up to 200 characters. It may not contain a line break. |
-| `body` | Required unless both `from_m` and `to_m` are given. What was done since the last one, in Markdown, up to 4000 characters. It may not be blank. |
+| `body` | Required. Send it even with `from_m` and `to_m`: nothing draws a body from a range yet, so an update without one shows as a title only (it is accepted when both are given). What was done since the last one, in Markdown, up to 4000 characters. It may not be blank. |
 | `health` | How the work stands: `on_track`, `at_risk`, `off_track` or `complete` |
 | `items` | The ids it is about, up to 30: tickets, assets, places, articles, projects, stages, steps, decisions, rules, instructions, procedures, checkpoints, open loops, services and devices. Never a person. |
 | `from_m` | The first marker the update covers, a whole number |

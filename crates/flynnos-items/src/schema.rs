@@ -1404,7 +1404,7 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                         Problem::new(
                             p,
                             "invalid_argument",
-                            format!("{} entries are {{text (1 to 200 characters), done (true or false)}}", name),
+                            format!("{} entries are {{text (1 to 200 characters), done (true or false)}}, and may add check, due, how and ref", name),
                         )
                         .fix("{\"text\":\"torque checked\",\"done\":false}"),
                     );

@@ -1205,6 +1205,18 @@ mod tests {
         assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
     }
 
+    /// The owner reads where a rule applies before he confirms it.
+    #[test]
+    fn show_text_prints_where_a_rule_applies() {
+        let s = json!({"record":"rule","id":"RL-1","v":"v:1","state":"proposed",
+            "fields":{"text":"Check first","applies_to":["op:close+kind:build"]}});
+        let o = show_text(&s);
+        assert!(
+            o.contains("applies_to:") && o.contains("op:close+kind:build"),
+            "{o}"
+        );
+    }
+
     #[test]
     fn show_text_flags_allowed_tools_and_cleans_lines() {
         let s = json!({"id":"PRC-3","v":"v:1","state":"proposed","name":"orient","version":2,
