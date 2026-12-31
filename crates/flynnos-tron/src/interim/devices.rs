@@ -303,7 +303,7 @@ where
             RunState::Finished(o) if o.last_receipt == Some(rc) => Some(o.clone()),
             _ => None,
         });
-        kept.or_else(|| self.reader.read(|v, _| outcome_in(v, rc)))
+        kept.or_else(|| self.reader.read_chain(|v, s| outcome_in(v, s, rc)))
     }
 
     fn hub(&self, path: &str) -> Result<&flynnos_devices::Hub, Refused> {
@@ -603,7 +603,7 @@ where
             let Some(p) = im.device_plans.get(&n).filter(|p| p.who == *who) else {
                 return Err(self
                     .reader
-                    .read(|v, _| started_in(v, &actor.agent, n))
+                    .read_chain(|v, s| started_in(v, s, &actor.agent, n))
                     .map_or(DeviceApplyErr::NotFound, |o| {
                         DeviceApplyErr::Started(Box::new(o))
                     }));
@@ -975,7 +975,7 @@ impl Interim {
 
 /// The outcome of the device call whose key is bound to receipt `rc`, from
 /// the ledger alone.
-fn outcome_in(v: &View, rc: u64) -> Option<DeviceOutcome> {
+fn outcome_in(v: &View, ledger: &disc::State, rc: u64) -> Option<DeviceOutcome> {
     let last = &v.journal.get(&rc)?.blob;
     if last["op"] != "device" || last["phase"] != "outcome" {
         return None;
@@ -991,7 +991,7 @@ fn outcome_in(v: &View, rc: u64) -> Option<DeviceOutcome> {
             continue;
         };
         let index = b["step"].as_u64().unwrap_or(steps.len() as u64);
-        steps.push(recorded_step(&a.rec, index, *no));
+        steps.push(recorded_step(&a.full_rec(ledger), index, *no));
     }
     let failed = steps.last().is_some_and(|s| s["outcome"] != "applied");
     // the ops before the bound one all ran (reads among them leave no
@@ -1029,7 +1029,7 @@ fn recorded_step(r: &DeviceActionRec, index: u64, rc: u64) -> Value {
 /// What the ledger says of a call of `agent` that started device plan `n` and
 /// bound no key: the server stopped, or the op panicked, before the end.
 /// `None` when the plan wrote no intent, or a key answers for it.
-fn started_in(v: &View, agent: &str, n: u64) -> Option<DeviceOutcome> {
+fn started_in(v: &View, ledger: &disc::State, agent: &str, n: u64) -> Option<DeviceOutcome> {
     let plan = format!("pl-{n}");
     let (mut intents, mut outcomes) = (Vec::new(), BTreeMap::new());
     for a in v.device_actions.values() {
@@ -1059,7 +1059,7 @@ fn started_in(v: &View, agent: &str, n: u64) -> Option<DeviceOutcome> {
                 .and_then(|j| j.blob["step"].as_u64())
                 .unwrap_or(i as u64);
             match outcomes.get(&a.no) {
-                Some(o) => recorded_step(&o.rec, index, o.meta.rc),
+                Some(o) => recorded_step(&o.full_rec(ledger), index, o.meta.rc),
                 None => json!({
                     "index": index, "device": a.rec.device, "action": a.rec.action,
                     "risk": a.rec.risk, "outcome": "unknown",
