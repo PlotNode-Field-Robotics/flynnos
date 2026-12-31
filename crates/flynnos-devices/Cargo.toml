@@ -10,6 +10,8 @@ license.workspace = true
 [dependencies]
 # Host-key fingerprints are SHA-256 (std only).
 disc-sha256 = { path = "../disc-sha256" }
+# The one rule for a plain file name (FT-2027). Pure Rust, in this workspace.
+flynnos-links = { path = "../flynnos-links" }
 # The device scrubber's password and cookie rules, so log text here and on
 # devices follows one list (FT-1806). Pure Rust, in this workspace.
 kora-core = { path = "../kora-core" }

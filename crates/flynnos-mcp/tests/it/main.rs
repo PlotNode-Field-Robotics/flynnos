@@ -105,6 +105,7 @@ mod history_paging;
 mod hub;
 mod human;
 mod impact;
+mod inbox;
 mod join_wait;
 mod journal;
 mod kora_list;

@@ -911,6 +911,26 @@ impl Reach {
         }
     }
 
+    /// Run `command` on the device as its login, with `input` on its stdin
+    /// (FT-2027). It is no job. `Ok` is what the command itself came to;
+    /// `ssh`'s own failures are `Err`, and [`Trouble::Broke`] means the
+    /// command may have run.
+    pub fn feed(
+        &self,
+        m: &Machine,
+        now_ms: i64,
+        command: String,
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<Raw, Failed> {
+        let out = self.send(m, now_ms, command, input, timeout, true)?;
+        // 255 is ssh's own, and -1 an ssh that was killed
+        if out.status == 255 || out.status < 0 {
+            return Err(self.said(m, &out));
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn call(
         &self,

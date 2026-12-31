@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 
 /// The action name of a command.
 const RUN: &str = "shell.run";
+/// The action name of putting a text file on a device (FT-2027).
+const PUT: &str = "file.put";
 /// The action name of ending one.
 const STOP: &str = "shell.stop";
 /// The longest command text kept in a record.
@@ -55,6 +57,8 @@ pub struct JobOf {
     pub exit: Option<i32>,
     /// Its time limit in seconds, as the intent recorded it (FT-883).
     pub limit_s: Option<u64>,
+    /// A file put on the device (FT-2027): the device keeps no job of it.
+    pub put: bool,
 }
 
 /// How long past its time limit a job may still be running before it is
@@ -198,6 +202,67 @@ where
             snapshot_hash: None,
         };
         self.note_device(who, intent)
+    }
+
+    /// Write down a file about to be put on a device (FT-2027): what, where,
+    /// how large, its hash, who and why. Not its text. `Err`: no record, so
+    /// nothing may be sent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn device_record_put(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        m: &Machine,
+        name: &str,
+        bytes: usize,
+        sha256: &str,
+        why: &str,
+    ) -> Result<u64, String> {
+        let hide = reach.masker();
+        let command = format!("put {name} ({bytes} bytes, sha256 {sha256}) into ~/FlynnOS-inbox");
+        let args = json!({"command": hide.text(&command), "limit_s": 60,
+            "file": hide.text(name), "bytes": bytes, "sha256": sha256});
+        let intent = DeviceActionRec {
+            phase: "intent".into(),
+            device: m.id.clone(),
+            action: PUT.into(),
+            version: 1,
+            risk: "SH".into(),
+            plan: String::new(),
+            args_hash: hash_value(&args),
+            args: Some(args),
+            why: hide.text(why),
+            hold: String::new(),
+            fence: 0,
+            intent: None,
+            ok: None,
+            code: None,
+            summary: None,
+            snapshot: None,
+            snapshot_hash: None,
+        };
+        self.note_device(who, intent)
+    }
+
+    /// How put `no` ended: `ok` is `None` when nobody can say.
+    pub fn device_note_put(
+        &self,
+        who: &Principal,
+        reach: &Reach,
+        no: u64,
+        ok: Option<bool>,
+        code: &str,
+        summary: &str,
+    ) -> Result<u64, String> {
+        let _one = self.outcome_lock();
+        let mut rec = self.intent_to_answer(no)?;
+        rec.phase = "outcome".into();
+        rec.args = None;
+        rec.intent = Some(no);
+        rec.ok = ok;
+        rec.code = Some(code.into());
+        rec.summary = Some(reach.masker().text(summary).chars().take(200).collect());
+        self.note_device(who, rec)
     }
 
     /// Send the command of job `no`, already recorded, and record how it
@@ -369,7 +434,7 @@ where
         self.reader.read(|v, _| {
             for (no, d) in v.device_actions.iter().rev() {
                 if d.rec.phase == "intent"
-                    && d.rec.action == RUN
+                    && (d.rec.action == RUN || d.rec.action == PUT)
                     && let Some(l) = nos.get_mut(d.rec.device.as_str())
                     && l.len() < max
                 {
@@ -533,7 +598,8 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
         None => Ok(d.held_rec()),
     };
     let d = v.device_actions.get(&no)?;
-    if d.rec.action != RUN || d.rec.phase != "intent" {
+    let put = d.rec.action == PUT;
+    if !(put || d.rec.action == RUN) || d.rec.phase != "intent" {
         return None;
     }
     let last = v
@@ -579,6 +645,7 @@ fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
         summary,
         exit,
         limit_s: d.rec.limit_s,
+        put,
     })
 }
 

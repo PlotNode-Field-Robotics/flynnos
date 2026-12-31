@@ -268,7 +268,7 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "device_copy",
             title: "Copy files between a device and ARCADE",
-            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. No arcade_path: ~/files/<device id>/name-DATE.ext. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"<device>\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. store_blob, or attach FT-12: also stored as a blob, attach gives the plan call. Big copies continue, job J-41: follow with device check.".into(),
+            description: "Back up files or folders from Flynn's devices onto ARCADE, or put files from ARCADE onto devices. Both ends are compared after landing. Folders arrive packed, .tar.gz. No arcade_path: ~/files/<device id>/name-DATE.ext. ARCADE files are never overwritten; replaced device files stay beside new ones. Example: {\"device\":\"<device>\",\"to\":\"arcade\",\"path\":\"/etc\",\"why\":\"backup\"}. store_blob, or attach FT-12: also stored as a blob, attach gives the plan call. Big copies continue, job J-41: follow with device check. to: device with filename and text (no path): a new plain text file, 256 KiB at most, in ~/FlynnOS-inbox on a Mac, Pi or Linux box.".into(),
             schema: obj(json!({
                 "device":{"type":"string","maxLength":120},
                 "to":{"enum":["arcade","device"]},
@@ -277,10 +277,11 @@ pub fn catalog() -> Vec<ToolDef> {
                 "store_blob":{"type":"boolean"},
                 "attach":{"type":"string","maxLength":40},
                 "filename":{"type":"string","maxLength":255},
+                "text":{"type":"string","maxLength":262144},
                 "why":{"type":"string","maxLength":200},
                 "wait_s":{"type":"integer","minimum":0,"maximum":45},
                 "limit_min":{"type":"integer","minimum":1,"maximum":1440,"description":"Time limit, default 240."}
-            }), vec!["device","to","path","why"]),
+            }), vec!["device","to","why"]),
             read_only: false, destructive: true, idempotent: false, write: true, always_load: false,
         },
         ToolDef {

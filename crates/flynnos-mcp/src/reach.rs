@@ -965,6 +965,10 @@ where
                 &[],
             );
         }
+        // FT-2027: a put file is no job on the device, so it is not asked
+        if job.put {
+            return read_ok(crate::inbox::put_json(no, &job));
+        }
         let reach = self.reach.as_ref().expect("checked by the caller");
         let p = self.principal(&actor);
         // FT-2016: a job in line is known here; its device is not asked
@@ -1556,6 +1560,7 @@ mod tests {
             summary: None,
             exit: None,
             limit_s: None,
+            put: false,
         }
     }
 
