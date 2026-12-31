@@ -31,6 +31,7 @@
 use crate::Tron;
 use crate::principal::Principal;
 use flynnos_items::ids::display;
+use flynnos_items::model::WaitMark;
 use flynnos_items::model::{JournalRec, View};
 use flynnos_items::store::{Failure, ItemReader};
 use serde_json::{Value, json};
@@ -140,7 +141,7 @@ impl Settings {
     fn merge_ask(&mut self, user: &str, id: u64, no: u64) {
         let m = self.asks.entry(user.to_owned()).or_default();
         let e = m.entry(id).or_insert(0);
-        *e = (*e).max(no);
+        *e = WaitMark::from(*e).max(no.into()).number();
     }
 
     fn merge_talk(&mut self, user: &str, id: u64, no: u64) {
@@ -331,7 +332,10 @@ where
                     talk.insert(*id, no);
                 }
                 let newest = v.wait_no(*id);
-                let no = shown.claims.get(id).map_or(newest, |n| (*n).min(newest));
+                let no = shown
+                    .claims
+                    .get(id)
+                    .map_or(newest, |n| WaitMark::from(*n).min(newest.into()).number());
                 if no > 0 {
                     asks.insert(*id, no);
                 }
@@ -379,7 +383,10 @@ where
         for (id, ver) in &wanted {
             let cur = have.and_then(|m| m.get(id)).copied().unwrap_or(0);
             let new_talk = talk.get(id) > heard.and_then(|m| m.get(id));
-            let new_ask = asks.get(id) > waited.and_then(|m| m.get(id));
+            let had = waited.and_then(|m| m.get(id)).copied().unwrap_or(0);
+            let new_ask = asks
+                .get(id)
+                .is_some_and(|no| !WaitMark::from(had).covers((*no).into()));
             if *ver > cur || new_talk || new_ask {
                 let e = moving.entry(*id).or_insert(0);
                 *e = (*e).max(*ver);

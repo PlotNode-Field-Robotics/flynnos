@@ -805,6 +805,141 @@ mod tests {
         assert_eq!(bell(&tron), Vec::<String>::new());
     }
 
+    /// A held ticket, its unasked question and a way to hand the ticket to him.
+    struct Held {
+        tron: Arc<Tron<MemStore>>,
+        ticket: String,
+        question: String,
+    }
+
+    impl Held {
+        fn new() -> Self {
+            let tron = real();
+            let c = run(
+                &tron,
+                &Principal::mcp("claude", "s1"),
+                json!([
+                    {"op":"create","kind":"task","fields":{"subject":"synthetic held","status":"todo"}},
+                    {"op":"create","kind":"question","fields":{"subject":"synthetic never asked?"}}
+                ]),
+                "key-held-0001",
+            );
+            Held {
+                ticket: display(c.created[0].0),
+                question: display(c.created[1].0),
+                tron,
+            }
+        }
+
+        fn link(&self) {
+            run(
+                &self.tron,
+                &Principal::mcp("claude", "s1"),
+                json!([{"op":"link","from":self.question,"to":self.ticket,"type":"blocks"}]),
+                "key-held-0002",
+            );
+        }
+
+        fn release(&self) {
+            let core = Arc::new(Core::new(
+                Arc::clone(&self.tron),
+                flynnos_mcp::Config {
+                    read_only: false,
+                    human: false,
+                    default_actor: None,
+                    time_zone: HomeZone::default(),
+                },
+            ));
+            let who = Ident::local(Some(Actor {
+                agent: "desk-z".into(),
+                session: "desk-z-s1".into(),
+            }));
+            let call = |tool: &str, args: Value| {
+                let r = core.call(tool, args.as_object().cloned(), &who);
+                assert!(!r.is_error.unwrap_or(false), "{tool}: {r:?}");
+                r.structured_content.clone().unwrap_or(Value::Null)
+            };
+            let held = call(
+                "claim",
+                json!({"ids":[self.ticket],"idempotency_key":"key-held-0003"}),
+            );
+            call(
+                "release",
+                json!({"claim": held["data"]["claim"], "token": held["data"]["token"],
+                    "disposition": "waiting",
+                    "wake": {"on":"flynn","ref":"a synthetic pick","then":"pick one"},
+                    "idempotency_key": "key-held-0004"}),
+            );
+        }
+
+        /// The ticket's row on Home: what a page shows and clears.
+        fn row(&self) -> Value {
+            let digest = home(&self.tron);
+            let rows = digest["needs_flynn"]["rows"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["id"] == json!(self.ticket));
+            row.expect("on the list").clone()
+        }
+
+        fn clear(&self, row: &Value, wait_no: u64, key: &str) {
+            let flynn = Principal::web_human("flynn", "portal:s-test-1");
+            let mut op = json!({"op":"mark_seen","items":{},"comments":{},"claims":{}});
+            op["items"][&self.ticket] = row["v"].clone();
+            op["comments"][&self.ticket] = json!(0);
+            op["claims"][&self.ticket] = json!(wait_no);
+            self.tron
+                .mark_seen_inline(&flynn, &json!([op]), key)
+                .unwrap();
+        }
+
+        fn rings(&self) -> bool {
+            bell(&self.tron).contains(&self.ticket)
+        }
+    }
+
+    #[test]
+    fn regression_2010_a_closed_question_does_not_silence_a_later_release() {
+        let h = Held::new();
+        h.link();
+        let row = h.row();
+        h.clear(&row, row["wait_no"].as_u64().unwrap(), "key-held-0005");
+        assert!(!h.rings());
+        run(
+            &h.tron,
+            &Principal::mcp("claude", "s1"),
+            json!([{"op":"close","id":h.question,"expected_version":"v:1","resolution":"dropped"}]),
+            "key-held-0006",
+        );
+        h.release();
+        assert!(h.rings());
+    }
+
+    #[test]
+    fn regression_2010_a_question_after_a_cleared_release_rings() {
+        let h = Held::new();
+        h.release();
+        let row = h.row();
+        h.clear(&row, row["wait_no"].as_u64().unwrap(), "key-held-0005");
+        assert!(!h.rings());
+        h.link();
+        assert!(h.rings());
+    }
+
+    /// Two devices: one saw the question and not the release, the other the
+    /// release and not the question. Between them he has seen both.
+    #[test]
+    fn regression_2010_marks_from_two_devices_merge_by_half() {
+        let h = Held::new();
+        h.link();
+        let asked = h.row()["wait_no"].as_u64().unwrap();
+        h.release();
+        let row = h.row();
+        let both = row["wait_no"].as_u64().unwrap();
+        h.clear(&row, asked, "key-held-0005");
+        assert!(h.rings(), "the release was not on that screen");
+        h.clear(&row, both - asked, "key-held-0006");
+        assert!(!h.rings());
+    }
+
     fn home(tron: &Arc<Tron<MemStore>>) -> Value {
         crate::portal_home::StoreHome::new(
             Arc::clone(tron),

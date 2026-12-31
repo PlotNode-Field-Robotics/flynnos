@@ -13,7 +13,7 @@
 pub use crate::wait::standing_ask;
 use crate::wait::{typed_on_flynn, unasked_on_flynn};
 use flynnos_items::ids::display;
-use flynnos_items::model::{HIDDEN_KINDS, ItemState, View};
+use flynnos_items::model::{HIDDEN_KINDS, ItemState, View, WaitMark};
 use flynnos_items::schema::{Schema, is_sensitive};
 use flynnos_tickets::computed::waits_on_owner;
 use flynnos_tickets::kinds::is_ticket;
@@ -55,10 +55,10 @@ impl Marks {
             .get(&it.id)
             .and_then(|c| c.last())
             .map_or(0, |c| c.no);
-        let asked = v.wait_no(it.id);
+        let asked = WaitMark::from(v.wait_no(it.id));
         self.versions.get(&it.id).is_some_and(|m| *m >= it.version)
             && self.comments.get(&it.id).copied().unwrap_or(0) >= talk
-            && self.waits.get(&it.id).copied().unwrap_or(0) >= asked
+            && WaitMark::from(self.waits.get(&it.id).copied().unwrap_or(0)).covers(asked)
     }
 }
 
