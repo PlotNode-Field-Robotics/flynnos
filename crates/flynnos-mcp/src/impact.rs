@@ -138,8 +138,6 @@ fn write_at(v: &View, seq: u64) -> Option<&JournalRec> {
 /// Does `what` stay in force although the write at `by_seq` takes it back
 /// (a `reverses` receipt, or a `corrects` or `supersedes` link)? For every
 /// reader that would otherwise call it withdrawn.
-// needs lanes 2D and 4A: `withdrawn.rs` and `status_draw.rs` call it
-#[allow(dead_code)]
 pub(crate) fn stands(v: &View, what: &str, by_seq: u64) -> bool {
     only_his(v, what) && !write_at(v, by_seq).is_some_and(|j| by_him(&j.blob))
 }

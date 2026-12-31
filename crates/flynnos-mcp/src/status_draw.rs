@@ -418,7 +418,11 @@ fn taken_back(v: &View, schema: &dyn Schema, from: u64, to: u64, rows: &mut Rows
             continue;
         };
         if let (Some(title), Some(_)) = (shown(older), shown(newer)) {
-            let text = format!("{how} {}", display(newer));
+            let text = if crate::impact::stands(v, &display(older), r.seq) {
+                format!("disputed by {}, still in force", display(newer))
+            } else {
+                format!("{how} {}", display(newer))
+            };
             rows.add("corrections", older, &title, (-r.at, 0), text, r.display());
         }
     }
@@ -445,7 +449,11 @@ fn taken_back(v: &View, schema: &dyn Schema, from: u64, to: u64, rows: &mut Rows
         if let Some(id) = item
             && let Some(title) = shown(id)
         {
-            let text = format!("{what} was withdrawn");
+            let text = if crate::impact::stands(v, what, j.first_seq) {
+                format!("{what} is disputed, still in force")
+            } else {
+                format!("{what} was withdrawn")
+            };
             let rf = format!("rc-{}", j.no);
             rows.add("corrections", id, &title, (-j.meta.t, 0), text, rf);
         }
