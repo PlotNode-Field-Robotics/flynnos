@@ -1818,3 +1818,30 @@ fn an_urgent_problem_off_the_list_waits_at_night() {
     kora.phone_tick(MIDNIGHT + 31 * HOUR, &phone);
     assert_eq!(phone.titles(), ["bench: urgent problem"]);
 }
+
+#[test]
+fn the_same_unit_on_a_device_that_is_not_the_server_does_not_wake() {
+    for (units, told) in [
+        (["caddy.service", "flynnosd.service"], true),
+        (["caddy.service", "other.service"], false),
+    ] {
+        let t = Tmp::new("phoneserver");
+        let kora = open(t.path(), phone_on, MIDNIGHT);
+        let night = MIDNIGHT + 23 * HOUR;
+        let k = enrol(&kora, "DV-4", night);
+        let names: std::collections::BTreeSet<String> =
+            units.iter().map(|u| u.to_string()).collect();
+        let mut h = hb("DV-4", 1, night);
+        h.units = Some(kora_core::reality::UnitReport {
+            digest: kora_core::reality::units_digest(&names),
+            names: Some(names.into_iter().collect()),
+        });
+        let events = vec![loop_line("caddy.service", night)];
+        let b = batch_of("DV-4", "u-1", events, vec![h], night);
+        assert_eq!(post(&kora, &k, &b, night).status, 200);
+        let phone = Phone::default();
+        kora.phone_tick(night, &phone);
+        kora.phone_tick(night + 10 * MIN, &phone);
+        assert_eq!(phone.calls(), usize::from(told), "{units:?}");
+    }
+}

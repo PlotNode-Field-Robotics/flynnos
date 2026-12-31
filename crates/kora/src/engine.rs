@@ -642,6 +642,15 @@ impl Engine {
             .any(|w| w.device == device && w.active(now_ms) && w.explains(SILENCE_PLAYBOOK, &e))
     }
 
+    /// Could this device be the FlynnOS server (ARCADE)? Not if its fresh
+    /// unit list lacks `flynnosd`. With no list it cannot be ruled out.
+    pub(crate) fn may_be_server(&self, device: &str, now_ms: i64) -> bool {
+        match self.units_of(device, now_ms) {
+            Units::Known(units) => units.contains(crate::phone::WAKING_UNITS[0]),
+            _ => true,
+        }
+    }
+
     /// What Kora knows about a device's units.
     fn units_of(&self, device: &str, now_ms: i64) -> Units {
         self.units.units(device, now_ms)

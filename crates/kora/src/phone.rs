@@ -218,7 +218,9 @@ impl Class {
     }
 
     /// Which class an incident is, if it may reach the phone at all.
-    fn of(r: &IncidentRecord, sleepy: &[String]) -> Option<Class> {
+    /// `server`: the incident's device may be ARCADE, where [`WAKING_UNITS`]
+    /// wake.
+    fn of(r: &IncidentRecord, sleepy: &[String], server: bool) -> Option<Class> {
         let has = |p: &str| r.playbooks.iter().any(|x| x == p);
         match r.kind {
             IncidentKind::Silence => {
@@ -228,7 +230,7 @@ impl Class {
             IncidentKind::Events => {
                 if DISK.iter().any(|p| has(p)) {
                     Some(Class::Disk)
-                } else if waking_loop(r) || waking_down(r) {
+                } else if server && (waking_loop(r) || waking_down(r)) {
                     Some(Class::Core)
                 } else if has(kora_core::expect::PLAYBOOK) {
                     Some(Class::Service)
@@ -574,7 +576,8 @@ impl Kora {
             if !lasting {
                 continue;
             }
-            let Some(class) = Class::of(r, &self.cfg.sleepy_devices) else {
+            let server = r.devices.iter().any(|d| g.real.may_be_server(d, now_ms));
+            let Some(class) = Class::of(r, &self.cfg.sleepy_devices, server) else {
                 continue;
             };
             let down = class == Class::Core && waking_down(r);
