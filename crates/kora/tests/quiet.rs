@@ -1111,6 +1111,16 @@ fn an_app_failing_for_31_hours_is_one_suggestion_across_a_restart_and_closes() {
         "it counts up: {before:?} {after:?}"
     );
     assert_eq!(open_with_prefix(&kora, "repeat:"), 1);
+    // FT-336: the id a list shows (`rinc-...`) opens with get @kora/<id>
+    let listed = kora
+        .with_real(|e| {
+            e.incidents()
+                .find(|r| r.fingerprint.starts_with("repeat:"))
+                .map(|r| r.id.clone())
+        })
+        .expect("listed");
+    let one = kora.mcp_view(&listed, T0 + 32 * HOUR).expect("opens");
+    assert_eq!(one["id"], serde_json::json!(listed));
 
     assert_eq!(after[0].0, before[0].0, "the words do not change");
 

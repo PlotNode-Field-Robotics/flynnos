@@ -26,6 +26,17 @@ Writing one takes one call, with no plan, because it stands alone and cannot cla
 
 A wrong one is corrected with a normal `update`, or taken away with `void`. The time and author stay those of the first write, the brief shows who edited it, and the history keeps every version.
 
+## Links made from the text
+
+Saving a status update links it to what its title, body and `items` name: every `FT-`, `CDX-`, `SU-`, `OL-` and `F-` id of an item that exists gets a `references` link, and "Follows SU-n" gets a `follows` link. So a ticket's links list the updates that mention it. The text is never changed.
+
+- An id inside a code block, inline code or a web address is not read.
+- One update links at most 40 items: the followed update first, then in the order written. Past that the save warns `links_capped` and the rest are not linked.
+- Editing the text adds the new links and removes those it made for ids no longer named. A link a person or agent made with `link` is never removed this way.
+- Inside a longer name is not a mention: a branch such as `claude/FT-1-x` or `FT-1-x` links nothing.
+- A link made from the text that you remove with `unlink` stays removed, on later edits and on a backfill, while the text keeps naming the item. Taking the id out and writing it again links it again.
+- Voiding the update, or an item it names, hides these links with it: they are not listed as dangling, and they are there again if the void is undone. They never stop the undo of a create.
+
 ## Example
 
 ```

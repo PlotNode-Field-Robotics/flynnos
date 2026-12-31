@@ -605,12 +605,15 @@ pub(crate) fn expand(
                     // it) is not a change of the item. One the caller made
                     // itself is taken away first, by its own unlink op; one
                     // someone else made is never detached by this undo: it is
-                    // named, with ready ops for the caller to send
+                    // named, with ready ops for the caller to send. A link
+                    // made from some item's text is nobody's decision about
+                    // this one: it stays, hidden with it (FT-2023)
                     let later: Vec<&LinkRecord> = view
                         .links
                         .records()
                         .filter(|r| {
                             r.live()
+                                && !r.from_text()
                                 && r.seq > last_seq
                                 && !in_batch(r.seq)
                                 && (r.from.to_string() == name || r.to.to_string() == name)

@@ -850,11 +850,14 @@ fn link_choices(table: &LinkTable, here: &str) -> Vec<Value> {
 
 fn links_of(schema: &dyn Schema, table: &LinkTable, v: &View, n: u64) -> Vec<Value> {
     let mut out = Vec::new();
-    let ends = v
+    let mut ends: Vec<_> = v
         .links_out(n)
         .into_iter()
         .map(|r| ("out", r, &r.to))
-        .chain(v.backlinks(n).into_iter().map(|r| ("in", r, &r.from)));
+        .chain(v.backlinks(n).into_iter().map(|r| ("in", r, &r.from)))
+        .collect();
+    // links made by hand first: text mentions never push them past the cap
+    ends.sort_by_key(|(_, r, _)| r.from_text());
     for (dir, rec, far) in ends {
         if out.len() == MAX_RELATED {
             break;
@@ -1829,6 +1832,32 @@ mod tests {
                 .iter()
                 .any(|l| l["dir"] == "in")
         );
+    }
+
+    /// However many updates mention an item, a link made by hand stays on
+    /// its page (FT-2023).
+    #[test]
+    fn text_mentions_never_push_a_hand_made_link_off_the_page() {
+        let s = schema();
+        let mut v = view();
+        let mut add = |no: u64, meta: Option<Value>| {
+            let id = flynnos_items::ids::make_id("FT", 100 + no).unwrap();
+            v.items
+                .insert(id, item(id, "note", json!({"title": "Synthetic"})));
+            let from = flynnos_items::model::ref_of_id(id).unwrap();
+            let to = flynnos_items::model::ref_of_id(NOTE).unwrap();
+            let mut rec = record(1000 + no, from, "references", to);
+            rec.meta = meta;
+            assert!(v.links.add(rec));
+        };
+        for no in 0..MAX_RELATED as u64 {
+            add(no, Some(json!({"made_from": "text"})));
+        }
+        add(500, None);
+        let out = render(&s, &v, NOTE, 0).unwrap();
+        let links = out["links"].as_array().unwrap();
+        assert_eq!(links.len(), MAX_RELATED);
+        assert!(links.iter().any(|l| l["link"] == "LK-1500"), "{links:?}");
     }
 
     fn push_change(v: &mut View, seq: u64, rc: u64, ev: Event) {

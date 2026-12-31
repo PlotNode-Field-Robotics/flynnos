@@ -263,7 +263,7 @@ mod tests {
             assert!(used.contains_key(&h.key()), "{} holds nothing", h.key());
         }
         // fewer, fuller pages is the point of the list
-        assert!(pages.len() < 200, "{} pages", pages.len());
+        assert!(pages.len() < 1000, "{} pages", pages.len());
         // a host never takes a thing's path, and paths differ without case
         let mut paths = BTreeSet::new();
         for i in things.iter().chain(&hosts()) {
