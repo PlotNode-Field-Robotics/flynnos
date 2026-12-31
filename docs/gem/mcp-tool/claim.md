@@ -2,7 +2,7 @@
 id: claim
 kind: mcp-tool
 summary: Claim items (a lease) or renew one
-spec_hash: 83da6a872a3ccb05
+spec_hash: e77879da3d654f28
 ---
 
 # claim
@@ -19,7 +19,7 @@ Send exactly one of `ids` or `renew`.
 - `renew`: `{"id":"cl-3","token":"..."}`, a lease you hold, to extend.
 - `ttl_s`: lease length in seconds, 1 to 3600, default 900. A renew counts from now.
 - `note`: up to 200 characters, kept with the lease.
-- `paths` (up to 20, an exact path or `dir/**`) and `devices` (up to 10): what you will touch. Not built yet: a call that sends either is refused as `not_supported` and nothing is claimed.
+- `paths` (up to 20, each an exact file path, or a folder and all under it) and `devices` (up to 10): what you will touch. Not built yet: a call that sends either is refused as `not_supported` and nothing is claimed.
 - `idempotency_key` (required): 8 to 128 characters, see [apply](../mcp-tool/apply.md).
 - `session`: your session handle, see [brief](../mcp-tool/brief.md). `claim` is gated by the freshness gate.
 
