@@ -442,3 +442,57 @@ fn every_field_of_a_card_is_the_issuers_or_a_steps() {
         );
     }
 }
+
+#[test]
+fn what_came_back_was_written_against_lines_that_stand() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    ok(&t, &first(), accept(&h));
+    ok(&t, &first(), returned(&h));
+    for change in [
+        json!({"orders":["never asked"]}),
+        json!({"remaining":["another line","and one more"]}),
+        json!({"established":["never found"]}),
+    ] {
+        for who in [first(), second()] {
+            refused(&t, &who, set(&t, &h, change.clone()), "stands as it was");
+        }
+    }
+    ok(&t, &first(), set(&t, &h, json!({"state":"closed"})));
+}
+
+#[test]
+fn a_plain_handoff_with_a_made_up_past_never_becomes_a_work_order() {
+    let (t, _) = boot();
+    let (ticket, _) = order(&t);
+    let plain = |more: Value| {
+        let mut f = json!({"objective":"Synthetic","remaining":["a line"],"receiver":"any"});
+        for (k, v) in more.as_object().unwrap() {
+            f[k] = v.clone();
+        }
+        ok(
+            &t,
+            &first(),
+            json!([{"op":"create","kind":"handoff","fields":f}]),
+        )[0]
+        .clone()
+    };
+    // the past is there first, and the ticket comes after
+    let h = plain(json!({"parent":"s-9"}));
+    refused(
+        &t,
+        &first(),
+        set(&t, &h, json!({"item":ticket})),
+        "does not become a work order",
+    );
+    // both in one update
+    let h = plain(json!({}));
+    refused(
+        &t,
+        &first(),
+        set(&t, &h, json!({"item":ticket,"result":"done"})),
+        "does not become a work order",
+    );
+    // an untouched one may still name its ticket
+    ok(&t, &first(), set(&t, &h, json!({"item":ticket})));
+}

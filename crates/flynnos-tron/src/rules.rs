@@ -308,6 +308,8 @@ pub const CARD_STEP_OWNED: [&str; 9] = [
 /// - a closed card does not change, except to be reopened (its `state` set
 ///   to `open`, alone);
 /// - its `paths` and `devices` only ever narrow;
+/// - once a work order came back, its other fields stand as they were;
+/// - a plain handoff that a step's fields are on never takes an `item`;
 /// - a line of `returned` says `confirmed` only when the owner wrote it;
 /// - once a session holds it, only that session says how it came out;
 /// - on a work order, [`CARD_STEP_OWNED`] and `item` are written by no
@@ -448,6 +450,36 @@ pub(crate) fn handoff_problems(
                         format!("{name} is held by {holder}; only that session or the owner returns it"),
                         "accept_handoff takes it over once that session holds no claim and runs no job",
                     ));
+                }
+                // what came back was written against these lines
+                if it.fields.contains_key("item")
+                    && !step
+                    && text("state") == Some("returned")
+                    && let Some(f) = set
+                        .keys()
+                        .chain(unset.iter())
+                        .find(|f| differs(f) && !CARD_STEP_OWNED.contains(&f.as_str()))
+                {
+                    bad.push((
+                        format!("{name} came back; its {f} stands as it was"),
+                        "make a new card for what is left",
+                    ));
+                }
+                // a plain handoff that carries a step's fields does not become
+                // a work order: they would read as if the steps wrote them
+                if !it.fields.contains_key("item") && !step && differs("item") {
+                    let after = |f: &str| {
+                        set.get(f)
+                            .or_else(|| it.fields.get(f).filter(|_| !unset.iter().any(|u| u == f)))
+                    };
+                    if CARD_STEP_OWNED.into_iter().any(|f| {
+                        after(f).is_some_and(|v| f != "state" || v.as_str() != Some("open"))
+                    }) {
+                        bad.push((
+                            format!("{name} was taken or returned as a plain handoff; it does not become a work order"),
+                            "make a new card: create a handoff with item",
+                        ));
+                    }
                 }
                 if it.fields.contains_key("item") && !step {
                     let to = set.get("state").and_then(Value::as_str);
