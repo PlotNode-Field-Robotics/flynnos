@@ -1,6 +1,6 @@
 //! `get @status`: a status drawn from the ledger (lane 4A). Not built yet.
 
-use crate::core::Core;
+use crate::core::{Core, Ident};
 use serde_json::{Value, json};
 
 /// The fields of `get @status` and `get @status/<SU-n>`; `id` is the whole id
@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 pub(crate) fn registry<S: disc::Store>(
     _core: &Core<S>,
     _id: &str,
+    _who: &Ident,
     _max_bytes: usize,
 ) -> Option<Value>
 where
