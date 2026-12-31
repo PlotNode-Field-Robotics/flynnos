@@ -245,8 +245,6 @@ export interface NeedsRow {
   /** A question that waits for his answer, with its choices. */
   asked?: boolean;
   choices?: string[];
-  /** The open question a ticket waits on: it is answered there, not marked done. */
-  question?: string;
 }
 
 export interface LoopRow {

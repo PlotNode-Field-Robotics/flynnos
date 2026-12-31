@@ -547,6 +547,35 @@ fn a_parked_idea_does_not_wait_on_the_owner() {
     assert_eq!(count(), json!(4));
 }
 
+/// FT-2022: one decision, one count. A ticket waiting only on an asked
+/// question is not listed beside the question.
+#[test]
+fn an_ask_counts_once() {
+    let t = boot();
+    let a = agent();
+    let lane = |id: &str| t.computed(id)["lane"].clone();
+    let task = t.create(&a, "task", json!({"subject":"fit it","status":"doing"}));
+    let c = t.run(
+        &a,
+        json!([{"op":"ask","on":[task],"subject":"Which screws?","choices":["a","b"]}]),
+    );
+    let q = flynnos_items::ids::display(c.created[0].0);
+    assert_eq!(lane(&q), json!("needs_flynn"));
+    assert_eq!(lane(&task), json!("blocked_waiting"));
+    let schema = t.tron.reader().schema().clone();
+    let b = t
+        .tron
+        .reader()
+        .read(|v, now| schema.brief(v, now, 10, None));
+    assert_eq!(b["needs_flynn_total"], json!(1));
+    // a note of its own is something else to do
+    t.run(
+        &a,
+        json!([{"op":"update","id":task,"expected_version":t.v(&task),"set":{"waiting_on":"owner: plug it in"}}]),
+    );
+    assert_eq!(lane(&task), json!("needs_flynn"));
+}
+
 /// FT-2022: "Not now". A future `start` puts a ticket off: it does not wait
 /// on the owner until that day, then it does again.
 #[test]

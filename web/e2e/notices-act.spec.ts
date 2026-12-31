@@ -82,15 +82,11 @@ test('Not now is still gone when the list is read from the server again', async 
   expect(reads).toBeGreaterThan(0);
 });
 
-test('a question, or a ticket that waits on one, has no Done', async ({ page }) => {
+test('a question has Answer, not Done, also while it is only open', async ({ page }) => {
   const state = newState({ signedIn: true });
-  waiting(state, [
-    { id: 'FT-953', kind: 'question', title: 'Synthetic open question', v: 'v:1' },
-    { ...TASK, id: 'FT-954', title: 'Synthetic blocked lamp', question: 'FT-953' },
-  ]);
+  waiting(state, [{ id: 'FT-953', kind: 'question', title: 'Synthetic open question', v: 'v:1' }]);
   await openList(page, state);
   await expect(group(page, 'FT-953').getByRole('button', { name: 'Answer', exact: true })).toBeVisible();
-  await expect(group(page, 'FT-954').getByRole('link', { name: 'Open' })).toBeVisible();
   await expect(list(page).getByRole('button', { name: 'Done' })).toHaveCount(0);
 });
 

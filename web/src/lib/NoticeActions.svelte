@@ -28,7 +28,7 @@
   let answering = $state(false);
   let said = $state('');
   const busy = $derived(!!acts.busy[row.id] || answering);
-  /** A question is answered, never marked done; nor is a ticket that waits on one. */
+  /** A question is answered, never marked done. */
   const toAnswer = $derived(row.asked || row.kind === 'question');
 
   async function answer(text: string) {
@@ -59,7 +59,7 @@
 <div class="acts" role="group" aria-label={`Actions for ${row.id}`}>
   {#if toAnswer}
     <button type="button" class="btn btn-primary" disabled={busy} aria-expanded={panel === 'answer'} onclick={() => toggle('answer')}>Answer</button>
-  {:else if !row.question}
+  {:else}
     <button type="button" class="btn btn-primary" disabled={busy} onclick={() => markDone(row)}>Done</button>
   {/if}
   <button type="button" class="btn" disabled={busy} aria-expanded={panel === 'later'} onclick={() => toggle('later')}>Not now</button>
