@@ -133,7 +133,7 @@ impl T {
 
     /// A ticket and an open work order on it.
     fn ordered(&self, pm: &str) -> (String, String) {
-        let ticket = self.create(pm, "task", json!({"title":"sort the toy parts"}));
+        let ticket = self.create(pm, "task", json!({"subject":"sort the toy parts"}));
         let order = self.create(
             pm,
             "handoff",
@@ -225,7 +225,7 @@ fn a_comment_is_free_and_so_is_every_other_ticket() {
     let t = t();
     let (pm, old, new) = (t.session(), t.session(), t.session());
     let (ticket, order) = t.ordered(&pm);
-    let other = t.create(&pm, "task", json!({"title":"label the toy bins"}));
+    let other = t.create(&pm, "task", json!({"subject":"label the toy bins"}));
     t.accept(&old, &order);
     t.clock.advance(LAPSE_MS);
     t.retake(&new, &order);
