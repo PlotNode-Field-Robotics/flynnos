@@ -194,6 +194,8 @@ pub struct Retraction {
     pub acked_ms: Option<i64>,
 }
 
+// made once per call and matched at once: boxing the session buys nothing
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolved {
     Ok(Session),
