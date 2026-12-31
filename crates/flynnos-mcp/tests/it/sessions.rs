@@ -9,7 +9,7 @@ use flynnos_items::store::{CounterRng, ManualClock};
 use flynnos_mcp::{Config, Core, Ident, tools};
 use flynnos_platform::HomeZone;
 use flynnos_sextant::{Door, MemOpStore, Sextant, SextantConfig};
-use flynnos_tron::{Plugins, Tron, TronConfig};
+use flynnos_tron::{Plugin, Plugins, RulePack, Tron, TronConfig};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -21,10 +21,33 @@ struct T {
 }
 
 fn t(with_sextant: bool) -> T {
+    t_on(
+        with_sextant,
+        Plugins::schema_only(Arc::new(TestSchema::default())),
+    )
+}
+
+/// The same box with the blob store plugin, which `upload` needs.
+fn blob_plugins() -> Plugins {
+    let mut b = Plugins::builder();
+    b.add(Plugin {
+        schema: Arc::new(TestSchema::default()),
+        ops: vec![],
+        rules: RulePack {
+            plugin: "test",
+            rules: vec![],
+        },
+    })
+    .unwrap();
+    b.add(flynnos_tickets::blobs_plugin()).unwrap();
+    b.build()
+}
+
+fn t_on(with_sextant: bool, plugins: Plugins) -> T {
     let clock = Arc::new(ManualClock::new(10_000_000));
     let tron = Tron::boot(
         MemStore::new(),
-        Plugins::schema_only(Arc::new(TestSchema::default())),
+        plugins,
         TronConfig::default(),
         clock.clone(),
         Arc::new(CounterRng::default()),
@@ -669,7 +692,7 @@ fn ft1913_an_upload_record_carries_the_model() {
     use flynnos_mcp::blobs::{DEFAULT_QUOTA, Uploads};
     let dir = std::env::temp_dir().join(format!("fmsx-up-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut t = t(true);
+    let mut t = t_on(true, blob_plugins());
     t.core = t
         .core
         .with_uploads(Uploads::new(dir.join("blobs"), &[], None, DEFAULT_QUOTA).unwrap());
