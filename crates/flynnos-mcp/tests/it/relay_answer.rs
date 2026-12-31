@@ -241,7 +241,12 @@ fn relay_answer_refuses_what_does_not_hold_together() {
         (
             "/words",
             json!("w".repeat(401)),
-            "keep only the deciding sentences",
+            "quote only the sentences of his answer that decide it",
+        ),
+        (
+            "/qs/0/q",
+            json!("q".repeat(2001)),
+            "one line of 1 to 2000 characters",
         ),
         ("/qs", json!(nine), "1 to 8 questions"),
         ("/qs", json!([]), "1 to 8 questions"),
@@ -278,6 +283,78 @@ fn relay_answer_refuses_what_does_not_hold_together() {
     let mut op = relay(&id);
     op["words"] = json!("é".repeat(400));
     a.ok("apply", json!({"ops":[op],"idempotency_key":"k-ra-0054"}));
+    assert_eq!(said(&a)["said"][0]["words"], json!("é".repeat(400)));
+}
+
+fn whole(d: &RecordingDoor<'_>, of: &str) -> Value {
+    d.ok("get", json!({"ids":[format!("@said/whole/{of}")]}))["items"][0]["fields"].clone()
+}
+
+#[test]
+fn the_longest_question_is_kept_whole_and_cut_only_where_shown() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = item(&a, "k-ra-0061");
+    let (words, q) = ("w".repeat(400), "q".repeat(2000));
+    let mut op = relay(&id);
+    op["qs"] = json!([{"n":1,"q":q,"rec":"yes"}]);
+    op["answers"] = json!([{"n":1,"choice":"yes"}]);
+    op["words"] = json!(words);
+    let r = a.ok("apply", json!({"ops":[op],"idempotency_key":"k-ra-0062"}));
+    let cm = r["data"]["comments"][0].as_str().unwrap().to_owned();
+    // the record has both as sent
+    let blob = receipts(&core).pop().expect("a receipt with said");
+    assert_eq!(blob["said"][0]["words"], json!(words));
+    assert_eq!(blob["ask"][0]["qs"][0]["q"], json!(q));
+    // the comment fits, and says where the rest is
+    let body = last_body(&a, &id);
+    assert!(body.chars().count() <= 4000, "{}", body.len());
+    assert!(
+        body.contains(&format!("[cut: get @said/whole/{id}]")),
+        "{body}"
+    );
+    // the list cuts the question only and names the call for this row
+    let row = said(&a)["said"][0].clone();
+    assert_eq!(row["words"], json!(words), "{row}");
+    assert_eq!(row["qs"][0]["q"].as_str().unwrap().chars().count(), 200);
+    assert_eq!(
+        row["whole"],
+        json!(format!("get @said/whole/{cm}")),
+        "{row}"
+    );
+    for of in [cm.as_str(), id.as_str()] {
+        let row = whole(&a, of)["said"][0].clone();
+        assert_eq!(row["words"], json!(words), "{of}");
+        assert_eq!(row["qs"][0]["q"], json!(q), "{of}");
+        assert!(row.get("cut").is_none(), "{of}");
+    }
+}
+
+#[test]
+fn a_long_round_not_yet_answered_is_shown_whole_and_read_back_whole() {
+    let core = core_of(rich_schema());
+    let a = RecordingDoor::new(&core, agent("a"));
+    let id = item(&a, "k-ra-0063");
+    let qs: Vec<Value> = (1..=3)
+        .map(|n| json!({"n":n,"q":format!("{n}{}", "q".repeat(1999)),"rec":"yes"}))
+        .collect();
+    let r = a.ok(
+        "apply",
+        json!({"ops":[{"op":"ask_round","about":[id],"weight":"small","qs":qs}],
+            "idempotency_key":"k-ra-0064"}),
+    );
+    let shown = r["data"]["warnings"][0]["message"].as_str().unwrap();
+    let body = last_body(&a, &id);
+    for n in 0..3 {
+        let q = qs[n]["q"].as_str().unwrap();
+        assert!(shown.contains(q), "question {n} is shown to him whole");
+    }
+    assert!(body.chars().count() <= 4000 && body.contains("[cut: get @said/whole/"));
+    // not an answer, so not in the list; the item's whole read has it
+    assert_eq!(said(&a)["count"], 0);
+    let row = whole(&a, &id)["said"][0].clone();
+    assert_eq!(row["qs"][2]["q"], qs[2]["q"], "{row}");
+    assert!(row.get("words").is_none(), "{row}");
 }
 
 #[test]
@@ -322,6 +399,8 @@ fn a_long_quote_is_shown_cut_and_a_note_counts_too() {
     assert_eq!(words.chars().count(), 400, "{row}");
     assert!(words.ends_with(" [cut]"), "{row}");
     assert_eq!(row["cut"], true);
+    let cm = row["comment"].as_str().unwrap();
+    assert_eq!(whole(&a, cm)["said"][0]["words"], json!("é".repeat(500)));
     assert!(receipts(&core)[0]["said"][0].get("words").is_none());
     assert_eq!(last_body(&a, &id), long);
     // a note on a close is a plain comment like any other
