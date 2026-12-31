@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test';
-import { expect, openShell, test } from './fixtures';
+import { expect, test } from './fixtures';
+import { mockApi, newState } from './mockapi';
 
 // "Said today" on the Now screen (/now), against a mocked /api/v1/said and
 // command route. All data is synthetic.
@@ -20,9 +21,12 @@ interface Command {
   ops: { op: string; to: string }[];
 }
 
-/** Serve two answers; a command relabels them. `fail` of the first sends get 500. */
-async function mock(page: Page, fail = 0, rows = [row(8, 'Paint it grey?'), row(7, 'Keep the old light?')]) {
+/**
+ * Sign in, mock the routes, open /now. The routes here are registered after
+ * mockApi, so they answer before it. Serves two answers; a command relabels them. `fail` of the first sends get 500. */
+async function openNow(page: Page, fail = 0, rows = [row(8, 'Paint it grey?'), row(7, 'Keep the old light?')]) {
   const sent: Command[] = [];
+  await mockApi(page, newState({ signedIn: true }));
   await page.route('**/api/v1/now', (route) =>
     route.fulfill({ json: { waiting_on_you: { count: 0, frees: 0, rows: [] }, rows: [], at_ms: 1 } }),
   );
@@ -40,18 +44,13 @@ async function mock(page: Page, fail = 0, rows = [row(8, 'Paint it grey?'), row(
     }
     return route.fulfill({ json: { ok: true } });
   });
-  return sent;
-}
-
-async function open(page: Page, fail = 0) {
-  const sent = await mock(page, fail);
-  await openShell(page, '/now');
+  await page.goto('/now');
   await expect(page.getByTestId('said')).toBeVisible();
   return sent;
 }
 
 test('each answer shows its question, the choice and his words, newest first', async ({ page }) => {
-  await open(page);
+  await openNow(page);
   const rows = page.getByTestId('said').locator('li');
   await expect(rows).toHaveCount(2);
   await expect(rows.nth(0)).toContainText('17:29');
@@ -62,8 +61,7 @@ test('each answer shows its question, the choice and his words, newest first', a
 });
 
 test('a standing answer can only be marked wrong, and an older one shows its date', async ({ page }) => {
-  await mock(page, 0, [row(9, 'Merge it?', 'standing'), { ...row(5, 'Keep the old light?'), said_at: '2026-03-07T08:05' }]);
-  await openShell(page, '/now');
+  await openNow(page, 0, [row(9, 'Merge it?', 'standing'), { ...row(5, 'Keep the old light?'), said_at: '2026-03-07T08:05' }]);
   const standing = page.locator('[data-said="cm-9"]');
   await expect(standing).toContainText('Covered by a standing yes');
   await expect(standing.getByRole('button')).toHaveCount(1);
@@ -73,7 +71,7 @@ test('a standing answer can only be marked wrong, and an older one shows its dat
 });
 
 test('one tap writes once', async ({ page }) => {
-  const sent = await open(page);
+  const sent = await openNow(page);
   const one = page.locator('[data-said="cm-7"]');
   await one.getByRole('button', { name: 'Yes, I said that' }).click();
   await expect(one.getByRole('button', { name: 'Confirmed' })).toBeDisabled();
@@ -83,7 +81,7 @@ test('one tap writes once', async ({ page }) => {
 });
 
 test('wrong marks it disputed', async ({ page }) => {
-  const sent = await open(page);
+  const sent = await openNow(page);
   const one = page.locator('[data-said="cm-8"]');
   await one.getByRole('button', { name: 'Wrong' }).click();
   await expect(one).toHaveAttribute('data-label', 'disputed');
@@ -91,7 +89,7 @@ test('wrong marks it disputed', async ({ page }) => {
 });
 
 test('one tap confirms the whole day in one command', async ({ page }) => {
-  const sent = await open(page);
+  const sent = await openNow(page);
   await page.getByTestId('said-all').click();
   await expect(page.getByRole('button', { name: 'Confirmed' })).toHaveCount(2);
   await expect(page.getByTestId('said-all')).toHaveCount(0);
@@ -103,7 +101,7 @@ test('one tap confirms the whole day in one command', async ({ page }) => {
 });
 
 test('a try with no clear answer is sent again with the same key', async ({ page }) => {
-  const sent = await open(page, 1);
+  const sent = await openNow(page, 1);
   const yes = page.locator('[data-said="cm-7"]').getByRole('button', { name: 'Yes, I said that' });
   await yes.click();
   await expect(page.getByRole('alert')).toContainText('only saved once');
@@ -114,7 +112,7 @@ test('a try with no clear answer is sent again with the same key', async ({ page
 });
 
 test('controls are at least 44 px tall and nothing runs off a phone', async ({ page }) => {
-  await open(page);
+  await openNow(page);
   for (const button of await page.getByTestId('said').getByRole('button').all()) {
     expect((await button.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
   }
