@@ -12,17 +12,11 @@ pub(crate) fn dress<S: disc::Store>(core: &Core<S>, actor: &Actor, who: Principa
 }
 
 /// Lane 8C: `rl`, where the read log stood at this write, as `{d, n}`: the
-/// UTC day number and the lines in that day's file. Only a session bound to
-/// a work order gets it: any other write's receipt, and so the ledger head,
-/// stays as it was.
-fn read_position<S: disc::Store>(core: &Core<S>, actor: &Actor, who: Principal) -> Principal {
-    let at = core.sextant.as_ref().and_then(|sx| {
-        let s = sx.session(&actor.session)?;
-        (s.agent == actor.agent && s.work.is_some())
-            .then(|| sx.read_position())
-            .flatten()
-    });
-    match at {
+/// UTC day number and the lines in that day's file. Every write gets it,
+/// bound to a work order or not. A server without sessions keeps no read log
+/// and adds nothing.
+fn read_position<S: disc::Store>(core: &Core<S>, _actor: &Actor, who: Principal) -> Principal {
+    match core.sextant.as_ref().and_then(|s| s.read_position()) {
         Some((d, n)) => who.with_server("rl", json!({"d": d, "n": n})),
         None => who,
     }
@@ -37,8 +31,8 @@ mod tests {
 
     const DAY_MS: i64 = 24 * 3_600_000;
 
-    /// The `rl` on the receipt a real `capture` commits, once the session is
-    /// bound to a work order, and none before.
+    /// The `rl` on the receipt a real `capture` commits, for a session with no
+    /// work order.
     #[test]
     fn ft1913_a_writes_receipt_says_where_the_read_log_stood() {
         let zone = flynnos_platform::HomeZone::default();
@@ -86,7 +80,6 @@ mod tests {
             body
         };
         let session = call("brief", json!({}))["session"].clone();
-        let handle = session.as_str().unwrap().to_owned();
         let capture = |key: &str| {
             let before = sx.read_position().unwrap();
             call(
@@ -101,9 +94,6 @@ mod tests {
             });
             (before, rl, after)
         };
-        let (_, rl, _) = capture("key-rl-0000");
-        assert!(rl.is_null(), "no work order, no rl: {rl}");
-        assert!(sx.bind(&handle, Some(1), None, None));
         let day = start / DAY_MS;
         for (key, day) in [("key-rl-0001", day), ("key-rl-0002", day + 1)] {
             let (before, rl, after) = capture(key);
