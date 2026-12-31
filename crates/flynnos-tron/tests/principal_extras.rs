@@ -6,7 +6,10 @@
 use disc_store_file::MemStore;
 use flynnos_devices::fake::FakeDevice;
 use flynnos_devices::reach::{Carry, Machine, Raw, Reach};
-use flynnos_devices::{Grant, Hub, NoCredentials, parse_devices};
+use flynnos_devices::{
+    Ctx, DevicePlugin, Door, DoorSpec, Grant, Hub, NoCredentials, OpSpec, Outcome, Preview,
+    Problem, Risk, parse_devices,
+};
 use flynnos_items::blobs::BlobSchema;
 use flynnos_items::store::{BlobIn, CounterRng};
 use flynnos_items::{ManualClock, TestSchema};
@@ -21,7 +24,43 @@ const DEVICES: &str = r#"
 id = "lab"
 plugin = "fake"
 [device.native]
+
+[[device]]
+id = "logs"
+plugin = "audit"
+[device.native]
 "#;
+
+/// A device whose one read is audited, so it writes a `read` record.
+struct Audited(Vec<OpSpec>);
+
+impl DevicePlugin for Audited {
+    fn kind(&self) -> &'static str {
+        "audit"
+    }
+    fn doors(&self) -> &[DoorSpec] {
+        &[DoorSpec {
+            door: Door::Native,
+            via: "http",
+        }]
+    }
+    fn ops(&self) -> &[OpSpec] {
+        &self.0
+    }
+    fn preview(&self, _: &Ctx<'_>, _: &OpSpec, _: &Value) -> Result<Preview, Problem> {
+        Ok(Preview {
+            summary: "read".into(),
+            details: json!({}),
+        })
+    }
+    fn run(&self, _: &Ctx<'_>, _: &OpSpec, _: &Value) -> Result<Outcome, Problem> {
+        Ok(Outcome {
+            summary: "read".into(),
+            data: json!({}),
+            snapshot: None,
+        })
+    }
+}
 
 /// A device that is there and says nothing useful.
 struct Quiet;
@@ -48,8 +87,9 @@ fn boot() -> Tron<MemStore> {
         })
         .unwrap();
     }
+    let read = OpSpec::new("audit.log.get", Door::Native, Risk::R0Read, "Read").audited();
     let hub = Hub::new(
-        vec![Arc::new(FakeDevice::new())],
+        vec![Arc::new(FakeDevice::new()), Arc::new(Audited(vec![read]))],
         parse_devices(DEVICES).unwrap(),
         Arc::new(NoCredentials),
     )
@@ -180,7 +220,7 @@ fn ft1913_extras_reach_the_blob_of_every_ledger_write() {
     has_extras(&t, "release_many");
 
     applied(
-        t.apply_inline(&who, &json!([{"op": "capture", "subject": "two"}]), "k9")
+        t.apply_inline(&who, &json!([{"op": "capture", "title": "two"}]), "k9")
             .unwrap(),
     );
     has_extras(&t, "apply inline");
@@ -214,14 +254,18 @@ fn ft1913_extras_reach_the_blob_of_every_device_record() {
                 .collect()
         })
     };
-    let op = |action: &str, args: Value| json!({"op": "device", "device": "lab", "action": action, "args": args, "why": "test"});
+    let op = |device: &str, action: &str, args: Value| json!({"op": "device", "device": device, "action": action, "args": args, "why": "test"});
     let p = t
         .plan_devices(
             &who,
             &Grant::all(),
             &json!([
-                op("fake.status.get", json!({})),
-                op("fake.config.set", json!({"key": "mode", "value": "eco"}))
+                op("logs", "audit.log.get", json!({})),
+                op(
+                    "lab",
+                    "fake.config.set",
+                    json!({"key": "mode", "value": "eco"})
+                )
             ]),
         )
         .unwrap();
@@ -283,7 +327,7 @@ fn ft1913_a_request_without_asked_extras_hashes_as_before() {
     const MANY: &str = "0f5f89203d67c7678fdb12ddcb8a56e32dc27fdff5e2acd09bff84879fb75fc7";
     const UPLOAD: &str = "b78a7fe9d1ef4c65dab7c427ea9702bfb02c1b03348a216c32ed06fa9485d4fe";
     const CLAIM: &str = "c816a7f39f82fe509100f10493363f8714e63acec2c2acb12c7c0ef619684be1";
-    const INLINE: &str = "19f8082a574d80953cea815163dec74fe41946528fc422bf3f921e3e4d9affa0";
+    const INLINE: &str = "9517ccb8caed872f8235e9488ad1c0d789487d32feee953fa3e00fedfa20ccab";
 
     // nothing, and only a server extra: the same hashes
     for who in [plain(), plain().with_server("w", json!("CP-1"))] {
@@ -304,7 +348,7 @@ fn ft1913_a_request_without_asked_extras_hashes_as_before() {
         applied(
             t.apply_inline(
                 &who,
-                &json!([{"op": "comment", "id": "FT-1", "body": "d"}, {"op": "capture", "subject": "two"}]),
+                &json!([{"op": "comment", "id": "FT-1", "body": "d"}, {"op": "capture", "title": "two"}]),
                 "k5",
             )
             .unwrap(),

@@ -1589,11 +1589,12 @@ fn ft1913_an_unknown_line_kind_is_skipped_and_the_rest_still_loads() {
 fn ft1913_an_older_day_file_loads_with_nothing_bound() {
     let clock = Arc::new(ManualClock::new(t0()));
     let mem = MemOpStore::new(clock.clone());
+    let t = t0();
     for line in [
-        r#"{"k":"s","s":"s-1-0123","a":"desk-a","d":"ssh","c":"stdio","t":5}"#,
-        r#"{"k":"b","s":"s-1-0123","m":9,"t":6}"#,
+        format!(r#"{{"k":"s","s":"s-1-0123","a":"desk-a","d":"ssh","c":"stdio","t":{t}}}"#),
+        format!(r#"{{"k":"b","s":"s-1-0123","m":9,"t":{t}}}"#),
     ] {
-        mem.push_raw(day_of(t0()), line);
+        mem.push_raw(day_of(t), &line);
     }
     let sx = open_over(&clock, &mem);
     assert_eq!(sx.replay_stats().skipped, 0);
