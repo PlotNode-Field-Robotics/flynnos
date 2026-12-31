@@ -7,13 +7,13 @@ spec_hash: 2c86bce06ca4d751
 
 # ask_round
 
-Send this before you ask him a round in chat. The server writes the questions as one comment on a ticket and answers with that same text, so what he is shown and what is recorded are the same words. When he answers, [relay_answer](relay_answer.md) with `to` needs only his picks and words. It is for agents.
+Send this before you ask him a round in chat. The server writes the questions as one comment on a ticket and answers with that same text, so what he is shown and what is recorded are the same words. When he answers, [relay_answer](../plan-op/relay_answer.md) with `to` needs only his picks and words. It is for agents.
 
 ## What it needs
 
 - `about`: a list of 1 to 20 ids of the tickets that wait on the answer. The comment goes on the first.
 - `weight`: `small`, or `design` when a choice changes how FlynnOS is built. Each answer of a `design` round also writes a decision record.
-- `qs`: 1 to 8 questions, each with `n`, `q`, `rec`, and optionally `choices`, `why`, `gate` and `pos`, as in [relay_answer](relay_answer.md).
+- `qs`: 1 to 8 questions, each with `n`, `q`, `rec`, and optionally `choices`, `why`, `gate` and `pos`, as in [relay_answer](../plan-op/relay_answer.md).
 
 Send it to `apply` in `ops`, or in `plan` beside other ops.
 
@@ -25,7 +25,7 @@ The comment's id (`cm-7`), which is the round's id, and in `warnings` one entry 
 
 ## When it fails
 
-- `invalid_argument`: a question that does not hold together (see [relay_answer](relay_answer.md)), a missing or unknown `weight`, or `about` empty, over 20 or naming a ticket twice.
+- `invalid_argument`: a question that does not hold together (see [relay_answer](../plan-op/relay_answer.md)), a missing or unknown `weight`, or `about` empty, over 20 or naming a ticket twice.
 - `not_found`: a ticket in `about` is not there.
 - `not_permitted`: the caller is not an agent.
 - `not_supported`: `form: true`.
@@ -40,5 +40,5 @@ The comment's id (`cm-7`), which is the round's id, and in `warnings` one entry 
 
 ## See also
 
-- [relay_answer](relay_answer.md): records what he answered
+- [relay_answer](../plan-op/relay_answer.md): records what he answered
 - [@said](../registry/said.md): everything kept of what he said
