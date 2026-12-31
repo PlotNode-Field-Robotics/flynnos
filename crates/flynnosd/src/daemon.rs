@@ -3,6 +3,7 @@
 use crate::commands::Ctx;
 use crate::config::Config;
 use crate::health::{self, Status};
+use crate::journal_files;
 use crate::logging;
 use crate::portal::forget::{PURGE_RETRIES, log_purge};
 use crate::store;
@@ -14,10 +15,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-
-// Declared here, not in lib.rs: only the service uses it.
-#[path = "journal_files.rs"]
-mod journal_files;
 
 /// Everything a component of the service can use. Components run on their own
 /// threads, stop when `shutdown` is requested, and are joined at exit.

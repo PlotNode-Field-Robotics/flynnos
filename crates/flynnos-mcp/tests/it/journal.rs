@@ -166,6 +166,21 @@ fn a_plan_never_applied_is_noted_and_an_applied_one_is_not() {
 }
 
 #[test]
+fn a_full_length_plan_number_is_an_id() {
+    let line = Note {
+        t: 1,
+        s: None,
+        w: None,
+        tool: "apply".into(),
+        ms: 1,
+        code: Some("conflict".into()),
+        ids: vec!["pl-281474976710655".into()],
+        kind: Kind::Refused,
+    };
+    assert_eq!(flynnos_mcp::journal::shape(line.clone()), line);
+}
+
+#[test]
 fn what_followed_advice_is_noted() {
     let t = t();
     let (brief, _) = t.call("brief", json!({}));

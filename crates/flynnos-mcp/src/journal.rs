@@ -84,7 +84,8 @@ fn is_id(s: &str) -> bool {
     s.split_once('-').is_some_and(|(p, n)| {
         (1..=4).contains(&p.len())
             && p.bytes().all(|b| b.is_ascii_alphabetic())
-            && (1..=12).contains(&n.len())
+            // as long as `parse_id` reads: a plan's number is 48 random bits
+            && (1..=15).contains(&n.len())
             && n.bytes().all(|b| b.is_ascii_digit())
     })
 }
