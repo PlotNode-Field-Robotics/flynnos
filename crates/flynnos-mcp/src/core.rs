@@ -1798,6 +1798,7 @@ where
             let named = |k: &str| {
                 l.iter().any(|f| {
                     f == k
+                        || (k == "linked_from_text" && f == "linked_from")
                         || (k == "attachments" && f == "files")
                         || (k == "children_progress" && f == "children")
                 })
@@ -1805,6 +1806,7 @@ where
             for k in [
                 "links",
                 "linked_from",
+                "linked_from_text",
                 "attachments",
                 "claim",
                 "children",

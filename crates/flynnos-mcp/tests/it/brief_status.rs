@@ -137,10 +137,10 @@ fn linked_from_marks_mentions_and_lists_only_the_newest() {
     for (from_text, total) in [(true, 25), (false, 0)] {
         let found = r.call(
             "find",
-            json!({"queries": [{"kinds": ["status_update"], "count_only": true,
+            json!({"queries": [{"kinds": ["status_update"], "count_only": true, "state": "any",
                 "filter": {"link": {"to": "FT-1", "from_text": from_text}}}]}),
         );
-        assert_eq!(found["counts"]["total"], total, "{found}");
+        assert_eq!(found["results"][0]["counts"]["total"], total, "{found}");
     }
 }
 
