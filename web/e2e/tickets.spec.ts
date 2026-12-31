@@ -348,7 +348,7 @@ test('the layout stays on the Tickets screen, is kept in the address and remembe
 test('Table: sortable columns with a kind icon, the sort in the address', async ({ page }) => {
   await openLayouts(page, '/views?kind=task&layout=table');
   const table = page.getByRole('table', { name: 'Tickets, table' });
-  await expect(table.getByRole('columnheader')).toHaveText(['ID', 'Kind', 'Title', 'Status', 'Priority', 'Area', 'Epic', 'Due', 'Updated▼']);
+  await expect(table.getByRole('columnheader')).toHaveText(['ID', 'Kind', 'Title', 'Made by', 'Status', 'Priority', 'Area', 'Epic', 'Due', 'Updated▼']);
   // newest change first to start with; the done ticket is left out (Status is Open)
   await expect.poll(() => shown(page)).toEqual(['FT-33', 'FT-32', 'FT-31', 'FT-10']);
   await expect(table.getByRole('columnheader', { name: /Updated/ })).toHaveAttribute('aria-sort', 'descending');
@@ -1276,4 +1276,21 @@ test('Blocked on me lists as many tickets as Needs you, blocker or not (FT-1677)
   await expect(page.getByRole('region', { name: 'Needs you, 2 tickets' })).toBeVisible();
   await page.goto('/views?smart=blocked-on-me');
   await expect(page.locator('[data-smart-note]')).toContainText('Blocked on me: 2 matches');
+});
+
+test('a row says who made the ticket (FT-2010)', async ({ page }) => {
+  const rows = [
+    { id: 'FT-71', kind: 'task', title: 'Synthetic ask', status: 'todo', tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 71, created_by: 'flynn' },
+    { id: 'FT-72', kind: 'task', title: 'Synthetic chore', status: 'todo', tags: [], updated: 1_760_000_000_000, v: 'v:1', seq: 72, created_by: 'desk-a' },
+  ];
+  await openShell(page, '/views?kind=task', { items: rows, head: 80 });
+  await expect(page.locator('[data-ticket="FT-71"]')).toContainText('by Flynn');
+  await expect(page.locator('[data-ticket="FT-72"]')).toContainText('by desk-a');
+  await expect(page.locator('[data-ticket="FT-71"] [data-by="flynn"]')).toBeInViewport();
+});
+
+test('the table says who made each ticket (FT-2010)', async ({ page }) => {
+  const rows = [row(71, 'task', 'Synthetic ask', { status: 'todo', created_by: 'flynn' })];
+  await openShell(page, '/views?kind=task&layout=table', { items: rows, head: 80 });
+  await expect(page.getByRole('table', { name: 'Tickets, table' }).locator('td.c-by')).toHaveText('Flynn');
 });

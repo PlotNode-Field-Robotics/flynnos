@@ -56,6 +56,8 @@ export interface IndexItem {
   otherBlockers: number;
   /** An asset that is not confirmed yet (FT-2011). */
   unconfirmed: boolean;
+  /** Who made it (`flynn`, an agent's name), or null. */
+  createdBy: string | null;
   /** Lower-cased copies for matching, built on load; never stored. */
   lc: { id: string; title: string; tags: string[]; kind: string; status: string };
 }
@@ -82,6 +84,7 @@ interface WireRow {
   blocked_by?: string[];
   other_blockers?: number;
   unconfirmed?: boolean;
+  created_by?: string;
 }
 
 interface WirePage {
@@ -110,8 +113,9 @@ interface Marker {
  * 4: due, start and planned dates (FT-674).
  * 5: what blocks a ticket (FT-691).
  * 6: an asset's unconfirmed flag; no reading rows (FT-2011).
+ * 7: who made it (FT-2010).
  */
-export const FORMAT = 6;
+export const FORMAT = 7;
 
 /** Kinds that never enter the browser copy. */
 const NEVER = new Set(['person']);
@@ -181,6 +185,7 @@ function build(r: WireRow): IndexItem | null {
     blockedBy: Array.isArray(r.blocked_by) ? r.blocked_by.filter((b) => typeof b === 'string') : [],
     otherBlockers: typeof r.other_blockers === 'number' ? r.other_blockers : 0,
     unconfirmed: r.unconfirmed === true,
+    createdBy: typeof r.created_by === 'string' && r.created_by !== '' ? r.created_by : null,
     lc: {
       id: r.id.toLowerCase(),
       title: title.toLowerCase(),
@@ -215,6 +220,7 @@ function stored(i: IndexItem): WireRow {
   if (i.blockedBy.length > 0) o.blocked_by = i.blockedBy;
   if (i.otherBlockers > 0) o.other_blockers = i.otherBlockers;
   if (i.unconfirmed) o.unconfirmed = true;
+  if (i.createdBy !== null) o.created_by = i.createdBy;
   return o;
 }
 

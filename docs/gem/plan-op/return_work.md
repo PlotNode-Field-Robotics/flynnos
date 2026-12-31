@@ -7,7 +7,7 @@ spec_hash: 052af8f462fcbb60
 
 # return_work
 
-Gives an accepted work order back, saying for each line of `remaining` whether it was met. It stands for an `update` setting `state` to `returned`, `result`, and `returned`. So a line that was left out of the work cannot be dropped without a word. Owner and agents.
+Gives an accepted work order back, saying for each line of `remaining` whether it was met. It stands for an `update` setting `state` to `returned`, `result`, and `returned`. So a line that was left out of the work cannot be dropped without a word. Only the session that accepted the order returns it (after a retake, the new one), or the owner. It goes to `apply` without a plan.
 
 ## What it needs
 
@@ -23,6 +23,7 @@ An `update` of the handoff.
 ## When it fails
 
 - `not_found`: `id` is not a live handoff.
+- `not_permitted`: another session holds it; the message names that session.
 - `illegal_state`: it is not `accepted`.
 - `invalid_argument`: a line is missing, answered twice or past the end of `remaining`; an unmet line has no `why`; a bad `result`; an agent sent a `how` other than `said`; an unknown property.
 

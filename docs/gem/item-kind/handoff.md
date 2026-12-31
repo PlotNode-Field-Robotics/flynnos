@@ -48,7 +48,17 @@ Writing one takes one call, with no plan, because creating it touches nothing el
 
 ## Taking it
 
-`accept_handoff` is for the session that takes the handoff. It sets `state` to `accepted` and `accepted_by` to the session (or the agent name when there is no session). Only an `open` handoff can be accepted: one that is already `accepted` or `expired` is refused. FlynnOS never sets `expired` by itself. The brief shows an agent the open handoffs addressed to its name or to `any`, newest first, and stops showing one after the number of hours in the setting `flynnosd.records.handoff_expire_h` (72 by default).
+`accept_handoff` is for the session that takes the handoff. It sets `state` to `accepted` and `accepted_by` to the session (or the agent name when there is no session). An `open` handoff is accepted. A work order (one with an `item`) that is `accepted` can be retaken once the session that has it holds no live claim and runs no job; any other is refused. FlynnOS never sets `expired` by itself. The brief shows an agent the open handoffs addressed to its name or to `any`, newest first, and stops showing one after the number of hours in the setting `flynnosd.records.handoff_expire_h` (72 by default).
+
+## What stays fixed
+
+These hold for every writer but the owner, whatever op the write comes from:
+
+- A `closed` card does not change. A correction is a new card, or a reopen: set `state` to `open` and nothing else.
+- `paths` and `devices` only ever narrow. Wider work is a new card.
+- A line of `returned` says `confirmed` only when the owner wrote it.
+- Once a session holds the card, only that session says how it came out.
+- On a work order, no `update`, `for_each` or `undo` writes `state`, `accepted_by`, `understood`, `result`, `returned`, `parent`, `claim`, `cursor`, `card_hash` or `item`: `accept_handoff` and `return_work` do. The one exception is `state` set to `closed`, which on an accepted card is for the session that holds it.
 
 ## Example
 
