@@ -3,7 +3,7 @@
 //! these tests check the gate, the headers, the limits and the writer.
 
 use crate::test_support::{Rig, get, phone, rq, send};
-use crate::upload::{KEY_HEADER, MAX_UPLOAD_BYTES, NAME_HEADER};
+use crate::upload::{EXPECT_HEADER, KEY_HEADER, MAX_UPLOAD_BYTES, NAME_HEADER};
 use crate::{CommandReply, StatusCode, UploadSink, router};
 use axum::Router;
 use axum::body::Body;
@@ -200,6 +200,43 @@ async fn bad_names_keys_queries_and_empty_files_are_400() {
     assert_eq!(query, "bad_query");
     assert_eq!(code(&|q| *q.body_mut() = Body::empty()).await, "empty");
     r.nothing_stored();
+}
+
+/// FT-2008: an upload that says it is a picture is stored only if it is one.
+#[tokio::test]
+async fn a_picture_is_judged_by_its_bytes() {
+    let r = rigged().await;
+    let want = |name: &str, what: &str, body: &'static [u8]| {
+        up(name, Some(&r.cookie))
+            .header(EXPECT_HEADER, what)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for body in [
+        b"# words".as_slice(),
+        b"%PDF-1.7",
+        b"RIFF\0\0\0\0WAVE",
+        b"RIFF",
+    ] {
+        // the name does not make it one
+        let resp = send(&r.app, want("a.png", "picture", body)).await;
+        assert_eq!(resp.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body:?}");
+        assert_eq!(resp.json()["error"], "not_a_picture");
+    }
+    let resp = send(&r.app, want("a.png", "movie", b"GIF89a")).await;
+    assert_eq!(resp.json()["error"], "bad_expect");
+    r.nothing_stored();
+    for body in [
+        b"\x89PNG\r\n\x1a\n".as_slice(),
+        &[0xff, 0xd8, 0xff, 0xd9],
+        b"GIF87a",
+        b"GIF89a",
+        b"RIFF\0\0\0\0WEBP",
+    ] {
+        let resp = send(&r.app, want("a.bin", "picture", body)).await;
+        assert_eq!(resp.status, StatusCode::OK, "{body:?}");
+    }
+    assert_eq!(r.rec.seen.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]

@@ -21,7 +21,9 @@ function article() {
   };
 }
 
-type Op = { op: string; filename?: string; blob?: string; set?: { cover: string }; unset?: string[] };
+type Op = { op: string; id?: string; expected_version?: string; filename?: string; blob?: string; set?: { cover: string }; unset?: string[] };
+
+const jpeg = { name: 'new.jpg', mimeType: 'image/jpeg', buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]) };
 
 /** The page, the upload, the writes and the list, over one synthetic article. */
 async function open(page: Page) {
@@ -117,4 +119,100 @@ test('the open picture also has Use as cover', async ({ page }) => {
   await page.getByTestId('infobox').getByRole('button', { name: 'Open back.png' }).click();
   await page.getByTestId('use-cover').click();
   await expect(page.getByTestId('hero')).toHaveAccessibleName('Open back.png larger');
+});
+
+/** How many requests reached the upload route. */
+function uploads(page: Page) {
+  const seen: Record<string, string>[] = [];
+  page.on('request', (r) => {
+    if (r.url().endsWith('/api/v1/upload')) seen.push(r.headers());
+  });
+  return seen;
+}
+
+test('a file that is not a picture is not sent', async ({ page }) => {
+  const { sent } = await open(page);
+  const seen = uploads(page);
+  await page.getByTestId('change-picture').click();
+  // the chooser's `accept` does not stop a file put into the field
+  await page.getByTestId('cover-input').setInputFiles({ name: 'notes.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7') });
+  await expect(page.getByTestId('cover-msg')).toContainText('not a JPEG, PNG, GIF or WebP');
+  await expect(page.getByTestId('cover-add')).toBeEnabled();
+  expect(seen).toHaveLength(0);
+  expect(sent).toHaveLength(0);
+});
+
+for (const [status, error, words] of [
+  [415, 'not_a_picture', 'not a JPEG, PNG, GIF or WebP'],
+  [507, 'store_full', 'The file store is full'],
+] as const) {
+  test(`an upload refused as ${error} says so and writes nothing`, async ({ page }) => {
+    const { sent } = await open(page);
+    const seen = uploads(page);
+    await page.route('**/api/v1/upload', (r) => r.fulfill({ status, json: { error } }));
+    await page.getByTestId('change-picture').click();
+    await page.getByTestId('cover-input').setInputFiles(jpeg);
+    await expect(page.getByTestId('cover-msg')).toContainText(words);
+    await expect(page.getByTestId('cover-add')).toBeEnabled();
+    expect(seen[0]?.['x-flynn-expect']).toBe('picture');
+    expect(sent).toHaveLength(0);
+    await expect(page.getByTestId('hero')).toHaveAccessibleName('Open front.png larger');
+  });
+}
+
+/** Hold the next upload until the returned function is called. */
+async function holdUpload(page: Page) {
+  let release!: () => void;
+  const gate = new Promise<void>((done) => (release = done));
+  await page.route('**/api/v1/upload', async (r) => {
+    await gate;
+    await r.fallback();
+  });
+  return release;
+}
+
+test('the article changed while the picture was sent: nothing is saved', async ({ page }) => {
+  const { d } = await open(page);
+  const release = await holdUpload(page);
+  const pinned: (string | undefined)[] = [];
+  // the server's answer to a plan pinned to an older version
+  await page.route('**/api/v1/command', (r) => {
+    const env = r.request().postDataJSON() as { ops?: Op[] };
+    pinned.push(env.ops?.find((o) => o.op === 'update')?.expected_version);
+    return r.fulfill({ status: 409, json: { error: 'conflict' } });
+  });
+  await page.getByTestId('change-picture').click();
+  const asked = page.waitForRequest('**/api/v1/upload');
+  await page.getByTestId('cover-input').setInputFiles(jpeg);
+  await asked;
+  d.article.current = 4;
+  d.v = 'v:4';
+  release();
+  await expect(page.getByTestId('cover-msg')).toContainText('The page changed meanwhile');
+  expect(pinned).toEqual(['v:3']);
+  expect(d.article.cover).toBeNull();
+});
+
+test('going to another article mid-upload leaves the picture with the first', async ({ page }) => {
+  const { d, sent } = await open(page);
+  const other = { ...article(), id: 'CDX-2', v: 'v:9', title: 'Synthetic scope' };
+  await page.route('**/api/v1/items/CDX-2', (r) => r.fulfill({ json: other }));
+  const release = await holdUpload(page);
+  await page.getByTestId('change-picture').click();
+  const asked = page.waitForRequest('**/api/v1/upload');
+  await page.getByTestId('cover-input').setInputFiles(jpeg);
+  await asked;
+  // what a Back, or a link from a notice, does while the sheet waits
+  await page.evaluate(() => {
+    history.pushState(null, '', '/i/CDX-2');
+    dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect(page.getByRole('heading', { level: 1, name: 'Synthetic scope' })).toBeVisible();
+  release();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject([
+    { op: 'attach', id: 'CDX-1', filename: 'new.jpg' },
+    { op: 'update', id: 'CDX-1', expected_version: 'v:3', set: { cover: 'new.jpg' } },
+  ]);
+  expect(d.article.cover).toBe('new.jpg');
 });

@@ -9,6 +9,9 @@
 //!   [`KEY_HEADER`] the idempotency key. They are headers, not a query, so a
 //!   file name never lands in an access log's URL, and a page on another site
 //!   cannot send them without a CORS preflight this API never answers.
+//! * [`EXPECT_HEADER`] is optional. `picture` asks for the file to be stored
+//!   only if its bytes start as a JPEG, PNG, GIF or WebP does (415
+//!   otherwise), whatever its name says.
 //! * The body is counted as it arrives and dropped at [`MAX_UPLOAD_BYTES`]
 //!   (413). `Content-Length` is only used to refuse early, never to allow or
 //!   to reserve memory. A body that stalls for [`UPLOAD_STALL`] is cut off.
@@ -44,6 +47,8 @@ pub const UPLOAD_STALL: Duration = Duration::from_secs(30);
 pub const NAME_HEADER: &str = "x-flynn-filename";
 /// The header with the idempotency key (8 to 128 visible characters).
 pub const KEY_HEADER: &str = "x-flynn-key";
+/// The header that says what the file must be; only `picture` is known.
+pub const EXPECT_HEADER: &str = "x-flynn-expect";
 /// The longest encoded name read: 255 characters of 4 bytes, each `%XX`.
 const MAX_NAME_HEADER: usize = 255 * 4 * 3;
 
@@ -85,6 +90,15 @@ fn bad(code: &str, message: impl Into<String>) -> Response {
         StatusCode::BAD_REQUEST,
         json!({"error": code, "message": message.into()}),
     )
+}
+
+/// The four picture types a page shows, by their first bytes.
+fn is_picture(b: &[u8]) -> bool {
+    b.starts_with(b"\x89PNG\r\n\x1a\n")
+        || b.starts_with(&[0xff, 0xd8, 0xff])
+        || b.starts_with(b"GIF87a")
+        || b.starts_with(b"GIF89a")
+        || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP".as_slice()))
 }
 
 fn too_large() -> Response {
@@ -169,6 +183,11 @@ async fn run(
             )
         })?;
     let name = sink.clean_name(&raw).map_err(|m| bad("bad_name", m))?;
+    let picture = match req.headers().get(EXPECT_HEADER) {
+        None => false,
+        Some(_) if one(req.headers(), EXPECT_HEADER) == Some("picture") => true,
+        Some(_) => return Err(bad("bad_expect", format!("{EXPECT_HEADER} is picture"))),
+    };
     // a length that is already too big is refused without reading it; a small
     // or missing one proves nothing, the bytes are counted below
     let said = one(req.headers(), header::CONTENT_LENGTH.as_str());
@@ -191,6 +210,13 @@ async fn run(
     let bytes = read_body(req.into_body(), MAX_UPLOAD_BYTES, UPLOAD_STALL).await?;
     if bytes.is_empty() {
         return Err(bad("empty", "the file is empty; nothing was stored"));
+    }
+    if picture && !is_picture(&bytes) {
+        return Err(reply(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            json!({"error": "not_a_picture",
+                   "message": "not a JPEG, PNG, GIF or WebP picture; nothing was stored"}),
+        ));
     }
     // The writer comes from the session alone (M5, FT-254): nothing in the
     // request can name one.

@@ -44,8 +44,11 @@ export function pick(file: File): Picked {
 /** The browser could not read the file (a folder, or it was moved). */
 class Unreadable extends Error {}
 
-/** Send the bytes. XMLHttpRequest, because fetch cannot say how much was sent. */
-export async function send(p: Picked): Promise<Stored> {
+/**
+ * Send the bytes. XMLHttpRequest, because fetch cannot say how much was sent.
+ * With `expect`, the server stores the file only if its bytes are of that sort.
+ */
+export async function send(p: Picked, expect?: 'picture'): Promise<Stored> {
   const bytes = await p.file.arrayBuffer().catch(() => {
     throw new Unreadable();
   });
@@ -58,6 +61,7 @@ export async function send(p: Picked): Promise<Stored> {
     // half of a surrogate pair cannot be encoded: it becomes _
     x.setRequestHeader('X-Flynn-Filename', encodeURIComponent(p.file.name.replace(/[\uD800-\uDFFF]/gu, '_')));
     x.setRequestHeader('X-Flynn-Key', p.key);
+    if (expect) x.setRequestHeader('X-Flynn-Expect', expect);
     x.upload.onprogress = (e) => {
       if (e.lengthComputable && e.total > 0) p.percent = Math.round((e.loaded / e.total) * 100);
     };
@@ -81,6 +85,8 @@ export function uploadText(e: unknown): string {
       return 'You are signed out.';
     case 'too_large':
       return `It is over ${MAX_FILE_MB} MB, the most a file can be.`;
+    case 'not_a_picture':
+      return 'It is not a JPEG, PNG, GIF or WebP picture.';
     case 'store_full':
       return 'The file store is full.';
     case 'bad_name':

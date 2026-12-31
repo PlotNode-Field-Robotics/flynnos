@@ -6,7 +6,7 @@
   import Picture from './Picture.svelte';
   import Sheet from './Sheet.svelte';
   import { applyOnce, explain } from './bulk';
-  import type { Pic } from './codex';
+  import { isPicture, type Pic } from './codex';
   import type { ArticleFile } from './item';
   import { photoName } from './photo';
   import { isConflict } from './ticketEdit';
@@ -44,6 +44,12 @@
     open = false;
   }
 
+  /** The article a change is for. Taken before any wait: the props follow the page. */
+  interface Target {
+    id: string;
+    version: string;
+  }
+
   async function write(ops: Record<string, unknown>[], reason: string) {
     busy = 'Saving…';
     try {
@@ -56,7 +62,7 @@
     onchanged?.();
   }
 
-  const set = (change: Record<string, unknown>) => ({ op: 'update', id, expected_version: version, ...change });
+  const set = (change: Record<string, unknown>, to: Target = { id, version }) => ({ op: 'update', id: to.id, expected_version: to.version, ...change });
 
   function choose(name: string) {
     failed = '';
@@ -81,6 +87,14 @@
 
   async function add(file: File) {
     failed = '';
+    // the page may go to another article while the bytes are sent: the
+    // picture stays with the one it was chosen for
+    const to: Target = { id, version };
+    // `accept` is only a hint to the file chooser
+    if (!isPicture({ mime: file.type })) {
+      failed = 'Not added: it is not a JPEG, PNG, GIF or WebP picture.';
+      return;
+    }
     const picked = pick(new File([file], freeName(file), { type: file.type }));
     if (picked.error) {
       failed = `Not added: ${picked.error}`;
@@ -89,14 +103,14 @@
     busy = 'Sending the picture…';
     let stored;
     try {
-      stored = await send(picked);
+      stored = await send(picked, 'picture');
     } catch (e) {
       failed = `Not added: ${uploadText(e)}`;
       busy = '';
       return;
     }
     await write(
-      [{ op: 'attach', id, blob: stored.blob, filename: stored.filename }, set({ set: { cover: stored.filename } })],
+      [{ op: 'attach', id: to.id, blob: stored.blob, filename: stored.filename }, set({ set: { cover: stored.filename } }, to)],
       'Flynn added a cover picture in the Portal',
     );
   }
