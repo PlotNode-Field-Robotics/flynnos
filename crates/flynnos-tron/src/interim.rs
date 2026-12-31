@@ -293,6 +293,9 @@ fn nothing_committed(planned: &Planned, comments: usize, t: i64) -> ApplyOk {
     }
 }
 
+/// Each comment a relayed round is written as, with what the receipt keeps.
+type RelayRows = Vec<((u64, String), Relayed)>;
+
 #[derive(Default)]
 pub(crate) struct Interim {
     plans: BTreeMap<u64, PlanRec>,
@@ -2179,12 +2182,7 @@ where
 
     /// One `relay_answer` or `ask_round` at `path`: the comments it is written
     /// as, and what the receipt keeps of each.
-    fn relay_op(
-        &self,
-        who: &Principal,
-        o: &Value,
-        path: &str,
-    ) -> Result<Vec<((u64, String), Relayed)>, Vec<Problem>> {
+    fn relay_op(&self, who: &Principal, o: &Value, path: &str) -> Result<RelayRows, Vec<Problem>> {
         let ask = o.get("op").and_then(Value::as_str) == Some(said::ASK_OP);
         let list = if ask {
             vec![said::ask(who, o, path)?]
