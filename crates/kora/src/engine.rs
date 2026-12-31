@@ -642,6 +642,15 @@ impl Engine {
             .any(|w| w.device == device && w.active(now_ms) && w.explains(SILENCE_PLAYBOOK, &e))
     }
 
+    /// Could this device be the FlynnOS server (ARCADE)? Not if its fresh
+    /// unit list lacks `flynnosd`. With no list it cannot be ruled out.
+    pub(crate) fn may_be_server(&self, device: &str, now_ms: i64) -> bool {
+        match self.units_of(device, now_ms) {
+            Units::Known(units) => units.contains(crate::phone::WAKING_UNITS[0]),
+            _ => true,
+        }
+    }
+
     /// What Kora knows about a device's units.
     fn units_of(&self, device: &str, now_ms: i64) -> Units {
         self.units.units(device, now_ms)
@@ -1248,6 +1257,7 @@ impl Engine {
                 reopens: 0,
                 returned_ms: Vec::new(),
                 unheard: Default::default(),
+                units: Default::default(),
             });
         if reopened {
             // it starts again with the weight of this occurrence, not the
@@ -1283,6 +1293,9 @@ impl Engine {
             }
         }
         rec.events = events;
+        if let Some(unit) = &e.unit {
+            rec.units.insert(e.fingerprint.clone(), unit.clone());
+        }
         let was_closed = rec.closed_ms.take().is_some();
         // one closed by something else while the grouper still held it is
         // back too
@@ -1661,6 +1674,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         self.cross.entry(class.to_string()).or_default().open = Some(id.clone());
         // the per-device incidents of this class join it
@@ -1759,6 +1773,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         let mut evidence = vec![format!(
             "last heartbeat {quiet_s}s ago, every {}s expected",
@@ -1832,6 +1847,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());
@@ -1955,6 +1971,7 @@ impl Engine {
             reopens: 0,
             returned_ms: Vec::new(),
             unheard: Default::default(),
+            units: Default::default(),
         };
         self.incidents.insert(id.clone(), rec);
         self.dirty.insert(id.clone());

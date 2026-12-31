@@ -3,9 +3,17 @@
 //!
 //! **Only an allow-list is ever sent** ([`Class`]): an always-on device that
 //! went quiet, storage hardware trouble, a service the map expects that is
-//! not running, a disk that is nearly full, and one notice for a problem on
-//! several devices. Updates and restarts go into one short digest a day.
-//! Everything else stays in FlynnOS.
+//! not running, a disk that is nearly full, one notice for a problem on
+//! several devices, and anything else Kora rates urgent (the old alert event
+//! is off while this is on, so nothing urgent may be left without a way).
+//! Updates and restarts go into one short digest a day. Everything else stays
+//! in FlynnOS.
+//!
+//! **At night** (Flynn's rule, 2026-12-30) only a silent device, a disk
+//! fault, a problem on several devices and a FlynnOS service failing
+//! ([`WAKING_UNITS`]) wake him. Kora runs inside `flynnosd`: while
+//! that is down she sends nothing. A dead FlynnOS is reported by the Home
+//! Assistant watcher (`flynnos_down_notice`), outside this program.
 //!
 //! **Before a notice goes:**
 //! * it has been open on every look for [`HOLD_MS`] (hardware trouble goes
@@ -31,7 +39,7 @@ use serde_json::{Value, json};
 
 use crate::model::{IncidentKind, IncidentRecord};
 use crate::{Kora, Level, files, jobs, lock, windows};
-use kora_core::wire::Urgency;
+use kora_core::wire::{IncidentEvent, Urgency};
 
 /// How long a problem must have been there, on every look.
 pub const HOLD_MS: i64 = 10 * 60 * 1000;
@@ -67,6 +75,30 @@ const DISK: &[&str] = &[
     "fs_readonly",
     "usb_drive_dropped",
 ];
+/// The closed list of units whose failing wakes (Flynn's rule: a FlynnOS
+/// service down on ARCADE): the FlynnOS service, and the two in front of it
+/// without which the Portal cannot be reached (Caddy and the resolver). A
+/// restart loop, or an expected one that is not running, wakes; a single
+/// failure it came back from does not. The other FlynnOS units do not wake.
+pub const WAKING_UNITS: [&str; 3] = [
+    "flynnosd.service",
+    "caddy.service",
+    "flynnos-resolver.service",
+];
+/// A loop whose lines repeated, and then stopped for this long, has
+/// recovered and no longer wakes.
+const LOOP_QUIET_MS: i64 = 5 * 60 * 1000;
+/// What systemd's and the Tentacle's restart-loop lines say (the shapes of
+/// the `restart_loop` playbook).
+const LOOP_WORDS: [&str; 4] = [
+    "restart loop",
+    "restart counter is at",
+    "too quickly",
+    "start-limit-hit",
+];
+/// The loop lines after which systemd starts it no more: it stays down, and
+/// quiet is not recovery.
+const GAVE_UP_WORDS: [&str; 2] = ["too quickly", "start-limit-hit"];
 /// Playbooks of the daily digest, with the words for each.
 const DIGEST: &[(&str, &str)] = &[
     ("security_updates_waiting", "security updates waiting"),
@@ -88,6 +120,46 @@ pub trait PhoneSink {
     }
 }
 
+/// Is this line about one of [`WAKING_UNITS`]? By the line's unit, not its
+/// words: the Tentacle's own loop line does not name the unit.
+fn of_waking_unit(r: &IncidentRecord, e: &IncidentEvent) -> bool {
+    r.units
+        .get(&e.fingerprint)
+        .is_some_and(|u| WAKING_UNITS.contains(&u.as_str()))
+}
+
+fn says(e: &IncidentEvent, words: &[&str]) -> bool {
+    let m = e.message.to_ascii_lowercase();
+    words.iter().any(|w| m.contains(w))
+}
+
+/// A waking unit that the map expects is not running.
+fn waking_down(r: &IncidentRecord) -> bool {
+    r.playbooks.iter().any(|p| p == kora_core::expect::PLAYBOOK)
+        && r.events.iter().any(|e| of_waking_unit(r, e))
+}
+
+/// A waking unit is in a restart loop.
+fn waking_loop(r: &IncidentRecord) -> bool {
+    r.playbooks.iter().any(|p| p == "restart_loop")
+        && r.events
+            .iter()
+            .any(|e| of_waking_unit(r, e) && says(e, &LOOP_WORDS))
+}
+
+/// Has the loop stopped? Only where its lines repeated and then went quiet.
+/// One line alone (the Tentacle's poll says a loop once) tells nothing, and a
+/// unit systemd gave up on is down however quiet it is.
+fn loop_recovered(r: &IncidentRecord, now_ms: i64) -> bool {
+    let lines = || r.events.iter().filter(|e| of_waking_unit(r, e));
+    !lines().any(|e| says(e, &GAVE_UP_WORDS))
+        && lines().map(|e| e.count).sum::<u64>() >= 2
+        && lines()
+            .map(|e| e.last_ms)
+            .max()
+            .is_some_and(|t| now_ms.saturating_sub(t) > LOOP_QUIET_MS)
+}
+
 /// The kinds of problem that may reach the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,18 +169,26 @@ pub enum Class {
     Service,
     Full,
     Several,
+    /// One of [`WAKING_UNITS`] is in a restart loop or not running. A dead
+    /// `flynnosd` is reported from outside.
+    Core,
+    /// Urgent, and none of the above.
+    Urgent,
 }
 
 impl Class {
     /// Worth waking somebody.
     fn wakes(self) -> bool {
-        matches!(self, Class::Silent | Class::Disk | Class::Several)
+        matches!(
+            self,
+            Class::Silent | Class::Disk | Class::Several | Class::Core
+        )
     }
 
     /// Does the incident closing mean the problem is over? A hardware
     /// fault's incident closes when its lines stop, which proves nothing.
     fn can_clear(self) -> bool {
-        self != Class::Disk
+        !matches!(self, Class::Disk | Class::Urgent)
     }
 
     fn title(self, who: &str) -> String {
@@ -118,6 +198,8 @@ impl Class {
             Class::Service => format!("{who}: a service is down"),
             Class::Full => format!("{who}: a disk is nearly full"),
             Class::Several => format!("{who}: the same problem"),
+            Class::Urgent => format!("{who}: urgent problem"),
+            Class::Core => format!("{who}: FlynnOS may be out of reach"),
         }
     }
 
@@ -130,11 +212,17 @@ impl Class {
             Class::Service => "Something that should be running is not. Open Kora to see what.",
             Class::Full => "Free some space or add a disk.",
             Class::Several => "Check the router and internet first, then open Kora.",
+            Class::Urgent => "Kora rates a problem urgent. Open FlynnOS to see what it is.",
+            Class::Core => {
+                "A service FlynnOS needs is down or keeps restarting. Check it on this device."
+            }
         }
     }
 
     /// Which class an incident is, if it may reach the phone at all.
-    fn of(r: &IncidentRecord, sleepy: &[String]) -> Option<Class> {
+    /// `server`: the incident's device may be ARCADE, where [`WAKING_UNITS`]
+    /// wake.
+    fn of(r: &IncidentRecord, sleepy: &[String], server: bool) -> Option<Class> {
         let has = |p: &str| r.playbooks.iter().any(|x| x == p);
         match r.kind {
             IncidentKind::Silence => {
@@ -144,10 +232,14 @@ impl Class {
             IncidentKind::Events => {
                 if DISK.iter().any(|p| has(p)) {
                     Some(Class::Disk)
+                } else if server && (waking_loop(r) || waking_down(r)) {
+                    Some(Class::Core)
                 } else if has(kora_core::expect::PLAYBOOK) {
                     Some(Class::Service)
                 } else if has("disk_full") {
                     Some(Class::Full)
+                } else if r.urgency == Urgency::Urgent {
+                    Some(Class::Urgent)
                 } else {
                     None
                 }
@@ -163,6 +255,8 @@ struct Fact {
     key: String,
     incident: String,
     class: Class,
+    /// Told without [`HOLD_MS`]: the incident itself already waited.
+    at_once: bool,
     /// Device names, from their records.
     who: String,
     devices: Vec<String>,
@@ -308,6 +402,7 @@ fn plan(
     for f in ordered {
         let hard = f.class == Class::Disk;
         let held_long_enough = hard
+            || f.at_once
             || st
                 .seen
                 .get(&f.key)
@@ -434,7 +529,7 @@ fn not_confirmed(st: &mut State, now_ms: i64) {
 impl Kora {
     /// The problems the phone may be told about, the digest's lines, and the
     /// fingerprints of every open incident.
-    fn phone_facts(&self) -> (Vec<Fact>, Vec<String>, BTreeSet<String>) {
+    fn phone_facts(&self, now_ms: i64) -> (Vec<Fact>, Vec<String>, BTreeSet<String>) {
         let name = |d: &str| {
             let n = self
                 .directory
@@ -483,9 +578,14 @@ impl Kora {
             if !lasting {
                 continue;
             }
-            let Some(class) = Class::of(r, &self.cfg.sleepy_devices) else {
+            let server = r.devices.iter().any(|d| g.real.may_be_server(d, now_ms));
+            let Some(class) = Class::of(r, &self.cfg.sleepy_devices, server) else {
                 continue;
             };
+            let down = class == Class::Core && waking_down(r);
+            if class == Class::Core && !down && loop_recovered(r, now_ms) {
+                continue;
+            }
             let who = if class == Class::Several {
                 format!("{} devices", r.devices.len())
             } else {
@@ -501,6 +601,8 @@ impl Kora {
                     key: r.fingerprint.clone(),
                     incident: r.id.clone(),
                     class,
+                    // down for ten minutes before its incident opened
+                    at_once: down,
                     who,
                     devices: r.devices.clone(),
                 },
@@ -546,7 +648,7 @@ impl Kora {
         let Some(service) = self.cfg.phone_service.as_deref().filter(|_| self.cfg.phone) else {
             return;
         };
-        let (facts, digest, alive) = self.phone_facts();
+        let (facts, digest, alive) = self.phone_facts(now_ms);
         let busy = self.worked_on(now_ms);
         let offset = self.home_offset.get().map_or(0, |f| f(now_ms));
         let day = (self.day)(now_ms);
@@ -656,6 +758,7 @@ mod tests {
             key: key.into(),
             incident: format!("inc-{key}"),
             class,
+            at_once: false,
             who: "box".into(),
             devices: vec!["DV-1".into()],
         }
