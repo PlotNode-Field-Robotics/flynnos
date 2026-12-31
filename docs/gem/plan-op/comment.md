@@ -2,7 +2,7 @@
 id: comment
 kind: plan-op
 summary: Add a note to an item; it is never locked and changes nothing else
-spec_hash: 015f366572f38fb5
+spec_hash: 2ecea0ba7597cb76
 ---
 
 # comment
