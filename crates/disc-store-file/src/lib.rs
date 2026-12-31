@@ -83,11 +83,12 @@
 
 #![forbid(unsafe_code)]
 
-use disc::Store;
+use disc::{PayloadSource, Store};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 const MAGIC: [u8; 8] = *b"DISCSEG1";
@@ -207,13 +208,55 @@ pub enum Recovery {
     TruncateTornTail,
 }
 
+#[derive(Debug, Default)]
+struct Index {
+    /// `(byte offset, length)` of every record's bytes in the file.
+    spans: Vec<(u64, u32)>,
+    /// How many of them are known to be synced.
+    durable: usize,
+}
+
+/// Reads records by position (`pread`), so it moves no cursor and any number
+/// of readers can run beside the writer. It keeps the file open, not its path.
+#[cfg(unix)]
+struct Reader {
+    file: File,
+    index: Arc<RwLock<Index>>,
+}
+
+#[cfg(unix)]
+impl PayloadSource for Reader {
+    fn record_bytes(&self, seq: u64) -> Option<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let i = usize::try_from(seq).ok()?;
+        let (offset, len) = *read_index(&self.index).spans.get(i)?;
+        // the length was inside the file when it was indexed
+        let mut buf = vec![0u8; len as usize];
+        self.file.read_exact_at(&mut buf, offset).ok()?;
+        Some(buf)
+    }
+
+    fn durable_len(&self) -> u64 {
+        read_index(&self.index).durable as u64
+    }
+}
+
+// A panic cannot leave the index half-changed, so a poisoned lock still reads.
+fn read_index(i: &RwLock<Index>) -> RwLockReadGuard<'_, Index> {
+    i.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_index(i: &RwLock<Index>) -> RwLockWriteGuard<'_, Index> {
+    i.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// An append-only segment file (format in the crate docs).
 #[derive(Debug)]
 pub struct FileStore {
     file: File,
     policy: SyncPolicy,
-    /// `(byte offset, length)` of every record's bytes in the file.
-    index: Vec<(u64, u32)>,
+    /// Where every record lies, shared with the payload readers.
+    index: Arc<RwLock<Index>>,
     /// Length of the file: the end of the last whole frame.
     end: u64,
     poisoned: bool,
@@ -241,7 +284,7 @@ impl FileStore {
         let mut store = FileStore {
             file,
             policy,
-            index: Vec::new(),
+            index: Arc::default(),
             end: 0,
             poisoned: false,
             pending: 0,
@@ -258,6 +301,7 @@ impl FileStore {
             Ok(()) => {
                 // Whatever an earlier run left unsynced is made durable now.
                 store.file.sync_all()?;
+                store.mark_durable();
                 Ok(store)
             }
             Err(StoreError::TornTail {
@@ -277,6 +321,7 @@ impl FileStore {
                 } else {
                     store.file.sync_all()?;
                 }
+                store.mark_durable();
                 Ok(store)
             }
             Err(e) => Err(e),
@@ -295,7 +340,7 @@ impl FileStore {
         let mut store = FileStore {
             file,
             policy: SyncPolicy::Manual,
-            index: Vec::new(),
+            index: Arc::default(),
             end: 0,
             poisoned: true,
             pending: 0,
@@ -315,7 +360,7 @@ impl FileStore {
         let mut store = FileStore {
             file,
             policy: SyncPolicy::Manual,
-            index: Vec::new(),
+            index: Arc::default(),
             end: 0,
             poisoned: true,
             pending: 0,
@@ -352,6 +397,12 @@ impl FileStore {
         self.pending = 0;
         self.pending_since = None;
         Ok(())
+    }
+
+    /// Every indexed record is on stable storage (call right after a sync).
+    fn mark_durable(&self) {
+        let mut i = write_index(&self.index);
+        i.durable = i.spans.len();
     }
 
     /// Does the policy want a sync now, after one more batch was written?
@@ -402,7 +453,7 @@ impl FileStore {
                 file_len,
             });
         }
-        self.index.clear();
+        write_index(&self.index).spans.clear();
         self.end = 8;
         let mut pos = 8u64;
         while pos < file_len {
@@ -456,7 +507,9 @@ impl FileStore {
                 if stop > body.len() {
                     return Err(corrupt);
                 }
-                self.index.push((pos + FRAME_HEADER + start as u64, len));
+                write_index(&self.index)
+                    .spans
+                    .push((pos + FRAME_HEADER + start as u64, len));
                 at = stop;
             }
             if at != body.len() {
@@ -517,14 +570,22 @@ impl Store for FileStore {
             return Err(e.into());
         }
         let base = self.end + FRAME_HEADER;
-        self.index
+        write_index(&self.index)
+            .spans
             .extend(spans.into_iter().map(|(off, len)| (base + off, len)));
         self.end += frame.len() as u64;
+        // nothing pending: the sync above covered this frame
+        if self.pending == 0 {
+            self.mark_durable();
+        }
         Ok(())
     }
 
     fn read(&self, seq: u64) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(&(offset, len)) = usize::try_from(seq).ok().and_then(|i| self.index.get(i)) else {
+        let span = usize::try_from(seq)
+            .ok()
+            .and_then(|i| read_index(&self.index).spans.get(i).copied());
+        let Some((offset, len)) = span else {
             return Ok(None);
         };
         let mut f = &self.file;
@@ -535,7 +596,7 @@ impl Store for FileStore {
     }
 
     fn len(&self) -> Result<u64, StoreError> {
-        Ok(self.index.len() as u64)
+        Ok(read_index(&self.index).spans.len() as u64)
     }
 
     fn sync(&mut self) -> Result<(), StoreError> {
@@ -543,7 +604,18 @@ impl Store for FileStore {
             return Err(StoreError::Poisoned);
         }
         self.sync_now()?;
+        self.mark_durable();
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn payload_source(&self) -> Option<Arc<dyn PayloadSource>> {
+        // no handle to spare: the payloads stay in memory
+        let file = self.file.try_clone().ok()?;
+        Some(Arc::new(Reader {
+            file,
+            index: Arc::clone(&self.index),
+        }))
     }
 }
 
@@ -711,6 +783,9 @@ impl Crc32 {
         !self.0
     }
 }
+
+#[cfg(all(test, unix))]
+mod payload_tests;
 
 #[cfg(test)]
 mod tests;

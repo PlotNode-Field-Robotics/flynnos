@@ -1094,6 +1094,11 @@ where
                 view.bad[0]
             ));
         }
+        // the read model is built: the payloads can stay on disk (FT-1913)
+        let mut state = state;
+        if let Some(source) = store.payload_source() {
+            state.release_payloads(source);
+        }
         Ok(Shared {
             health: Arc::new(LedgerHealth::new(&state)),
             inner: Mutex::new(Inner {
@@ -2321,10 +2326,11 @@ where
             // is still a true prefix of it.
             g.poisoned = Some(why.clone());
             let _ = self.health.stopped.set(why.clone());
-            let stored = g.state.records()[..first_seq as usize].to_vec();
-            // these records replayed before; if they ever did not, an empty
-            // chain gives a checkpoint nothing to sign
-            g.state = disc::replay_owned(stored, &Sha256Digest).unwrap_or_default();
+            // the batch starts where a batch ended; if it ever did not, an
+            // empty chain gives a checkpoint nothing to sign
+            if !g.state.truncate_to_batch(first_seq as usize) {
+                g.state = State::default();
+            }
             return Err(match e {
                 OutOfStep | Diverged | Format(_) | Verify(_) => Failure::new(
                     "internal_error",
@@ -2359,6 +2365,9 @@ where
             });
         }
         g.stream_ver.extend(ver);
+        if let Some(source) = g.store.payload_source() {
+            g.state.release_payloads(source);
+        }
         self.health.note(&g.state);
         let head = g.state.head().map(|h| hex(&h.h)).unwrap_or_default();
         Ok(Committed {

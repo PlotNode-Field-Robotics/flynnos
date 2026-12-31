@@ -5,6 +5,7 @@
 //! first answer. The [`View`] is rebuilt by folding the events (TRAIL), and
 //! the store applies new events to it one batch at a time.
 
+use disc_sha256::Sha256Digest;
 use flynnos_links::{LinkBody, LinkIndex, LinkRecord, Ref, Removal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -503,8 +504,8 @@ impl DeviceActionState {
             return Ok(r);
         }
         let lost = Unreadable { no: self.no };
-        let r = ledger.record(self.seq).ok_or(lost)?;
-        match serde_json::from_slice::<Payload>(&r.payload) {
+        let bytes = ledger.payload(self.seq, &Sha256Digest).map_err(|_| lost)?;
+        match serde_json::from_slice::<Payload>(&bytes) {
             Ok(Payload {
                 ev: Event::DeviceAction { no, rec },
                 ..

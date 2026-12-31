@@ -11,7 +11,19 @@
 use crate::digest::Digest;
 use crate::header::FormatError;
 use crate::state::{State, VerifyError, replay_owned};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// Reads stored records back while the store is being written to, so a state
+/// need not keep their payloads in memory (FT-1913). Shared by many readers.
+/// Nothing it returns is trusted: [`State::payload`] checks every byte.
+pub trait PayloadSource: Send + Sync {
+    /// The canonical bytes of record `seq`, or `None` if they cannot be read.
+    fn record_bytes(&self, seq: u64) -> Option<Vec<u8>>;
+
+    /// Records `0..durable_len()` are synced to stable storage.
+    fn durable_len(&self) -> u64;
+}
 
 /// A byte store for the ledger's records, in `seq` order.
 pub trait Store {
@@ -42,6 +54,12 @@ pub trait Store {
 
     /// Make everything written so far durable.
     fn sync(&mut self) -> Result<(), Self::Error>;
+
+    /// A reader of this store's records, if it has one. Without it every
+    /// payload stays in memory.
+    fn payload_source(&self) -> Option<Arc<dyn PayloadSource>> {
+        None
+    }
 
     fn is_empty(&self) -> Result<bool, Self::Error> {
         Ok(self.len()? == 0)
