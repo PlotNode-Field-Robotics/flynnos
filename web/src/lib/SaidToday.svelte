@@ -2,7 +2,8 @@
   // "Said today" (FT-1913, design 5.4): what agents recorded the signed-in
   // person as saying, newest first, each with yes or wrong, and one tap for
   // all of them. An unanswered one stays until judged; a standing answer can
-  // only be marked wrong. Signed in is enough: no passkey prompt. A yes or a
+  // only be marked wrong. Long words are folded, and take no yes until opened.
+  // A tap sends the hash of what was shown, so changed text is not confirmed. Signed in is enough: no passkey prompt. A yes or a
   // wrong is one ordinary command; a try with no clear answer is sent again
   // with the same key, so it is written once. Nothing is shown that the server
   // did not send (RL-16). Text is always text.
@@ -24,6 +25,7 @@
     said_at: string;
     label: string;
     words: string;
+    hash: string;
     qs?: Question[];
   }
 
@@ -60,11 +62,12 @@
     }
   }
 
-  async function send(op: Op, comments: string[]) {
-    if (sending || comments.length === 0) return;
+  async function send(op: Op, rows: Row[]) {
+    if (sending || rows.length === 0) return;
     sending = true;
     problem = '';
-    const what = `${op} ${comments.join(' ')}`;
+    const ops = rows.map((r) => ({ op, to: r.comment, hash: r.hash }));
+    const what = JSON.stringify(ops);
     const key = keys.get(what) ?? `portal-said-${crypto.randomUUID()}`;
     keys.set(what, key);
     try {
@@ -72,7 +75,7 @@
         postJson('/command', {
           v: 1,
           mode: 'apply',
-          ops: comments.map((to) => ({ op, to })),
+          ops,
           idempotency_key: key,
         }),
       );
@@ -108,7 +111,13 @@
   const unanswered = (r: Row) => r.label === 'relayed' || r.label === 'relayed_form_yes';
   /** Only a row he answered himself takes no tap. */
   const judged = (r: Row) => r.label !== 'owner';
-  const open = $derived((data?.rows ?? []).filter(unanswered).map((r) => r.comment));
+  /** The rows opened with "Show all", by the hash of the text opened. */
+  let opened = $state<Record<string, boolean>>({});
+  const long = (words: string) => words.length > 280 || words.split('\n').length > 6;
+  /** Folded text has not been read: it takes no yes, alone or with the others. */
+  const folded = (r: Row) => long(r.words) && !opened[r.hash];
+  const preview = (words: string) => `${words.split('\n').slice(0, 6).join('\n').slice(0, 280)}…`;
+  const open = $derived((data?.rows ?? []).filter((r) => unanswered(r) && !folded(r)));
 
   /** "17:29", with the day too when it was not said today. */
   const when = (at: string, day: string) => (at.startsWith(day) ? at.slice(11) : at.slice(5).replace('T', ' '));
@@ -147,17 +156,20 @@
           {#each r.qs ?? [] as q (q.n)}
             <p class="q">{q.q} <strong>{q.choice}</strong> {#if advised(q)}<span class="dim">({advised(q)})</span>{/if}</p>
           {/each}
-          {#if r.words}<p class="words">“{r.words}”</p>{/if}
+          {#if r.words}<p class="words">“{folded(r) ? preview(r.words) : r.words}”</p>{/if}
+          {#if folded(r)}
+            <button class="btn" type="button" onclick={() => (opened[r.hash] = true)}>Show all</button>
+          {/if}
           {#if judged(r)}
             <div class="taps">
               {#if r.label === 'standing'}
                 <span class="dim">Covered by a standing yes</span>
               {:else}
-                <button class="btn" type="button" aria-pressed={r.label === 'owner_confirmed'} disabled={sending || r.label === 'owner_confirmed'} onclick={() => void send('confirm_said', [r.comment])}>
+                <button class="btn" type="button" aria-pressed={r.label === 'owner_confirmed'} disabled={sending || folded(r) || r.label === 'owner_confirmed'} onclick={() => void send('confirm_said', [r])}>
                   {r.label === 'owner_confirmed' ? 'Confirmed' : 'Yes, I said that'}
                 </button>
               {/if}
-              <button class="btn" class:btn-danger={r.label === 'disputed'} type="button" aria-pressed={r.label === 'disputed'} disabled={sending || r.label === 'disputed'} onclick={() => void send('dispute_said', [r.comment])}>
+              <button class="btn" class:btn-danger={r.label === 'disputed'} type="button" aria-pressed={r.label === 'disputed'} disabled={sending || r.label === 'disputed'} onclick={() => void send('dispute_said', [r])}>
                 {r.label === 'disputed' ? 'Marked wrong' : 'Wrong'}
               </button>
             </div>
@@ -217,6 +229,7 @@
 
   .words {
     color: var(--text-dim);
+    white-space: pre-wrap;
   }
 
   .problem {

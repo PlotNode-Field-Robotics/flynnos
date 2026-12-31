@@ -195,6 +195,60 @@ pub(crate) fn writes_records(v: &View, op: &Value) -> bool {
     }
 }
 
+/// What the Portal shows of one comment's answer, and the hash a tap is bound
+/// to.
+pub struct Shown {
+    /// His whole words: never cut, or a tap would cover words he did not see.
+    pub words: String,
+    /// The questions he answered: `n`, `q`, `rec`, `choice`, `followed`.
+    pub qs: Vec<Value>,
+    /// Of the words, the time he said them and the questions.
+    pub hash: String,
+}
+
+/// What is shown of a comment with the `said` entry `said`, the `ask` entry
+/// its questions are on and the body `body`. `None` when the words cannot be
+/// read.
+pub fn shown(said: &Value, ask: Option<&Value>, body: &str) -> Option<Shown> {
+    let words = match said["words"].as_str() {
+        Some(w) => w,
+        // a form's answer: he picked, and typed nothing
+        None if said["span"].is_null() => "",
+        None => {
+            let at = |i: usize| usize::try_from(said["span"][i].as_u64()?).ok();
+            body.get(at(0)?..at(1)?)?
+        }
+    };
+    let answers = said["answers"].as_array();
+    let qs: Vec<Value> = ask
+        .and_then(|a| a["qs"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let a = answers?.iter().find(|a| a["n"] == q["n"])?;
+            Some(json!({"n": q["n"], "q": q["q"], "rec": q["rec"],
+                "choice": a["choice"], "followed": a["followed"]}))
+        })
+        .collect();
+    let all = json!([words, said["said_at"], qs]).to_string();
+    Some(Shown {
+        words: words.to_owned(),
+        hash: flynnos_items::canon::sha256_hex(all.as_bytes()),
+        qs,
+    })
+}
+
+/// The hash of what is shown of comment `cm` as the ledger has it now.
+fn shown_hash(v: &View, cm: u64) -> Option<String> {
+    let (c, blob, at) = placed(v, cm)?;
+    let said = entry_at(blob, "said", at)?;
+    let ask = match said["to"].as_str() {
+        Some(to) => comment_no(to).and_then(|n| ask_entry(v, n)),
+        None => entry_at(blob, "ask", at).cloned(),
+    };
+    shown(said, ask.as_ref(), &c.body).map(|s| s.hash)
+}
+
 /// A `confirm_said` or `dispute_said` read: the comment's number and the
 /// label it gives. Only a person signed in on the Portal gets past this: an
 /// agent can never confirm or dispute the owner's words.
@@ -215,11 +269,14 @@ pub(crate) fn label_op(
     let bad = |at: &str, message: String| {
         Problem::new(format!("{path}/{at}"), "invalid_argument", message)
     };
-    if let Some(k) = op
-        .as_object()
-        .and_then(|o| o.keys().find(|k| !["op", "to"].contains(&k.as_str())))
-    {
-        return Err(bad(k, format!("unknown property {k}; {name} takes op, to")));
+    if let Some(k) = op.as_object().and_then(|o| {
+        o.keys()
+            .find(|k| !["op", "to", "hash"].contains(&k.as_str()))
+    }) {
+        return Err(bad(
+            k,
+            format!("unknown property {k}; {name} takes op, to, hash"),
+        ));
     }
     let cm = op
         .get("to")
@@ -232,6 +289,15 @@ pub(crate) fn label_op(
             })
         })
         .ok_or_else(|| bad("to", "to is a comment that keeps his words, as cm-7".into()))?;
+    // the Portal sends the hash of what it showed: a tap never covers other text
+    if let Some(hash) = op.get("hash")
+        && hash.as_str() != shown_hash(v, cm).as_deref()
+    {
+        return Err(bad(
+            "hash",
+            format!("cm-{cm} is not the text that was shown; look again"),
+        ));
+    }
     let label = if name == CONFIRM_OP {
         OWNER_CONFIRMED
     } else {

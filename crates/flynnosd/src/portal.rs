@@ -451,6 +451,13 @@ where
         {
             return refusal;
         }
+        if let Some(i) = crate::portal_said::unbound_yes(&ops) {
+            return CommandReply {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: json!({"error": "invalid_argument",
+                    "message": format!("ops/{i}: a yes says what was shown (hash); look again")}),
+            };
+        }
         match (env.mode, env.plan_id) {
             (Mode::Plan, _) => match tron.plan(&me, &ops, None) {
                 Ok(out) => plan_reply(&out),

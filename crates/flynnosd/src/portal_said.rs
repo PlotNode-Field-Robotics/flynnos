@@ -4,8 +4,9 @@
 //! One row per comment that keeps the person's words, newest first: every
 //! answer not yet judged, however old, and whatever was recorded or judged
 //! today (the home zone's day), a `standing` one included. A row has
-//! `comment`, `item`, `title`, `said_at`, `label`, `words`, and `qs` (`n`,
-//! `q`, `rec`, `choice`, `followed`) where the question was recorded. The
+//! `comment`, `item`, `title`, `said_at`, `label`, `words` (whole), `hash`
+//! (of what is shown; a yes sends it back), and `qs` (`n`, `q`, `rec`,
+//! `choice`, `followed`) where the question was recorded. The
 //! label is the one last given on the Portal, else the one it was recorded
 //! with. Comments on a voided item or on a hidden kind (people, RL-53) are
 //! left out. Read only: a yes or a wrong is written by `confirm_said` /
@@ -18,7 +19,7 @@ use flynnos_items::schema::Schema;
 use flynnos_items::store::ItemReader;
 use flynnos_platform::HomeZone;
 use flynnos_portal_api::SaidSource;
-use flynnos_tron::said::{MAX_WORDS_CHARS, ask_entry, owner_labels};
+use flynnos_tron::said::{ask_entry, owner_labels, shown};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,34 +77,12 @@ fn judged_today(v: &View, zone: &HomeZone, today: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// His words: the receipt's, or the `span` of a plain comment's body.
-fn words<'a>(said: &'a Value, body: &'a str) -> Option<&'a str> {
-    if let Some(w) = said["words"].as_str() {
-        return Some(w);
-    }
-    // a form's answer: he picked, and typed nothing
-    if said["span"].is_null() {
-        return Some("");
-    }
-    let at = |i: usize| usize::try_from(said["span"][i].as_u64()?).ok();
-    body.get(at(0)?..at(1)?)
-}
-
-fn questions(ask: &Value, said: &Value) -> Vec<Value> {
-    let none = Vec::new();
-    ask["qs"]
-        .as_array()
-        .unwrap_or(&none)
+/// The place in `ops` of a yes that does not say what was shown. The command
+/// route refuses it, so no tap covers text the page did not send.
+pub(crate) fn unbound_yes(ops: &Value) -> Option<usize> {
+    ops.as_array()?
         .iter()
-        .filter_map(|q| {
-            let a = said["answers"]
-                .as_array()?
-                .iter()
-                .find(|a| a["n"] == q["n"])?;
-            Some(json!({"n": q["n"], "q": q["q"], "rec": q["rec"],
-                "choice": a["choice"], "followed": a["followed"]}))
-        })
-        .collect()
+        .position(|o| o["op"] == "confirm_said" && !o["hash"].is_string())
 }
 
 fn title(v: &View, schema: &dyn Schema, id: u64) -> Option<String> {
@@ -165,8 +144,16 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
         if !(open || zone.date(c.meta.t) == today || judged.contains(&id)) {
             continue;
         }
-        if let Some(words) = words(said, &c.body) {
-            found.push((open, *c, at, said, label.to_owned(), words));
+        // an answer to a round asked earlier: the questions are on that ask
+        let ask = match said["to"].as_str() {
+            Some(to) => to
+                .strip_prefix("cm-")
+                .and_then(|n| n.parse().ok())
+                .and_then(|n| ask_entry(v, n)),
+            None => entry(v, c.meta.rc, "ask", at).cloned(),
+        };
+        if let Some(seen) = shown(said, ask.as_ref(), &c.body) {
+            found.push((open, *c, said, label.to_owned(), seen));
         }
     }
     let total = found.len();
@@ -177,7 +164,7 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
     found.sort_by_key(|f| std::cmp::Reverse(f.1.no));
     let rows: Vec<Value> = found
         .into_iter()
-        .map(|(_, c, at, said, label, words)| {
+        .map(|(_, c, said, label, seen)| {
             // a form or a standing yes may carry no clock time of his
             let said_at = said["said_at"].as_str().map_or_else(
                 || zone.format(c.meta.t).chars().take(16).collect(),
@@ -185,17 +172,9 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
             );
             let mut row = json!({"comment": format!("cm-{}", c.no), "item": display(c.item),
                 "title": title(v, schema, c.item), "said_at": said_at,
-                "label": label, "words": clip(words, MAX_WORDS_CHARS)});
-            // an answer to a round asked earlier: the questions are on that ask
-            let ask = match said["to"].as_str() {
-                Some(to) => to
-                    .strip_prefix("cm-")
-                    .and_then(|n| n.parse().ok())
-                    .and_then(|n| ask_entry(v, n)),
-                None => entry(v, c.meta.rc, "ask", at).cloned(),
-            };
-            if let Some(ask) = ask {
-                row["qs"] = questions(&ask, said).into();
+                "label": label, "words": seen.words, "hash": seen.hash});
+            if !seen.qs.is_empty() {
+                row["qs"] = seen.qs.into();
             }
             row
         })
@@ -279,7 +258,45 @@ mod tests {
     }
 
     fn yes(row: &Value) -> Value {
-        json!({"op": "confirm_said", "to": row["comment"]})
+        json!({"op": "confirm_said", "to": row["comment"], "hash": row["hash"]})
+    }
+
+    #[test]
+    fn long_words_are_sent_whole() {
+        let r = rig();
+        r.two_answers();
+        let id = r.read()["rows"][0]["item"].clone();
+        let words = format!("{}and wipe the old disk", "synthetic words ".repeat(40));
+        let body = format!("Flynn 2027-01-14 23:00: \"{words}\"");
+        assert!(r.apply(
+            &agent(),
+            json!([{"op": "comment", "id": id, "body": body}]),
+            "k-said-long-1"
+        ));
+        assert_eq!(r.read()["rows"][0]["words"], words.as_str());
+    }
+
+    #[test]
+    fn a_yes_to_other_text_than_the_ledgers_is_not_written() {
+        let r = rig();
+        r.two_answers();
+        let rows = r.read()["rows"].clone();
+        let head = r.head();
+        // the other row's hash stands for text this comment does not hold
+        let ops = json!([{"op": "confirm_said", "to": rows[0]["comment"],
+            "hash": rows[1]["hash"]}]);
+        assert!(!r.apply(&person(), ops, "k-said-swap-1"));
+        assert_eq!(r.head(), head);
+        assert_eq!(r.read()["rows"][0]["label"], "relayed");
+    }
+
+    #[test]
+    fn a_yes_without_the_hash_is_turned_away_at_the_door() {
+        let bare = json!([{"op": "dispute_said", "to": "cm-1"},
+            {"op": "confirm_said", "to": "cm-2"}]);
+        assert_eq!(unbound_yes(&bare), Some(1));
+        let bound = json!([{"op": "confirm_said", "to": "cm-2", "hash": "0a"}]);
+        assert_eq!(unbound_yes(&bound), None);
     }
 
     #[test]
