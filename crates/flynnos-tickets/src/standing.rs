@@ -112,6 +112,107 @@ fn done(l: &Value) -> bool {
     l.get("done").and_then(Value::as_bool) == Some(true)
 }
 
+/// A typo apart: one character added, dropped or changed, or two swapped,
+/// with every digit as it was.
+pub fn one_edit(a: &str, b: &str) -> bool {
+    let digits = |s: &str| s.chars().filter(|c| c.is_numeric()).collect::<String>();
+    if digits(a) != digits(b) {
+        return false;
+    }
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[head..], &b[head..]);
+    let tail = a.iter().rev().zip(b.iter().rev());
+    let tail = tail.take_while(|(x, y)| x == y).count();
+    match (&a[..a.len() - tail], &b[..b.len() - tail]) {
+        (x, y) if x.len() <= 1 && y.len() <= 1 => true,
+        ([p, q], [r, s]) => p == s && q == r,
+        _ => false,
+    }
+}
+
+/// Each write of the acceptance list, oldest first, with the line that was
+/// then `l`: found by its text, followed back through typo fixes.
+pub fn line_history<'a>(it: &'a ItemState, l: &Value) -> Vec<(&'a HistEntry, Option<&'a Value>)> {
+    fn text_of(v: &Value) -> Option<&str> {
+        v.get("text").and_then(Value::as_str)
+    }
+    let current = it.fields.get("acceptance").and_then(Value::as_array);
+    // another line's text is that line's, never an older spelling of this one
+    let taken = |t: &str| current.is_some_and(|c| c.iter().any(|x| text_of(x) == Some(t)));
+    let same = |x: &Value, k: &str| x.get(k) == l.get(k);
+    let settled = l.get("how").is_some() || l.get("check").is_some();
+    let mut name = text_of(l);
+    let mut out = Vec::new();
+    for h in it.history.iter().rev() {
+        let Some(list) = wrote(h)
+            .and_then(|f| f.get("acceptance"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let found = list.iter().find(|x| text_of(x) == name).or_else(|| {
+            list.iter().find(|x| {
+                settled
+                    && same(x, "how")
+                    && same(x, "check")
+                    && text_of(x)
+                        .zip(name)
+                        .is_some_and(|(a, b)| !taken(a) && one_edit(a, b))
+            })
+        });
+        if let Some(x) = found {
+            name = text_of(x);
+        }
+        out.push((h, found));
+    }
+    out.reverse();
+    out
+}
+
+/// The entries since the last reopen.
+fn since_reopen(it: &ItemState) -> &[HistEntry] {
+    let n = it
+        .history
+        .iter()
+        .rposition(|h| matches!(h.ev, Event::Reopened { .. }))
+        .map_or(0, |i| i + 1);
+    &it.history[n..]
+}
+
+/// Whether Flynn or FlynnOS wrote the `known` the item holds, since its last
+/// reopen.
+pub(crate) fn vouched_known(view: &View, it: &ItemState) -> bool {
+    since_reopen(it).iter().any(|h| {
+        by_of(view, h) != By::Agent
+            && wrote(h).and_then(|f| f.get("known")) == it.fields.get("known")
+    })
+}
+
+/// Two lines alike in everything but their text.
+pub(crate) fn same_but_text(a: &Value, b: &Value) -> bool {
+    let rest = |v: &Value| {
+        let mut v = v.as_object().cloned().unwrap_or_default();
+        v.remove("text");
+        v
+    };
+    rest(a) == rest(b)
+}
+
+/// The texts under which Flynn or FlynnOS wrote this line as it stands (all
+/// but its text), since the last reopen.
+pub(crate) fn vouched_texts<'a>(view: &View, it: &'a ItemState, l: &Value) -> Vec<&'a str> {
+    since_reopen(it)
+        .iter()
+        .filter(|h| by_of(view, h) != By::Agent)
+        .filter_map(|h| wrote(h)?.get("acceptance")?.as_array())
+        .flatten()
+        .filter(|x| same_but_text(x, l))
+        .filter_map(|x| x.get("text")?.as_str())
+        .collect()
+}
+
 /// Whether `session` of `agent` ever held a claim on the item.
 fn held(view: &View, id: u64, agent: &str, session: &str) -> bool {
     view.claims.values().any(|c| {
@@ -131,13 +232,7 @@ pub fn ticks(view: &View, it: &ItemState) -> Vec<Tick> {
         let mut ticked: Option<&HistEntry> = None;
         let mut settled: Option<String> = None;
         let mut was = false;
-        for h in &it.history {
-            let Some(list) = wrote(h).and_then(|f| f.get("acceptance")) else {
-                continue;
-            };
-            let now = list
-                .as_array()
-                .and_then(|a| a.iter().find(|x| x.get("text") == l.get("text")));
+        for (h, now) in line_history(it, l) {
             let is = now.is_some_and(done);
             if is && !was {
                 ticked = Some(h);

@@ -7316,7 +7316,7 @@ impl<'a> Sim<'a> {
             });
         if let Some((role, channel)) = writer {
             let flynn = role == "owner" || (role == "human" && channel == Some("web"));
-            if (flynn && !self.owner) || (role == "connector" && !reopened) {
+            if !reopened && ((flynn && !self.owner) || role == "connector") {
                 return None;
             }
         }
@@ -7607,6 +7607,17 @@ impl<'a> Sim<'a> {
         self.cur.get_mut(&id).unwrap().closed = None;
         self.effects.push(Effect::Reopen { id });
         let mut row = json!({"i": i, "op": "reopen", "at": path, "id": self.id_s(id)});
+        // a reopened "done" was wrong: `confirmed` goes with it, and only
+        // Flynn's own close sets it again
+        let unconfirmed = it
+            .as_ref()
+            .and_then(|it| it.fields.get("known"))
+            .filter(|k| k.get("how").and_then(Value::as_str) == Some("confirmed"))
+            .cloned()
+            .map(|mut k| {
+                k["how"] = json!("said");
+                k
+            });
         // back to the named status, else the open status it had before the
         // close, else the kind's own reopen status
         let target = status
@@ -7616,24 +7627,25 @@ impl<'a> Sim<'a> {
                 let (it, ks) = (it.as_ref()?, ks.as_ref()?);
                 self.schema.reopen_status(ks, &it.fields)
             });
+        let mut set = FieldMap::new();
         if let Some(it) = it
             && let Some(st) = target
             && it.fields.get("status").and_then(Value::as_str) != Some(st.as_str())
         {
             let from = it.fields.get("status").cloned();
-            self.cur
-                .get_mut(&id)
-                .unwrap()
-                .fields
-                .insert("status".into(), Value::String(st.clone()));
-            let mut set = FieldMap::new();
             set.insert("status".into(), Value::String(st.clone()));
+            row["status"] = json!({"from": from, "to": st});
+        }
+        if let Some(k) = unconfirmed {
+            set.insert("known".into(), k);
+        }
+        if !set.is_empty() {
+            self.cur.get_mut(&id).unwrap().fields.extend(set.clone());
             self.effects.push(Effect::Patch {
                 id,
                 set,
                 unset: Vec::new(),
             });
-            row["status"] = json!({"from": from, "to": st});
         }
         self.preview.push(row);
     }

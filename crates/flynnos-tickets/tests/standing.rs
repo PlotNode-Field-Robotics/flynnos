@@ -312,3 +312,127 @@ fn who_ticked_comes_from_history_not_from_the_word() {
     assert_eq!(ticks[0].standing.how, "said");
     assert_eq!((ticks[0].by, ticks[0].doer), (By::Agent, true));
 }
+
+impl T {
+    /// Whether TK-019 refuses these ops on `id`.
+    fn refused(&self, who: &Principal, id: u64, ops: &[Value]) -> bool {
+        let ops: Vec<Value> = ops
+            .iter()
+            .map(|op| {
+                let mut op = op.clone();
+                op["id"] = json!(flynnos_items::ids::display(id));
+                op["expected_version"] = json!(format!("v:{}", self.item(id).version));
+                op
+            })
+            .collect();
+        self.tron.plan(who, &json!(ops), None).is_err_and(|r| {
+            r.problems
+                .iter()
+                .any(|p| p.rule.as_deref() == Some("TK-019"))
+        })
+    }
+}
+
+#[test]
+fn regression_1913_a_reopen_takes_confirmed_away() {
+    let t = boot();
+    let a = t.task(&agent(), json!({}));
+    t.on(&t.owner(), a, json!({"op":"close"}));
+    assert_eq!(t.stored(a), Some(json!({"how":"confirmed"})));
+    t.on(&agent(), a, json!({"op":"reopen","reason":"it broke"}));
+    assert_eq!(t.stored(a), Some(json!({"how":"said"})));
+    t.on(&agent(), a, json!({"op":"close"}));
+    assert_eq!(t.stored(a), Some(json!({"how":"said"})));
+}
+
+#[test]
+fn regression_1913_an_agent_cannot_create_a_confirmed_line() {
+    let t = boot();
+    for fields in [
+        json!({"subject":"Cut over","acceptance":[{"text":"approved","done":true,"how":"confirmed"}]}),
+        json!({"subject":"Cut over","known":{"how":"confirmed"}}),
+    ] {
+        let ops = json!([{"op":"create","kind":"build","fields":fields}]);
+        let r = t.tron.plan(&agent(), &ops, None).expect_err("refused");
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.rule.as_deref() == Some("TK-019"))
+        );
+    }
+}
+
+#[test]
+fn regression_1913_what_flynnos_wrote_stands() {
+    let t = boot();
+    let line = json!({"text":"the pump is merged","done":true,"how":"seen","ref":"PR#1"});
+    let a = t.task(
+        &agent(),
+        json!({"acceptance":[{"text":"the pump is merged","done":false}]}),
+    );
+    t.on(
+        &flynnos(),
+        a,
+        json!({"op":"update","set":{"known":{"how":"ran","ref":"PR#1"},"acceptance":[line]}}),
+    );
+    let with = |k: &str, v: Value| {
+        let mut l = line.clone();
+        l[k] = v;
+        json!({"op":"update","set":{"acceptance":[l]}})
+    };
+    for op in [
+        json!({"op":"update","set":{"known":{"how":"said","ref":"PR#1"}}}),
+        json!({"op":"update","set":{"known":{"how":"ran","ref":"PR#999"}}}),
+        json!({"op":"update","unset":["known"]}),
+        json!({"op":"update","set":{"acceptance":[{"text":"something else","done":false}]}}),
+        with("ref", json!("PR#999")),
+        with("done", json!(false)),
+        with("how", json!("said")),
+        with("text", json!("the whole site is approved")),
+    ] {
+        assert!(t.refused(&agent(), a, std::slice::from_ref(&op)), "{op}");
+    }
+    // a typo in the text is only an edit, and the tick stays FlynnOS's
+    t.on(&agent(), a, with("text", json!("the pump is mergd")));
+    let it = t.item(a);
+    let ticks = t.tron.reader().read(|v, _| standing::ticks(v, &it));
+    assert_eq!(ticks[0].standing.how, "seen");
+    // one typo from what FlynnOS wrote, never a walk away from it
+    assert!(t.refused(&agent(), a, &[with("text", json!("the pump is merd"))]));
+}
+
+#[test]
+fn regression_1913_nothing_under_confirmed_changes() {
+    let t = boot();
+    let a = t.task(
+        &agent(),
+        json!({"acceptance":[{"text":"pump runs","done":false}]}),
+    );
+    let line = json!({"text":"pump runs","done":true,"how":"confirmed"});
+    t.on(
+        &t.owner(),
+        a,
+        json!({"op":"update","set":{"acceptance":[line]}}),
+    );
+    let typo = json!({"op":"update","set":{"acceptance":[{"text":"pump run","done":true,"how":"confirmed"}]}});
+    assert!(t.refused(&agent(), a, &[typo]));
+}
+
+#[test]
+fn regression_1913_a_reopen_and_retype_in_one_plan_is_refused() {
+    let t = boot();
+    let a = t.task(&agent(), json!({}));
+    t.on(&t.owner(), a, json!({"op":"close"}));
+    let ops = json!([
+        {"op":"reopen","id":flynnos_items::ids::display(a),
+         "expected_version":format!("v:{}", t.item(a).version),"reason":"it broke"},
+        {"op":"update","id":flynnos_items::ids::display(a),
+         "expected_version":format!("v:{}", t.item(a).version),"set":{"known":{"how":"confirmed"}}}
+    ]);
+    let r = t.tron.plan(&agent(), &ops, None).expect_err("refused");
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.rule.as_deref() == Some("TK-019"))
+    );
+}
