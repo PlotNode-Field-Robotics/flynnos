@@ -93,8 +93,8 @@ pub(crate) fn card(page: &Value, review: Option<&str>, by: &str) -> Value {
     let files: &[Value] = a["files"].as_array().map_or(&[], Vec::as_slice);
     // a forgotten file is no picture and no PDF any more
     let files: Vec<&Value> = files.iter().filter(|f| f["forgotten"].is_null()).collect();
-    // the main picture: the first picture attached, in the order the files
-    // were attached (the reader's fallback while there is no hero field)
+    // the main picture: the one `cover` names; without it (or when no such
+    // picture is attached) the first picture attached
     let key = |n: &str| n.trim().to_lowercase();
     let order: Vec<String> = page["attachments"]
         .as_array()
@@ -109,12 +109,16 @@ pub(crate) fn card(page: &Value, review: Option<&str>, by: &str) -> Value {
             .position(|n| *n == key(name))
             .unwrap_or(usize::MAX)
     };
+    let cover = a["cover"].as_str().map(key);
     let hero = files
         .iter()
         .copied()
         .filter(|f| is_picture(f))
         .filter(|f| f["blob"].as_str().and_then(hex_of).is_some())
-        .min_by_key(|f| rank(f["name"].as_str().unwrap_or("")))
+        .min_by_key(|f| {
+            let name = f["name"].as_str().unwrap_or("");
+            (cover.as_deref() != Some(key(name).as_str()), rank(name))
+        })
         .map(|f| {
             json!({
                 "hex": f["blob"].as_str().and_then(hex_of),
@@ -286,6 +290,33 @@ mod tests {
         // a claim keeps only what the page uses
         assert!(c["claims"][0].get("at").is_none());
         assert_eq!(c["claims"][1]["applies"]["model"], "X");
+    }
+
+    #[test]
+    fn the_chosen_cover_wins_and_a_missing_one_falls_back() {
+        let mut p = page();
+        p["article"]["cover"] = json!(" Front.PNG ");
+        assert_eq!(card(&p, None, "a")["hero"]["name"], "front.png");
+        // gone, or not a picture: the first picture attached
+        for name in ["gone.jpg", "manual.pdf"] {
+            p["article"]["cover"] = json!(name);
+            assert_eq!(card(&p, None, "a")["hero"]["name"], "back.jpg", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_forgotten_cover_falls_back_and_a_newer_version_is_followed() {
+        let mut p = page();
+        p["article"]["cover"] = json!("front.png");
+        // the server groups a name's versions: the row holds the newest
+        p["attachments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"filename": "front.png"}));
+        p["article"]["files"][1]["blob"] = json!(format!("blob:sha256:{}", "e".repeat(64)));
+        assert_eq!(card(&p, None, "a")["hero"]["hex"], "e".repeat(64));
+        p["article"]["files"][1]["forgotten"] = json!({"at": 1});
+        assert_eq!(card(&p, None, "a")["hero"]["name"], "back.jpg");
     }
 
     #[test]

@@ -583,7 +583,6 @@
   {/if}
   <div class="acts">
     {#if missing.length > 0}<p class="hint why" data-new-ticket-missing>Needs {missing.join(' and ')}.</p>{/if}
-    {#if pane}<button class="btn" type="button" onclick={cancel}>Cancel</button>{/if}
     <button class="btn btn-primary" type="submit" disabled={!ready}>{busy ? 'Creating' : 'Create'}</button>
   </div>
 </form>
