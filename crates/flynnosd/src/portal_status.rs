@@ -6,6 +6,11 @@
 //! title, body and health, who corrected it last if anyone did, and the
 //! records it is about.
 //!
+//! An update written with no body but a range (`from_m`, `to_m`) also gets
+//! `drawn`: the body worked out from the ledger for that range (FT-1913), the
+//! same one `get @status/SU-n/body` gives an agent. One with a typed body is
+//! sent as it always was.
+//!
 //! The same limits as the item page: a field the kind marks sensitive is not
 //! sent, every text is scrubbed of person ids, and a record it names is linked
 //! only when the Portal may show it (it exists, is not voided and is not a
@@ -18,6 +23,8 @@ use flynnos_items::model::{ItemState, View};
 use flynnos_items::plan::parse_id;
 use flynnos_items::schema::{Schema, is_sensitive};
 use flynnos_items::store::ItemReader;
+use flynnos_mcp::status_draw::{DrawCx, draw};
+use flynnos_platform::HomeZone;
 use flynnos_portal_api::{StatusQuery, StatusSource};
 use serde_json::{Value, json};
 
@@ -80,6 +87,36 @@ fn items_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) ->
         .collect()
 }
 
+/// Every text of `v`, with person ids hidden.
+fn scrub_all(v: &mut Value, hidden: &[String]) {
+    match v {
+        Value::String(s) => *s = scrub(s, hidden),
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub_all(x, hidden)),
+        Value::Object(o) => o.values_mut().for_each(|x| scrub_all(x, hidden)),
+        _ => {}
+    }
+}
+
+/// The body drawn for an update that was written with a range and no body.
+fn drawn_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) -> Option<Value> {
+    if it.fields.contains_key("body") {
+        return None;
+    }
+    let marker = |f: &str| it.fields.get(f).and_then(Value::as_u64);
+    let (from, to) = (marker("from_m")?, marker("to_m")?);
+    let zone = HomeZone::default();
+    let local = |t: i64| zone.format(t);
+    // a written update's range is in the past: nothing waits "now"
+    let wait = |_: u64| None;
+    let cx = DrawCx {
+        local: &local,
+        wait: &wait,
+    };
+    let mut out = draw(v, schema, from, to.min(v.last_seq), &cx);
+    scrub_all(&mut out, hidden);
+    Some(out)
+}
+
 fn row_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) -> Value {
     let spec = schema.kind(&it.kind);
     let text = |f: &str| {
@@ -92,7 +129,7 @@ fn row_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) -> V
         .get(&it.created.rc)
         .and_then(|j| j.blob.get("role"))
         .and_then(Value::as_str);
-    json!({
+    let mut row = json!({
         "id": display(it.id),
         "at_ms": it.created.t,
         "who": {"name": name(&it.created.agent), "role": role},
@@ -104,7 +141,14 @@ fn row_of(v: &View, schema: &dyn Schema, it: &ItemState, hidden: &[String]) -> V
             "by": name(&m.agent),
         })),
         "items": items_of(v, schema, it, hidden),
-    })
+    });
+    if let Some(j) = text("judgement") {
+        row["judgement"] = json!(j);
+    }
+    if let Some(d) = drawn_of(v, schema, it, hidden) {
+        row["drawn"] = d;
+    }
+    row
 }
 
 /// One page, newest first. `next` is the `before` of the next page, or null.
@@ -256,6 +300,28 @@ mod tests {
             (&json!("Pump fixed"), &json!(T))
         );
         assert_eq!(row["edited"], json!({"at_ms": T + DAY, "by": "helper-a"}));
+    }
+
+    #[test]
+    fn a_range_with_no_body_is_drawn_and_a_typed_body_is_left_alone() {
+        let mut r = rig();
+        r.write(json!([
+            {"op": "create", "kind": "task", "fields": {"subject": "Synthetic lamp, ask PE-1"}},
+            {"op": "create", "kind": "person", "fields": {"full_name": "Synthetic Person"}},
+        ]));
+        r.write(json!([{"op": "close", "id": "FT-1", "expected_version": "v:1"}]));
+        let to = r.tron.reader().read(|v, _| v.last_seq);
+        r.update(json!({"title": "Drawn", "from_m": 0, "to_m": to, "judgement": "Fine"}));
+        r.update(json!({"title": "Typed", "body": "Done.", "from_m": 0, "to_m": to}));
+        let p = r.page(10, None);
+        let (typed, drawn) = (&p["updates"][0], &p["updates"][1]);
+        assert!(typed.get("drawn").is_none() && typed.get("judgement").is_none());
+        assert_eq!(drawn["judgement"], "Fine");
+        assert!(drawn["body"].is_null());
+        let done = &drawn["drawn"]["sections"][0];
+        assert_eq!(done["key"], "done", "{drawn}");
+        assert_eq!(done["rows"][0]["id"], "FT-1");
+        assert_eq!(done["rows"][0]["title"], "Synthetic lamp, ask [hidden]");
     }
 
     /// The index the browser keeps holds every record; the Tickets list shows
