@@ -9,7 +9,7 @@ spec_hash: 9fdf4dff72bbc321
 
 Address: `/i/<id>`
 
-The item page shows one record at an address that never changes, so you can keep or share it. Open it by pressing any id in the Portal, from Search, Work, Home or the ticket list. You can read every kind of record here. You can change only tickets (`FT-n`): other records, such as assets, are read only, and Codex articles open in their own reader.
+The item page shows one record at an address that never changes, so you can keep or share it. Open it by pressing any id in the Portal, from Search, Work, Home or the ticket list. You can read every kind of record here. You can change tickets (`FT-n`) and assets (`AS-n`): an asset has Edit, photos and files, and links to tickets, articles, other assets and devices. Other records are read only. Codex articles open in their own reader, where Connected can link an asset to the article or unlink one.
 
 ## What you can do
 
