@@ -19,7 +19,9 @@ Besides the fields every ticket has, a build has three:
 | `acceptance` | A checklist of what must be true when it is done. Up to 30 entries, each `{"text":"...","done":false}` with text up to 200 characters. |
 | `prs` | The pull requests, as a list of up to 20 short texts such as a number or a link. |
 
-The shared fields are `subject`* (one line, at most 80 characters), `status`, `category`, `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. [task](../item-kind/task.md) explains each. Only `subject` is required.
+An entry may also carry `check` (how FlynnOS could tell: `merged`, `live`, `ci_green:<n>` or `kora_quiet:<kind>:<days>`, with `n` and `days` from 1 to 999), `due` (a date), `how` (`said`, `ran`, `seen` or `confirmed`) and `ref` (up to 200 characters). All four are optional.
+
+The shared fields are `subject`* (one line, at most 80 characters), `status`, `category`, `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. [task](../item-kind/task.md) explains each. Only `subject` is required.
 
 ## Example
 

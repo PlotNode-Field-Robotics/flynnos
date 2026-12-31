@@ -154,6 +154,15 @@ impl Schema for Registry {
             .map(|p| p.validate(kind, fields, path))
             .unwrap_or_default()
     }
+    fn waives(&self, kind: &KindSpec, field: &str, fields: &FieldMap) -> bool {
+        self.plugin_of(kind)
+            .is_some_and(|p| p.waives(kind, field, fields))
+    }
+    fn validate_set(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        self.plugin_of(kind)
+            .map(|p| p.validate_set(kind, fields, path))
+            .unwrap_or_default()
+    }
     fn text_key(&self, kind: &KindSpec, fields: &FieldMap) -> Option<String> {
         self.plugin_of(kind)?.text_key(kind, fields)
     }

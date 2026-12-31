@@ -110,7 +110,7 @@ fn scan(text: &str) -> Vec<(String, bool)> {
 /// The links the texts ask for, one per id named: `follows` for the status
 /// update after "Follows", `references` for the rest. The followed ones come
 /// first, the rest in the order written, so a cap keeps the sequence.
-pub(crate) fn links<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<(&'static str, String)> {
+pub fn links<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<(&'static str, String)> {
     let found: Vec<(String, bool)> = texts.into_iter().flat_map(scan).collect();
     let followed: BTreeSet<&String> = found.iter().filter(|f| f.1).map(|f| &f.0).collect();
     let mut seen = BTreeSet::new();

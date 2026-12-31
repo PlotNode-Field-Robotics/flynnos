@@ -19,7 +19,7 @@ Besides the fields every ticket has, a bug has three:
 | `repro` | The steps that make it happen |
 | `repo` | The code project it belongs to |
 
-All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. Only `subject` is required.
+All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Only `subject` is required.
 
 ## Example
 

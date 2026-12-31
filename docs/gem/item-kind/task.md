@@ -26,6 +26,7 @@ A task has only the fields every ticket has. Only `subject` is required.
 | `planned` | When you mean to do it. |
 | `due` | The hard deadline. Once it has passed, the task shows as overdue. |
 | `waiting_on` | What it waits for, up to 80 characters. Needed while the status is `waiting`. |
+| `known` | How the outcome is known: `{"how":"seen","ref":"..."}`. `how` is `said` (an agent says so), `ran` (FlynnOS ran a check), `seen` (somebody has seen it) or `confirmed` (Flynn says so). `ref` is optional, up to 200 characters. |
 
 ## Example
 

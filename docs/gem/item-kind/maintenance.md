@@ -18,7 +18,7 @@ Besides the fields every ticket has, a maintenance ticket has two:
 | `parts` | The parts it needs, as a list of up to 30 short texts of at most 200 characters each |
 | `cost` | What it cost, as `{"amount":"42.50","currency":"USD"}`. The amount is text with the decimals of the currency. |
 
-All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. Only `subject` is required.
+All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Only `subject` is required.
 
 The link to the asset is not a field. Add an `about` link to an `AS-n` asset when you create the ticket, or beside an update. FlynnOS refuses a new or changed maintenance ticket without one (rule `TK-003`). A ticket that is already closed is not checked.
 

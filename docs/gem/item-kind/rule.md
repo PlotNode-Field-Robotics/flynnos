@@ -30,6 +30,7 @@ A rule (`RL-n`) is one short standing statement that agents follow, such as "nev
 | `label` | Who stands behind the words: `owner`, `owner_confirmed` or `relayed` |
 | `retired_by` | The decision that retired it, up to 40 characters |
 | `import_key`, `import_hash` | Set by an importer |
+| `applies_to` | Where the rule applies: up to 10 entries of at most 80 characters. Each is `op:<op>`, `kind:<kind>`, `field:<name>` or `tag:<tag>`, or several joined by `+`, such as `op:close+kind:build`. All parts of an entry must match; any one entry is enough. |
 
 ## How a rule goes live
 

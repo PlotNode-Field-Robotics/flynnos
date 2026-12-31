@@ -11,14 +11,17 @@ An epic (`FT-n`) is a goal too big for one ticket. The tickets that make it up s
 
 ## Fields
 
-An epic has two fields of its own, besides the fields every ticket has:
+An epic has three fields of its own, besides the fields every ticket has:
 
 | Field | What goes in it |
 |---|---|
 | `goal` | What the epic is for, in a sentence. Up to 500 characters. |
+| `orders` | Orders for this push, meant for everyone working under the epic: up to 5 texts of at most 200 characters. |
 | `acceptance` | A checklist of what must be true when it is done. Up to 30 entries, each `{"text":"...","done":false}` with text up to 200 characters. |
 
-The shared fields are `subject`* (one line, at most 80 characters), `status`, `category`, `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due` and `waiting_on`. [task](../item-kind/task.md) explains each. Only `subject` is required.
+An entry may also carry `check` (how FlynnOS could tell: `merged`, `live`, `ci_green:<n>` or `kora_quiet:<kind>:<days>`, with `n` and `days` from 1 to 999), `due` (a date), `how` (`said`, `ran`, `seen` or `confirmed`) and `ref` (up to 200 characters). All four are optional.
+
+The shared fields are `subject`* (one line, at most 80 characters), `status`, `category`, `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. [task](../item-kind/task.md) explains each. Only `subject` is required.
 
 ## Putting tickets under an epic
 

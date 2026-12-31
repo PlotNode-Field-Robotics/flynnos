@@ -29,9 +29,10 @@
 //! ([`source::RecordRules`]). The plugin never writes.
 #![forbid(unsafe_code)]
 
+mod handoff;
 pub mod kinds;
 pub mod mark;
-mod mentions;
+pub mod mentions;
 pub mod ops;
 pub mod procedure;
 pub mod rules;
@@ -288,8 +289,15 @@ fn validate_procedure(fields: &FieldMap, path: &str) -> Vec<Problem> {
     out
 }
 
+/// Whether a status update names the whole range it covers, so its body may
+/// be left out.
+fn has_range(fields: &FieldMap) -> bool {
+    fields.contains_key("from_m") && fields.contains_key("to_m")
+}
+
 /// A status update's own checks, on whatever of its fields the map holds: a
-/// title of one line, and neither it nor the body blank.
+/// title of one line, neither it nor the body blank, and a range that does
+/// not run backwards.
 fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
     let mut out = Vec::new();
     for key in ["title", "body"] {
@@ -305,7 +313,92 @@ fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
             out.push(bad(format!("{path}/{key}"), "title is one line").fix("put the rest in body"));
         }
     }
+    let m = |k: &str| fields.get(k).and_then(Value::as_i64);
+    if let (Some(from), Some(to)) = (m("from_m"), m("to_m"))
+        && to < from
+    {
+        out.push(bad(
+            format!("{path}/to_m"),
+            "to_m must not be before from_m",
+        ));
+    }
     out
+}
+
+/// A path of a work order: an exact path, or a folder and everything under it
+/// (`dir/**`). No other pattern.
+fn order_path_ok(p: &str) -> bool {
+    let p = p.strip_suffix("/**").unwrap_or(p);
+    !p.trim().is_empty() && !p.contains(['*', '?', '[', ']', '{', '}', '\n', '\r'])
+}
+
+/// A handoff's own checks, on whatever of its fields the map holds: its paths,
+/// and a reason for every returned line that was not met.
+fn validate_handoff(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    let list = |k: &str| {
+        fields
+            .get(k)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    for (i, p) in list("paths").enumerate() {
+        if p.as_str().is_some_and(|p| !order_path_ok(p)) {
+            out.push(
+                bad(
+                    format!("{path}/paths/{i}"),
+                    "a path is an exact path or dir/**, with no other pattern",
+                )
+                .fix("src/lib.rs, or src/recall/**"),
+            );
+        }
+    }
+    for (i, line) in list("returned").enumerate() {
+        let why = line.get("why").and_then(Value::as_str);
+        if line.get("met") == Some(&Value::Bool(false)) && why.is_none_or(|w| w.trim().is_empty()) {
+            out.push(bad(
+                format!("{path}/returned/{i}/why"),
+                "why is required when met is false",
+            ));
+        }
+    }
+    out
+}
+
+/// What a `rule`'s `applies_to` entry may name.
+const TRIGGERS: [&str; 4] = ["op", "kind", "field", "tag"];
+
+/// One `applies_to` entry: `op:<op>`, `kind:<kind>`, `field:<name>` or
+/// `tag:<tag>`, or several joined by `+`.
+fn trigger_ok(entry: &str) -> bool {
+    entry.split('+').all(|part| {
+        part.split_once(':').is_some_and(|(what, name)| {
+            TRIGGERS.contains(&what)
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+        })
+    })
+}
+
+/// A rule's `applies_to`, when the map holds it.
+fn validate_applies_to(fields: &FieldMap, path: &str) -> Vec<Problem> {
+    let entries = fields.get("applies_to").and_then(Value::as_array);
+    entries
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, e)| e.as_str().is_some_and(|e| !trigger_ok(e)))
+        .map(|(i, _)| {
+            bad(
+                format!("{path}/applies_to/{i}"),
+                "an entry is op:, kind:, field: or tag: and a name, parts joined by +",
+            )
+            .fix("op:close+kind:build")
+        })
+        .collect()
 }
 
 /// A note's own checks, on whatever of its fields the map holds: a title of
@@ -504,7 +597,21 @@ impl Schema for RecordSchema {
         };
         f.iter().map(|s| (*s).to_owned()).collect()
     }
+    fn waives(&self, kind: &KindSpec, field: &str, fields: &FieldMap) -> bool {
+        kind.name == STATUS_UPDATE && field == "body" && has_range(fields)
+    }
     fn validate(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        let mut out = self.validate_set(kind, fields, path);
+        // an update that drops the range must not leave the item with neither
+        if kind.name == STATUS_UPDATE && !fields.contains_key("body") && !has_range(fields) {
+            out.push(bad(
+                format!("{path}/body"),
+                format!("body is required for kind {STATUS_UPDATE}"),
+            ));
+        }
+        out
+    }
+    fn validate_set(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
         if kind.name == PROCEDURE {
             return validate_procedure(fields, path);
         }
@@ -528,14 +635,18 @@ impl Schema for RecordSchema {
             .get(key)
             .and_then(Value::as_str)
             .is_some_and(|s| s.trim().is_empty());
+        let mut out = match kind.name.as_str() {
+            HANDOFF => validate_handoff(fields, path),
+            RULE => validate_applies_to(fields, path),
+            _ => Vec::new(),
+        };
         if blank {
-            vec![bad(
+            out.push(bad(
                 format!("{path}/{key}"),
                 format!("{key} must not be blank"),
-            )]
-        } else {
-            Vec::new()
+            ));
         }
+        out
     }
     /// Only kinds a person types by hand look for likely duplicates:
     /// checkpoints, instructions and imported text repeat on purpose, and a
@@ -578,10 +689,10 @@ impl Schema for RecordSchema {
     fn append_only(&self, kind: &str) -> bool {
         kinds::is_append_only(kind)
     }
-    /// A status update can be corrected later, but writing one touches
-    /// nothing else: `apply` takes the create with no plan.
+    /// A status update or a handoff can be corrected later, but writing one
+    /// touches nothing else: `apply` takes the create with no plan.
     fn stands_alone(&self, kind: &str) -> bool {
-        self.append_only(kind) || kind == STATUS_UPDATE || kind == MARK
+        self.append_only(kind) || kind == STATUS_UPDATE || kind == HANDOFF || kind == MARK
     }
     /// A quick note: `{"op":"capture","as":"note","body":"..."}` (FT-861).
     /// The default capture stays the tickets' idea.
