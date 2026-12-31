@@ -229,6 +229,13 @@ impl<'a> WaitCx<'a> {
         }
     }
 
+    /// Reads PERISCOPE's state now, so a caller can do it before it takes the
+    /// store lock. It is read once, up to
+    /// [`crate::brief::MAX_PERISCOPE_STATE`] bytes.
+    pub(crate) fn load(&self) {
+        let _ = self.periscope();
+    }
+
     fn periscope(&self) -> Option<&Periscope> {
         self.seen
             .get_or_init(|| {

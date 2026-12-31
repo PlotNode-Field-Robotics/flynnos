@@ -4,6 +4,7 @@
 use crate::common::{RecordingDoor, agent};
 use disc_store_file::MemStore;
 use flynnos_items::store::{CounterRng, ManualClock};
+use flynnos_mcp::status_draw::{DrawCx, draw};
 use flynnos_mcp::{Config, Core};
 use flynnos_platform::HomeZone;
 use flynnos_tron::{Tron, TronConfig};
@@ -14,15 +15,17 @@ use std::sync::Arc;
 struct World {
     core: Core<MemStore>,
     keys: Cell<u32>,
+    clock: Arc<ManualClock>,
 }
 
 fn world() -> World {
     let zone = HomeZone::default();
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let tron = Tron::boot(
         MemStore::new(),
         flynnos_mcp::default_plugins(&zone).expect("the plugins load"),
         TronConfig::default(),
-        Arc::new(ManualClock::new(1_800_000_000_000)),
+        clock.clone(),
         Arc::new(CounterRng::default()),
     )
     .expect("the kernel boots");
@@ -38,6 +41,7 @@ fn world() -> World {
     World {
         core,
         keys: Cell::new(0),
+        clock,
     }
 }
 
@@ -232,7 +236,7 @@ fn what_flynn_said_is_under_its_ticket() {
     let s = w.get("@status");
     assert_eq!(
         texts(row(&s, "decided", &id)),
-        "Flynn: \"use the steel post\"",
+        "Flynn (relayed): \"use the steel post\"",
         "{s}"
     );
 }
@@ -290,4 +294,102 @@ fn an_update_that_is_not_there_is_not_drawn() {
         assert!(err, "{r}");
         assert_eq!(r["error"]["code"], "not_found", "{r}");
     }
+}
+
+/// A PERISCOPE state in which PR 3 of a made-up repository is merged.
+fn merged_pr_three() -> Value {
+    json!({"periscope": 2,
+        "repos": [{"repo": "example/app", "team": "core", "main": "main"}],
+        "state": {"example/app": {"polled": 1_800_000_000_000i64}},
+        "events": [{"repo": "example/app", "team": "core", "at": 1_800_000_000_000i64,
+            "kind": "merged", "pr": 3, "title": "glue", "refs": []}],
+        "tracks": []})
+}
+
+#[test]
+fn regression_review_a_met_wait_is_not_drawn_as_waiting() {
+    let mut w = world();
+    let state = std::env::temp_dir().join(format!(
+        "flynnos-mcp-status-met-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&state, merged_pr_three().to_string()).unwrap();
+    w.core.brief_cfg.periscope_state = Some(state.clone());
+    let id = built(&w, "pump guard");
+    let key = w.key();
+    let held = w
+        .door()
+        .ok("claim", json!({"ids":[id], "idempotency_key": key}));
+    let key = w.key();
+    w.door().ok(
+        "release",
+        json!({"claim": held["data"]["claim"], "token": held["data"]["token"],
+            "disposition": "waiting", "wake": {"on":"merge","ref":"#3","then":"go on"},
+            "idempotency_key": key}),
+    );
+    let s = w.get("@status");
+    let line = texts(row(&s, "in_progress", &id));
+    let _ = std::fs::remove_file(&state);
+    assert!(line.contains("the wait on merge #3 is over"), "{s}");
+    assert!(!line.contains("waits on"), "{s}");
+}
+
+#[test]
+fn regression_review_a_lapsed_claim_holds_nothing_at_the_head() {
+    let w = world();
+    let id = built(&w, "pump guard");
+    let key = w.key();
+    w.door().ok(
+        "claim",
+        json!({"ids":[id], "ttl_s": 60, "idempotency_key": key}),
+    );
+    // a quiet night: no record after the claim
+    w.clock.advance(3_600_000);
+    let s = w.get("@status");
+    assert!(
+        texts(row(&s, "in_progress", &id)).contains("nobody holds it"),
+        "{s}"
+    );
+}
+
+#[test]
+fn regression_review_disputed_words_are_not_listed_as_decided() {
+    let w = world();
+    let id = w.make("task", json!({"subject": "fence post", "status": "todo"}));
+    let key = w.key();
+    w.door().ok(
+        "comment",
+        json!({"id": id, "body": "Flynn 2027-01-15 09:00: \"use the steel post\".",
+            "idempotency_key": key}),
+    );
+    // the label the owner's dispute leaves, set on a copy of the read model
+    let mut v = w.core.store.read(|v, _| v.clone());
+    let receipt = v
+        .journal
+        .values_mut()
+        .find(|j| j.blob.get("said").is_some())
+        .expect("his words were kept");
+    receipt.blob["said"][0]["label"] = json!("disputed");
+    let schema = w.core.store.reader().schema().clone();
+    let cx = DrawCx {
+        now: 1_800_000_000_000,
+        local: &|t| t.to_string(),
+        wait: &|_| None,
+    };
+    let s = draw(&v, &*schema, 0, v.last_seq, &cx);
+    assert!(row(&s, "decided", &id).is_null(), "{s}");
+}
+
+#[test]
+fn regression_review_an_asked_question_waits_on_flynn() {
+    let w = world();
+    let q = w.make(
+        "question",
+        json!({"subject": "which colour", "status": "asked"}),
+    );
+    let s = w.get("@status");
+    assert!(
+        texts(row(&s, "waiting_on_flynn", &q)).starts_with("an open question"),
+        "{s}"
+    );
 }
