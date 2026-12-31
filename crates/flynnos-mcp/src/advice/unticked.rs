@@ -37,8 +37,8 @@ fn closes_as_done(o: &Op, it: &ItemState) -> bool {
 
 /// The checklist as the plan leaves it: the last one an op writes, else the
 /// item's own.
-fn checklist<'a>(cx: &'a AdviceCx<'_>, id: u64, it: &'a ItemState) -> Option<&'a Vec<Value>> {
-    cx.planned
+fn checklist<'a>(planned: &'a [Op], id: u64, it: &'a ItemState) -> Option<&'a Vec<Value>> {
+    planned
         .iter()
         .filter(|o| o.items.contains(&id))
         .filter_map(|o| o.raw["set"]["acceptance"].as_array())
@@ -52,7 +52,8 @@ where
 {
     let mut rows = Vec::new();
     let mut done = Vec::new();
-    for o in cx.planned {
+    let planned = super::planned(core, cx);
+    for o in &planned {
         for id in &o.items {
             let Some(it) = cx.v.items.get(id) else {
                 continue;
@@ -68,7 +69,11 @@ where
                 continue;
             }
             done.push(*id);
-            for (i, line) in checklist(cx, *id, it).into_iter().flatten().enumerate() {
+            for (i, line) in checklist(&planned, *id, it)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 if line["done"] == Value::Bool(true) {
                     continue;
                 }

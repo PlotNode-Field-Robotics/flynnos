@@ -44,7 +44,7 @@ where
         })
         .collect();
     let (mut paths, mut devices) = (cx.scope.paths.clone(), cx.scope.devices.clone());
-    for o in cx.planned {
+    for o in super::planned(core, cx) {
         for at in [&o.raw, &o.raw["fields"], &o.raw["set"]] {
             paths.extend(words(&at["paths"]));
             devices.extend(words(&at["devices"]));
