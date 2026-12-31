@@ -3,6 +3,8 @@
 # repositories with synthetic files. Run from the repo root:
 #   bash scripts/tests/tentacle-version-guard-test.sh
 set -uo pipefail
+# a PR with the label sets this for the whole step; the cases here set it themselves
+unset NO_RELEASE
 S=$PWD/scripts/check-tentacle-version-bump.sh
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
