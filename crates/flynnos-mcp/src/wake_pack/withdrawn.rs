@@ -17,7 +17,8 @@ use super::PackCx;
 use super::since::{age, safety_rule, who_of};
 use crate::core::{Core, first_unseen, vtok};
 use flynnos_items::ids;
-use flynnos_items::model::{Event, HistEntry, ItemState};
+use flynnos_items::model::{Event, HistEntry, ItemState, id_of_ref};
+use flynnos_links::Ref;
 use flynnos_sextant::retract::{self, classify};
 use flynnos_sextant::{RClass, Retraction};
 use serde_json::{Map, Value, json};
@@ -80,7 +81,6 @@ fn linked(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
         let Some(target) = cx.v.items.get(id) else {
             continue;
         };
-        let name = ids::display(*id);
         for (ty, how) in LINKS {
             for (got, from) in cx.v.inbound.get(id).into_iter().flatten() {
                 if got != ty {
@@ -88,7 +88,13 @@ fn linked(cx: &PackCx<'_>, inside: &BTreeSet<u64>, lo: u64, rows: &mut Rows) {
                 }
                 let added = cx.v.items.get(from).and_then(|f| {
                     f.history.iter().rev().find(|h| match &h.ev {
-                        Event::LinkAdded { link } => link.ty == ty && link.to == name,
+                        // parsed, not compared as text: a record says `F-1`
+                        // where the id shows as `F-001`
+                        Event::LinkAdded { link } => {
+                            link.ty == ty
+                                && Ref::parse(&link.to).ok().and_then(|r| id_of_ref(&r))
+                                    == Some(*id)
+                        }
                         Event::Created { links, .. } => {
                             links.iter().any(|l| l.ty == ty && l.to == *id)
                         }
