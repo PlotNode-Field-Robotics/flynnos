@@ -1,6 +1,6 @@
 # Orient: reference
 
-Rests on: wake-1 (CLAUDE.md), F-060.1, F-060.2, F-060.3, F-061.1, RL-15, RL-28, RL-52.
+Rests on: wake-1 (CLAUDE.md), F-060.1, F-060.2, F-060.3, F-061.1, RL-15, RL-52.
 
 ## What the brief holds
 
@@ -25,7 +25,7 @@ Stop at the first rung that works; say which rung you are on.
 1. `brief` through the local FlynnOS tools.
 2. `brief` through the remote connector (the second door; its big changes start restricted, F-061.2).
 3. `brief` is down but a resource read works: `flynn://orientation/card` (goal, cursor, top rules, current checkpoint, safe or not) and `flynn://rules/current`. This is a partial orient: say "partial" and write nothing that needs the full picture.
-4. Nothing reachable: one line to Flynn saying FlynnOS is unreachable; read files and think only; keep a list of what you could not record (decisions heard, loops, work-order returns, claim releases and their waits) and write it back when the door opens.
+4. Nothing reachable: one line to Flynn saying FlynnOS is unreachable; read files and think only; keep a list of what you could not record (decisions heard, things owed, work-order returns, claim releases and their waits) and write it back when the door opens.
 
 If a procedure itself cannot be loaded as a skill, read it with `get {"ids":["@skill/<name>"]}` (the read-procedure fallback, F-061.1).
 

@@ -7,7 +7,7 @@ spec_hash: 3a575c67a70178ba
 
 # status_update
 
-A status update (`SU-n`) is a short, high-level note of what was done since the last one, like the status updates of a GitHub project. When Flynn says "update status", Claude writes one that covers what happened since the newest. Use a `checkpoint` for a note that lets a session pick up work, not for Flynn to read. A status update has its own counter and is not a ticket, so it is in no ticket list.
+A status update (`SU-n`) is a short, high-level note of what was done since the last one, like the status updates of a GitHub project. When Flynn says "update status", Claude writes one that covers what happened since the newest. It is not a session log: where work stands is on the ticket (RL-93). A status update has its own counter and is not a ticket, so it is in no ticket list.
 
 ## Fields
 

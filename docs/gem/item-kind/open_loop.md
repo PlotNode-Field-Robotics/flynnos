@@ -7,7 +7,7 @@ spec_hash: 7db346a4247957cb
 
 # open_loop
 
-An open loop (`OL-n`) is something owed that nobody has finished: a question to answer, a thing to check, a reply to wait for. Promises made in a chat are lost when the chat ends, and a loop keeps them where the next session will see them. Use a `task` for work you plan to schedule, and a `question` when the owner has to choose.
+An open loop (`OL-n`) is something owed that nobody has finished: a question to answer, a thing to check, a reply to wait for. Promises made in a chat are lost when the chat ends, and a loop keeps them where the next session will see them. Agents do not open new loops (RL-93): something owed is a ticket. Make a `question` only when the owner asks for one.
 
 ## Fields
 
