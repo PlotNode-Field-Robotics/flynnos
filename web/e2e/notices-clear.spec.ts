@@ -15,10 +15,14 @@ const ROWS = [
   { id: 'FT-961', kind: 'task', title: 'Synthetic fan', v: 'v:5', ask: 'Plug the fan in' },
 ];
 
+/** The health answer the mock was last set up with. */
+let healthSeen: Obj = {};
+
 /** Two waiting items; the mock keeps what `mark_seen` said, as the server does. */
 async function start(page: Page, targets: Obj[] = []) {
   const state: MockState = newState({ signedIn: true });
   (state.home.health as Obj).devices = { worst: null, checked: targets.length, off: 0, targets };
+  healthSeen = state.home.health as Obj;
   state.home.digest = { ...state.home.digest, needs_flynn: { total: 2, rows: ROWS.map((r) => ({ ...r })) } };
   await mockApi(page, state);
   const writes: Obj[] = [];
@@ -110,4 +114,21 @@ test('a device row cleared here lowers the number here; Home still says it is do
   await page.goto('/');
   await expect(page.getByTestId('the-line')).toContainText('Synthetic router');
   await expectNumber(page, 2);
+});
+
+// regression_2022_cleared_trouble_returns: forgotten with the list closed too
+test('a cleared device row comes back when the trouble returns with the list closed', async ({ page }) => {
+  const down = [{ id: 'dev-a', name: 'Synthetic router', state: 'down', word: 'Down', important: true }];
+  let targets: Obj[] = down;
+  await start(page, down);
+  await page.route('**/api/v1/home/health', (route) => route.fulfill({ json: { ...healthSeen, devices: { worst: null, checked: targets.length, off: 0, targets } } }));
+  await expectNumber(page, 3);
+  await list(page).getByRole('button', { name: 'Clear notification: Synthetic router: Down' }).click();
+  await expectNumber(page, 2);
+  targets = [];
+  await page.goto('/notes');
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('flynnos.cleared') ?? '')).not.toContain('device:dev-a');
+  targets = down;
+  await page.goto('/notes');
+  await expectNumber(page, 3);
 });

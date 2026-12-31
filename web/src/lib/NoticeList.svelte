@@ -6,9 +6,8 @@
   import NoticeActions from './NoticeActions.svelte';
   import { acts, undoChange } from './noticeActions.svelte';
   import { waited } from './noticeDays';
-  import { clear, cleared, commit, isCleared, prune, undoClear } from './noticeClear.svelte';
+  import { clear, cleared, commit, isCleared, undoClear } from './noticeClear.svelte';
   import { onMount } from 'svelte';
-  import { light } from './light.svelte';
   import { navigate, openItem } from './router.svelte';
 
   let { onopen }: { onopen?: () => void } = $props();
@@ -20,10 +19,6 @@
   // clears a reload left unwritten
   onMount(() => {
     if (!cleared.undo) void commit();
-  });
-
-  $effect(() => {
-    if (light.health && light.digest && !light.failed) prune(all);
   });
 
   function closed() {

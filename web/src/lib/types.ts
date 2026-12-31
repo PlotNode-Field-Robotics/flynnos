@@ -245,6 +245,8 @@ export interface NeedsRow {
   /** A question that waits for his answer, with its choices. */
   asked?: boolean;
   choices?: string[];
+  /** The newest comment's number; a later one shows a cleared notice again. */
+  comment_no?: number;
   /** He cleared its notice at this version: still waiting, just not listed. */
   cleared?: boolean;
 }

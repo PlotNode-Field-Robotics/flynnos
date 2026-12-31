@@ -423,7 +423,7 @@ Every open ticket is in exactly one lane, picked in this order (first match wins
 
 | Order | Lane | Rule |
 |---|---|---|
-| 1 | **Needs Flynn** | `waiting_on = owner`, or a `question` in status `asked` |
+| 1 | **Needs Flynn** | `waiting_on` names him (`owner`, `owner: …`, `flynn …`), or a `question` in status `asked`. Not a parked idea; not a ticket whose `waiting_on` is exactly `owner` while an asked question blocks it (the question is listed); not one whose `start` is still ahead (he put it off) |
 | 2 | **Blocked / Waiting** | an open inward `blocks`, or group `waiting` with `waiting_on` not `owner` (part, weather, `agent:…`); the card says which |
 | 3 | **Ideas** | group `backlog` (the whole group, not only `idea`) |
 | 3 | **To do** | group `todo` |
@@ -438,7 +438,7 @@ A move is a plan. A plain status change applies at once with undo; a close, a pr
 
 | Kind | → Ideas | → To do | → In progress | → Blocked / Waiting | → Needs Flynn | → Done |
 |---|---|---|---|---|---|---|
-| idea | — | promote | `exploring` or promote | blocker, or `parked` + `waiting_on` | `parked` + owner | close: `promoted`/`dropped` |
+| idea | — | promote | `exploring` or promote | blocker, or `parked` + `waiting_on` | suggest a question (a parked idea is never listed) | close: `promoted`/`dropped` |
 | task | `backlog` | `todo` | `doing` | blocker, or `waiting` | `waiting` + owner | close |
 | chore | — no backlog | `todo` | `doing` | blocker only | suggest a question | close |
 | errand | — no backlog | `todo` | — goes straight to done | blocker only | suggest a question | close |
