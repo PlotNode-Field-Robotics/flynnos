@@ -82,6 +82,13 @@ export function getStatusUpdates(before: string | null, have = 0): Promise<Statu
   return getJson<StatusPage>(`/status-updates?limit=${limit}${before ? `&before=${before}` : ''}`);
 }
 
+/** The drawn body of one update the list left undrawn: a page of that one alone, which the server draws. */
+export async function getDrawn(id: string): Promise<Drawn | null> {
+  const page = await getJson<StatusPage>(`/status-updates?limit=1&before=SU-${num(id) + 1}`);
+  const u = page.updates[0];
+  return u?.id === id ? (u.drawn ?? null) : null;
+}
+
 /**
  * `page` (the newest rows, or the ones after what is shown) put together with
  * the rows shown. A fresh newest page replaces every row it covers, so a

@@ -45,9 +45,12 @@ const updates = [
 test.beforeEach(async ({ page }) => {
   await mockApi(page, newState({ signedIn: true }));
   await page.route('**/api/v1/changes**', (route) => route.fulfill({ json: { now_ms: NOW, window_s: 900, changes: [] } }));
-  await page.route('**/api/v1/status-updates**', (route) =>
-    route.fulfill({ json: { now_ms: NOW, total: updates.length, updates, next: null } }),
-  );
+  await page.route('**/api/v1/status-updates**', (route) => {
+    // asked for one update alone, the server draws it
+    const one = new URL(route.request().url()).searchParams.get('limit') === '1';
+    const older = { ...updates[2], drawn_left_out: undefined, drawn: { sections: [], cut: 'rows left out' } };
+    return route.fulfill({ json: { now_ms: NOW, total: updates.length, updates: one ? [older] : updates, next: null } });
+  });
   await page.goto('/changes');
 });
 
@@ -71,6 +74,15 @@ test('what was left out is said', async ({ page }) => {
   const big = page.getByTestId('status-update').filter({ hasText: 'Big one' });
   await expect(big.getByText('Some rows are left out here')).toBeVisible();
   await expect(big.getByText('Nothing was recorded')).toHaveCount(0);
+});
+
+test('the page says how many are not drawn and draws one when asked', async ({ page }) => {
+  const note = page.getByTestId('status-undrawn');
+  await expect(note.getByText('1 more update is not drawn here')).toBeVisible();
+  await note.getByRole('button', { name: 'SU-0', exact: true }).click();
+  const older = page.getByTestId('status-update').filter({ hasText: 'Older one' });
+  await expect(older.getByText('Some rows are left out here')).toBeVisible();
+  await expect(note).toHaveCount(0);
 });
 
 test('a typed update looks as it did', async ({ page }) => {
