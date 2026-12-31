@@ -761,7 +761,10 @@ test('on an epic with many children the tabs stay on screen on every tab', async
     expect(box.height).toBeGreaterThan(30);
     await expect(tabs.getByRole('tab', { name: /^History/ })).toBeVisible();
   }
-  await expect(page.getByRole('tabpanel').locator('[data-rel="child"]')).toHaveCount(30);
+  // the children have their own section above the tabs, not rows under Links (N12)
+  await expect(page.getByTestId('child-row')).toHaveCount(30);
+  await expect(page.getByTestId('children-count')).toHaveText('0 of 30 done');
+  await expect(page.getByRole('tabpanel').locator('[data-rel="child"]')).toHaveCount(0);
 });
 
 test('codes read as words: status, priority and kind; the category area has its space', async ({ page }) => {

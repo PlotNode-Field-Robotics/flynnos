@@ -37,6 +37,9 @@
   import Markdown from '../lib/Markdown.svelte';
   import TagChips from '../lib/TagChips.svelte';
   import TicketLinks from '../lib/TicketLinks.svelte';
+  import EpicChildren from '../lib/EpicChildren.svelte';
+  import RecordFacts from '../lib/RecordFacts.svelte';
+  import { isRecord } from '../lib/record';
   import AssetPanel from '../lib/AssetPanel.svelte';
   import NotesAbout from '../lib/NotesAbout.svelte';
   import {
@@ -849,7 +852,9 @@
     const one = s.replace(/\s+/g, ' ').trim();
     return one.length > 140 ? `${one.slice(0, 140)}…` : one;
   };
-  const linkCount = $derived(item ? (item.parent ? 1 : 0) + item.children.length + item.links.length : 0);
+  // an epic's children have their own section above the tabs (N12)
+  const epic = $derived(item?.kind === 'epic');
+  const linkCount = $derived(item ? (item.parent ? 1 : 0) + (epic ? 0 : item.children.length) + item.links.length : 0);
   const canHand = $derived(!!item && item.id.startsWith('FT-') && item.kind !== 'idea' && !item.closed);
 
   function pickTab(t: Tab) {
@@ -1466,7 +1471,9 @@
         {#key item.id}<AssetPanel {item} {defs} onchanged={() => reload(item!.id)} />{/key}
       {/if}
 
-      {#if editable || props.length}
+      {#if !editable && isRecord(item.kind) && props.length}
+        <RecordFacts {item} fields={props} />
+      {:else if editable || props.length}
         <section aria-label="Fields" class="props" data-testid="fields">
           {#if editable}
             <!-- the kind, as a word, with the kinds a ticket can become (FT-664) -->
@@ -1579,6 +1586,10 @@
         {#key item.id}<NotesAbout id={item.id} />{/key}
       {/if}
 
+      {#if epic && item.children.length}
+        <EpicChildren list={item.children} />
+      {/if}
+
       <div class="tabs" role="tablist" aria-label="Ticket sections" tabindex="-1" onkeydown={tabKeys}>
         <button id="tab-activity" role="tab" type="button" aria-selected={tab === 'activity'} aria-controls="panel" tabindex={tab === 'activity' ? 0 : -1} onclick={() => pickTab('activity')}
           >Activity <span class="n">{activity.length}</span></button
@@ -1629,7 +1640,7 @@
         {:else if tab === 'links'}
           {@render noteLine('links')}
           <!-- what is half filled in belongs to its ticket -->
-          {#key item.id}<TicketLinks {item} editable={editable || !!item.asset} busy={saving} save={saveLinks} />{/key}
+          {#key item.id}<TicketLinks {item} hideChildren={epic} editable={editable || !!item.asset} busy={saving} save={saveLinks} />{/key}
         {:else if tab === 'files'}
           {@render filesTab()}
         {:else}
