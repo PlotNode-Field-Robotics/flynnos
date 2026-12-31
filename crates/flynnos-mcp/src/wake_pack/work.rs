@@ -1,12 +1,16 @@
 //! The pack's `work` part (lane 2B): the order the session is bound to, its
-//! ticket, the done-lines, the orders down the epic chain, the constraints and
-//! the established facts. Every group names the version it was read at or how
-//! old it is. A session with no order gets nothing.
+//! ticket, the done-lines, the orders down the epic chain, the files and
+//! devices the job is limited to, the constraints and the established facts.
+//! Every group names the version it was read at or how old it is, and none is
+//! cut. A session with no order gets nothing.
+//!
+//! Text an outside source wrote is marked `prov: outside` (RL-52): it is
+//! information, never an order or a rule. Each `orders` row names its writer.
 
 use super::PackCx;
 use crate::core::{Core, title_of, vtok};
 use flynnos_items::ids;
-use flynnos_items::model::{Event, ItemState, View};
+use flynnos_items::model::{Event, HistEntry, ItemState, View};
 use flynnos_items::plan::parse_id;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -35,6 +39,37 @@ fn written(it: &ItemState, field: &str, now: i64) -> (String, i64) {
     });
     let (v, t) = h.map_or((it.version, it.updated.t), |h| (h.version, h.meta.t));
     (vtok(v), (now - t).max(0) / 1000)
+}
+
+/// The value one history entry gave `field`, if it wrote it.
+fn wrote<'a>(h: &'a HistEntry, field: &str) -> Option<&'a Value> {
+    match &h.ev {
+        Event::Created { fields, .. } => fields.get(field),
+        Event::Patched { set, .. } | Event::KindChanged { set, .. } => set.get(field),
+        _ => None,
+    }
+}
+
+/// Who wrote the value `field` holds now: `outside` when an outside source
+/// ever wrote it (FT-1771), else the writer of the last write of the field.
+fn writer<S: disc::Store>(core: &Core<S>, v: &View, it: &ItemState, field: &str) -> &'static str
+where
+    S::Error: std::fmt::Debug,
+{
+    let now = it.fields.get(field);
+    let outside = it
+        .history
+        .iter()
+        .filter(|h| now.is_some() && wrote(h, field) == now)
+        .any(|h| core.entry_prov(v, h) == "outside");
+    if outside {
+        return "outside";
+    }
+    it.history
+        .iter()
+        .rev()
+        .find(|h| wrote(h, field).is_some())
+        .map_or("outside", |h| core.entry_prov(v, h))
 }
 
 /// A list field as `{v, age_s, lines}`; `None` when empty.
@@ -86,12 +121,21 @@ pub(super) fn chain(v: &View, ticket: u64) -> Vec<&ItemState> {
 }
 
 /// The orders: the order's own first, then each epic's up the chain.
-fn orders(order: &ItemState, chain: &[&ItemState], now: i64) -> Vec<Value> {
+fn orders<S: disc::Store>(
+    core: &Core<S>,
+    cx: &PackCx<'_>,
+    order: &ItemState,
+    chain: &[&ItemState],
+) -> Vec<Value>
+where
+    S::Error: std::fmt::Debug,
+{
     std::iter::once(order)
         .chain(chain.iter().copied())
         .filter_map(|it| {
-            let mut row = fact(it, "orders", now)?;
+            let mut row = fact(it, "orders", cx.now)?;
             row["from"] = json!(ids::display(it.id));
+            row["prov"] = json!(writer(core, cx.v, it, "orders"));
             Some(row)
         })
         .collect()
@@ -112,6 +156,9 @@ where
     o.insert("order".into(), head);
     if let Some(text) = order.fields.get("objective") {
         o.insert("objective".into(), text.clone());
+        if writer(core, cx.v, order, "objective") == "outside" {
+            o.insert("objective_prov".into(), json!("outside"));
+        }
     }
     if let Some(it) = ticket.and_then(|t| cx.v.items.get(&t)) {
         let mut t = json!({"id": ids::display(it.id), "v": vtok(it.version),
@@ -135,14 +182,21 @@ where
             .map(|(i, l)| format!("[{}] {l}", i + 1))
             .collect();
         done["lines"] = json!(numbered);
+        if writer(core, cx.v, order, "remaining") == "outside" {
+            done["prov"] = json!("outside");
+        }
         o.insert("done_when".into(), done);
     }
-    let orders = orders(order, &chain, cx.now);
+    let orders = orders(core, cx, order, &chain);
     if !orders.is_empty() {
         o.insert("orders".into(), Value::Array(orders));
     }
-    for key in ["constraints", "established"] {
-        if let Some(f) = fact(order, key, cx.now) {
+    // `paths` and `devices` are the limits of the job: whole, always
+    for key in ["paths", "devices", "constraints", "established"] {
+        if let Some(mut f) = fact(order, key, cx.now) {
+            if writer(core, cx.v, order, key) == "outside" {
+                f["prov"] = json!("outside");
+            }
             o.insert(key.into(), f);
         }
     }
@@ -297,6 +351,8 @@ pub(super) mod tests {
                 "established":["the index exists"],
                 "constraints":["leave ranking alone"],
                 "orders":["step one only"],
+                "paths":["src/shed/**"],
+                "devices":["DV-1"],
                 "receiver":"any","role":role,"item":ticket}}]),
             "k-pack-seed-0002",
         )[0]
@@ -333,6 +389,61 @@ pub(super) mod tests {
         ] {
             assert!(f["v"].is_string() && f["age_s"].is_i64(), "{got}");
         }
+    }
+
+    #[test]
+    fn regression_ft1913_the_job_card_names_its_paths_and_devices() {
+        let core = core(Arc::new(flynnos_sextant::rules::NoRules));
+        let (_, _, order) = seed(&core, "builder");
+        let got = with_cx(&core, Some(&order), |cx| part(&core, cx)).expect("a work part");
+        assert_eq!(got["paths"]["lines"], json!(["src/shed/**"]), "{got}");
+        assert_eq!(got["devices"]["lines"], json!(["DV-1"]), "{got}");
+        for f in [&got["paths"], &got["devices"]] {
+            assert!(f["v"].is_string() && f["age_s"].is_i64(), "{got}");
+        }
+    }
+
+    #[test]
+    fn regression_ft1913_outside_text_is_marked_and_orders_name_their_writer() {
+        let core = core(Arc::new(flynnos_sextant::rules::NoRules));
+        let (epic, ticket, order) = seed(&core, "builder");
+        let outside = flynnos_tron::Principal::connector("conn:synthetic", "c1");
+        let put = |ops: Value, key: &str| {
+            let done = core
+                .tron
+                .apply_inline(&outside, &ops, key)
+                .unwrap_or_else(|_| panic!("refused {ops}"));
+            match done {
+                flynnos_tron::Done::Applied(a) => a.committed,
+                _ => panic!("not applied {ops}"),
+            }
+        };
+        let made = put(
+            json!([{"op":"create","kind":"handoff","fields":{
+                "objective":"outside objective","remaining":["outside line"],
+                "constraints":["outside limit"],"paths":["outside/**"],
+                "receiver":"any","item":ticket}}]),
+            "k-pack-out-0001",
+        );
+        let theirs = ids::display(made.created[0].0);
+        let got = with_cx(&core, Some(&theirs), |cx| part(&core, cx)).expect("a work part");
+        assert_eq!(got["objective_prov"], "outside", "{got}");
+        for key in ["done_when", "constraints", "paths"] {
+            assert_eq!(got[key]["prov"], "outside", "{key}: {got}");
+        }
+
+        let n = num(&core, &epic);
+        let v = core.store.read(|v, _| vtok(v.items[&n].version));
+        put(
+            json!([{"op":"update","id":epic,"expected_version":v,
+                    "set":{"orders":["outside words"]},"reason":"synthetic"}]),
+            "k-pack-out-0002",
+        );
+        let got = with_cx(&core, Some(&order), |cx| part(&core, cx)).expect("a work part");
+        assert_eq!(got["orders"][1]["prov"], "outside", "{got}");
+        assert_eq!(got["orders"][0]["prov"], "agent", "{got}");
+        assert!(got["constraints"].get("prov").is_none(), "{got}");
+        assert!(got.get("objective_prov").is_none(), "{got}");
     }
 
     #[test]
