@@ -27,12 +27,12 @@ In this order, empty ones left out. Each has `key`, `title` and `rows`; a row is
 
 | Key | What is in it |
 |---|---|
-| `waiting_on_flynn` | open tickets that wait on him, since when, and how many they free |
+| `waiting_on_flynn` | open tickets that wait on him and open questions, since when, and how many they free |
 | `scope_cuts` | checklist lines unmet at close, and lines a work order came back with unmet |
 | `corrections` | reopened, voided, superseded or withdrawn, and rewritten status updates |
 | `done` | tickets closed as done, with the pull request linked to them |
-| `decided` | what Flynn said, and decisions settled |
-| `in_progress` | tickets being worked on and who holds them |
+| `decided` | what Flynn said (marked when an agent relayed it; words he disputed are left out), and decisions settled |
+| `in_progress` | tickets being worked on, who holds them, and what they wait for or that the wait is over |
 | `blocked` | open tickets something else holds up |
 | `dropped` | tickets closed without being done |
 

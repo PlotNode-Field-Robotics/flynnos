@@ -13,6 +13,7 @@
 //! there, so a written update draws the same way later.
 
 use crate::core::{Core, Ident, norm_id};
+use crate::wait::{WaitCx, WaitState, Wake, wait_of};
 use flynnos_items::ids::{display, make_id};
 use flynnos_items::model::{Event, HistEntry, ItemState, View, id_of_ref};
 use flynnos_items::plan::parse_id;
@@ -53,6 +54,9 @@ const HIDDEN: [&str; 2] = flynnos_items::model::HIDDEN_KINDS;
 
 /// What the drawing needs from outside the ledger.
 pub struct DrawCx<'a> {
+    /// The time now (ms): at the head of the ledger a claim is held only if
+    /// it has not lapsed by now.
+    pub now: i64,
     /// An instant (ms) as home-zone text.
     pub local: &'a dyn Fn(i64) -> String,
     /// What a ticket waits for now, as one line. Asked only when the range
@@ -482,6 +486,11 @@ fn said(v: &View, schema: &dyn Schema, from: u64, to: u64, cx: &DrawCx<'_>, rows
                 return;
             }
             last = Some(no);
+            // words he has disputed are not something he said
+            let label = r["label"].as_str();
+            if label == Some("disputed") {
+                continue;
+            }
             let Some(item) = r["item"]
                 .as_str()
                 .and_then(|s| parse_id(schema, s).ok())
@@ -491,8 +500,12 @@ fn said(v: &View, schema: &dyn Schema, from: u64, to: u64, cx: &DrawCx<'_>, rows
             else {
                 continue;
             };
+            let who = match label {
+                Some("relayed") => "Flynn (relayed)",
+                _ => "Flynn",
+            };
             let mut text = format!(
-                "Flynn: \"{}\"",
+                "{who}: \"{}\"",
                 clip(r["words"].as_str().unwrap_or(""), TEXT)
             );
             for q in r["qs"].as_array().into_iter().flatten() {
@@ -521,8 +534,9 @@ fn said(v: &View, schema: &dyn Schema, from: u64, to: u64, cx: &DrawCx<'_>, rows
 /// How things stood at the end of the range: what waits on Flynn, what is
 /// being worked on and what is blocked.
 fn standing(v: &View, schema: &dyn Schema, to: u64, cx: &DrawCx<'_>, rows: &mut Rows) {
-    let t_end = time_of(v, to);
     let live = v.any_entry && to >= v.last_seq;
+    // a claim lapses with time, not with a record: at the head that is now
+    let t_end = if live { cx.now } else { time_of(v, to) };
     // the claim that held each item when the range ended
     let mut held: BTreeMap<u64, &flynnos_items::model::ClaimRec> = BTreeMap::new();
     for c in v.claims.values() {
@@ -569,11 +583,17 @@ fn standing(v: &View, schema: &dyn Schema, to: u64, cx: &DrawCx<'_>, rows: &mut 
         let status = now.status().unwrap_or("open");
         let waiting_on = now.text(schema, "waiting_on");
 
-        if let Some(w) = waiting_on.filter(|w| names_owner(w)) {
+        // what Flynn has to answer: a ticket that waits on him, or an open
+        // question, which needs no `waiting_on`
+        let asks = waiting_on
+            .filter(|w| names_owner(w))
+            .map(|w| (clip(w, TEXT), "waiting_on"))
+            .or_else(|| (it.kind == "question").then(|| ("an open question".to_owned(), "status")));
+        if let Some((what, field)) = asks {
             let (since, rc) =
-                set_at(it, "waiting_on", to).map_or((last_t, last_rc), |h| (h.meta.t, h.meta.rc));
+                set_at(it, field, to).map_or((last_t, last_rc), |h| (h.meta.t, h.meta.rc));
             let frees = blocks.get(&it.id).map_or(0, Vec::len);
-            let mut text = format!("{}; since {}", clip(w, TEXT), (cx.local)(since));
+            let mut text = format!("{what}; since {}", (cx.local)(since));
             if frees > 0 {
                 text.push_str(&format!("; frees {frees}"));
             }
@@ -652,9 +672,29 @@ pub fn draw(v: &View, schema: &dyn Schema, from: u64, to: u64, cx: &DrawCx<'_>) 
         "counts": counts, "sections": sections})
 }
 
+/// What an in-progress ticket's wait says. A wait that has been met is over;
+/// one the watcher cannot judge is not mentioned.
+fn wait_line(w: &Wake, state: WaitState) -> Option<String> {
+    let what = format!("{} {}", w.on.as_str(), w.reff);
+    let line = match state {
+        WaitState::Waiting => format!("waits on {what}"),
+        WaitState::Met => format!("the wait on {} is over", what.trim_end()),
+        WaitState::Unknown => return None,
+    };
+    Some(clip(&line, TEXT))
+}
+
+/// What the waits of one draw are judged with. PERISCOPE's state file is read
+/// here, once and before the store lock is taken.
+fn waits_cx<S: disc::Store>(core: &Core<S>, now: i64) -> WaitCx<'_> {
+    let cx = WaitCx::of(core, now);
+    cx.load();
+    cx
+}
+
 /// Drops rows, last section first, until `out` fits in `max` bytes. The
 /// counts stay whole.
-fn fit(out: &mut Value, max: usize) {
+pub fn fit(out: &mut Value, max: usize) {
     let max = max.saturating_sub(AROUND);
     while out.to_string().len() > max {
         let Some(sections) = out["sections"].as_array_mut() else {
@@ -673,7 +713,7 @@ fn fit(out: &mut Value, max: usize) {
         } else {
             s["more"] = json!(more);
         }
-        out["cut"] = json!("rows left out to fit: read again with a larger max_bytes");
+        out["cut"] = json!("rows left out to fit; the counts are whole");
     }
 }
 
@@ -736,15 +776,14 @@ where
     };
     let schema = core.store.schema().clone();
     let local = |t: i64| core.local(t);
-    core.store.read(|v, now| -> Option<Value> {
+    let now = core.store.read(|_, now| now);
+    let waits = waits_cx(core, now);
+    core.store.read(|v, _| -> Option<Value> {
         let head = if v.any_entry { v.last_seq } else { 0 };
-        // needs lane 3A: `wait_of` gives nothing until it is built
-        let wait = |ticket: u64| {
-            let cx = crate::wait::WaitCx::of(core, now);
-            crate::wait::wait_of(v, &cx, ticket)
-                .map(|(w, _, _)| clip(&format!("waits on {} {}", w.on.as_str(), w.reff), TEXT))
-        };
+        let wait =
+            |ticket: u64| wait_of(v, &waits, ticket).and_then(|(w, state, _)| wait_line(&w, state));
         let cx = DrawCx {
+            now,
             local: &local,
             wait: &wait,
         };
@@ -782,4 +821,91 @@ where
         fit(&mut out, max_bytes);
         Some(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Core};
+    use flynnos_items::model::Actor;
+    use flynnos_items::store::{CounterRng, ManualClock};
+    use flynnos_sextant::Door;
+    use flynnos_tron::{Tron, TronConfig};
+    use std::sync::Arc;
+
+    #[test]
+    fn the_watcher_file_is_read_once_and_before_the_store_lock() {
+        let zone = flynnos_platform::HomeZone::default();
+        let tron = Tron::boot(
+            disc_store_file::MemStore::new(),
+            crate::default_plugins(&zone).expect("the plugins load"),
+            TronConfig::default(),
+            Arc::new(ManualClock::new(1_800_000_000_000)),
+            Arc::new(CounterRng::default()),
+        )
+        .expect("the kernel boots");
+        let mut core = Core::new(
+            Arc::new(tron),
+            Config {
+                read_only: false,
+                human: false,
+                default_actor: None,
+                time_zone: zone,
+            },
+        );
+        let state = std::env::temp_dir().join(format!(
+            "flynnos-mcp-status-draw-{}.json",
+            std::process::id()
+        ));
+        let merged = json!({"periscope": 2,
+            "repos": [{"repo": "example/app", "team": "core", "main": "main"}],
+            "state": {"example/app": {"polled": 1_800_000_000_000i64}},
+            "events": [{"repo": "example/app", "team": "core", "at": 1_800_000_000_000i64,
+                "kind": "merged", "pr": 3, "title": "glue", "refs": []}],
+            "tracks": []});
+        std::fs::write(&state, merged.to_string()).unwrap();
+        core.brief_cfg.periscope_state = Some(state.clone());
+        let who = Ident {
+            actor: Some(Actor {
+                agent: "a".into(),
+                session: "a-conn".into(),
+            }),
+            door: Door::Local,
+            scopes: None,
+        };
+        let call = |tool: &str, args: Value| {
+            let r = core.call(tool, args.as_object().cloned(), &who);
+            assert!(!r.is_error.unwrap_or(false), "{tool}: {r:?}");
+            r.structured_content.clone().unwrap_or(Value::Null)
+        };
+        let plan = call(
+            "plan",
+            json!({"ops":[{"op":"create","kind":"task","fields":{"subject":"alpha"}}]}),
+        );
+        call(
+            "apply",
+            json!({"plan_id": plan["plan_id"], "idempotency_key": "k-sd-unit-1"}),
+        );
+        let held = call(
+            "claim",
+            json!({"ids":["FT-1"],"idempotency_key":"k-sd-unit-2"}),
+        );
+        call(
+            "release",
+            json!({"claim": held["data"]["claim"], "token": held["data"]["token"],
+                "disposition": "waiting", "wake": {"on":"merge","ref":"#3","then":"go on"},
+                "idempotency_key": "k-sd-unit-3"}),
+        );
+        let waits = waits_cx(&core, core.store.read(|_, now| now));
+        // gone: what was read above is all there is to judge with
+        std::fs::remove_file(&state).unwrap();
+        let ticket = parse_id(&**core.store.reader().schema(), "FT-1").unwrap();
+        for _ in 0..2 {
+            let (_, state, _) = core
+                .store
+                .read(|v, _| wait_of(v, &waits, ticket))
+                .expect("a wait");
+            assert_eq!(state, WaitState::Met);
+        }
+    }
 }
