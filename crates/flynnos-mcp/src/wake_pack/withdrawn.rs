@@ -9,7 +9,8 @@
 //!   sextant's retractions).
 //!
 //! Lane 8D adds `reached`, the work done on a withdrawn statement, at the seam
-//! in [`part`]. A safety row is never cut.
+//! in [`part`]. A safety row is never cut. Rows over the cap are counted in
+//! `more`, and `more_read` is the call that reads them.
 //!
 //! Runs inside `store.read`, whose lock is not re-entrant: it reads `cx.v` and
 //! the sextant only.
@@ -212,17 +213,30 @@ where
     }
 }
 
-/// Safety rows first and all of them, then the newest others, and a count.
-fn cut(rows: Rows) -> (Vec<Value>, usize) {
+/// The most ids one `get` takes.
+const GET_IDS: usize = 50;
+
+/// The `get` calls that read `ids`. Text, not a list, so that nothing which
+/// trims the pack's lists can drop an id out of it.
+fn reads(ids: &[String]) -> String {
+    ids.chunks(GET_IDS)
+        .map(|c| format!("get {}", json!({"ids": c, "view": "work"})))
+        .collect::<Vec<_>>()
+        .join(" then ")
+}
+
+/// Safety rows first and all of them, then the newest others, and the ids of
+/// the rest.
+fn cut(rows: Rows) -> (Vec<Value>, Vec<String>) {
     let mut sorted: Vec<Row> = rows.0.into_values().collect();
     sorted.sort_by_key(|r| (!r.safety, std::cmp::Reverse(r.seq), r.key));
     let mut shown = Vec::new();
-    let (mut plain, mut more) = (0usize, 0usize);
+    let (mut plain, mut more) = (0usize, Vec::new());
     for mut r in sorted {
         if r.safety {
             r.fields.insert("safety".into(), json!(true));
         } else if plain == ROWS {
-            more += 1;
+            more.push(ids::display(r.key));
             continue;
         } else {
             plain += 1;
@@ -252,8 +266,9 @@ where
     if !shown.is_empty() {
         out.insert("rows".into(), Value::Array(shown));
     }
-    if more > 0 {
-        out.insert("more".into(), json!(more));
+    if !more.is_empty() {
+        out.insert("more".into(), json!(more.len()));
+        out.insert("more_read".into(), json!(reads(&more)));
     }
     if let Some(reached) = reached {
         out.insert("reached".into(), reached);
@@ -263,7 +278,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::since::tests::{core, marker, num, session, with_cx, write};
+    use super::super::since::tests::{call, core, marker, num, session, with_cx, write};
     use super::*;
 
     #[test]
@@ -338,6 +353,44 @@ mod tests {
         assert_eq!(r["id"], made[0].as_str(), "{got}");
         assert_eq!(r["how"], "superseded", "{got}");
         assert_eq!(r["by"], made[1].as_str(), "{got}");
+    }
+
+    #[test]
+    fn regression_ft1913_rows_over_the_cap_can_be_read_by_the_call_given() {
+        let core = core();
+        let new: Vec<Value> = (0..=ROWS + 2)
+            .map(|n| {
+                json!({"op":"create","kind":"decision",
+                            "fields":{"title":format!("synthetic choice {n}")}})
+            })
+            .collect();
+        let made = write(&core, "desk-a", json!(new), "k-wd-seed-0004");
+        let (by, old) = made.split_last().expect("decisions");
+        let links: Vec<Value> = old
+            .iter()
+            .map(|to| json!({"op":"link","from":by,"type":"supersedes","to":to}))
+            .collect();
+        write(&core, "helper", json!(links), "k-wd-link-0004");
+        let s = session(&core);
+        let scope: Vec<&str> = old.iter().map(String::as_str).collect();
+        let got = with_cx(&core, &s, &scope, None, |cx| part(&core, cx)).expect("withdrawn");
+        assert_eq!(got["rows"].as_array().unwrap().len(), ROWS, "{got}");
+        assert_eq!(got["more"], 2, "{got}");
+
+        let read = got["more_read"].as_str().expect("the call");
+        let args: Value =
+            serde_json::from_str(read.strip_prefix("get ").expect("a get")).expect("its args");
+        let answer = call(&core, "desk-a", "get", args);
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for list in [&got["rows"], &answer["items"]] {
+            seen.extend(
+                list.as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|r| r["id"].as_str()),
+            );
+        }
+        assert_eq!(seen, scope.iter().copied().collect(), "{got} {answer}");
     }
 
     #[test]
