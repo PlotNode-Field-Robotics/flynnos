@@ -24,7 +24,8 @@ Now answers "what is happening, and what is stuck" in one look, without asking a
 What agents recorded you as saying, newest first: the time, the ticket, the question, what you chose, whether that was what was advised, and your words.
 
 - **Yes, I said that** confirms one line. **Wrong** marks it disputed.
-- **Yes to all** confirms every unanswered line at once. It shows when there are two or more.
+- **Yes to all** confirms every unanswered line at once. It shows when there are two or more. A line that arrived in the last 3 seconds is left out and stays listed, so a tap does not cover a line you had no time to read.
+- A line with characters you cannot see writes them out as `<U+XXXX>`, says why, and takes no yes: only **Wrong**.
 - Being signed in is enough. There is no passkey prompt.
 - Your words are shown whole. Long words or a long question are folded: press **Show all** before you can say yes to that line. **Yes to all** leaves folded ones out.
 - If there is no clear answer, tap again: it is saved once.

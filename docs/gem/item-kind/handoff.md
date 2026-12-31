@@ -65,7 +65,9 @@ These hold for every writer but the owner, whatever op the write comes from:
 - A `closed` card does not change. A correction is a new card, or a reopen: set `state` to `open` and nothing else.
 - `paths` and `devices` only ever narrow. Wider work is a new card.
 - A line of `returned` says `confirmed` only when the owner wrote it.
+- Once a card with an `item` has `returned` lines, its issuer's fields stand as they were, even when it is closed and reopened.
 - Once a session holds the card, only that session says how it came out.
+- A `create` with `item` sets nothing the steps write.
 - On a work order, no `update`, `for_each` or `undo` writes `state`, `accepted_by`, `understood`, `result`, `returned`, `parent`, `claim`, `cursor`, `card_hash` or `item`: `accept_handoff` and `return_work` do. The one exception is `state` set to `closed`, which on an accepted card is for the session that holds it.
 
 ## Example

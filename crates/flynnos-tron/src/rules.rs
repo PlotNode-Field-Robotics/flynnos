@@ -308,7 +308,9 @@ pub const CARD_STEP_OWNED: [&str; 9] = [
 /// - a closed card does not change, except to be reopened (its `state` set
 ///   to `open`, alone);
 /// - its `paths` and `devices` only ever narrow;
-/// - once a work order came back, its other fields stand as they were;
+/// - once a work order came back, its other fields stand as they were, a
+///   reopen included;
+/// - a `create` of a work order says nothing a step writes;
 /// - a plain handoff that a step's fields are on never takes an `item`;
 /// - a line of `returned` says `confirmed` only when the owner wrote it;
 /// - once a session holds it, only that session says how it came out;
@@ -318,6 +320,9 @@ pub const CARD_STEP_OWNED: [&str; 9] = [
 ///
 /// `plugin_ops` names the request ops that were plugin ops, by place: what
 /// tells a step from a plain write.
+///
+/// Each effect is judged against the card as the batch's earlier effects
+/// leave it, so no two ops together do what one may not.
 ///
 /// Judged at plan and again under the writer lock, since a stale plan is
 /// merged with a change that touched other fields.
@@ -339,6 +344,8 @@ pub(crate) fn handoff_problems(
         "" => who.agent(),
         s => s,
     };
+    // as `parent` records it
+    let session: String = who.session().chars().take(48).collect();
     // as `accepted_by` records it
     let caller: String = caller.chars().take(48).collect();
     // a confirmed line this write adds: one already there may be carried over
@@ -352,9 +359,38 @@ pub(crate) fn handoff_problems(
                 })
             })
     };
+    // a work order as issued: nothing a step writes. `parent` is the server's
+    // to fill, with the issuing session; `cursor` it fills too.
+    let issued = |m: &FieldMap| -> Vec<&'static str> {
+        if m.get("item").is_none_or(Value::is_null) {
+            return Vec::new();
+        }
+        CARD_STEP_OWNED
+            .into_iter()
+            .filter(|f| {
+                m.get(*f).is_some_and(|v| match *f {
+                    "state" => v.as_str() != Some("open"),
+                    "parent" => ![&session, &caller]
+                        .iter()
+                        .any(|s| v.as_str() == Some(s.as_str())),
+                    "cursor" => false,
+                    _ => !v.is_null(),
+                })
+            })
+            .collect()
+    };
+    const STEPS_WRITE: &str = "leave it out: accept_handoff and return_work write it";
+    // the kind and fields of each item as the effects judged so far leave it
+    let mut running: BTreeMap<u64, (String, FieldMap)> = BTreeMap::new();
     let mut out = Vec::new();
     for (i, e) in planned.effects.iter().enumerate() {
         let mut bad: Vec<(String, &str)> = Vec::new();
+        let not_issued = |f: &str| {
+            (
+                format!("{f} is not set by the issuer of a work order"),
+                STEPS_WRITE,
+            )
+        };
         let op = planned.effect_op.get(i).and_then(|n| planned.ops.get(*n));
         let step = op
             .and_then(|o| top_op(&o.src))
@@ -368,6 +404,9 @@ pub(crate) fn handoff_problems(
                         "leave how out, or say said",
                     ));
                 }
+                if kind == KIND {
+                    bad.extend(issued(fields).into_iter().map(not_issued));
+                }
                 None
             }
             Effect::Patch { id, .. }
@@ -378,12 +417,29 @@ pub(crate) fn handoff_problems(
             | Effect::Unvoid { id } => Some(*id),
             _ => None,
         };
-        let card = id
-            .and_then(|id| view.items.get(&id))
-            .filter(|it| it.kind == KIND);
-        if let Some(it) = card {
-            let name = flynnos_items::ids::display(it.id);
-            let text = |f: &str| it.fields.get(f).and_then(Value::as_str);
+        let now = id.and_then(|id| {
+            let it = view.items.get(&id)?;
+            let (kind, fields) = running
+                .entry(id)
+                .or_insert_with(|| (it.kind.clone(), it.fields.clone()));
+            Some((id, kind, fields))
+        });
+        // another kind made into a handoff is a new card too
+        if let (Effect::KindChange { to, set, unset, .. }, Some((_, kind, fields))) = (e, &now)
+            && to == KIND
+            && kind.as_str() != KIND
+        {
+            let mut new: FieldMap = (**fields).clone();
+            new.extend(set.clone());
+            new.retain(|f, _| !unset.contains(f));
+            bad.extend(issued(&new).into_iter().map(not_issued));
+        }
+        if let Some((id, kind, fields)) = &now
+            && kind.as_str() == KIND
+        {
+            let fields: &FieldMap = fields;
+            let name = flynnos_items::ids::display(*id);
+            let text = |f: &str| fields.get(f).and_then(Value::as_str);
             let none = (FieldMap::new(), Vec::new());
             let (set, unset) = match e {
                 Effect::Patch { set, unset, .. } | Effect::KindChange { set, unset, .. } => {
@@ -392,8 +448,8 @@ pub(crate) fn handoff_problems(
                 _ => (&none.0, &none.1),
             };
             let differs = |f: &str| {
-                set.get(f).is_some_and(|v| it.fields.get(f) != Some(v))
-                    || (unset.iter().any(|u| u == f) && it.fields.contains_key(f))
+                set.get(f).is_some_and(|v| fields.get(f) != Some(v))
+                    || (unset.iter().any(|u| u == f) && fields.contains_key(f))
             };
             if text("state") == Some("closed") {
                 let reopen = matches!(e, Effect::Patch { .. })
@@ -410,7 +466,7 @@ pub(crate) fn handoff_problems(
                 }
             } else {
                 for f in ["paths", "devices"] {
-                    let Some(old) = it.fields.get(f).and_then(Value::as_array) else {
+                    let Some(old) = fields.get(f).and_then(Value::as_array) else {
                         continue;
                     };
                     let old: Vec<&str> = old.iter().filter_map(Value::as_str).collect();
@@ -434,7 +490,7 @@ pub(crate) fn handoff_problems(
                         ));
                     }
                 }
-                if claims(set, it.fields.get("returned")) {
+                if claims(set, fields.get("returned")) {
                     bad.push((
                         "only the owner confirms a line".into(),
                         "leave how out, or say said",
@@ -452,9 +508,10 @@ pub(crate) fn handoff_problems(
                     ));
                 }
                 // what came back was written against these lines
-                if it.fields.contains_key("item")
+                if fields.contains_key("item")
                     && !step
-                    && text("state") == Some("returned")
+                    // a reopen keeps the lines it came back with
+                    && (text("state") == Some("returned") || fields.contains_key("returned"))
                     && let Some(f) = set
                         .keys()
                         .chain(unset.iter())
@@ -467,10 +524,10 @@ pub(crate) fn handoff_problems(
                 }
                 // a plain handoff that carries a step's fields does not become
                 // a work order: they would read as if the steps wrote them
-                if !it.fields.contains_key("item") && !step && differs("item") {
+                if !fields.contains_key("item") && !step && differs("item") {
                     let after = |f: &str| {
                         set.get(f)
-                            .or_else(|| it.fields.get(f).filter(|_| !unset.iter().any(|u| u == f)))
+                            .or_else(|| fields.get(f).filter(|_| !unset.iter().any(|u| u == f)))
                     };
                     if CARD_STEP_OWNED.into_iter().any(|f| {
                         after(f).is_some_and(|v| f != "state" || v.as_str() != Some("open"))
@@ -481,7 +538,7 @@ pub(crate) fn handoff_problems(
                         ));
                     }
                 }
-                if it.fields.contains_key("item") && !step {
+                if fields.contains_key("item") && !step {
                     let to = set.get("state").and_then(Value::as_str);
                     let held = text("state") == Some("accepted") && holder != caller;
                     for f in CARD_STEP_OWNED.into_iter().chain(["item"]) {
@@ -500,6 +557,20 @@ pub(crate) fn handoff_problems(
                         bad.push((format!("{f} of {name} is not written by an update"), fix));
                     }
                 }
+            }
+        }
+        if let Some((_, kind, fields)) = now {
+            match e {
+                Effect::Patch { set, unset, .. } => {
+                    fields.extend(set.clone());
+                    fields.retain(|f, _| !unset.contains(f));
+                }
+                Effect::KindChange { to, set, unset, .. } => {
+                    kind.clone_from(to);
+                    fields.extend(set.clone());
+                    fields.retain(|f, _| !unset.contains(f));
+                }
+                _ => {}
             }
         }
         if bad.is_empty() {

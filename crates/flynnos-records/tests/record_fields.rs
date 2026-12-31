@@ -183,8 +183,10 @@ fn a_work_order_takes_its_fields_within_their_limits() {
             "returned":[{"n":1,"met":true,"how":"seen","ref":"PR#1"},
                         {"n":2,"met":false,"why":"needs a choice"}]}),
     );
-    // one call, no plan: a work order stands alone
-    let r = t.apply_inline(&agent(), &create("handoff", full.clone()), &key());
+    // one call, no plan: a work order stands alone. An agent issues one with
+    // nothing a step writes; a person on the Portal can set every field.
+    let person = Principal::web_human("flynn", "portal:s-1");
+    let r = t.apply_inline(&person, &create("handoff", full.clone()), &key());
     assert!(matches!(r, Ok(Done::Applied(_))), "{r:?}");
     for state in ["open", "accepted", "expired", "returned", "closed"] {
         ok(

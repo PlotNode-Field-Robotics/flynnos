@@ -23,7 +23,7 @@ A receipt that names the comment and `owner_confirmed`. The words stay as they w
 ## When it fails
 
 - `not_permitted`: an agent or anything else that is not him on the Portal tried to vouch for a quote.
-- `invalid_argument`: the text changed since it was shown (load the list again and reread it), the hash is missing, `to` keeps no words of his, or the call holds another kind of op. Then no line in the call is confirmed.
+- `invalid_argument`: the text changed since it was shown (load the list again and reread it), the hash is missing, the words or the question hold a character you cannot see, `to` keeps no words of his, or the call holds another kind of op. Then no line in the call is confirmed.
 - `not_supported`: sent to `plan`.
 
 ## Example

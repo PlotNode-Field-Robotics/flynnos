@@ -9,8 +9,11 @@
 //! `choice`, `followed`) where the question was recorded. The
 //! label is the one last given on the Portal, else the one it was recorded
 //! with. Comments on a voided item or on a hidden kind (people, RL-53) are
-//! left out. Read only: a yes or a wrong is written by `confirm_said` /
-//! `dispute_said` on the command route.
+//! left out. A row whose words, question, recommendation or choice hold a
+//! character he cannot see has them written out as `<U+XXXX>` and says so in
+//! `blocked`: it takes no yes, on the page or on the command route. Read
+//! only: a yes or a wrong is written by `confirm_said` / `dispute_said` on
+//! the command route.
 
 use crate::portal_find::{HIDDEN_KINDS, TITLE_FIELDS, clip, plain_str};
 use flynnos_items::ids::display;
@@ -19,7 +22,8 @@ use flynnos_items::schema::Schema;
 use flynnos_items::store::ItemReader;
 use flynnos_platform::HomeZone;
 use flynnos_portal_api::SaidSource;
-use flynnos_tron::said::{ask_entry, owner_labels, shown};
+use flynnos_records::procedure::visible;
+use flynnos_tron::said::{Shown, ask_entry, owner_labels, shown};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,6 +89,84 @@ pub(crate) fn unbound_yes(ops: &Value) -> Option<usize> {
         .position(|o| o["op"] == "confirm_said" && !o["hash"].is_string())
 }
 
+/// Why a row takes no yes.
+const BLOCKED: &str = "This holds characters you cannot see, written out here as <U+…>, \
+    so it takes no yes. Tap Wrong if it is not what you said.";
+
+/// What is shown of comment `c`, `at` its place in its write, and its receipt
+/// entry. `None` when it keeps no words of his, or they cannot be read.
+fn seen_of<'a>(v: &'a View, c: &Comment, at: u64) -> Option<(&'a Value, Shown)> {
+    let said = entry(v, c.meta.rc, "said", at)?;
+    // an answer to a round asked earlier: the questions are on that ask
+    let ask = match said["to"].as_str() {
+        Some(to) => to
+            .strip_prefix("cm-")
+            .and_then(|n| n.parse().ok())
+            .and_then(|n| ask_entry(v, n)),
+        None => entry(v, c.meta.rc, "ask", at).cloned(),
+    };
+    shown(said, ask.as_ref(), &c.body).map(|s| (said, s))
+}
+
+/// Writes out every hidden character of the text in `value`; true when there
+/// was one.
+fn spell_out(value: &mut Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    // `visible` lets a file's leading byte-order mark by; this is not a file
+    let (mark, rest) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("<U+FEFF>", rest),
+        None => ("", text),
+    };
+    let (out, hidden) = visible(rest);
+    let hidden = hidden || !mark.is_empty();
+    if hidden {
+        *value = format!("{mark}{out}").into();
+    }
+    hidden
+}
+
+/// The words and questions as the page shows them, and whether any of it was
+/// hidden.
+fn spelled(seen: Shown) -> (Value, Vec<Value>, bool) {
+    let mut words = Value::from(seen.words);
+    let mut qs = seen.qs;
+    let mut hidden = spell_out(&mut words);
+    for q in &mut qs {
+        for key in ["q", "rec", "choice"] {
+            // every one is written out, so no `||` short cut
+            hidden |= spell_out(&mut q[key]);
+        }
+    }
+    (words, qs, hidden)
+}
+
+/// The place in `ops` of a yes to words or a question that hold a hidden
+/// character: he did not see them, so no tap vouches for them.
+pub(crate) fn hidden_yes(v: &View, ops: &Value) -> Option<usize> {
+    ops.as_array()?.iter().position(|o| {
+        let cm = o["to"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("cm-")?.parse::<u64>().ok());
+        let Some(c) = cm
+            .filter(|_| o["op"] == "confirm_said")
+            .and_then(|cm| v.comments.values().flatten().find(|c| c.no == cm))
+        else {
+            return false;
+        };
+        let first = v
+            .comments
+            .values()
+            .flatten()
+            .filter(|x| x.meta.rc == c.meta.rc)
+            .map(|x| x.no)
+            .min()
+            .unwrap_or(c.no);
+        seen_of(v, c, c.no - first).is_some_and(|(_, seen)| spelled(seen).2)
+    })
+}
+
 fn title(v: &View, schema: &dyn Schema, id: u64) -> Option<String> {
     let it = v.items.get(&id)?;
     if schema.hidden_unless(it).is_some() {
@@ -124,14 +206,14 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
     let judged = judged_today(v, zone, &today);
     let mut found = Vec::new();
     for c in kept.iter().rev() {
-        let visible = v
+        let on_list = v
             .items
             .get(&c.item)
             .is_some_and(|i| !i.voided && !HIDDEN_KINDS.contains(&i.kind.as_str()));
         let Some(at) = first.get(&c.meta.rc).map(|f| c.no - f) else {
             continue;
         };
-        let Some(said) = entry(v, c.meta.rc, "said", at).filter(|_| visible) else {
+        let Some((said, seen)) = seen_of(v, c, at).filter(|_| on_list) else {
             continue;
         };
         let id = format!("cm-{}", c.no);
@@ -144,17 +226,7 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
         if !(open || zone.date(c.meta.t) == today || judged.contains(&id)) {
             continue;
         }
-        // an answer to a round asked earlier: the questions are on that ask
-        let ask = match said["to"].as_str() {
-            Some(to) => to
-                .strip_prefix("cm-")
-                .and_then(|n| n.parse().ok())
-                .and_then(|n| ask_entry(v, n)),
-            None => entry(v, c.meta.rc, "ask", at).cloned(),
-        };
-        if let Some(seen) = shown(said, ask.as_ref(), &c.body) {
-            found.push((open, *c, said, label.to_owned(), seen));
-        }
+        found.push((open, *c, said, label.to_owned(), seen));
     }
     let total = found.len();
     let open = found.iter().filter(|f| f.0).count();
@@ -170,11 +242,16 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
                 || zone.format(c.meta.t).chars().take(16).collect(),
                 str::to_owned,
             );
+            let hash = seen.hash.clone();
+            let (words, qs, hidden) = spelled(seen);
             let mut row = json!({"comment": format!("cm-{}", c.no), "item": display(c.item),
                 "title": title(v, schema, c.item), "said_at": said_at,
-                "label": label, "words": seen.words, "hash": seen.hash});
-            if !seen.qs.is_empty() {
-                row["qs"] = seen.qs.into();
+                "label": label, "words": words, "hash": hash});
+            if !qs.is_empty() {
+                row["qs"] = qs.into();
+            }
+            if hidden {
+                row["blocked"] = BLOCKED.into();
             }
             row
         })
@@ -369,6 +446,53 @@ mod tests {
         ));
         assert_eq!(r.read()["rows"][1]["label"], "disputed");
         assert_eq!(r.read()["rows"][0]["label"], "owner_confirmed");
+    }
+
+    /// Tag characters, which show as nothing and can spell an instruction.
+    const UNSEEN: &str = "\u{E0064}\u{E006F}";
+
+    #[test]
+    fn regression_1180_a_yes_never_covers_characters_he_cannot_see() {
+        let r = rig();
+        r.two_answers();
+        let id = r.read()["rows"][0]["item"].clone();
+        let hidden = format!("yes do that{UNSEEN}");
+        // relayed words, the plain-comment habit, a question, a choice (which
+        // is then the recommendation too) and a leading byte-order mark
+        let relay = |q: &str, choice: &str, words: &str| {
+            json!([{"op": "relay_answer", "about": id,
+                "qs": [{"n": 1, "q": q, "choices": [choice, "no"], "rec": choice}],
+                "answers": [{"n": 1, "choice": choice}],
+                "words": words, "said_at": "2027-01-14T23:00"}])
+        };
+        for (n, ops) in [
+            relay("Keep it?", "yes", &hidden),
+            json!([{"op": "comment", "id": id,
+                "body": format!("Flynn 2027-01-14 23:00: \"{hidden}\"")}]),
+            relay(&format!("Keep it?{UNSEEN}"), "yes", "fine"),
+            relay("Keep it?", &hidden, "fine"),
+            relay("Keep it?", "yes", "\u{feff}fine"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(r.apply(&agent(), ops, &format!("k-said-hidden-{n}")), "{n}");
+            let row = r.read()["rows"][0].clone();
+            assert_eq!(row["blocked"], BLOCKED, "{n}");
+            assert!(row.to_string().contains("<U+"), "{n}: {row}");
+            assert!(!row.to_string().contains(['\u{E0064}', '\u{feff}']), "{n}");
+            // the command route asks this, alone or among other yeses
+            let clean = r.read()["rows"].as_array().unwrap().last().unwrap().clone();
+            assert!(clean.get("blocked").is_none());
+            let ops = json!([yes(&clean), yes(&row)]);
+            let at = |ops: &Value| r.tron.reader().read(|v, _| hidden_yes(v, ops));
+            assert_eq!(at(&ops), Some(1), "{n}");
+            assert_eq!(at(&json!([yes(&clean)])), None);
+            // wrong can still be said of it
+            let no = json!([{"op": "dispute_said", "to": row["comment"]}]);
+            assert_eq!(at(&no), None);
+            assert!(r.apply(&person(), no, &format!("k-said-hidden-no-{n}")));
+        }
     }
 
     #[test]

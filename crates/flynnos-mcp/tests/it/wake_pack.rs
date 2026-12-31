@@ -310,8 +310,13 @@ impl Push {
 
     /// Ops written by another agent, straight to the kernel.
     fn other(&mut self, ops: Value) {
+        self.write("other", "s-other", ops);
+    }
+
+    /// Ops written by `agent` in `session`, straight to the kernel.
+    fn write(&mut self, agent: &str, session: &str, ops: Value) {
         self.keys += 1;
-        let p = Principal::mcp("other", "s-other");
+        let p = Principal::mcp(agent, session);
         let plan = self.core.tron.plan(&p, &ops, None).expect("plan");
         let key = format!("k-push-{:04}", self.keys);
         let Ok(Done::Applied(_)) = self.core.tron.apply(&p, plan.n, &key) else {
@@ -389,11 +394,14 @@ fn push_of(n: usize, rules: usize) -> Push {
     p.lead = first["session"].as_str().unwrap().to_owned();
 
     for i in 0..n {
-        // an order the lead has out
-        p.other(
+        // an order the lead has out: only its issuer is its parent
+        let lead = p.lead.clone();
+        p.write(
+            "other",
+            &lead,
             json!([{"op":"create","kind":"handoff","fields":{"objective":"synthetic help",
             "remaining":["one line"],"receiver":"any","item":"FT-1","role":"builder",
-            "parent":p.lead}}]),
+            "parent":lead}}]),
         );
         // a ticket that waits on the owner
         p.other(json!([{"op":"create","kind":"task","fields":{

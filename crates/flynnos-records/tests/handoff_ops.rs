@@ -496,3 +496,91 @@ fn a_plain_handoff_with_a_made_up_past_never_becomes_a_work_order() {
     // an untouched one may still name its ticket
     ok(&t, &first(), set(&t, &h, json!({"item":ticket})));
 }
+
+#[test]
+fn regression_1180_two_updates_in_one_plan_forge_no_returned_card() {
+    let (t, _) = boot();
+    let (ticket, _) = order(&t);
+    let back = json!({"state":"returned","accepted_by":"s-77","result":"done",
+        "returned":[{"n":1,"met":true,"how":"seen"}]});
+    let with_item = json!({"item":ticket});
+    let plain = json!({"objective":"Synthetic","remaining":["a line"],"receiver":"any"});
+    // the ticket first and the past after it, and the other way round
+    for (first_set, then_set, why) in [
+        (&with_item, &back, "is not written by an update"),
+        (&back, &with_item, "does not become a work order"),
+    ] {
+        let h = ok(
+            &t,
+            &first(),
+            json!([{"op":"create","kind":"handoff","fields":plain}]),
+        )[0]
+        .clone();
+        let mut ops = set(&t, &h, first_set.clone());
+        let second_op = set(&t, &h, then_set.clone())[0].clone();
+        ops.as_array_mut().unwrap().push(second_op);
+        refused(&t, &first(), ops, why);
+        assert_eq!(field(&t, &h, "item"), Value::Null);
+        assert_eq!(field(&t, &h, "returned"), Value::Null);
+    }
+    // made and then updated in the same plan, with the ticket in either op
+    for (made, later) in [(&with_item, json!({})), (&json!({}), with_item.clone())] {
+        let mut fields = plain.clone();
+        for (k, v) in made.as_object().unwrap() {
+            fields[k] = v.clone();
+        }
+        let mut change = back.clone();
+        for (k, v) in later.as_object().unwrap() {
+            change[k] = v.clone();
+        }
+        refused(
+            &t,
+            &first(),
+            json!([{"op":"create","kind":"handoff","as":"$h","fields":fields},
+                {"op":"update","id":"$h","set":change}]),
+            "is not set by the issuer",
+        );
+    }
+}
+
+#[test]
+fn regression_1180_a_reopened_card_that_came_back_keeps_its_lines() {
+    let (t, _) = boot();
+    let (_, h) = order(&t);
+    ok(&t, &first(), accept(&h));
+    ok(&t, &first(), returned(&h));
+    ok(&t, &first(), set(&t, &h, json!({"state":"closed"})));
+    ok(&t, &first(), set(&t, &h, json!({"state":"open"})));
+    let change = json!({"remaining":["another line","and one more"]});
+    refused(&t, &first(), set(&t, &h, change), "stands as it was");
+}
+
+#[test]
+fn regression_1180_a_work_order_is_not_created_with_what_a_step_writes() {
+    let (t, _) = boot();
+    let (ticket, _) = order(&t);
+    let with = |more: Value| {
+        let mut f = json!({"objective":"Synthetic","remaining":["a line"],
+            "receiver":"any","item":ticket});
+        for (k, v) in more.as_object().unwrap() {
+            f[k] = v.clone();
+        }
+        json!([{"op":"create","kind":"handoff","fields":f}])
+    };
+    for forged in [
+        json!({"state":"returned"}),
+        json!({"accepted_by":"s-77"}),
+        json!({"understood":"all of it"}),
+        json!({"result":"done"}),
+        json!({"returned":[{"n":1,"met":true}]}),
+        json!({"parent":"s-9"}),
+    ] {
+        refused(&t, &first(), with(forged), "is not set by the issuer");
+    }
+    // what the server fills, and an open state, are not forgeries
+    ok(
+        &t,
+        &first(),
+        with(json!({"parent":"s-1","cursor":1,"state":"open"})),
+    );
+}

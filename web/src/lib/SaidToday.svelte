@@ -3,7 +3,9 @@
   // person as saying, newest first, each with yes or wrong, and one tap for
   // all of them. An unanswered one stays until judged; a standing answer can
   // only be marked wrong. Long words or a long
-  // question are folded, and the line takes no yes until opened.
+  // question are folded, and the line takes no yes until opened. One the
+  // server blocks (characters he cannot see) takes none. "Yes to all" sends
+  // only lines that have been on the screen long enough to read.
   // A tap sends the hash of what was shown, so changed text is not confirmed. Signed in is enough: no passkey prompt. A yes or a
   // wrong is one ordinary command; a try with no clear answer is sent again
   // with the same key, so it is written once. Nothing is shown that the server
@@ -29,6 +31,7 @@
     words: string;
     hash: string;
     qs?: Question[];
+    blocked?: string;
   }
 
   interface Day {
@@ -48,6 +51,25 @@
 
   // the newest answer wins: an older, slower one never overwrites it
   let seq = 0;
+  /** How long a line is on the screen before "Yes to all" takes it. */
+  const SETTLE_MS = 3000;
+  /** When each line, as it reads now, came onto the screen. */
+  const arrived = new SvelteMap<string, number>();
+  const seenKey = (r: Row) => `${r.comment} ${r.hash}`;
+  let now = $state(0);
+  let settling: ReturnType<typeof setTimeout> | undefined;
+
+  function stamp(rows: Row[]) {
+    // a hidden page shows nobody anything
+    if (document.visibilityState !== 'visible') return;
+    const at = performance.now();
+    const fresh = rows.filter((r) => !arrived.has(seenKey(r)));
+    if (fresh.length === 0) return;
+    for (const r of fresh) arrived.set(seenKey(r), at);
+    clearTimeout(settling);
+    settling = setTimeout(() => (now = performance.now()), SETTLE_MS + 50);
+  }
+
   /** The key of a send with no clear answer yet, by what it would write. */
   const keys = new SvelteMap<string, string>();
 
@@ -58,6 +80,7 @@
       if (mine !== seq) return;
       data = r;
       failed = false;
+      stamp(r.rows);
     } catch {
       // a 401 already sent the person to sign-in (api.ts)
       if (mine === seq) failed = true;
@@ -97,10 +120,16 @@
   onMount(() => {
     void load();
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void load();
+      if (document.visibilityState !== 'visible') return;
+      // back from elsewhere: every line is read afresh
+      arrived.clear();
+      void load();
     };
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      clearTimeout(settling);
+    };
   });
 
   // a change notice on the stream: look again shortly (one look for a burst)
@@ -119,7 +148,8 @@
   /** Folded text has not been read: it takes no yes, alone or with the others. */
   const folded = (r: Row) => !opened[r.hash] && (long(r.words) || (r.qs ?? []).some((q) => long(q.q)));
   const preview = (text: string) => (long(text) ? `${text.split('\n').slice(0, 6).join('\n').slice(0, 280)}…` : text);
-  const open = $derived((data?.rows ?? []).filter((r) => unanswered(r) && !folded(r)));
+  const settled = (r: Row) => now - (arrived.get(seenKey(r)) ?? Infinity) >= SETTLE_MS;
+  const open = $derived((data?.rows ?? []).filter((r) => unanswered(r) && !r.blocked && !folded(r) && settled(r)));
 
   /** "17:29", with the day too when it was not said today. */
   const when = (at: string, day: string) => (at.startsWith(day) ? at.slice(11) : at.slice(5).replace('T', ' '));
@@ -159,6 +189,7 @@
             <p class="q">{folded(r) ? preview(q.q) : q.q} <strong>{q.choice}</strong> {#if advised(q)}<span class="dim">({advised(q)})</span>{/if}</p>
           {/each}
           {#if r.words}<p class="words">“{folded(r) ? preview(r.words) : r.words}”</p>{/if}
+          {#if r.blocked}<p class="problem">{r.blocked}</p>{/if}
           {#if folded(r)}
             <button class="btn" type="button" onclick={() => (opened[r.hash] = true)}>Show all</button>
           {/if}
@@ -166,7 +197,7 @@
             <div class="taps">
               {#if r.label === 'standing'}
                 <span class="dim">Covered by a standing yes</span>
-              {:else}
+              {:else if !r.blocked || r.label === 'owner_confirmed'}
                 <button class="btn" type="button" aria-pressed={r.label === 'owner_confirmed'} disabled={sending || folded(r) || r.label === 'owner_confirmed'} onclick={() => void send('confirm_said', [r])}>
                   {r.label === 'owner_confirmed' ? 'Confirmed' : 'Yes, I said that'}
                 </button>

@@ -458,6 +458,16 @@ where
                     "message": format!("ops/{i}: a yes says what was shown (hash); look again")}),
             };
         }
+        if let Some(i) = tron
+            .reader()
+            .read(|v, _| crate::portal_said::hidden_yes(v, &ops))
+        {
+            return CommandReply {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: json!({"error": "invalid_argument",
+                    "message": format!("ops/{i}: it holds characters you cannot see, so it takes no yes")}),
+            };
+        }
         match (env.mode, env.plan_id) {
             (Mode::Plan, _) => match tron.plan(&me, &ops, None) {
                 Ok(out) => plan_reply(&out),

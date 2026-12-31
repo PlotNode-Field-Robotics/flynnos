@@ -66,7 +66,16 @@ fn rig(role: &str) -> Rig {
 
 impl Rig {
     fn write(&self, ops: Value) {
-        let who = &Principal::mcp("setup", "s0");
+        self.write_as(&Principal::mcp("setup", "s0"), ops);
+    }
+
+    /// An order as it stands later, or as another session issued it. An agent
+    /// cannot create one so, so a person on the Portal seeds it.
+    fn seed(&self, ops: Value) {
+        self.write_as(&Principal::web_human("flynn", "portal:s-0"), ops);
+    }
+
+    fn write_as(&self, who: &Principal, ops: Value) {
         self.writes.set(self.writes.get() + 1);
         let p = self.tron.plan(who, &ops, None).expect("plan");
         let key = format!("k-desk-{:04}", self.writes.get());
@@ -120,7 +129,7 @@ impl Rig {
         for (k, v) in extra.as_object().unwrap() {
             f[k] = v.clone();
         }
-        self.write(json!([{"op":"create","kind":"handoff","fields":f}]));
+        self.seed(json!([{"op":"create","kind":"handoff","fields":f}]));
         self.newest("handoff")
     }
 }
@@ -157,7 +166,7 @@ fn an_order_the_lead_issued_is_on_the_desk_wherever_its_ticket_is() {
     let order = |parent: &str| {
         r.write(json!([{"op":"create","kind":"task",
             "fields":{"subject":"paint the shed","status":"doing"}}]));
-        r.write(json!([{"op":"create","kind":"handoff","fields":{
+        r.seed(json!([{"op":"create","kind":"handoff","fields":{
             "objective":"paint the shed","item":r.newest("task"),"remaining":["paint"],
             "receiver":"any","role":"builder","parent":parent}}]));
         r.newest("handoff")
