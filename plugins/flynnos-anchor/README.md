@@ -17,7 +17,7 @@ If neither is found, the hook prints a one-line warning ("the flynnos-anchor bin
 |---|---|
 | `SessionStart` (startup, resume, clear, compact) | adds the wake rule; after a compaction, says to call `brief` again |
 | `SubagentStart` | adds the one-line rule for the subagent |
-| `Stop` | silent, unless `FLYNNOS_ANCHOR_STOP_REMIND=1` (then one non-blocking checkpoint reminder) |
+| `Stop` | silent, unless `FLYNNOS_ANCHOR_STOP_REMIND=1` (then one non-blocking reminder: release with a typed wait, or return the work order with every done-line answered) |
 
 `PreCompact` and `PreToolUse` are not registered: they print nothing today. They come back with the deferred retraction gate (blocking world-changing Bash while a safety retraction is pending), which needs the live chain.
 
