@@ -161,6 +161,8 @@ pub struct ApiState {
     pub(crate) assets: Option<Arc<dyn crate::assets::AssetsSource>>,
     /// The work overview behind `GET /api/v1/work` (`None`: 501 after the gate).
     pub(crate) work: Option<Arc<dyn crate::work::WorkSource>>,
+    /// The board behind `GET /api/v1/now` (`None`: 501 after the gate).
+    pub(crate) now: Option<Arc<dyn crate::now::NowSource>>,
     /// Checkpoints and open loops behind `GET /api/v1/loops` (`None`: 501 after the gate).
     pub(crate) loops: Option<Arc<dyn crate::loops::LoopsSource>>,
     /// Flynn's devices behind `GET /api/v1/devices` (`None`: 501 after the gate).
@@ -225,6 +227,7 @@ impl ApiState {
             categories: None,
             assets: None,
             work: None,
+            now: None,
             loops: None,
             devices: None,
             decisions: None,
@@ -372,6 +375,12 @@ impl ApiState {
         self
     }
 
+    /// Where `GET /api/v1/now` reads the board from.
+    pub fn with_now(mut self, now: Arc<dyn crate::now::NowSource>) -> ApiState {
+        self.now = Some(now);
+        self
+    }
+
     /// Where `GET /api/v1/work` reads the work overview from.
     pub fn with_work(mut self, work: Arc<dyn crate::work::WorkSource>) -> ApiState {
         self.work = Some(work);
@@ -512,6 +521,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/assets", any(crate::assets::assets))
         // the work overview (stage 6): same gate, read only
         .route("/api/v1/work", any(crate::work::work))
+        // the "Now" board: who is doing what and what waits, read only
+        .route("/api/v1/now", any(crate::now::now))
         // checkpoints and open loops per project (stage 6): read only
         .route("/api/v1/loops", any(crate::loops::loops))
         // Flynn's devices (FT-745): read only

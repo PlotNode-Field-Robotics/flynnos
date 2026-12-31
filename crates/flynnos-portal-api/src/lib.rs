@@ -107,6 +107,9 @@ mod marks_tests;
 mod notes;
 #[cfg(test)]
 mod notes_tests;
+mod now;
+#[cfg(test)]
+mod now_tests;
 mod owner;
 #[cfg(test)]
 mod owner_tests;
@@ -175,6 +178,7 @@ pub use kora::KoraSource;
 pub use loops::LoopsSource;
 pub use marks::{MAX_MARKS, MarkQuery, MarkSource};
 pub use notes::{MAX_NOTES, NoteQuery, NoteSource};
+pub use now::NowSource;
 pub use registry::RegistrySource;
 pub use review::{
     ASK_PREFIX, DEFAULT_QUESTION, DEFAULT_REJECT_REASON, MAX_QUESTION_CHARS, MAX_REASON_CHARS,
