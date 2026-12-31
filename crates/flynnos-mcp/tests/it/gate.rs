@@ -183,9 +183,11 @@ fn a_warned_call_says_in_plain_words_what_became_of_it() {
     );
     assert!(said.contains("this call failed"), "{said}");
     assert!(!said.contains("went through"), "{said}");
+    let planned = t.raw("plan", json!({"ops": ops}), &a).structured_content;
+    let pid = planned.unwrap()["plan_id"].as_str().unwrap().to_owned();
     let said = means(
         "apply",
-        json!({"ops":[{"op":"capture","subject":"synthetic"}],"idempotency_key":"k-ft336-cap"}),
+        json!({"plan_id": pid, "idempotency_key":"k-ft336-done"}),
     );
     assert!(said.contains("this write went through"), "{said}");
 }
