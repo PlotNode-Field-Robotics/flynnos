@@ -1254,6 +1254,9 @@ impl Engine {
             // worst it ever had
             rec.urgency = Urgency::Low;
             rec.alerted_ms = None;
+            // and on its own: the cross incident it was once part of is over
+            // for it, unless it joins one again below
+            rec.cross = None;
         }
         rec.opened_ms = if base_count > 0 {
             rec.opened_ms.min(core.opened_ms)

@@ -33,6 +33,7 @@ mod ha;
 pub mod hub;
 mod job_note;
 pub mod keyid;
+pub mod kora_phone;
 mod kora_score;
 pub mod loads;
 pub mod logs;
