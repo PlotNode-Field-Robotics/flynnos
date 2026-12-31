@@ -6,7 +6,8 @@
 //!   job. Nothing new stops that session: taking the ticket's claim moves its
 //!   generation on, so its old claim is `stale_generation`;
 //! - `return_work {id, result, lines}`: the work order comes back with every
-//!   line of `remaining` answered.
+//!   line of `remaining` answered, from the session that holds it (or the
+//!   owner). What a plain `update` may do to a card is guarded in TRON.
 //!
 //! Like every plugin op, each stands for the one core `update` it turns into.
 
@@ -16,7 +17,7 @@ use flynnos_items::ids::display;
 use flynnos_items::model::View;
 use flynnos_items::schema::Problem;
 use flynnos_tron::interim::reach::{JOB_KEPT_MS, RECENT_MS, job_in_view};
-use flynnos_tron::{OpCtx, Role};
+use flynnos_tron::{Channel, OpCtx, Role};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -177,6 +178,23 @@ pub(crate) fn return_work(ctx: &OpCtx<'_>, op: &Value) -> Result<Value, Vec<Prob
     }
     let it = target(ctx, &o, &[HANDOFF])?;
     let state = text(it, "state").unwrap_or("open");
+    let holder = text(it, "accepted_by").unwrap_or("");
+    let owner = ctx.who.role() == Role::Owner
+        || (ctx.who.role() == Role::Human && ctx.who.channel() == Channel::Web);
+    if state == "accepted" && !owner && holder != short_name(ctx.who.agent(), ctx.who.session()) {
+        return Err(vec![
+            Problem::new(
+                format!("{path}/id"),
+                "not_permitted",
+                format!(
+                    "{} is held by {}; only that session or the owner returns it",
+                    display(it.id),
+                    if holder.is_empty() { "nobody" } else { holder }
+                ),
+            )
+            .fix("accept_handoff takes it over once that session holds no claim and runs no job"),
+        ]);
+    }
     if state != "accepted" {
         return Err(vec![
             Problem::new(

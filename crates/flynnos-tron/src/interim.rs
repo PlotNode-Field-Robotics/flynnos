@@ -1174,7 +1174,7 @@ where
         if planned.ops.is_empty() {
             planned.digest = hash_value(&json!([planned.digest, comments]));
         }
-        self.judge_plan(who, &mut planned, &reasons)?;
+        self.judge_plan(who, &mut planned, &reasons, &plugin_ops)?;
         voided_comments(&planned, &comments, &comment_paths)?;
         comment_preview(&mut planned, &comments, &comment_paths);
         // an undo that voids what it made is the way back, not a void to
@@ -1454,7 +1454,17 @@ where
                 if let Some(action) = approved {
                     approved_still(schema, view, who, n, &rec.ops, &rec.planned.digest, action)?;
                 }
-                crate::rules::under_lock(rules, schema, view, live, recs, reasons, who, now)
+                crate::rules::under_lock(
+                    rules,
+                    schema,
+                    view,
+                    live,
+                    recs,
+                    reasons,
+                    &rec.plugin_ops,
+                    who,
+                    now,
+                )
             },
         ) {
             // a lock is someone else's claim, not a fault of the plan: the
@@ -1962,7 +1972,7 @@ where
         if let Some(m) = &paths {
             crate::undo::remap_planned(&mut planned, m, &[]);
         }
-        self.judge_plan(who, &mut planned, &reasons)
+        self.judge_plan(who, &mut planned, &reasons, &plugin_ops)
             .map_err(ApplyErr::Refused)?;
         planned
             .warnings
@@ -2008,7 +2018,17 @@ where
             &comments,
             blob,
             |view, live, recs| {
-                crate::rules::under_lock(rules, schema, view, live, recs, &reasons, who, now)
+                crate::rules::under_lock(
+                    rules,
+                    schema,
+                    view,
+                    live,
+                    recs,
+                    &reasons,
+                    &plugin_ops,
+                    who,
+                    now,
+                )
             },
         ) {
             Err(failure) => Err(ApplyErr::Failed {
@@ -2339,6 +2359,7 @@ where
         who: &Principal,
         planned: &mut Planned,
         reasons: &ByOp,
+        plugin_ops: &ByOp,
     ) -> Result<(), Refused> {
         let tag_problems = self.reader.read(|v, now| {
             let mut out = crate::rules::portal_only_tag_problems(
@@ -2363,6 +2384,7 @@ where
                 "it is Flynn's own highlight or note on a page",
             ));
             out.extend(crate::rules::unvoid_problems(who, planned, v, now));
+            out.extend(crate::rules::handoff_problems(who, planned, v, plugin_ops));
             out
         });
         if !tag_problems.is_empty() {
