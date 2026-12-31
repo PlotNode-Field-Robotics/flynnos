@@ -490,7 +490,7 @@
                 {#if open.asset}
                   {@const a = open.asset}
                   <dt>Asset</dt>
-                  <dd data-testid="asset"><a href={itemHref(a.id)} onclick={(e) => openItem(e, a.id)}><span class="mono">{a.id}</span>{a.title ? ` ${a.title}` : ''}</a></dd>
+                  <dd data-testid="asset"><a href={itemHref(a.id)} onclick={(e) => openItem(e, a.id)}><span class="mono">{a.id}</span>{a.title ? ` ${a.title}` : ''}</a>{a.closed ? ' (closed)' : ''}</dd>
                 {/if}
                 <dt>Codex page</dt>
                 <dd data-testid="codex">
