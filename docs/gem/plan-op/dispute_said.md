@@ -7,24 +7,24 @@ spec_hash: e9573a961ddb9fec
 
 # dispute_said
 
-The "wrong" button on a line of what agents say he said. It labels one comment `disputed`. Only a person signed in on the Portal may send it: no agent, form, script or connector can, so an agent can never dispute its own relay.
+The "wrong" button: Flynn's way to say that a quote or an answer put in his mouth is not his. The line is marked `disputed`, and from then on it must not be acted on: status drawings no longer list those words as something he decided. An agent cannot send this, so it cannot quietly throw out an answer it dislikes; only a person signed in on the Portal can.
 
 ## What it needs
 
-- `to`: the comment that keeps his words, like `cm-7`.
-- `hash`: what the Portal showed, as `GET /api/v1/said` gave it. A tap whose hash does not match the text is refused. The Portal refuses a yes without one.
+- `to`: the comment with the wrong words, like `cm-7`.
+- `hash`: optional here, unlike a yes. A no is safe to take even without it. When one is sent and the text has changed since, the tap is refused.
 
-Send it to `apply` in `ops`, with no plan. Several `confirm_said` and `dispute_said` may go in one call, to settle a day at once; no other op may ride along.
+Call `apply` directly with it in `ops`. Rejections and yeses from the same sitting can travel together; nothing else can.
 
 ## What comes back
 
-A receipt that names the comment and the label. The comment is not edited; [@said](../registry/said.md) shows the label given last.
+A receipt naming the comment as `disputed`. Nothing is deleted: the wrong quote stays on the ticket for the record, labelled so that readers of [@said](../registry/said.md) can see he rejected it. The newest tap wins, so a later yes can undo a mistaken no.
 
 ## When it fails
 
-- `not_permitted`: the caller is not a person on the Portal.
-- `invalid_argument`: `to` is not a comment that keeps his words, an unknown key, or another kind of op in the call. Nothing in the call is written.
-- `not_supported`: sent to `plan`.
+- `not_permitted`: only he can reject a quote, and only on the Portal. An agent that thinks it quoted him wrongly should tell him, not tap.
+- `invalid_argument`: nothing of his is kept under `to`, a key other than `op`, `to` and `hash` was sent, or an unrelated op was mixed in. The whole call is then dropped.
+- `not_supported`: `plan` cannot preview a tap.
 
 ## Example
 
@@ -34,5 +34,5 @@ A receipt that names the comment and the label. The comment is not edited; [@sai
 
 ## See also
 
-- [confirm_said](../plan-op/confirm_said.md): the other tap
-- [relay_answer](../plan-op/relay_answer.md): how the words got there
+- [confirm_said](../plan-op/confirm_said.md): the button for a line that is right
+- [relay_answer](../plan-op/relay_answer.md): where a disputed answer came from
