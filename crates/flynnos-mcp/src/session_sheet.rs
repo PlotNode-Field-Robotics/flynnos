@@ -10,7 +10,7 @@ use flynnos_devices::plugin::Scope as Devices;
 use flynnos_items::model::{ClaimRec, JournalRec, View};
 use flynnos_sextant::Session;
 use flynnos_sextant::state::parse_handle;
-use flynnos_tron::interim::reach::{job_id, jobs_by};
+use flynnos_tron::interim::reach::{job_id, jobs_by_view};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -181,7 +181,7 @@ where
     let Some(agent) = of.agent.filter(|_| of.devices) else {
         return Vec::new();
     };
-    jobs_by(v, agent, of.now, JOB_SCAN)
+    jobs_by_view(v, agent, of.now, JOB_SCAN)
         .into_iter()
         .filter(|(_, j)| j.session == of.sid)
         .map(|(no, j)| {

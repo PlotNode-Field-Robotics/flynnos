@@ -458,6 +458,21 @@ pub fn jobs_by(
     now_ms: i64,
     max: usize,
 ) -> Vec<(u64, JobOf)> {
+    jobs_from(v, Some(ledger), agent, now_ms, max)
+}
+
+/// [`jobs_by`] for a caller with no ledger at hand; see [`job_in_view`].
+pub fn jobs_by_view(v: &View, agent: &str, now_ms: i64, max: usize) -> Vec<(u64, JobOf)> {
+    jobs_from(v, None, agent, now_ms, max)
+}
+
+fn jobs_from(
+    v: &View,
+    ledger: Option<&disc::State>,
+    agent: &str,
+    now_ms: i64,
+    max: usize,
+) -> Vec<(u64, JobOf)> {
     // newest first, so the first outcome seen for a job is its last one
     let mut last: std::collections::BTreeMap<u64, bool> = std::collections::BTreeMap::new();
     let mut nos = Vec::new();
@@ -486,7 +501,7 @@ pub fn jobs_by(
         }
     }
     nos.into_iter()
-        .filter_map(|n| Some((n, job_in(v, ledger, n)?)))
+        .filter_map(|n| Some((n, job_from(v, ledger, n)?)))
         .collect()
 }
 

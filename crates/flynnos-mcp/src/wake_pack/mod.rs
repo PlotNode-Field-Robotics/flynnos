@@ -330,7 +330,7 @@ fn silent(v: &View, now: i64, s: &Session) -> bool {
         .claims
         .values()
         .any(|c| c.live(now) && c.holder.agent == s.agent && c.holder.session == s.id);
-    let runs = flynnos_tron::interim::reach::jobs_by(v, &s.agent, now, JOB_ROWS)
+    let runs = flynnos_tron::interim::reach::jobs_by_view(v, &s.agent, now, JOB_ROWS)
         .iter()
         .any(|(_, j)| j.session == s.id && j.state == "running" && !j.past_limit(now));
     now - s.last_call_ms >= SILENT_MS && !holds && !runs

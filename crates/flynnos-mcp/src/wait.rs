@@ -574,6 +574,7 @@ mod tests {
                 seq: no,
                 meta,
                 rec,
+                trimmed: false,
             },
         );
     }
