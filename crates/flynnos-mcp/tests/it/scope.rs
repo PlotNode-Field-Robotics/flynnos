@@ -248,6 +248,17 @@ fn an_order_brings_the_ticket_its_parents_and_its_links_and_grows_by_reading() {
     let grown = w.t.scope(&helper);
     assert!(grown.holds(id(&w.other)), "{grown:?}");
     assert_ne!(s.hash(), grown.hash());
+
+    // and by holding: an item made after the order, claimed and linked to nothing
+    let held = w.t.make(&w.sid, "task", task("held only"), "k-2a-0030");
+    assert!(!w.t.scope(&helper).holds(id(&held)));
+    w.t.ok(
+        "claim",
+        json!({"ids":[held],"idempotency_key":"k-2a-0031","session":helper}),
+    );
+    let with_claim = w.t.scope(&helper);
+    assert!(with_claim.holds(id(&held)), "{with_claim:?}");
+    assert_eq!(with_claim.ticket, Some(id(&w.ticket)));
 }
 
 #[test]
