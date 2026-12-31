@@ -66,7 +66,7 @@ test('Not now is still gone when the list is read from the server again', async 
   let reads = 0;
   await page.route(/\/home\/digest(\?|$)/, (route) => {
     reads += 1;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = new Date().toLocaleDateString('en-CA'); // the day here, as the page counts it
     const off = ops(state).filter((o) => o.op === 'update' && o.set?.start > today).map((o) => o.id);
     const rows = [TASK, LAMP2].filter((r) => !off.includes(r.id));
     return route.fulfill({ json: { ...state.home.digest, needs_flynn: { total: rows.length, rows } } });
@@ -182,12 +182,12 @@ for (const [status, error] of [
     await expect(undo).toBeVisible();
     expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
     // Done is still in force: the first Undo never got through
-    const status = () => (state.items.find((i) => i.id === 'FT-950') as unknown as Obj).status;
-    expect(status()).toBe('todo');
+    const lands = () => (state.items.find((i) => i.id === 'FT-950') as unknown as Obj).status;
+    expect(lands()).toBe('todo');
     state.planRefuse = null;
     await undo.click();
     await expect(undo).toHaveCount(0);
-    await expect.poll(status).not.toBe('todo');
+    await expect.poll(lands).not.toBe('todo');
     expect(ops(state).some((o) => o.op === 'comment')).toBe(false);
   });
 }

@@ -4,7 +4,7 @@
   // centred Notifications box (a big screen, Sidebar.svelte).
   import { noRowsText, noticesOpen, notices, type Notice } from './notifications.svelte';
   import NoticeActions from './NoticeActions.svelte';
-  import { acts, undoChange } from './noticeActions.svelte';
+  import { acts, undoChange } from './noticeWrites.svelte';
   import { waited } from './noticeDays';
   import { clear, cleared, commit, isCleared, undoClear } from './noticeClear.svelte';
   import { onMount } from 'svelte';

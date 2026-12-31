@@ -7,7 +7,7 @@
 // that is not an item (approval, ARCADE, device) is kept on this device only.
 
 import { confirmed, postJson } from './api';
-import { UNDO_MS } from './noticeActions.svelte';
+import { UNDO_MS } from './noticeWrites.svelte';
 import { light, reloadLight } from './light.svelte';
 import { failText } from './ticketEdit';
 import type { Notice } from './notifications.svelte';
