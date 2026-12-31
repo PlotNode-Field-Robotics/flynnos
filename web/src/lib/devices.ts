@@ -90,7 +90,7 @@ export interface ReadyDevice extends DeviceBase {
    */
   codex?: CodexLink[];
   /** The asset record this device is (FT-2012). Null or missing: none. */
-  asset?: { id: string; title: string } | null;
+  asset?: { id: string; title: string; closed?: boolean } | null;
 }
 
 /** A Codex article linked to a device. */

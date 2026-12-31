@@ -2,7 +2,7 @@
 id: apply
 kind: mcp-tool
 summary: Apply a plan (all or nothing)
-spec_hash: 774a77d20dfd10ff
+spec_hash: 0ffaa17fd4fda681
 ---
 
 # apply
@@ -23,6 +23,7 @@ Commits a plan from `plan`, or a short list of changes that need no plan. All of
   - one `update` of one item with `id`, `expected_version`, an object `set` and at most a `reason` and a `note` (all inside the op in `ops`, not beside `ops`);
   - one `close` (optionally `resolution`, `status`) or `reopen` (optionally `status`) of one item with `id` and `expected_version`, and at most a `reason` and a `note`. An `undo` is always planned;
   - `comment` ops, alone or beside the ops above, in the same batch, see [comment](../plan-op/comment.md);
+  - `add_asset`, one or several alone, see [add_asset](../plan-op/add_asset.md): a new asset with photos and links in one call;
   - `mark_seen`, alone, see [mark_seen](../plan-op/mark_seen.md);
   - `confirm_words`, alone, see [confirm_words](../plan-op/confirm_words.md);
   - read-only `device` ops, see [device](../plan-op/device.md).

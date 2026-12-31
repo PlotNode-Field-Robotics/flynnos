@@ -216,6 +216,7 @@ fn asset() -> KindSpec {
                 false,
                 "show it as a device in Home Assistant (default off; only a confirmed asset is shown)",
             ),
+            FieldSpec::new("checked", text(40), false, "owner's last check"),
             FieldSpec::new("plate", sensitive(text(20)), false, "vehicle or trailer"),
             FieldSpec::new("tire_size", text(40), false, "vehicle or trailer"),
             FieldSpec::new("fuel", text(40), false, "vehicle only"),

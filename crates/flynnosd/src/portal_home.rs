@@ -655,6 +655,9 @@ where
             let mut out = build_digest(v, &*schema, from);
             let (needs, loops) = needs_and_loops(v, &*schema, &seen, now);
             let o = out.as_object_mut().expect("object");
+            if let Some(p) = crate::portal_proposal::waiting(v, &*schema) {
+                o.insert("proposals".into(), p);
+            }
             o.insert("mode".into(), json!(mode));
             o.insert("head".into(), json!(head));
             o.insert("since".into(), json!(from));

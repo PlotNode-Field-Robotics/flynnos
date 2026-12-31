@@ -256,6 +256,10 @@ pub struct Mark {
     /// Flynn or an agent.
     #[serde(default)]
     pub who: Who,
+    /// Takes back the owner's newest mark of the same occurrence. The file
+    /// keeps both lines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo: bool,
     /// The door an agent's mark came through (`remote`, `local`...): from
     /// the connection, never from what the agent said.
     #[serde(default, skip_serializing_if = "Option::is_none")]

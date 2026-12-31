@@ -639,11 +639,12 @@ fn show_record(it: &ItemState) -> Value {
 }
 
 /// The fields of a rule or an instruction the owner reads before he confirms.
-const RECORD_FIELDS: &[&str] = &[
+pub(crate) const RECORD_FIELDS: &[&str] = &[
     "file",
     "code",
     "strength",
     "scope",
+    "applies_to",
     "decisions",
     "goes_live",
     "text",
@@ -1202,6 +1203,18 @@ mod tests {
             "expires_in_s": 1, "kind": "first"});
         let t = enrol_link_text(&evil);
         assert!(!t.contains('\u{1b}') && !t.contains('\u{7}'), "{t:?}");
+    }
+
+    /// The owner reads where a rule applies before he confirms it.
+    #[test]
+    fn show_text_prints_where_a_rule_applies() {
+        let s = json!({"record":"rule","id":"RL-1","v":"v:1","state":"proposed",
+            "fields":{"text":"Check first","applies_to":["op:close+kind:build"]}});
+        let o = show_text(&s);
+        assert!(
+            o.contains("applies_to:") && o.contains("op:close+kind:build"),
+            "{o}"
+        );
     }
 
     #[test]

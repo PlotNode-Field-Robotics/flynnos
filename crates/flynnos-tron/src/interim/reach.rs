@@ -12,7 +12,7 @@ use crate::Tron;
 use crate::principal::Principal;
 use flynnos_devices::reach::{Failed, JobReport, JobState, Machine, Reach, Trouble};
 use flynnos_items::canon::{hash_value, sha256_hex};
-use flynnos_items::model::{DeviceActionRec, View};
+use flynnos_items::model::{DeviceActionRec, DeviceActionState, View};
 use serde_json::{Value, json};
 
 /// The action name of a command.
@@ -439,6 +439,22 @@ const ENDED_WITH: &str = "ended with code ";
 
 /// What `v` and its ledger know about job `no`; `None` if it is none.
 pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
+    job_from(v, Some(ledger), no)
+}
+
+/// [`job_in`] for a caller with no ledger at hand (an op handler). A job too
+/// old to be kept whole (`DEVICE_FULL`) has no command, why, summary or limit
+/// here; its state is the same.
+pub fn job_in_view(v: &View, no: u64) -> Option<JobOf> {
+    job_from(v, None, no)
+}
+
+fn job_from(v: &View, ledger: Option<&disc::State>, no: u64) -> Option<JobOf> {
+    // with no ledger, what the view still holds
+    let whole = |d: &DeviceActionState| match ledger {
+        Some(l) => d.full_rec(l).map(Some).map_err(|e| e.to_string()),
+        None => Ok(d.held_rec()),
+    };
     let d = v.device_actions.get(&no)?;
     if d.rec.action != RUN || d.rec.phase != "intent" {
         return None;
@@ -450,20 +466,21 @@ pub fn job_in(v: &View, ledger: &disc::State, no: u64) -> Option<JobOf> {
         .find(|(_, o)| o.rec.intent == Some(no))
         .map(|(_, o)| o);
     // a record that cannot be read back says so where its text would be
-    let (command, why) = match d.full_rec(ledger) {
-        Ok(r) => {
+    let (command, why) = match whole(d) {
+        Ok(None) => Default::default(),
+        Ok(Some(r)) => {
             let command = r.args.as_ref().and_then(|a| a["command"].as_str());
             (command.unwrap_or("").to_owned(), r.why)
         }
-        Err(e) => (e.to_string(), e.to_string()),
+        Err(e) => (e.clone(), e),
     };
     let state = last
         .and_then(|o| o.rec.code.clone())
         .unwrap_or_else(|| JobState::Running.as_str().to_owned());
     let ok = last.and_then(|o| o.rec.ok);
-    let summary = last.and_then(|o| match o.full_rec(ledger) {
-        Ok(r) => r.summary,
-        Err(e) => Some(e.to_string()),
+    let summary = last.and_then(|o| match whole(o) {
+        Ok(r) => r?.summary,
+        Err(e) => Some(e),
     });
     let exit = match (state.as_str(), ok) {
         ("done", Some(true)) => Some(0),
@@ -504,6 +521,21 @@ pub fn jobs_by(
     now_ms: i64,
     max: usize,
 ) -> Vec<(u64, JobOf)> {
+    jobs_from(v, Some(ledger), agent, now_ms, max)
+}
+
+/// [`jobs_by`] for a caller with no ledger at hand; see [`job_in_view`].
+pub fn jobs_by_view(v: &View, agent: &str, now_ms: i64, max: usize) -> Vec<(u64, JobOf)> {
+    jobs_from(v, None, agent, now_ms, max)
+}
+
+fn jobs_from(
+    v: &View,
+    ledger: Option<&disc::State>,
+    agent: &str,
+    now_ms: i64,
+    max: usize,
+) -> Vec<(u64, JobOf)> {
     // newest first, so the first outcome seen for a job is its last one
     let mut last: std::collections::BTreeMap<u64, bool> = std::collections::BTreeMap::new();
     let mut nos = Vec::new();
@@ -532,7 +564,7 @@ pub fn jobs_by(
         }
     }
     nos.into_iter()
-        .filter_map(|n| Some((n, job_in(v, ledger, n)?)))
+        .filter_map(|n| Some((n, job_from(v, ledger, n)?)))
         .collect()
 }
 

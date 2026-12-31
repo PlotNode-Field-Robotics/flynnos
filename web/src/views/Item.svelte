@@ -43,6 +43,7 @@
   import { isRecord } from '../lib/record';
   import AssetPanel from '../lib/AssetPanel.svelte';
   import NotesAbout from '../lib/NotesAbout.svelte';
+  import ProposalCard from '../lib/ProposalCard.svelte';
   import {
     categoryName,
     fieldText,
@@ -1296,10 +1297,11 @@
         {#snippet tail()}
           {#if item.closed}<p class="hint" data-testid="closed-chip">Closed.</p>{/if}
           {#key item.id}<NotesAbout id={item.id} />{/key}
-          {#if linkCount}
+          {#if linkCount || item.link_choices?.length}
             <section aria-labelledby="h-links">
               <h2 id="h-links">Connected</h2>
-              <TicketLinks {item} />
+              {@render noteLine('links')}
+              {#key item.id}<TicketLinks {item} editable={!!item.link_choices?.length} busy={saving} save={saveLinks} />{/key}
             </section>
           {/if}
           <section aria-labelledby="h-history">
@@ -1405,6 +1407,12 @@
 
       {#if handOpen && canHand}
         <div class="hand"><HandOff id={item.id} opened /></div>
+      {/if}
+
+      {#if item.proposal}
+        {#key item.id}
+          <ProposalCard proposal={item.proposal} ondone={() => reload(item.id)} />
+        {/key}
       {/if}
 
       {#if doneHere}

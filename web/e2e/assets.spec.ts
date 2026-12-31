@@ -99,3 +99,44 @@ test('offline marks the open list out of date, and coming back reads it again', 
   await expect(main.getByTestId('stale')).toHaveCount(0);
   await expect.poll(() => reads).toBeGreaterThan(before);
 });
+
+test('three assets in a row without leaving the form; only the fields that fit are asked', async ({ page }) => {
+  const state = await openShell(page);
+  await page.route('**/api/v1/assets', (route) => route.fulfill({ json: { ...answer, total: 0, assets: [], types: ['tool', 'vehicle'] } }));
+  const sent: Record<string, unknown>[][] = [];
+  let n = 0;
+  await page.route('**/api/v1/command', async (route) => {
+    const env = route.request().postDataJSON() as { mode: string; ops?: Record<string, unknown>[] };
+    if (env.mode === 'plan') {
+      sent.push(env.ops ?? []);
+      return route.fulfill({ json: { ok: true, plan_id: `pl-${sent.length}`, preview: [], warnings: [] } });
+    }
+    n += 1;
+    return route.fulfill({ json: { ok: true, receipt: `rc-${n}`, created: [`AS-${n}`] } });
+  });
+  expect(state.commands).toEqual([]);
+  await page.goto('/assets');
+  await page.getByRole('button', { name: 'Add asset' }).click();
+  const form = page.getByRole('form', { name: 'Add an asset' });
+  // not exact: a select's label holds its options and hint too
+  const type = form.getByLabel('Type');
+
+  await expect(form.getByLabel('Licence plate')).toHaveCount(0);
+  await type.selectOption('vehicle');
+  await expect(form.getByLabel('Licence plate')).toBeVisible();
+  await type.selectOption('tool');
+  await expect(form.getByLabel('Licence plate')).toHaveCount(0);
+
+  for (const i of [1, 2, 3]) {
+    await form.getByLabel('Name', { exact: true }).fill(`Synthetic drill ${i}`);
+    await form.getByLabel('Price').fill('100');
+    await form.getByRole('button', { name: 'Save and add another' }).click();
+    await expect(form.getByTestId('asset-saved')).toContainText(`AS-${i}`);
+    await expect(form.getByLabel('Name', { exact: true })).toHaveValue('');
+    await expect(type).toHaveValue('tool');
+  }
+  expect(sent).toHaveLength(3);
+  expect(sent[0]).toEqual([
+    { op: 'create', kind: 'asset', as: '$asset', fields: { name: 'Synthetic drill 1', type: 'tool', price: { amount: '100.00', currency: 'USD' } } },
+  ]);
+});

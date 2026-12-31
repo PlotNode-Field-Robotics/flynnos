@@ -9,7 +9,7 @@ spec_hash: 9fdf4dff72bbc321
 
 Address: `/i/<id>`
 
-The item page shows one record at an address that never changes, so you can keep or share it. Open it by pressing any id in the Portal, from Search, Work, Home or the ticket list. You can read every kind of record here. You can change only tickets (`FT-n`): other records, such as assets, are read only, and Codex articles open in their own reader.
+The item page shows one record at an address that never changes, so you can keep or share it. Open it by pressing any id in the Portal, from Search, Work, Home or the ticket list. You can read every kind of record here. You can change tickets (`FT-n`) and assets (`AS-n`): an asset has Edit, photos and files, and links to tickets, articles, other assets and devices. Other records are read only. Codex articles open in their own reader, where Connected can link an asset to the article or unlink one.
 
 ## What you can do
 
@@ -30,6 +30,8 @@ A question that waits for you shows a card with its choices and the agent's reco
 A Codex article has a Pin or Unpin button beside History. It first shows what you are pinning: the title, the version, and who last changed the text and when. Then press the Face ID / Touch ID button and pass the passkey check. A pinned article carries a Pinned mark, and every agent reads it first. If an agent changed its text after you pinned it, the page says "changed since you pinned it, by" and the agent; unpin and pin it again to clear that. If the text changed meanwhile, nothing is pinned and the page reloads. Offline, the button is off.
 
 Forget this file deletes one stored file for good. Open More beside a file on the Files tab; on a Codex article, More is under each file in Files and each older version, and pictures are listed under Picture files. A sheet shows the names (or a note about them), type, size, who uploaded it and when, and every place the file is used, comments included, live and removed; hidden uses are only counted. A file a confirmed rule or a live procedure needs says so and has no button. Otherwise tick "I understand this cannot be undone", press Forget it with Face ID / Touch ID and pass the passkey check. It cannot be undone: the name, notes and fingerprint stay in the history, older backups and downloaded copies still hold the file. If the uses changed meanwhile, nothing is deleted and the sheet shows them again. Afterwards the row says Forgotten by Flynn and the date. Files that are not attached to anything have their own list on the [Codex](../web-screen/codex.md) page.
+
+A rule or procedure that is proposed shows a Waiting for your yes card: the whole text (every file, for a procedure) and what it replaces. For a rule it also shows every field the yes covers, when it goes live among them; what a rule says it replaces is the agent's own words, and the old rule stays live until you retire it. For a procedure it shows the work it is named for. Press Confirm or Reject with Face ID / Touch ID and pass the passkey check. It confirms exactly the version on screen; if it changed meanwhile nothing is written and the new text is shown first. A text with hidden characters, or a file that cannot be shown in full, has Confirm off. Reject removes the proposal; something confirmed before cannot be rejected here.
 
 ## Example
 

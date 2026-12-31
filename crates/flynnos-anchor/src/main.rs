@@ -1,7 +1,7 @@
 //! `flynnos-anchor hook | statusline | version | help`. See the library docs.
 //! Hooks fail open: whatever goes wrong, exit 0 and print nothing.
 
-use flynnos_anchor::{COMMANDS, TAIL_BYTES, hook_text, statusline};
+use flynnos_anchor::{COMMANDS, TAIL_BYTES, context, hook_text, statusline, wake};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Hook input is small; never read more than this.
@@ -32,12 +32,23 @@ fn tail(path: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// The hook answer with the brief in it, when the setting is on and `brief`
+/// answered; `None` leaves the ordinary reminder.
+fn called_brief(stdin: &str) -> Option<String> {
+    let command = std::env::var(wake::SETTING).ok()?;
+    let input: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    let args = wake::brief_args(&input)?;
+    let pack = wake::call_brief(&command, &args, wake::DEADLINE)?;
+    Some(context("SessionStart", &wake::context_text(&pack, &args)).to_string())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("hook") => {
             let remind = std::env::var("FLYNNOS_ANCHOR_STOP_REMIND").as_deref() == Ok("1");
-            if let Some(out) = hook_text(&stdin_text(), remind) {
+            let stdin = stdin_text();
+            if let Some(out) = called_brief(&stdin).or_else(|| hook_text(&stdin, remind)) {
                 let _ = writeln!(std::io::stdout(), "{out}");
             }
         }

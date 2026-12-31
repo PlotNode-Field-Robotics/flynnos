@@ -44,7 +44,8 @@ pub enum FieldType {
     /// leading zeros, a leading `-` allowed, never `-0`) with exactly the
     /// decimals the ISO 4217 currency has (JPY 0, most 2, KWD 3).
     Money,
-    /// `[{"text":"at most 200 characters","done":false}]`
+    /// `[{"text":"at most 200 characters","done":false}]`; an entry may also
+    /// carry `check`, `due`, `how` and `ref` ([`check_entry_extra`])
     Checklist {
         max_items: usize,
     },
@@ -250,6 +251,12 @@ pub trait Schema: Send + Sync {
     fn name(&self) -> &str;
     fn kinds(&self) -> &[KindSpec];
     fn link_types(&self) -> &[LinkType];
+    /// A name a create takes for one member of an object field, as
+    /// `(field, member)`: an asset's `vin` is `external_ids.vin`. The value
+    /// is put there beside the object's other members, never over one.
+    fn create_alias(&self, _kind: &str, _name: &str) -> Option<(&'static str, &'static str)> {
+        None
+    }
     /// Fields shown in compact rows when a read names no fields.
     fn summary_fields(&self) -> &[&str];
     /// Extra checks on a whole field map after the built-in type checks.
@@ -275,6 +282,17 @@ pub trait Schema: Send + Sync {
     /// the item (FT-2023). Default: none.
     fn derived_links(&self, _kind: &KindSpec, _fields: &FieldMap) -> Vec<(&'static str, String)> {
         Vec::new()
+    }
+    /// Whether a new item of `kind` may leave out its required field `field`,
+    /// given what else it has. Default: never.
+    fn waives(&self, _kind: &KindSpec, _field: &str, _fields: &FieldMap) -> bool {
+        false
+    }
+    /// [`Schema::validate`] for the fields one update sets, which are not the
+    /// whole item: a check that needs a field to be there belongs in
+    /// `validate` alone. Default: the same checks.
+    fn validate_set(&self, kind: &KindSpec, fields: &FieldMap, path: &str) -> Vec<Problem> {
+        self.validate(kind, fields, path)
     }
     /// Warnings for a created item judged against the live state (a meter
     /// reading lower than the last one: `meter_went_backwards`). Default
@@ -610,6 +628,61 @@ pub trait Schema: Send + Sync {
         s.push('.');
         s
     }
+}
+
+/// How something is known to be so: an agent `said` it, FlynnOS `ran` a check,
+/// somebody has `seen` it, or the owner `confirmed` it.
+pub const HOWS: [&str; 4] = ["said", "ran", "seen", "confirmed"];
+
+/// The keys a checklist entry may carry beside `text` and `done`.
+pub const CHECKLIST_EXTRAS: [&str; 4] = ["check", "due", "how", "ref"];
+
+/// A check a checklist line may name: `merged`, `live`, `ci_green:<n>` or
+/// `kora_quiet:<kind>:<days>`, with `n` and `days` from 1 to 999.
+fn check_name_ok(s: &str) -> bool {
+    let count = |n: &str| {
+        !n.starts_with('0')
+            && n.len() <= 3
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+    };
+    match s.split(':').collect::<Vec<_>>().as_slice() {
+        ["merged" | "live"] => true,
+        ["ci_green", n] => count(n),
+        ["kora_quiet", kind, days] => {
+            !kind.is_empty()
+                && kind.len() <= 40
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.".contains(&b))
+                && count(days)
+        }
+        _ => false,
+    }
+}
+
+/// What the checklist key `key` must be, when `v` is not it.
+pub fn check_entry_extra(key: &str, v: &Value) -> Option<&'static str> {
+    let s = v.as_str();
+    let (ok, want) = match key {
+        "check" => (
+            s.is_some_and(check_name_ok),
+            "merged, live, ci_green:<n> or kora_quiet:<kind>:<days>",
+        ),
+        "due" => (
+            s.is_some_and(|s| s.len() == 10 && valid_when(s)),
+            "a date, like 2026-12-08",
+        ),
+        "how" => (
+            s.is_some_and(|s| HOWS.contains(&s)),
+            "said, ran, seen or confirmed",
+        ),
+        _ => (
+            s.is_some_and(|s| !s.is_empty() && s.chars().count() <= 200),
+            "a text of 1 to 200 characters",
+        ),
+    };
+    (!ok).then_some(want)
 }
 
 pub fn type_name(t: &FieldType) -> String {
@@ -1331,7 +1404,8 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
             for (i, e) in a.iter().enumerate() {
                 let p = format!("{path}/{i}");
                 let ok = e.as_object().is_some_and(|o| {
-                    o.len() == 2
+                    o.keys()
+                        .all(|k| k == "text" || k == "done" || CHECKLIST_EXTRAS.contains(&k.as_str()))
                         && o.get("text")
                             .and_then(Value::as_str)
                             .is_some_and(|t| !t.is_empty() && t.chars().count() <= 200)
@@ -1342,10 +1416,22 @@ fn check_type(name: &str, ty: &FieldType, v: &Value, path: &str) -> Vec<Problem>
                         Problem::new(
                             p,
                             "invalid_argument",
-                            format!("{} entries are {{text (1 to 200 characters), done (true or false)}}", name),
+                            format!("{} entries are {{text (1 to 200 characters), done (true or false)}}, and may add check, due, how and ref", name),
                         )
                         .fix("{\"text\":\"torque checked\",\"done\":false}"),
                     );
+                    continue;
+                }
+                for k in CHECKLIST_EXTRAS {
+                    if let Some(x) = e.get(k)
+                        && let Some(want) = check_entry_extra(k, x)
+                    {
+                        out.push(Problem::new(
+                            format!("{p}/{k}"),
+                            "invalid_argument",
+                            format!("{name} {k} must be {want}"),
+                        ));
+                    }
                 }
             }
             out
@@ -1554,7 +1640,7 @@ pub fn validate_fields(
     }
     if require {
         for f in kind.fields.iter().filter(|f| f.required) {
-            if !fields.contains_key(&f.name) {
+            if !fields.contains_key(&f.name) && !schema.waives(kind, &f.name, fields) {
                 out.push(Problem::new(
                     format!("{path}/{}", f.name),
                     "invalid_argument",
@@ -1565,7 +1651,12 @@ pub fn validate_fields(
     }
     // FT-798: every problem in one pass; the model's own checks run too,
     // except on a field that already has a problem
-    for p in schema.validate(kind, fields, path) {
+    let own = if require {
+        schema.validate(kind, fields, path)
+    } else {
+        schema.validate_set(kind, fields, path)
+    };
+    for p in own {
         if !out.iter().any(|q| q.path == p.path) {
             out.push(p);
         }

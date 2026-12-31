@@ -2,7 +2,7 @@
 id: rule
 kind: item-kind
 summary: One short standing statement that agents must follow, proposed by an agent and live only when the owner confirms it
-spec_hash: f0da7caecf881398
+spec_hash: 5f9774c9260230d3
 ---
 
 # rule
@@ -25,16 +25,17 @@ A rule (`RL-n`) is one short standing statement that agents follow, such as "nev
 | `prevented` | How many times it stopped a mistake. `count_prevented` adds one. |
 | `state` | `proposed` (the default), `confirmed`, `live` or `retired` |
 | `goes_live` | `on_confirm` (the default) or `on_switch`. See below. |
-| `confirmed_hash` | `c-` and 8 hex digits of the content. Only the owner writes it. |
-| `confirm_note` | The owner's words of the yes, quoted, up to 500 characters |
+| `confirmed_hash` | `c-` and 8 hex digits of the content: `code`, `text`, `strength`, `scope` and, when it has one, `applies_to`. Only the owner writes it. |
+| `confirm_note` | The owner's words of the yes, quoted, up to 500 characters. Only the owner writes it. |
 | `label` | Who stands behind the words: `owner`, `owner_confirmed` or `relayed` |
 | `retired_by` | The decision that retired it, up to 40 characters |
 | `import_key`, `import_hash` | Set by an importer |
+| `applies_to` | Where the rule applies: up to 10 entries of at most 80 characters. Each is `op:<op>`, `kind:<kind>`, `field:<name>` or `tag:<tag>`, or several joined by `+`, such as `op:close+kind:build`. All parts of an entry must match; any one entry is enough. |
 
 ## How a rule goes live
 
 1. An agent creates the rule. It is `proposed`.
-2. The owner confirms it with `confirm`. The rule gets a `confirmed_hash` of its `code`, `text`, `strength` and `scope`, and a `confirm_note` if given. It becomes `live`, or `confirmed` when `goes_live` is `on_switch`.
+2. The owner confirms it with `confirm`. The rule gets a `confirmed_hash` of its `code`, `text`, `strength`, `scope` and `applies_to` (when set), and a `confirm_note` if given (with none given, an older note is taken off). It becomes `live`, or `confirmed` when `goes_live` is `on_switch`.
 3. A `confirmed` rule waits until the owner or an agent runs `switch_live` with a `reason`. The owner already said yes, so no owner is needed.
 4. The owner retires a live rule with `retire`, naming the decision in `by`, like `F-069.3`.
 
@@ -42,8 +43,8 @@ The brief serves a rule only when it is `live`, not voided or closed, its `confi
 
 ## What is refused
 
-- Anyone but the owner making a rule `confirmed`, `live` or `retired`, or writing `confirmed_hash` (rules `RC-001`, `RC-003`).
-- A non-owner edit of a confirmed or live rule's `code`, `text`, `strength`, `scope`, `decisions` or `goes_live` unless the same change sets it back to `proposed` (rule `RC-002`). A safety rule that is confirmed or live changes only by the owner (rule `RC-007`).
+- Anyone but the owner making a rule `confirmed`, `live` or `retired`, or writing `confirmed_hash` or `confirm_note` (rules `RC-001`, `RC-003`).
+- A non-owner edit of a confirmed or live rule's `code`, `text`, `strength`, `scope`, `decisions`, `goes_live` or `applies_to` unless the same change sets it back to `proposed` (rule `RC-002`). A safety rule that is confirmed or live changes only by the owner (rule `RC-007`).
 - A non-owner voiding, closing or retyping a rule that is not `proposed` (rule `RC-008`).
 - A retired rule with no `retired_by` (rule `RC-005`).
 - Anyone but the owner writing the labels `owner` and `owner_confirmed` (rule `RC-012`).

@@ -7,7 +7,7 @@ spec_hash: 857a476ed89d49cf
 
 # links
 
-A link joins one record to another: `from`, a type, and `to`. Links are how FlynnOS knows that a stage waits for another stage, or that a step is done by a ticket. This page covers every type: the two the Projects model adds, `needs` and `tracks`, `follows`, which joins status updates, and the ones any record can use. Make a link with `link` and remove it with `unlink`, or use the shortcut ops named below.
+A link joins one record to another: `from`, a type, and `to`. Links are how FlynnOS knows that a stage waits for another stage, or that a step is done by a ticket. This page covers every type: the two the Projects model adds, `needs` and `tracks`, `follows`, which joins status updates, `corrects`, which marks what put a wrong statement right, and the ones any record can use. Make a link with `link` and remove it with `unlink`, or use the shortcut ops named below.
 
 ```
 {"op":"link","from":"ST-3","type":"needs","to":"ST-1"}
@@ -43,6 +43,15 @@ Add it with `track` and remove it with `untrack`, or use `link` and `unlink` wit
 <!-- gem: link-type/follows | 4829308bc2280311 -->
 
 `follows` joins a status update to the one it comes after: `SU-7 follows SU-6`. From the far end it reads `followed by`. Saving a status update makes it from the words "Follows SU-n" in its text.
+
+### corrects
+<!-- gem: link-type/corrects | 7dad5067a42b96a5 -->
+
+`corrects` joins what puts a statement right to what said it wrong: `SU-9 corrects SU-7`. Any item may correct any other item. From the far end it reads `corrected by`. The link changes neither item and closes nothing. Links join items only, so a comment cannot be either end.
+
+```
+{"op":"link","from":"SU-9","type":"corrects","to":"SU-7"}
+```
 
 ### parent
 <!-- gem: link-type/parent | bd9cc411715aebfe -->

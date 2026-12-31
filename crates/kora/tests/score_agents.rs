@@ -1572,3 +1572,53 @@ fn an_occurrence_sent_with_a_missed_record_is_refused() {
     shown(&kora, &record, Verdict::Noise, None, T0 + 4 * MIN).unwrap();
     assert_eq!(kora.scorecard(REAL, 14)["totals"]["missed"], 0);
 }
+
+#[test]
+fn the_owner_can_undo_a_mark_and_what_stood_before_counts_again() {
+    let t = Tmp::new("undo");
+    let (kora, _, id) = disk_row(&t);
+    let now_is = |kora: &Kora| {
+        let row = disk_rows(kora, false)[0].clone();
+        (row["score"]["who"].clone(), row["score"]["verdict"].clone())
+    };
+    let undo = |kora: &Kora, at: i64| kora.unmark(REAL, &id, "flynn (portal)", None, at);
+    // nothing of his yet: an agent's mark is not his to undo
+    score(&kora, &id, "wrong", "k-undo-1", T0 + MIN);
+    assert!(undo(&kora, T0 + 2 * MIN).is_err());
+
+    shown(&kora, &id, Verdict::Agreed, None, T0 + 3 * MIN).unwrap();
+    shown(&kora, &id, Verdict::Noise, None, T0 + 4 * MIN).unwrap();
+    assert_eq!(now_is(&kora), (json!("flynn"), json!("noise")));
+    undo(&kora, T0 + 5 * MIN).unwrap();
+    assert_eq!(now_is(&kora), (json!("flynn"), json!("agreed")));
+    undo(&kora, T0 + 6 * MIN).unwrap();
+    assert_eq!(now_is(&kora), (json!("agent"), json!("wrong")));
+    assert!(undo(&kora, T0 + 7 * MIN).is_err());
+
+    // and it stays undone after a restart
+    drop(kora);
+    let kora = open(t.path());
+    assert_eq!(now_is(&kora), (json!("agent"), json!("wrong")));
+    let s = disk_score(&kora);
+    assert_eq!((&s["agreed"], &s["wrong"]), (&json!(0), &json!(1)), "{s}");
+}
+
+#[test]
+fn the_rows_for_the_owner_are_the_ones_named_in_the_file() {
+    let t = Tmp::new("for-you");
+    let kora = with_rows(&t);
+    assert_eq!(kora.for_you_view()["chosen"], 0);
+    let all = view_rows(&kora);
+    assert!(!all.is_empty());
+    let id = all[0]["id"].clone();
+    std::fs::write(
+        t.path().join("kora").join(REAL).join("for_you.json"),
+        json!([id, "wh-gone"]).to_string(),
+    )
+    .unwrap();
+    let v = kora.for_you_view();
+    assert_eq!(v["chosen"], 2);
+    let rows = v["would_haves"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], id);
+}

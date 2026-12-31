@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 /// updates, open loops and decisions.
 const PREFIXES: [&str; 5] = ["FT", "CDX", "SU", "OL", "F"];
 
+/// Comments and receipts. Only [`notes`] reads them: no link ends there.
+const NOTES: [&str; 2] = ["cm", "rc"];
+
 /// The words that make the status update named after them the one before.
 const FOLLOWS: &str = "follows ";
 
@@ -153,13 +156,12 @@ fn addresses_blanked(s: &str, out: &mut String) {
     }
 }
 
-/// An id written at the start of `s` (`FT-12`, `F-058`), if it ends there:
-/// its text.
-fn id_at(s: &str) -> Option<&str> {
-    let (prefix, rest) = s.split_once('-')?;
-    if !PREFIXES.contains(&prefix) {
-        return None;
-    }
+/// An id written at the start of `s` (`FT-12`, `F-058`), if it ends there
+/// and `known` has its prefix: its text.
+fn id_at<'a>(s: &'a str, known: &[&str]) -> Option<&'a str> {
+    let (prefix, rest) = known
+        .iter()
+        .find_map(|p| Some((*p, s.strip_prefix(p)?.strip_prefix('-')?)))?;
     let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let mut after = rest[digits..].chars();
     let next = after.next();
@@ -177,21 +179,21 @@ fn id_at(s: &str) -> Option<&str> {
 /// with whether the word "Follows" stands before it. An id inside a longer
 /// word (`RL-49`, `claude/FT-1`, `FT-1-fix`) is not one; after a `/` it is
 /// one only when another id stands before the slash (`SU-3/OL-4`).
-fn scan(text: &str) -> Vec<(String, bool)> {
+fn scan(text: &str, known: &[&str]) -> Vec<(String, bool)> {
     let text = prose(text);
     let mut out = Vec::new();
     let mut before: Option<char> = None;
     // where the last id ended
     let mut last = None;
     for (i, c) in text.char_indices() {
-        let starts = c.is_ascii_uppercase()
+        let starts = c.is_ascii_alphabetic()
             && !before.is_some_and(|b| b.is_alphanumeric() || b == '-' || b == '_')
             && (before != Some('/') || last.is_some_and(|end| after_id(&text, end, i)));
         before = Some(c);
         if !starts {
             continue;
         }
-        if let Some(id) = id_at(&text[i..]) {
+        if let Some(id) = id_at(&text[i..], known) {
             last = Some(i + id.len());
             let follows = i >= FOLLOWS.len()
                 && text
@@ -215,8 +217,8 @@ fn after_id(text: &str, end: usize, at: usize) -> bool {
 /// The links the texts ask for, one per id named: `follows` for the status
 /// update after "Follows", `references` for the rest. The followed ones come
 /// first, the rest in the order written, so a cap keeps the sequence.
-pub(crate) fn links<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<(&'static str, String)> {
-    let found: Vec<(String, bool)> = texts.into_iter().flat_map(scan).collect();
+pub fn links<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<(&'static str, String)> {
+    let found: Vec<(String, bool)> = texts.into_iter().flat_map(|t| scan(t, &PREFIXES)).collect();
     let followed: BTreeSet<&String> = found.iter().filter(|f| f.1).map(|f| &f.0).collect();
     let mut seen = BTreeSet::new();
     let mut out: Vec<(&'static str, String)> = found
@@ -233,6 +235,12 @@ pub(crate) fn links<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<(&'stat
         .collect();
     out.sort_by_key(|l| l.0 != "follows");
     out
+}
+
+/// Every comment and receipt id written in `text` (`cm-7`, `rc-9`), in the
+/// order written, repeats and all. Read by the same rules as [`links`].
+pub fn notes(text: &str) -> Vec<String> {
+    scan(text, &NOTES).into_iter().map(|f| f.0).collect()
 }
 
 #[cfg(test)]
@@ -253,6 +261,13 @@ mod tests {
             of("FT-1, (CDX-2) SU-3/OL-4 and F-058.1; FT-1 again"),
             ["FT-1", "CDX-2", "SU-3", "OL-4", "F-058"].map(r)
         );
+    }
+
+    #[test]
+    fn comment_and_receipt_ids_are_read_apart_from_links() {
+        let text = "cm-7, (rc-9) cm-1/cm-2 `cm-3` xcm-4 cm-5b CM-6 FT-1";
+        assert_eq!(notes(text), ["cm-7", "rc-9", "cm-1", "cm-2"]);
+        assert_eq!(of(text), [r("FT-1")]);
     }
 
     #[test]

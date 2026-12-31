@@ -2,6 +2,7 @@
 // match crates/flynnosd/src/portal_item.rs) and the plain words it shows.
 
 import { BUILD_HEADER, BUILD_ID, failure, getJson, postJson } from './api';
+import type { Proposal } from './proposal';
 
 /** Who made a change, and from what kind of source (F-065.2). */
 export type Prov = 'flynn' | 'agent' | 'outside';
@@ -261,10 +262,18 @@ export interface AssetView {
   log: ItemPeer[];
   /** The device records that are this asset. */
   devices: ItemPeer[];
+  /** It waits for the owner's confirm (FT-2012). Absent from an older server. */
+  waiting?: boolean;
+  /** Which of serial, plate and vin he has not confirmed. */
+  unchecked?: string[];
+  /** Who confirmed it: Flynn, or the agent named. Null while unconfirmed. */
+  confirmed?: { you: boolean; agent: string | null } | null;
 }
 
 /** GET /api/v1/items/{id} */
 export interface ItemResponse {
+  /** A proposed rule or procedure, as it is read before a yes (FT-483). */
+  proposal?: Proposal;
   id: string;
   kind: string;
   v: string;

@@ -490,6 +490,11 @@ pub const WEB_SCREENS: &[(&str, &str, &str)] = &[
         "Work: who is working on what, what waits on Flynn, blocked, next, due and overdue, per project (read only)",
     ),
     (
+        "now",
+        "/now",
+        "Now: what waits on you, then who is doing what and why each one is waiting, stuck ones in red (read only)",
+    ),
+    (
         "devices",
         "/devices",
         "Devices: your own devices, up or off, how to reach them, notes and the last commands run on them; Approve a waiting device with a fresh passkey check",
@@ -594,10 +599,16 @@ fn web_screens(v: &mut Vec<Item>) {
 
 /// Guides that stand alone, each one a page of its own (the owner's yes for
 /// each row is given with its page).
-const GUIDES: &[(&str, &str)] = &[(
-    "add a device",
-    "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
-)];
+const GUIDES: &[(&str, &str)] = &[
+    (
+        "add a device",
+        "Adding a device: the setup line, saying yes in the Portal or a chat, setting up again, taking one off",
+    ),
+    (
+        "standing yes",
+        "A standing yes: the rule that answers one kind of question for the owner, how it is proposed, when it stops, and what it never covers",
+    ),
+];
 
 fn guides(v: &mut Vec<Item>) {
     for (id, what) in GUIDES {

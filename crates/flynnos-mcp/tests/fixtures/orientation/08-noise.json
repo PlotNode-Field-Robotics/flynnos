@@ -1,0 +1,22 @@
+{
+  "failure": 8,
+  "wrong": "A small brief returned mostly news that was not about the session's work.",
+  "epic": {
+    "subject": "Synthetic library push",
+    "orders": [
+      "stay on your own shelf"
+    ]
+  },
+  "tickets": [
+    {
+      "subject": "Shelve the atlas section",
+      "acceptance": [
+        "atlases are shelved"
+      ],
+      "paths": []
+    }
+  ],
+  "helpers": 1,
+  "noise": 40,
+  "noise_subject": "Unrelated jigsaw puzzle"
+}

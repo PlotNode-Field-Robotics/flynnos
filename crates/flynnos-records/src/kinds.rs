@@ -4,7 +4,7 @@
 //! and adding one is a spec change. Payloads are flat: a scalar, a list of
 //! scalars, a flat object or a list of flat objects.
 
-use flynnos_items::schema::{FieldSpec, FieldType, KindSpec};
+use flynnos_items::schema::{FieldSpec, FieldType, HOWS, KindSpec};
 
 pub const DECISION: &str = "decision";
 pub const DECISION_PREFIX: &str = "F";
@@ -122,7 +122,13 @@ pub const MARK_AROUND_MAX: usize = 120;
 pub const MARK_SECTION_MAX: usize = 200;
 pub const MARK_NOTE_MAX: usize = 4000;
 /// The state of a handoff; the first is the default.
-pub const HANDOFF_STATES: &[&str] = &["open", "accepted", "expired"];
+pub const HANDOFF_STATES: &[&str] = &["open", "accepted", "expired", "returned", "closed"];
+/// How a returned work order came out.
+pub const HANDOFF_RESULTS: &[&str] = &["done", "partial", "none"];
+/// Most lines of `returned`, and so the highest `n` of one.
+pub const RETURNED_MAX: usize = 30;
+/// The longest `judgement` of a status update, in characters.
+pub const STATUS_JUDGEMENT_MAX: usize = 600;
 /// The state of an open loop; the first is the default.
 pub const LOOP_STATES: &[&str] = &["open", "closed", "handed_back"];
 /// What a service costs.
@@ -416,6 +422,12 @@ fn rule() -> KindSpec {
     ];
     fields.extend(confirm_fields());
     fields.extend(import_fields());
+    fields.push(f(
+        "applies_to",
+        list(10, 80),
+        false,
+        "where it applies: op:, kind:, field: or tag:, parts joined by +",
+    ));
     KindSpec {
         name: RULE.into(),
         prefix: RULE_PREFIX.into(),
@@ -609,6 +621,42 @@ fn handoff() -> KindSpec {
             f("receiver", text(80), true, "desk-a, code, next-chat or any"),
             f("state", one_of(HANDOFF_STATES), false, "default open"),
             f("accepted_by", text(48), false, "the session that took it"),
+            f("item", refs(&["FT"]), false, "the ticket"),
+            f("role", text(40), false, "pm, builder, reviewer or research"),
+            f("model", text(80), false, "the model assigned"),
+            f(
+                "paths",
+                list(20, 200),
+                false,
+                "files it will touch: a path or dir/**",
+            ),
+            f("devices", list(10, 40), false, "devices it will touch"),
+            f("parent", text(48), false, "the session that issued it"),
+            f("orders", list(5, 200), false, "the issuer's orders"),
+            f("understood", text(300), false, "what the taker understood"),
+            f("result", one_of(HANDOFF_RESULTS), false, "how it came out"),
+            f(
+                "returned",
+                FieldType::List {
+                    item: Box::new(FieldType::Object {
+                        fields: vec![
+                            f(
+                                "n",
+                                int(1, RETURNED_MAX as i64),
+                                true,
+                                "the line of remaining",
+                            ),
+                            f("met", FieldType::Bool, true, "was it met"),
+                            f("how", one_of(&HOWS), false, "how that is known"),
+                            f("ref", text(200), false, "what shows it"),
+                            f("why", text(200), false, "why not; needed when not met"),
+                        ],
+                    }),
+                    max_items: RETURNED_MAX,
+                },
+                false,
+                "each line of remaining, answered",
+            ),
         ],
     }
 }
@@ -626,6 +674,19 @@ fn status_update() -> KindSpec {
                 md(STATUS_BODY_MAX),
                 true,
                 "what was done since the last one, short and high level",
+            ),
+            f(
+                "from_m",
+                int(0, i64::MAX / 2),
+                false,
+                "first marker covered",
+            ),
+            f("to_m", int(0, i64::MAX / 2), false, "last marker covered"),
+            f(
+                "judgement",
+                text(STATUS_JUDGEMENT_MAX),
+                false,
+                "the writer's own view",
             ),
             f("health", one_of(HEALTHS), false, "how the work stands"),
             f(

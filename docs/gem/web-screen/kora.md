@@ -17,6 +17,11 @@ Kora is the watcher of your devices. This page lists the problems she has open, 
 - **Open one.** It says what to do, since when, and the line that came from the device. That line is shown as plain text and is never followed.
 - **Stop the notices.** "Got it" stops phone notices about it while it lasts, 30 days at most. "Snooze 1 day" and "Snooze 1 week" stop them for that long. If the problem gets worse you are told again. "Tell me again" undoes a stop. For a problem that is part of a notice about several devices, that notice stops too. Nothing on any device changes. With phone notices off there is nothing to stop, and the page says so.
 
+- **Mark an alert.** Under a problem, "Right", "Wrong" and "Not worth telling me" record your mark with one tap. It is stored as yours, apart from any agent's, and yours wins. "Undo" takes back your last tap. A problem Kora has no suggestion for has no buttons.
+- **For you to check.** A short list of chosen alerts, at most 20, when one has been set.
+
+- **See all devices.** "All devices" lists each device Kora knows: up or not, its Tentacle version, updates waiting, disk trouble, expected services, other open problems and unexplained errors. "None reported" means Kora holds nothing, not that all is well. Pick a day to see what was wrong then; only the newest 500 problems are searched, and the page says when a day may be incomplete. It only reads.
+
 Phone notices that are due and that Home Assistant did not take are listed at the top until they are sent.
 
 ## Example

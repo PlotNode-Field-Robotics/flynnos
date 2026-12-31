@@ -3,7 +3,9 @@
 // and sorted. Every word the kind takes comes from the server.
 
 import { getJson } from './api';
-import { codeWord } from './ticketEdit';
+import { assetWord } from './assets';
+
+export { assetWord };
 
 export interface AssetRow {
   id: string;
@@ -12,6 +14,12 @@ export interface AssetRow {
   lifecycle: string | null;
   /** unconfirmed, confirmed or ignored. */
   confirm: string | null;
+  /** It waits for the owner's confirm. */
+  waiting?: boolean;
+  /** Which of serial, plate and vin are not yet checked. */
+  unchecked?: string[];
+  /** The version this row was read at. */
+  v?: string;
   make: string | null;
   model: string | null;
   tags: string[];
@@ -43,11 +51,6 @@ export interface AssetsResponse {
 
 export function getAssets(signal?: AbortSignal): Promise<AssetsResponse> {
   return getJson<AssetsResponse>('/assets', signal);
-}
-
-/** A type or lifecycle code as a word to read. */
-export function assetWord(code: string): string {
-  return code === 'tv' ? 'TV' : codeWord(code);
 }
 
 /** "Shed / Top shelf": a place with the places it is inside. */
