@@ -7316,7 +7316,9 @@ impl<'a> Sim<'a> {
             .as_ref()
             .and_then(|k| k.get("how"))
             .and_then(Value::as_str);
-        if !self.owner && typed.is_some_and(|t| t != "said") {
+        // a value FlynnOS wrote before a reopen is only stale, not typed
+        let from_flynnos = writer.is_some_and(|(role, _)| role == "connector");
+        if !self.owner && !from_flynnos && typed.is_some_and(|t| t != "said") {
             self.warnings.push(Warning {
                 path: path.to_owned(),
                 code: "how_is_the_servers",

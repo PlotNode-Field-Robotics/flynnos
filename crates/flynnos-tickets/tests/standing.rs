@@ -131,15 +131,60 @@ fn an_agents_done_close_is_said_and_a_canceled_one_says_nothing() {
 }
 
 #[test]
-fn an_agent_that_types_seen_is_warned_and_only_says_so() {
+fn an_agents_update_cannot_type_a_stronger_word() {
     let t = boot();
-    let a = t.task(&agent(), json!({}));
+    let a = t.task(
+        &agent(),
+        json!({"acceptance": [{"text":"pump runs","done":false}]}),
+    );
+    for set in [
+        json!({"known":{"how":"seen","ref":"PR#1"}}),
+        json!({"known":{"how":"confirmed"}}),
+        json!({"acceptance":[{"text":"pump runs","done":true,"how":"seen"}]}),
+        json!({"acceptance":[{"text":"pump runs","done":false,"how":"ran"}]}),
+    ] {
+        let ops = json!([{"op":"update","id":flynnos_items::ids::display(a),
+            "expected_version":format!("v:{}", t.item(a).version),"set":set}]);
+        let r = t.tron.plan(&agent(), &ops, None).expect_err("refused");
+        assert!(
+            r.problems
+                .iter()
+                .any(|p| p.rule.as_deref() == Some("TK-019")),
+            "{:?}",
+            r.problems
+        );
+    }
     let w = t.on(
         &agent(),
         a,
-        json!({"op":"update","set":{"known":{"how":"seen","ref":"PR#1"}}}),
+        json!({"op":"update","set":{"known":{"how":"said","ref":"PR#1"}}}),
     );
-    assert!(w.contains(&"shadow_rule"), "{w:?}");
+    assert!(w.is_empty(), "{w:?}");
+    t.on(&agent(), a, json!({"op":"close"}));
+    assert_eq!(t.stored(a), Some(json!({"how":"said","ref":"PR#1"})));
+
+    // a line FlynnOS settled is carried along by a later update of the list
+    let b = t.task(
+        &agent(),
+        json!({"acceptance": [{"text":"merged","done":false}]}),
+    );
+    let settled = json!({"text":"merged","done":true,"how":"seen"});
+    t.on(
+        &flynnos(),
+        b,
+        json!({"op":"update","set":{"acceptance":[settled]}}),
+    );
+    t.on(
+        &agent(),
+        b,
+        json!({"op":"update","set":{"acceptance":[settled, {"text":"more","done":false}]}}),
+    );
+}
+
+#[test]
+fn a_new_ticket_with_a_stronger_word_is_warned_and_closes_as_said() {
+    let t = boot();
+    let a = t.task(&agent(), json!({"known":{"how":"seen","ref":"PR#1"}}));
     let w = t.on(&agent(), a, json!({"op":"close"}));
     assert!(w.contains(&"how_is_the_servers"), "{w:?}");
     assert_eq!(t.stored(a), Some(json!({"how":"said","ref":"PR#1"})));
@@ -236,7 +281,7 @@ fn who_ticked_comes_from_history_not_from_the_word() {
     assert_eq!((ticks[0].n, ticks[0].by), (2, By::FlynnOs));
     assert_eq!(ticks[0].standing.how, "ran");
 
-    // the agent that holds the claim ticks its own line and calls it seen
+    // the agent that holds the claim ticks its own line
     let b = t.task(&agent(), json!({"acceptance": [line("pump runs", false)]}));
     let Ok(Done::Applied(grant)) = t.tron.claim(&agent(), &[b], 60_000, None, &t.key()) else {
         panic!("claim");
@@ -247,9 +292,8 @@ fn who_ticked_comes_from_history_not_from_the_word() {
     };
     let ops = json!([{"op":"update","id":flynnos_items::ids::display(b),
         "expected_version":format!("v:{}", t.item(b).version),
-        "set":{"acceptance":[{"text":"pump runs","done":true,"how":"seen"}]}}]);
+        "set":{"acceptance":[{"text":"pump runs","done":true}]}}]);
     let p = t.tron.plan(&agent(), &ops, Some(held)).unwrap();
-    assert!(p.planned.warnings.iter().any(|w| w.code == "shadow_rule"));
     t.tron.apply(&agent(), p.n, &t.key()).unwrap();
     let it = t.item(b);
     let ticks = t.tron.reader().read(|v, _| standing::ticks(v, &it));
