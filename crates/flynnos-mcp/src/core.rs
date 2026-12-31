@@ -2228,7 +2228,13 @@ where
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
             // only the reasons of the ops that touched this item (FT-347)
-            let blob = j.blob.parse();
+            // parsed only when it has something to say: a feed builds
+            // thousands of rows
+            let blob = if j.blob.has("reasons") || j.blob.has("intent") {
+                j.blob.parse()
+            } else {
+                Value::Null
+            };
             let mine = flynnos_items::store::reasons_of(&blob, id);
             reasons.extend(mine.iter().map(String::as_str));
             if let Some(st) = blob.pointer("/intent/steps").and_then(Value::as_array) {
