@@ -46,6 +46,15 @@ const DEVICE_GONE: &str = "the device left the list while it waited in line: not
 /// What the record says of a command its device knows nothing of.
 const NO_TRACE: &str = "the device has no trace of it, so it most likely never started (FlynnOS restarted before or while sending it)";
 
+/// Is it known that job `job` never reached its device? Only for what the
+/// line wrote itself. Any other `not_started` may come from a connection that
+/// failed with the command already there.
+fn never_sent(job: &JobOf) -> bool {
+    job.summary
+        .as_deref()
+        .is_some_and(|s| [STOPPED_IN_LINE, LEFT_IN_LINE, DEVICE_GONE, NO_TRACE].contains(&s))
+}
+
 /// A recorded command, everything that sending it needs.
 pub(crate) struct Queued {
     who: Principal,
@@ -178,7 +187,15 @@ fn recorded_json(no: u64, job: &JobOf, note: &str) -> Value {
     if let Some(s) = &job.summary {
         o["summary"] = json!(s);
     }
-    if job.state == "running" {
+    let unknown = job.state == NOT_STARTED && !never_sent(job);
+    if unknown {
+        o["state"] = json!("unknown");
+        o["ok"] = Value::Null;
+        o["hint"] = json!(format!(
+            "{note}. Whether it started is not known and it may be running: do not run it again before a check reaches the device"
+        ));
+    }
+    if unknown || job.state == "running" {
         o["next_call"] = json!({"tool": "device",
             "arguments": {"do": "check", "job": job_id(no), "wait_s": WAIT_DEFAULT_S}});
     }
@@ -732,7 +749,7 @@ where
         let mut msg = f.message.clone();
         if let Some(no) = no {
             extra["job"] = json!(job_id(no));
-            if f.trouble == Trouble::Broke {
+            if went_down(f) {
                 msg.push_str(&format!(
                     ". The command may be running: look with {{\"do\":\"check\",\"job\":\"{}\"}} before sending it again",
                     job_id(no)
@@ -942,8 +959,9 @@ where
                 return self.never_started(&p, reach, no, true, STOPPED_IN_LINE);
             }
         }
-        // one that never started has nothing on its device to ask for
-        if job.state == NOT_STARTED {
+        // one the line never sent has nothing to look at; a stop, and any other
+        // "not started", goes to the device
+        if what != "stop" && job.state == NOT_STARTED && never_sent(&job) {
             return read_ok(recorded_json(no, &job, "it never started on the device"));
         }
         // a job that runs can be seen and stopped after its device left the list
@@ -1015,17 +1033,23 @@ where
                     "it is being sent right now; ask again in a moment",
                 ))
             }
+            // a stop of one the line never sent: the device agrees
+            Err(f) if f.trouble == Trouble::NoSuchJob && never_sent(&job) => {
+                read_ok(recorded_json(no, &job, "it never started on the device"))
+            }
             // FT-2016: recorded, never heard of again, and the device has
             // nothing: a restart took it out of the line
             Err(f)
                 if f.trouble == Trouble::NoSuchJob
-                    && job.state == "running"
-                    && job.summary.is_none()
+                    && ((job.state == "running" && job.summary.is_none())
+                        || job.state == NOT_STARTED)
                     && self.tron.reader().now_ms() - job.started_ms < JOB_KEPT_MS =>
             {
                 self.end_job_note(no);
                 self.never_started(&p, reach, no, false, NO_TRACE)
             }
+            // not known to have started or not, and the device cannot say now
+            Err(f) if job.state == NOT_STARTED => read_ok(recorded_json(no, &job, &f.message)),
             Err(f) => self.trouble(&m, Some(no), &f),
         }
     }

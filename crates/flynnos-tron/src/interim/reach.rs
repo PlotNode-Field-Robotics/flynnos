@@ -324,12 +324,16 @@ where
     /// past their time limit (FT-883), newest first.
     pub fn device_jobs_running(&self, max: usize, now_ms: i64) -> Vec<(u64, JobOf)> {
         let nos: Vec<u64> = self.reader.read(|v, _| {
+            // a job's newest outcome is the one that counts (FT-2016)
+            let mut seen = std::collections::BTreeSet::new();
             let mut ended = std::collections::BTreeSet::new();
             let mut open = Vec::new();
             for (no, d) in v.device_actions.iter().rev() {
                 match (d.rec.phase.as_str(), d.rec.intent) {
-                    ("outcome", Some(i)) if d.rec.code.as_deref() != Some("running") => {
-                        ended.insert(i);
+                    ("outcome", Some(i)) => {
+                        if seen.insert(i) && d.rec.code.as_deref() != Some("running") {
+                            ended.insert(i);
+                        }
                     }
                     ("intent", _) if d.rec.action == RUN && !ended.contains(no) => open.push(*no),
                     _ => {}
@@ -386,8 +390,10 @@ where
         bytes: usize,
     ) -> Result<JobReport, Failed> {
         let r = reach.check(m, self.reader.now_ms(), &self.job_key(no), wait_s, bytes);
-        let was_running = self.device_job(no).is_some_and(|j| j.state == "running");
-        if was_running && r.as_ref().is_ok_and(|j| j.state != JobState::Running) {
+        let was = self.device_job(no).map(|j| j.state).unwrap_or_default();
+        let ended = was == "running" && r.as_ref().is_ok_and(|j| j.state != JobState::Running);
+        // recorded as not started, and the device has it: the record was wrong
+        if ended || (was == NOT_STARTED && r.is_ok()) {
             let _ = self.note_outcome(who, reach, no, RUN, &r);
         }
         r

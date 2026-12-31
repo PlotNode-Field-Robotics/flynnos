@@ -27,6 +27,8 @@ struct State {
     let_go: usize,
     /// The device knows of no job.
     forgot: bool,
+    /// The connection fails under a start: the job is there all the same.
+    cut: bool,
 }
 
 /// A device whose commands end only when the test says.
@@ -62,6 +64,13 @@ impl Carry for Slow {
     fn ssh(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<Raw, String> {
         let verb = args.last().unwrap().rsplit("hydrap0id ").next().unwrap();
         let mut s = self.state.lock().unwrap();
+        if s.cut && verb.starts_with("start ") {
+            return Ok(Raw {
+                status: 255,
+                stdout: Vec::new(),
+                stderr: "Read from remote host: Connection timed out".into(),
+            });
+        }
         let says = if verb.starts_with("start ") {
             s.running += 1;
             s.most = s.most.max(s.running);
@@ -267,6 +276,7 @@ fn ft2016_a_stopping_service_records_what_it_never_sent() {
         r.wait_for(1, "done");
         r.wait_for(2, "done");
         // whatever of the three still waits is recorded, not dropped
+        runtime.block_on(hub::close_line(&r.core));
         runtime.block_on(hub::drain(&r.core, Duration::ZERO));
         r.fake.release(3);
     });
@@ -306,7 +316,7 @@ fn runtime_close(r: &Rig) {
         .enable_time()
         .build()
         .unwrap()
-        .block_on(hub::drain(&r.core, Duration::ZERO));
+        .block_on(hub::close_line(&r.core));
 }
 
 #[test]
@@ -343,4 +353,44 @@ fn ft2016_a_job_a_crash_took_out_of_the_line_is_said_never_started() {
     let v = r.ok("device", json!({"do": "check", "job": format!("J-{no}")}));
     assert_eq!(v["state"], "not_started", "{v}");
     assert!(v["summary"].as_str().unwrap().contains("no trace"), "{v}");
+}
+
+#[test]
+fn ft2016_a_connection_cut_mid_run_is_not_taken_as_never_started() {
+    let r = rig(2);
+    r.fake.state.lock().unwrap().cut = true;
+    let (v, err) = r.call(
+        "device",
+        json!({"do": "run", "device": "bench", "command": "uptime", "why": "synthetic check"}),
+    );
+    assert!(err, "{v}");
+    assert!(v.to_string().contains("may be running"), "{v}");
+    // a stop reaches the device
+    let v = r.ok("device", json!({"do": "stop", "job": "J-1"}));
+    assert_eq!(r.fake.state.lock().unwrap().others, 1, "{v}");
+    // and a check of such a record asks too, and corrects it
+    let (v, err) = r.call(
+        "device",
+        json!({"do": "run", "device": "bench", "command": "uptime", "why": "synthetic check"}),
+    );
+    assert!(err, "{v}");
+    let job = v["error"]["job"].as_str().unwrap().to_owned();
+    let v = r.ok("device", json!({"do": "check", "job": job, "wait_s": 0}));
+    assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(r.fake.state.lock().unwrap().others, 2);
+    let l = r.ok("device", json!({"do": "list"}));
+    assert!(l["running_jobs"].to_string().contains(&job), "{l}");
+}
+
+#[test]
+fn ft2016_a_server_that_ends_leaves_the_line_open() {
+    let r = rig(2);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(hub::drain(&r.core, Duration::ZERO));
+    r.fake.release(1);
+    let v = r.send("uptime");
+    assert_eq!(v["state"], "done", "{v}");
 }
