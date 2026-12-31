@@ -162,6 +162,11 @@ impl Schema for Registry {
             .map(|p| p.create_warnings(kind, fields, path))
             .unwrap_or_default()
     }
+    fn derived_links(&self, kind: &KindSpec, fields: &FieldMap) -> Vec<(&'static str, String)> {
+        self.plugin_of(kind)
+            .map(|p| p.derived_links(kind, fields))
+            .unwrap_or_default()
+    }
     fn view_warnings(
         &self,
         view: &View,

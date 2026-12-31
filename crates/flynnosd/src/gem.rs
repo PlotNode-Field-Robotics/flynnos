@@ -126,6 +126,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "plan and apply a JSON list of ops as the owner (local root only)",
     ),
     (
+        "owner backfill-status-links",
+        "owner backfill-status-links [apply]",
+        "count, or with apply make, the links old status updates are missing to what their text names (local root only)",
+    ),
+    (
         "owner confirm",
         "owner confirm ID [DIGEST|v:N]",
         "confirm a proposed rule, instruction or procedure as the owner (local root only); a procedure needs the digest from owner show",
@@ -371,6 +376,14 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "custody.checkpoint_every",
         "1..10000000 records, default 1000: a signed checkpoint every this many records, plus one a day regardless",
+    ),
+    (
+        "memory.trim",
+        "bool, default true: hand freed memory back to the system now and then (Linux with glibc); false never trims",
+    ),
+    (
+        "memory.trim_every_s",
+        "60..3600 seconds, default 300: the time between two trims",
     ),
     (
         "device[].id",

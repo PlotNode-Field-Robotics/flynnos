@@ -3,10 +3,18 @@
   // its item or screen. Drawn on the Notifications page (a phone) and in the
   // centred Notifications box (a big screen, Sidebar.svelte).
   import { noRowsText, noticesOpen, notices, type Notice } from './notifications.svelte';
+  import NoticeActions from './NoticeActions.svelte';
+  import { acts, undoChange } from './noticeActions.svelte';
+  import { waited } from './noticeDays';
   import { navigate, openItem } from './router.svelte';
 
   let { onopen }: { onopen?: () => void } = $props();
   const rows = $derived(notices());
+
+  function closed() {
+    noticesOpen.box = false;
+    onopen?.();
+  }
 
   /** A row: its item or screen in place; an approval loads its own page (it has its own page rules). */
   function open(e: MouseEvent, n: Notice) {
@@ -17,12 +25,18 @@
       e.preventDefault();
       navigate(n.open.view);
     }
-    noticesOpen.box = false;
-    onopen?.();
+    closed();
   }
 </script>
 
 <div role="region" aria-label="Notifications">
+{#each acts.undos as u (u.id)}
+  <p class="undo" role="status">
+    <span>{u.text}</span>
+    <button type="button" class="btn" aria-label={`Undo ${u.id}`} onclick={() => undoChange(u.id)}>Undo</button>
+  </p>
+{/each}
+{#if acts.failed}<p class="undo" role="alert">{acts.failed}</p>{/if}
 {#if rows.length > 0}
   <ul class="notices" data-testid="notices">
     {#each rows as n (n.key)}
@@ -30,7 +44,9 @@
         <a class="notice" href={n.href} data-notice={n.key} onclick={(e) => open(e, n)}>
           <span class="n-title">{n.title}</span>
           {#if n.detail}<span class="n-detail">{n.detail}</span>{/if}
+          {#if n.item?.since_ms}<span class="n-detail">{waited(n.item.since_ms)}</span>{/if}
         </a>
+        {#if n.item?.v}<NoticeActions row={n.item} onopen={closed} />{/if}
       </li>
     {/each}
   </ul>
@@ -79,6 +95,19 @@
     color: var(--text-dim);
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
+  }
+
+  .undo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: var(--sp-2);
+  }
+
+  .undo .btn {
+    min-height: 44px;
   }
 
   .quiet {

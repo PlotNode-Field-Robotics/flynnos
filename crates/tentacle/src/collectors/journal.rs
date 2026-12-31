@@ -430,7 +430,7 @@ pub fn parse_line(device: &str, line: &[u8]) -> Option<Entry> {
     } else if container.is_some() && severity == Severity::Error && !names_a_failure(&message) {
         // The Docker journal driver logs every stderr line at error whatever
         // it says (FT-1361). A line that names no level and no failure
-        // ("pack_3917 volt=[...]") is not an error. It is still forwarded,
+        // ("pack_0000 volt=[...]") is not an error. It is still forwarded,
         // as info, and marked so the count of such lines stays visible.
         severity = Severity::Info;
         guessed = true;

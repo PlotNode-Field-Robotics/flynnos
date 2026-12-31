@@ -95,6 +95,32 @@ How much the service says. The levels, from least to most, are `error`, `warn`, 
 level = "debug"
 ```
 
+### memory.trim
+<!-- gem: config-key/flynnosd.memory.trim | 839656bda4c3df88 -->
+
+Value: bool, default true: hand freed memory back to the system now and then (Linux with glibc); false never trims
+
+Whether the service hands freed memory back to the system now and then. The default is `true`. Linux keeps the pages a program has freed inside the program, so without this the service stays as large as its busiest moment. The first trim is a minute after start. The log gets one `memory trimmed` line for it, and another only when resident memory has moved by 16 MiB or more since the last line. `get @system` shows the last trim as `service_limits.memory.last_trim`.
+
+A trim makes other work in the service wait for a moment. If you see short stalls, set `false`. The separate limit of two memory arenas stays either way. It does nothing on a Mac.
+
+```toml
+[memory]
+trim = false
+```
+
+### memory.trim_every_s
+<!-- gem: config-key/flynnosd.memory.trim_every_s | 46a8725b7e170819 -->
+
+Value: 60..3600 seconds, default 300: the time between two trims
+
+How many seconds pass between two trims. Default 300 (five minutes), from 60 to 3600. A shorter time gives memory back sooner and costs more work. It has no effect while `memory.trim` is `false`.
+
+```toml
+[memory]
+trim_every_s = 900
+```
+
 ### time_zone
 <!-- gem: config-key/flynnosd.time_zone | 74b84a5eb15197e9 -->
 

@@ -729,6 +729,9 @@ where
                     ));
                     data["warnings"] = json!(warnings);
                 }
+                if let Some(n) = self.said_note(&c) {
+                    data["said"] = json!(n);
+                }
                 sentence.push_str(&format!(
                     "\nSend the call again only with the same idempotency_key {key:?}."
                 ));
@@ -736,6 +739,19 @@ where
             }
             Err(f) => self.failure(op, f, None, None),
         }
+    }
+
+    /// What a comment call adds when the server kept Flynn's words from it
+    /// (FT-1913): that it did, and the op that keeps the question too.
+    fn said_note(&self, c: &Committed) -> Option<&'static str> {
+        let kept = self.store.read(|v, _| {
+            v.journal
+                .get(&c.no)
+                .is_some_and(|j| j.blob.get("said").is_some())
+        });
+        kept.then_some(
+            "Kept as his words, relayed (get @said). Next time, apply op relay_answer keeps the question and your recommendation too: get @gem/plan-op/relay_answer.",
+        )
     }
 
     fn comment_done(&self, c: &Committed, item: u64, key: &str, replayed: bool) -> CallToolResult {
@@ -754,9 +770,13 @@ where
         if replayed {
             mws["replayed"] = json!(true);
         }
+        let mut data = json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)});
+        if let Some(n) = self.said_note(c) {
+            data["said"] = json!(n);
+        }
         write_done(
             mws,
-            json!({"ledger": Self::ledger(c), "receipt": Self::receipt(c)}),
+            data,
             &format!(
                 "Applied: commented on {label}.\nSend the call again only with the same idempotency_key {key:?}."
             ),

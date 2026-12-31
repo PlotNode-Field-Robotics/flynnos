@@ -5,7 +5,7 @@
 # queue run only the aarch64 leg (FT-1616): ARCADE (the home box) is aarch64
 # Debian and installs what main builds, so arm64 is tested before the merge.
 # x86_64 tests run on pushes to main, and a run by hand runs both. A pull
-# request that changes only documentation skips the test legs (the `changes` job).
+# request that changes only documentation skips the tests (the `changes` job).
 # Mac tests do not run here (FT-1693): the project lead runs them on a Mac with
 # scripts/mac-tests.sh before each Tentacle release, and `mac-install.yml`
 # runs the Mac checks and the live install on a GitHub Mac once a week.
@@ -80,7 +80,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Which paths changed (rust)
+      # Anchored: the `test` job runs this same step for itself.
+      - &rust_paths
+        name: Which paths changed (rust)
         id: rust
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
@@ -156,8 +158,12 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
-    needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    # No `needs: changes` (FT-2013): waiting for that job's machine and then for
+    # this one was two queues in a row on the longest path. The job asks the
+    # same question itself; `ci` checks that it ran the tests whenever
+    # `changes` says Rust changed.
+    outputs:
+      ran: ${{ steps.ran.outputs.ran }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -175,9 +181,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *rust_paths
       - name: Install the pinned toolchain
+        if: ${{ steps.rust.outputs.rust != 'false' }}
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ steps.rust.outputs.rust != 'false' }}
         with:
           shared-key: ${{ matrix.os == 'ubuntu-24.04' && 'ci-x86' || 'ci-test' }}
           # Never the x86_64 leg: ci-x86 also holds the clippy build of `checks`, which
@@ -187,7 +196,7 @@ jobs:
       # a pinned bblanchon/pdfium-binaries release, checked by sha256. Linux
       # only: the worker refuses to run on macOS until it has a sandbox there.
       - name: Fetch pinned pdfium (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ steps.rust.outputs.rust != 'false' && runner.os == 'Linux' }}
         run: |
           case "$(uname -m)" in
             x86_64)  a=linux-x64;   sum=36c4e0662cd8189e43a67632dc39ed895ff80d68d51213058f17cc2d186845d3 ;;
@@ -205,16 +214,25 @@ jobs:
       # parallel); nextest does not run doctests, so `cargo test --doc` does.
       # Together they run the same tests `cargo test --workspace` ran.
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        if: ${{ steps.rust.outputs.rust != 'false' }}
         with:
           tool: cargo-nextest@0.9.152
       # The sextant golden harness writes each actual text here when a
       # golden differs (FT-389); the upload below keeps it for a re-bless.
       - name: Set the golden actual dir
+        if: ${{ steps.rust.outputs.rust != 'false' }}
         run: echo "GOLDEN_ACTUAL_DIR=$RUNNER_TEMP/golden-actual" >> "$GITHUB_ENV"
       - name: Tests (nextest)
+        if: ${{ steps.rust.outputs.rust != 'false' }}
         run: cargo nextest run --workspace --locked --no-fail-fast --profile ci
       - name: Doctests
+        if: ${{ steps.rust.outputs.rust != 'false' }}
         run: cargo test --doc --workspace --locked --no-fail-fast
+      # read by `ci`: both test steps above ran and passed
+      - name: The tests ran
+        id: ran
+        if: ${{ steps.rust.outputs.rust != 'false' }}
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
       - name: Upload the golden actuals (on failure)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -229,7 +247,7 @@ jobs:
       # runs in this job so it reuses the build above (no second build), and
       # reads only the Linux aarch64 leg. The full audit is nightly.
       - name: GEM check (things added or changed in this PR)
-        if: ${{ contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && matrix.os == 'ubuntu-24.04-arm' }}
+        if: ${{ steps.rust.outputs.rust != 'false' && contains(fromJSON('["pull_request","merge_group"]'), github.event_name) && matrix.os == 'ubuntu-24.04-arm' }}
         run: |
           start=$(date +%s)
           git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
@@ -599,11 +617,12 @@ jobs:
   # failed, was cancelled or was skipped, except the jobs that are allowed to be
   # skipped, as the `changes` outputs say: the web jobs when nothing web changed
   # or on a push to main (the merge queue ran them), checks on a push to main
-  # (same reason), the Linux test legs when only documentation changed,
-  # warm-cache on anything but a push to main, firetv when the TV app did not
+  # (same reason), warm-cache on anything but a push to main, firetv when the TV app did not
   # change or on a push to main, and updater-test when nothing of the updater
-  # changed or on a push to main. act-vm is skipped as the Linux test legs are,
-  # and on a push to main. `changes` itself may never be skipped.
+  # changed or on a push to main. act-vm is skipped when only documentation
+  # changed and on a push to main. `changes` and the test legs may never be
+  # skipped: a test job that skipped its own steps passes only when `changes`
+  # agrees that nothing the tests see changed.
   # A job cancelled with nothing failed (a newer push replaced the run, someone
   # cancelled it, a runner queue timeout or a job timeout-minutes) is reported
   # as "cancelled, nothing failed" (a notice and a step summary line); the check
@@ -630,7 +649,6 @@ jobs:
               or ($k == "updater-test" and ($updater == "false" or $ev == "push"))
               or ($k == "act-vm" and ($rust == "false" or $ev == "push"))
               or ($k == "checks" and $ev == "push")
-              or ($k == "test" and $rust == "false")
               or ($k == "warm-cache" and $ev != "push");
           '
           if echo "$NEEDS" | jq -e --arg ev "$EVENT" "$ok_skip"'
@@ -638,7 +656,8 @@ jobs:
               | .["changes"].outputs.rust as $rust
               | .["changes"].outputs.firetv as $firetv
               | .["changes"].outputs.updater as $updater
-              | all(to_entries[];
+              | (.test.outputs.ran == "true" or $rust == "false")
+                and all(to_entries[];
                   .value.result == "success"
                   or (.value.result == "skipped" and ok_skip(.key; $web; $rust; $firetv; $updater; $ev)))
             ' > /dev/null; then
@@ -649,7 +668,8 @@ jobs:
               | .["changes"].outputs.rust as $rust
               | .["changes"].outputs.firetv as $firetv
               | .["changes"].outputs.updater as $updater
-              | any(to_entries[];
+              | (.test.result == "success" and .test.outputs.ran != "true" and $rust != "false")
+                or any(to_entries[];
                   .value.result == "failure"
                   or (.value.result == "skipped" and (ok_skip(.key; $web; $rust; $firetv; $updater; $ev) | not)))
             ' > /dev/null; then

@@ -120,6 +120,13 @@ case!(
     .with_field("subject", "issue/free_space")
 );
 
+case!(
+    ha_update_waiting,
+    ev(Source::App, "2 Home Assistant updates waiting")
+        .with_field("check", "ha_update")
+        .with_field("subject", "updates")
+);
+
 // Storage.
 case!(usb_drive_dropped, usb_drop(), &["media_drive"]);
 case!(
@@ -1117,6 +1124,7 @@ fn the_restart_loop_cover_respects_the_track_limit() {
 const CASES: &[&str] = &[
     "expected_missing",
     "ha_supervisor_issue",
+    "ha_update_waiting",
     "sudo_denied",
     "usb_drive_dropped",
     "fs_readonly",
@@ -1868,6 +1876,11 @@ fn all_cases() -> Vec<(&'static str, Event, &'static [&'static str])> {
             "ha_supervisor_issue",
             ha_supervisor_issue::event(),
             ha_supervisor_issue::roles(),
+        ),
+        (
+            "ha_update_waiting",
+            ha_update_waiting::event(),
+            ha_update_waiting::roles(),
         ),
         (
             "usb_drive_dropped",

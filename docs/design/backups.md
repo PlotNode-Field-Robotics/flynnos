@@ -21,7 +21,7 @@ Backups **do** hold the bytes of stored files. A file Flynn forgets is deleted f
 1. **03:17 Phoenix time on ARCADE** (systemd `sea-backup.timer`, `Persistent=true`): `/usr/local/sbin/sea-backup` stops `flynnosd` for a few seconds, runs `flynnosd export` (which replays the whole hash chain and compares it with the signed checkpoints before writing), restarts the service, and only if the export succeeded installs it as `sea-YYYY-MM-DD.flynnosx` with a `.sha256` file beside it. A failed export installs nothing, so the previous good files stay. The last **14** exports are kept; the result is logged to the journal as `sea-backup`.
 2. **04:17 on the Mac** (launchd agent): the Mac pulls the whole backup folder from ARCADE over SSH with rsync into `~/FlynnOS/backups/sea` and checks every file against the `.sha256` that ARCADE wrote when it made the file. Any mismatch stops the run and is logged as `BAD <file>`.
 3. Two copies exist after each night: ARCADE's 14 and the Mac's.
-4. **Missed nights are visible:** PORTAL's System panel shows the date of the newest backup and warns when it is older than 36 hours (#212).
+4. **Missed nights are visible:** PORTAL's Home shows the age of the newest backup. It and `brief` warn when that backup is older than 36 hours, when there is none, and when the folder cannot be read (#212, FT-2013). `flynnosd` runs as its own user, so `/var/backups/flynnos` must let the `flynnos` group list it.
 
 ## Later stages (not built)
 

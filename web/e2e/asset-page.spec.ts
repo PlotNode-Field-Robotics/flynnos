@@ -228,3 +228,38 @@ test('a refused link save on an asset is said, not left on Adding', async ({ pag
   await form.getByRole('button', { name: 'Save link' }).click();
   await expect(page.getByTestId('save-note')).toContainText('a synthetic reason');
 });
+
+test('a new currency alone is judged and never dropped quietly', async ({ page }) => {
+  const stored = { name: 'price', type: 'money', value: { amount: '99.00', currency: 'USD' }, prov: 'agent' };
+  const { panel, form } = await openAsset(page, 'tool', [stored as never]);
+  const sent = await commands(page);
+  await panel.getByRole('button', { name: 'Edit' }).click();
+  await form.getByLabel('Currency').fill('JPY');
+  await form.getByRole('button', { name: 'Save' }).click();
+  // yen takes no decimals, so "99.00" is refused out loud
+  await expect(form.getByRole('alert')).toContainText('not an amount');
+  expect(sent).toEqual([]);
+  await form.getByLabel('Price').fill('99');
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(panel).toContainText('Saved.');
+  expect(sent).toEqual([{ op: 'update', id: 'AS-1', expected_version: 'v:3', set: { price: { amount: '99', currency: 'JPY' } } }]);
+});
+
+test('the answer to a keyboard save is not hidden under the comment box', async ({ page }) => {
+  const { panel, form } = await openAsset(page);
+  await commands(page, { status: 422, body: { error: 'refused', problems: [{ message: 'a synthetic reason' }] } });
+  await panel.getByRole('button', { name: 'Edit' }).click();
+  await form.getByLabel('Model').fill('M2');
+  await form.getByLabel('Model').press('Enter');
+  const note = form.getByRole('alert');
+  await expect(note).toContainText('a synthetic reason');
+  // on top at its own middle: nothing lies over it
+  await expect
+    .poll(() =>
+      note.evaluate((e) => {
+        const r = e.getBoundingClientRect();
+        return e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      }),
+    )
+    .toBe(true);
+});

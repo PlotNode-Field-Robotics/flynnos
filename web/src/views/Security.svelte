@@ -21,9 +21,10 @@
   } from '../lib/auth';
   import { clearQueue, openQueue, queue } from '../lib/captureQueue.svelte';
   import { keptCounts, wipeMarks } from '../lib/markHook';
-  import { checkSession } from '../lib/status.svelte';
+  import { signedOutNow } from '../lib/status.svelte';
   import Toolbar from '../lib/Toolbar.svelte';
   import type { SecurityPage } from '../lib/types';
+  import { clearHomeZone } from '../lib/zone';
 
   class NameMissing extends Error {}
 
@@ -106,13 +107,22 @@
     return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : (parts[0] ?? '');
   };
 
+  /**
+   * The server has ended this session: leave now. Asking it again could fail,
+   * and the app would stay signed in with its copies on the device.
+   */
+  function leave() {
+    signedOutNow();
+    clearHomeZone();
+    // not awaited: the page must not wait on the disk
+    void clearQueue();
+    wipeMarks(true);
+  }
+
   const doSignOut = () =>
     step('Signed out.', async () => {
       await signOut();
-      await checkSession();
-      // not awaited: the page must not wait on the disk
-      void clearQueue();
-      wipeMarks(true);
+      leave();
     });
 
   function ask(p: Pending) {
@@ -153,16 +163,10 @@
       }
       else if (p.kind === 'signout') {
         await signOut();
-        await checkSession();
-        // not awaited: the page must not wait on the disk
-        void clearQueue();
-        wipeMarks(true);
+        leave();
       } else {
         await signOutEverywhere();
-        await checkSession();
-        // not awaited: the page must not wait on the disk
-        void clearQueue();
-        wipeMarks(true);
+        leave();
       }
     });
 
@@ -263,7 +267,7 @@
         {#each page.sessions as s (s.id)}
           <li>
             <div class="what">
-              <span class="name">{s.current ? 'This device' : 'Another device'} · {s.passkey_label || 'passkey'}</span>
+              <span class="name">{s.current ? 'This device' : 'Another device'} · signed in with {s.passkey_label ? `the passkey “${s.passkey_label}”` : 'a passkey'}</span>
               <!-- the id is what `sudo flynnosd owner approval-device <id>` binds -->
               <span class="hint">Since {at(s.created)} · last seen {at(s.last_seen)} · {s.source} · id {s.id}</span>
             </div>

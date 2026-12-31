@@ -115,6 +115,13 @@
   });
   const list = $derived(blocks(source, { figures: true }));
 
+  /** The attached files' heading: not a second "Files" when the text has one of its own. */
+  const filesLabel = $derived(
+    list.some((b) => b.t === 'h' && b.level <= 2 && b.spans.map((s) => (s.t === 'br' ? ' ' : s.text)).join('').trim().toLowerCase() === 'files')
+      ? 'Attachments'
+      : 'Files',
+  );
+
   /** The sections for the contents: the body's top headings, then the parts below it. */
   const sections = $derived.by(() => {
     const out: { id: string; label: string; sub: boolean }[] = [];
@@ -124,9 +131,7 @@
         out.push({ id: `${ANCHOR}${i}`, label, sub: false });
       }
     });
-    // a text with its own "Files" heading would read as two of the same
-    const taken = out.some((s) => s.label.trim().toLowerCase() === 'files');
-    if (otherFiles.length || pics.all.length) out.push({ id: 'a-files', label: taken ? 'Attached files' : 'Files', sub: false });
+    if (otherFiles.length || pics.all.length) out.push({ id: 'a-files', label: filesLabel, sub: false });
     if (article.claims.length) out.push({ id: 'a-claims', label: `Claims (${article.claims.length})`, sub: false });
     out.push({ id: 'a-versions', label: 'History', sub: false });
     for (const t of tailSections) out.push({ ...t, sub: false });
@@ -553,7 +558,7 @@
 
       {#if article.files.length}
         <section class="body" aria-labelledby="a-files" data-testid="attachments">
-          <h2 id="a-files">Files</h2>
+          <h2 id="a-files">{filesLabel}</h2>
           {#if otherFiles.length}
             <ul class="files">
               {#each otherFiles as f (f.name)}

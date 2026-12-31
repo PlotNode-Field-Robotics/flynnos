@@ -14,8 +14,11 @@ test('a sign-out clears the device copies once, with no effect loop', async ({ p
     };
   });
   const state = await openShell(page, '/');
+  // leave the app first: a request of the old page answered "signed out" would
+  // start a clear of its own, which the next load then rightly finishes
+  await page.goto('about:blank');
   state.signedIn = false;
-  await page.reload();
+  await page.goto('/');
   await expect(page.getByRole('status')).toContainText('Signed out');
   // the offline articles are cleared by the same run of the effect as clearIndex,
   // and, unlike the index's writes, a repeat of it is not dropped: one clear, one run

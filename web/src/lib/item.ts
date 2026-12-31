@@ -35,6 +35,15 @@ export interface ItemAttachment {
   forgotten?: { at: number };
 }
 
+export interface ChildCount {
+  done: number;
+  /** Open ones and done ones; a canceled child is in neither. */
+  total: number;
+  open: number;
+  /** Every child the page may name, canceled ones too. */
+  all: number;
+}
+
 export interface ItemPeer {
   id: string;
   kind: string;
@@ -265,6 +274,8 @@ export interface ItemResponse {
   fields: ItemField[];
   parent: ItemPeer | null;
   children: ItemPeer[];
+  /** Counts over every child, past the list's cap. Absent from an older server. */
+  child_count?: ChildCount;
   links: ItemLink[];
   /** What a ticket or an asset may be linked to, in the order offered. Absent for other items and from an older server. */
   link_choices?: LinkChoice[];

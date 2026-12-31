@@ -30,7 +30,8 @@
 //! hub's one kernel. Every connection is an MCP principal (role `Agent`); the
 //! hello has no way to ask for more, and owner proof is never over MCP. A
 //! hello may ask for *less*: a narrow door's `allow` list ([`allow`]), which
-//! the hub enforces on that connection and acknowledges (`"allow": true`);
+//! the hub enforces on that connection and acknowledges (`"allow": true` and
+//! the number of its `limits`);
 //! a client that sent one refuses a hub that does not acknowledge it.
 
 pub mod allow;
@@ -66,6 +67,19 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SOCKET_PATH: usize = 103;
 /// How long a client waits on a ledger that is locked with nobody serving it.
 const BUSY_PATIENCE: Duration = Duration::from_secs(5);
+
+/// [`BUSY_PATIENCE`]; a debug build lets a test shorten it, a release build
+/// reads nothing.
+fn busy_patience() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("FLYNNOS_TEST_BUSY_PATIENCE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    BUSY_PATIENCE
+}
 /// How often a client starts another hub while the ledger is held.
 const RESPAWN: Duration = Duration::from_secs(1);
 /// How long a client waits for the hub's answer to its hello (the hub
@@ -585,10 +599,11 @@ where
             .with_key(key)
             .with_door_allow(hello.allow.clone()),
     );
+    let limits = hello.allow.as_ref().map_or(0, |a| a.limits.0.len());
     send_line(
         &mut stream,
         json!({"ok": true, "pid": std::process::id(), "read_only": mine.cfg.read_only,
-               "allow": mine.door_allow.is_some()}),
+               "allow": mine.door_allow.is_some(), "limits": limits}),
     )
     .await?;
     let server = FlynnServer { core: mine };
@@ -842,7 +857,7 @@ pub async fn connect(opts: &ClientOptions) -> Result<Connected, String> {
                 }
             }
         }
-        let held = busy.is_some_and(|t| t.elapsed() >= BUSY_PATIENCE);
+        let held = busy.is_some_and(|t| t.elapsed() >= busy_patience());
         if Instant::now() >= deadline && for_flynnosd {
             return Err(format!(
                 "flynnosd did not answer on {} (it serves this data dir); check `systemctl status flynnosd`",
@@ -969,6 +984,17 @@ async fn try_connect(sock: &Path, hello: &Hello, reply: Duration) -> Result<Atte
         if hello.allow.is_some() && v.get("allow") != Some(&Value::Bool(true)) {
             return Err(
                 "the ledger service does not enforce this door's --allow-tools (it is older than this program); restart it and try again"
+                    .into(),
+            );
+        }
+        // and a limited door never runs unlimited: the hub says how many
+        // limits it took (FT-1394); one older than this says nothing
+        if let Some(a) = &hello.allow
+            && !a.limits.is_empty()
+            && v.get("limits").and_then(Value::as_u64) != Some(a.limits.0.len() as u64)
+        {
+            return Err(
+                "the ledger service does not enforce this door's --limit (it is older than this program); restart it and try again"
                     .into(),
             );
         }

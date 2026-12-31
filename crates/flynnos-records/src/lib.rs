@@ -31,6 +31,7 @@
 
 pub mod kinds;
 pub mod mark;
+mod mentions;
 pub mod ops;
 pub mod procedure;
 pub mod rules;
@@ -56,6 +57,8 @@ pub use types::{RECORD_TYPES, check_registry, class_of, type_of};
 /// The records model as the item store sees it.
 pub struct RecordSchema {
     kinds: Vec<KindSpec>,
+    /// The link types this schema adds to the standard table.
+    links: Vec<LinkType>,
     /// The home zone an open loop's due day is judged in (UTC without one).
     zone: Option<HomeZone>,
 }
@@ -64,6 +67,11 @@ impl Default for RecordSchema {
     fn default() -> Self {
         RecordSchema {
             kinds: kinds::kind_specs(),
+            links: vec![LinkType {
+                name: "follows".into(),
+                acyclic: false,
+                description: "the status update this one comes after".into(),
+            }],
             zone: None,
         }
     }
@@ -455,9 +463,23 @@ impl Schema for RecordSchema {
         &self.kinds
     }
     /// Decisions and the rest use the standard link table (`supersedes`,
-    /// `references`, `relates`).
+    /// `references`, `relates`); status updates add `follows`.
     fn link_types(&self) -> &[LinkType] {
-        &[]
+        &self.links
+    }
+    /// A status update is linked to what its text and `items` name (FT-2023).
+    fn derived_links(&self, kind: &KindSpec, fields: &FieldMap) -> Vec<(&'static str, String)> {
+        if kind.name != STATUS_UPDATE {
+            return Vec::new();
+        }
+        let text = |k: &str| fields.get(k).and_then(Value::as_str);
+        let items = fields.get("items").and_then(Value::as_array);
+        mentions::links(
+            ["title", "body"]
+                .into_iter()
+                .filter_map(text)
+                .chain(items.into_iter().flatten().filter_map(Value::as_str)),
+        )
     }
     fn summary_fields(&self) -> &[&str] {
         &["title", "status"]

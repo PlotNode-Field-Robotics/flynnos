@@ -97,6 +97,8 @@ export function shortcutLabel(s: string): string {
 
 function typing(t: EventTarget | null): boolean {
   if (!(t instanceof HTMLElement)) return false;
+  // a switch or a tick box takes no letters, so a shortcut still works on it
+  if (t instanceof HTMLInputElement && (t.type === 'checkbox' || t.type === 'radio')) return false;
   return t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName);
 }
 
