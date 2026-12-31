@@ -329,7 +329,7 @@ fn validate_status_update(fields: &FieldMap, path: &str) -> Vec<Problem> {
 /// A path of a work order, relative to the repository: an exact path, or a
 /// folder and everything under it (`dir/**`). No other pattern, nothing
 /// absolute and no `..`.
-fn order_path_ok(p: &str) -> bool {
+pub fn order_path_ok(p: &str) -> bool {
     let p = p.strip_suffix("/**").unwrap_or(p);
     !p.trim().is_empty()
         && !p.starts_with(['/', '~'])
