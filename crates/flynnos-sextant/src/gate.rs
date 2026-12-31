@@ -90,7 +90,8 @@ pub struct GateView<'a> {
     pub stale_after_min: u32,
     /// `[sextant].stale_after_events`, default 200.
     pub stale_after_events: u64,
-    /// Events by other writers since the session's cursor.
+    /// Events by other writers since the session's cursor. For a session
+    /// bound to a work order the caller counts only those inside its scope.
     pub events_by_others_since_cursor: u64,
     /// The session's retractions (any state; closed ones are ignored here).
     pub retractions: &'a [Retraction],
