@@ -2,7 +2,7 @@
 id: handoff
 kind: item-kind
 summary: A note from one session to the next saying what to do, what is settled, what is left and what must hold
-spec_hash: 3b25808835df32ab
+spec_hash: 15d9358459bacb91
 ---
 
 # handoff

@@ -2,7 +2,7 @@
 id: purchase
 kind: item-kind
 summary: Something to buy, followed from the wish to the box on the doorstep
-spec_hash: 49fe8991de157514
+spec_hash: c274e47b95f9f4ab
 ---
 
 # purchase
@@ -21,6 +21,8 @@ Besides the fields every ticket has, a purchase has four:
 | `qty` | How many, a whole number from 1 to 9999 |
 
 All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Only `subject` is required.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 

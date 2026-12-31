@@ -2,7 +2,7 @@
 id: status_update
 kind: item-kind
 summary: A short, high-level note of what was done since the last one, written for Flynn to read
-spec_hash: f560688015aef2c3
+spec_hash: 3a575c67a70178ba
 ---
 
 # status_update

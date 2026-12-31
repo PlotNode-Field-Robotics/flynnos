@@ -2,7 +2,7 @@
 id: errand
 kind: item-kind
 summary: A trip or a stop to make, which is either done or not
-spec_hash: ebb27283b1f4842e
+spec_hash: afd84d6ccd21883b
 ---
 
 # errand
@@ -12,6 +12,8 @@ An errand (`FT-n`) is a trip or a stop to make: pick up the order, drop off the 
 ## Fields
 
 An errand has only the fields every ticket has. Only `subject` is required. The fields are `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Put the day you mean to go in `planned`, and the hard deadline in `due`. An errand has no waiting status, so `waiting_on` has nothing to do here.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 

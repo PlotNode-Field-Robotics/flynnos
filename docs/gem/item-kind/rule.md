@@ -2,7 +2,7 @@
 id: rule
 kind: item-kind
 summary: One short standing statement that agents must follow, proposed by an agent and live only when the owner confirms it
-spec_hash: f0da7caecf881398
+spec_hash: 5f9774c9260230d3
 ---
 
 # rule

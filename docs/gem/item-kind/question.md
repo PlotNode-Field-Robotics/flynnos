@@ -2,7 +2,7 @@
 id: question
 kind: item-kind
 summary: Something that needs an answer from Flynn, with options, a recommendation and a place for his own words
-spec_hash: 2050102f9b25203d
+spec_hash: 8a17557aca4cfe9a
 ---
 
 # question
@@ -22,6 +22,8 @@ Besides the fields every ticket has, a question has five:
 | `import_hash` | Set by an importer: the sha256 of the imported bytes, at most 64 characters |
 
 All ticket kinds share the fields `subject`* (one line, at most 80 characters; put the rest in `body`), `status`, `category` (a code from `@categories`; default `unsorted`), `tags`, `priority`, `body`, `origin_note`, `start`, `planned`, `due`, `waiting_on` and `known`. Only `subject` is required.
+
+`known` says how the outcome is known, as `{"how":"seen","ref":"..."}`: `how` is `said`, `ran`, `seen` or `confirmed`, and `ref` is optional.
 
 ## Example
 

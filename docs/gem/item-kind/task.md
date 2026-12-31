@@ -2,7 +2,7 @@
 id: task
 kind: item-kind
 summary: One job to do, the everyday ticket, with the fields every ticket has and seven statuses
-spec_hash: 6b52d5703588a2b3
+spec_hash: 703b655e0e42d97c
 ---
 
 # task
