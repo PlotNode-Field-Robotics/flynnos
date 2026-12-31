@@ -6,7 +6,7 @@ use super::index::{self, Class, Index, Passage};
 use super::{Asked, Cache, Kinds, RETRIES, Ranked, ask, hidden, rank, text};
 use crate::core::Core;
 use flynnos_items::ids::display;
-use flynnos_items::model::{HIDDEN_KINDS, ItemState, View};
+use flynnos_items::model::{ItemState, View};
 use flynnos_items::schema::Schema;
 use flynnos_links::Ref;
 use serde_json::{Value, json};
@@ -88,7 +88,7 @@ fn snippet(passage: &str, title: &str, found: &dyn Fn(&str) -> bool) -> (String,
 /// Flynn said to ignore.
 fn listed(it: &ItemState) -> bool {
     !it.voided
-        && !HIDDEN_KINDS.contains(&it.kind.as_str())
+        && !index::private_kind(&it.kind)
         && !(it.kind == "asset" && field(it, "confirm") == Some("ignored"))
 }
 

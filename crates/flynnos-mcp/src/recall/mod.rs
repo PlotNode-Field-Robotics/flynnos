@@ -9,9 +9,11 @@
 //! therefore built from the ledger head it read; `coverage` says so. One
 //! cache is shared by every client of a service.
 
+mod day;
 mod hidden;
 pub mod index;
 pub mod matching;
+mod parts;
 mod portal;
 pub mod text;
 pub mod words;
@@ -78,7 +80,7 @@ const MOST_PORTAL_WORDS: usize = 8;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const IDLE_LOOK: Duration = Duration::from_secs(60);
 /// Intents that are part of the design but not built yet.
-const LATER_INTENTS: [&str; 4] = ["decision", "timeline", "precedent", "current"];
+const LATER_INTENTS: [&str; 3] = ["decision", "precedent", "current"];
 /// Words that ask for a way of doing something.
 const PROCEDURE_CUES: [&str; 12] = [
     "how to",
@@ -708,6 +710,9 @@ where
             },
         };
         let asked_intent = args["intent"].as_str().unwrap_or("auto");
+        if asked_intent == "timeline" {
+            return self.day_view(args, &query, since, until, offset);
+        }
         let lower = query.to_lowercase();
         let (intent, note) = match asked_intent {
             "procedure" => ("procedure", None),

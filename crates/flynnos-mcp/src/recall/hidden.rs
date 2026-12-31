@@ -1,11 +1,13 @@
 //! What the search never shows or finds: the ids of people records and of
 //! Flynn's marks (RL-53), and files that are also attached to one of them.
 
-use flynnos_items::model::{HIDDEN_KINDS, View, id_of_ref};
+use super::index::private_kind;
+use flynnos_items::model::{View, id_of_ref};
 use flynnos_records::kinds::{MARK_PREFIX, PERSON_PREFIX};
 use std::borrow::Cow;
 
-/// The id prefixes of the hidden kinds.
+/// The id prefixes of the hidden kinds. Which kinds those are is
+/// [`private_kind`]'s to say; a test holds the two together.
 const PREFIXES: [&str; 2] = [PERSON_PREFIX, MARK_PREFIX];
 
 /// Is `word` the prefix of a hidden kind's ids (`pe` of `pe-7`)?
@@ -72,6 +74,37 @@ pub(super) fn blob(v: &View, hash: &str) -> bool {
         r.live()
             && id_of_ref(&r.from)
                 .and_then(|id| v.items.get(&id))
-                .is_some_and(|i| HIDDEN_KINDS.contains(&i.kind.as_str()))
+                .is_some_and(|i| private_kind(&i.kind))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prefixes_are_those_of_the_private_kinds() {
+        let zone = flynnos_platform::HomeZone::default();
+        let plugins = crate::default_plugins(&zone).expect("the plugins load");
+        let tron = flynnos_tron::Tron::boot(
+            disc_store_file::MemStore::new(),
+            plugins,
+            flynnos_tron::TronConfig::default(),
+            std::sync::Arc::new(flynnos_items::store::ManualClock::new(1_796_472_000_000)),
+            std::sync::Arc::new(flynnos_items::store::CounterRng::default()),
+        )
+        .unwrap();
+        let reader = tron.reader();
+        let mut want: Vec<&str> = reader
+            .schema()
+            .kinds()
+            .iter()
+            .filter(|k| private_kind(&k.name))
+            .map(|k| k.prefix.as_str())
+            .collect();
+        want.sort_unstable();
+        let mut have = PREFIXES.to_vec();
+        have.sort_unstable();
+        assert_eq!(have, want);
+    }
 }

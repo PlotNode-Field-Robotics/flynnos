@@ -405,8 +405,9 @@ fn class_of(kind: &str) -> Option<Class> {
     })
 }
 
-/// Kinds that are never indexed: people (RL-53) and Flynn's own marks.
-fn private_kind(kind: &str) -> bool {
+/// Kinds recall never reads, their comments included: people (RL-53) and
+/// Flynn's own marks. The search and the day view both ask here.
+pub(super) fn private_kind(kind: &str) -> bool {
     HIDDEN_KINDS.contains(&kind)
 }
 
