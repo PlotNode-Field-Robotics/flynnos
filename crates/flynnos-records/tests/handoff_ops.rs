@@ -130,6 +130,7 @@ fn accept_records_what_was_understood() {
 }
 
 #[test]
+#[allow(clippy::result_large_err)] // the kernel's own error type
 fn a_work_order_is_retaken_only_once_the_old_claim_is_gone() {
     let (t, clock) = boot();
     let (ticket, h) = order(&t);
