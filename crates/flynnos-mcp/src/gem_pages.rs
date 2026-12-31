@@ -119,8 +119,8 @@ fn first_paragraph(body: &str) -> String {
         return first;
     }
     match paragraphs.find(|p| !is_code_line(p)) {
-        // a table or a code block says nothing on one line
-        Some(p) if !p.starts_with('|') && !p.starts_with("```") => {
+        // a table, a code block or an unwritten part says nothing
+        Some(p) if !p.starts_with('|') && !p.starts_with("```") && !p.starts_with(STUB) => {
             let (mut sentence, rest) = split_sentence(&p);
             // an option's text opens by naming its command: go one further
             if sentence.starts_with("Belongs to ") && !rest.is_empty() {
@@ -416,6 +416,7 @@ mod tests {
         // with no prose after it, the code line is all there is
         assert_eq!(of("Use: `demo`"), "Use: `demo`");
         assert_eq!(of("Use: `demo`\n\n```\ndemo\n```"), "Use: `demo`");
+        assert_eq!(of("Use: `demo`\n\nTODO: write"), "Use: `demo`");
         // every embedded section that has prose shows it
         for p in all().iter().filter(|p| p.part_of.is_some()) {
             assert!(
