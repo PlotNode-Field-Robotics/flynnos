@@ -125,7 +125,7 @@ fn recent(v: &View, now: i64) -> impl Iterator<Item = &JournalRec> {
 fn undone_map(newest_first: &[&JournalRec]) -> BTreeMap<u64, u64> {
     let mut m = BTreeMap::new();
     for j in newest_first {
-        let Some(list) = j.blob.get("undoes").and_then(Value::as_array) else {
+        let Some(Value::Array(list)) = j.blob.get("undoes") else {
             continue;
         };
         for rc in list
@@ -165,9 +165,10 @@ fn why_of(
     j: &JournalRec,
     shown: &[(u64, &flynnos_items::model::ItemState)],
 ) -> Option<String> {
-    if !j.blob.get("reasons_at").is_some_and(Value::is_object) {
+    if !j.blob.get("reasons_at").is_some_and(|r| r.is_object()) {
         return None;
     }
+    let blob = j.blob.parse();
     let mut seen: Vec<String> = Vec::new();
     for (id, it) in shown {
         let spec = schema.kind(&it.kind);
@@ -181,7 +182,7 @@ fn why_of(
         if !ok {
             continue;
         }
-        for r in reasons_of(&j.blob, *id) {
+        for r in reasons_of(&blob, *id) {
             if !seen.contains(&r) {
                 seen.push(r);
             }
@@ -208,8 +209,7 @@ fn row_of(
     j: &JournalRec,
     undone: &BTreeMap<u64, u64>,
 ) -> Option<Row> {
-    if j.blob.get("op").and_then(Value::as_str) != Some("apply") || j.blob.get("settings").is_some()
-    {
+    if j.blob.str("op").as_deref() != Some("apply") || j.blob.has("settings") {
         return None;
     }
     // the touched items that may be shown, with what this batch did to each;
@@ -307,10 +307,10 @@ fn row_of(
         .take(SAMPLE)
         .map(|(id, it)| json!({"id": display(*id), "title": title_of(schema, it)}))
         .collect();
-    let role = j.blob.get("role").and_then(Value::as_str);
-    let undoes: Vec<&str> = j
-        .blob
-        .get("undoes")
+    let role = j.blob.str("role");
+    let undone = j.blob.get("undoes");
+    let undoes: Vec<&str> = undone
+        .as_ref()
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
@@ -911,7 +911,7 @@ mod tests {
             JournalRec {
                 no: RC,
                 meta: meta(RC, "desk-a"),
-                blob,
+                blob: blob.into(),
                 touched,
                 first_seq: 10,
                 count: 3,
@@ -946,7 +946,7 @@ mod tests {
                         t,
                         ..meta(no, "desk-a")
                     },
-                    blob,
+                    blob: blob.into(),
                     touched: BTreeMap::new(),
                     first_seq: no,
                     count: 1,

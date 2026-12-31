@@ -299,8 +299,9 @@ fn title_of(spec: Option<&KindSpec>, it: &ItemState) -> Option<String> {
 /// write with no record at all.
 fn prov_of(v: &View, m: &Meta) -> &'static str {
     let blob = v.journal.get(&m.rc).map(|j| &j.blob);
-    let get = |k: &str| blob.and_then(|b| b.get(k)).and_then(Value::as_str);
-    match (get("role"), get("channel")) {
+    let get = |k: &str| blob.and_then(|b| b.str(k));
+    let (role, channel) = (get("role"), get("channel"));
+    match (role.as_deref(), channel.as_deref()) {
         (Some("owner"), _) => "flynn",
         (Some("human"), Some("web")) => "flynn",
         (Some("connector" | "outside"), _) => "outside",
@@ -571,8 +572,8 @@ fn history_of(
         let why: Vec<String> = v
             .journal
             .get(&h.meta.rc)
-            .filter(|j| reasons_ok && j.blob.get("reasons_at").is_some_and(Value::is_object))
-            .map(|j| reasons_of(&j.blob, it.id))
+            .filter(|j| reasons_ok && j.blob.get("reasons_at").is_some_and(|r| r.is_object()))
+            .map(|j| reasons_of(&j.blob.parse(), it.id))
             .unwrap_or_default()
             .iter()
             .take(MAX_REASONS)
@@ -1727,7 +1728,8 @@ mod tests {
         JournalRec {
             no,
             meta: meta(no, 0, "x"),
-            blob: json!({"role": role, "channel": channel, "reasons": reasons, "reasons_at": at}),
+            blob: json!({"role": role, "channel": channel, "reasons": reasons, "reasons_at": at})
+                .into(),
             touched: BTreeMap::new(),
             first_seq: 0,
             count: 1,
@@ -2012,7 +2014,8 @@ mod tests {
                 meta: meta(3, 0, "x"),
                 blob: json!({"role": "agent", "reasons": {
                     "0": "synthetic-old-person-reason-8812",
-                    "1": "synthetic-old-own-reason-8813"}}),
+                    "1": "synthetic-old-own-reason-8813"}})
+                .into(),
                 touched: BTreeMap::new(),
                 first_seq: 0,
                 count: 1,
@@ -2047,7 +2050,8 @@ mod tests {
                 meta: meta(4, 0, "x"),
                 blob: json!({"role": "agent",
                     "reasons": {"0": "rotated to synthetic-reason-secret-4417"},
-                    "reasons_at": {"FT-1": [0]}}),
+                    "reasons_at": {"FT-1": [0]}})
+                .into(),
                 touched: BTreeMap::new(),
                 first_seq: 0,
                 count: 1,
@@ -2200,7 +2204,7 @@ mod tests {
                 JournalRec {
                     no: 2,
                     meta: meta(2, 0, "x"),
-                    blob,
+                    blob: blob.into(),
                     touched: BTreeMap::new(),
                     first_seq: 0,
                     count: 1,
@@ -2888,7 +2892,11 @@ mod tests {
         // a reason and a child title that quote a person id
         v.journal
             .insert(7, journal(7, "agent", json!({"0": "asked PE-7 about it"})));
-        v.journal.get_mut(&7).unwrap().blob["reasons_at"] = json!({"CDX-5": [0]});
+        v.journal.get_mut(&7).unwrap().blob = {
+            let mut blob = v.journal[&7].blob.parse();
+            blob["reasons_at"] = json!({"CDX-5": [0]});
+            blob.into()
+        };
         v.items
             .get_mut(&id)
             .unwrap()

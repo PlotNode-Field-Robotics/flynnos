@@ -194,8 +194,8 @@ where
         }) {
             let blob = v.journal.get(&c.rc).map(|j| &j.blob);
             let theirs = (
-                strings(blob.and_then(|b| b.get("paths"))),
-                strings(blob.and_then(|b| b.get("devices"))),
+                strings(blob.and_then(|b| b.get("paths")).as_ref()),
+                strings(blob.and_then(|b| b.get("devices")).as_ref()),
             );
             let Some((mut row, words)) = shared(mine, (&theirs.0, &theirs.1)) else {
                 continue;

@@ -920,7 +920,7 @@ fn apply_without_a_plan_takes_only_merge_safe_ops() {
             .find(|(_, it)| it.fields["subject"] == json!("why"))
             .unwrap();
         let rc = it.history.last().unwrap().meta.rc;
-        flynnos_items::store::reasons_of(&v.journal[&rc].blob, *id)
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob.parse(), *id)
     });
     assert_eq!(seen, vec!["because"]);
     let done = t

@@ -446,8 +446,10 @@ fn answered(v: &View, ticket: u64, seq: u64) -> bool {
         let Some(list) = v
             .journal
             .get(&c.meta.rc)
-            .and_then(|j| j.blob.get("said"))
-            .and_then(Value::as_array)
+            .and_then(|j| match j.blob.get("said") {
+                Some(Value::Array(a)) => Some(a),
+                _ => None,
+            })
         else {
             return false;
         };
@@ -498,7 +500,7 @@ fn recorded(v: &View, ticket: u64, it: &ItemState) -> Option<Stated> {
                 .journal
                 .get(&end.meta.rc)
                 .and_then(|j| j.blob.get("wake"))
-                .and_then(|w| Wake::check(w).ok());
+                .and_then(|w| Wake::check(&w).ok());
             let old = || end.reason.as_deref().and_then(Wake::from_old);
             Some(Stated {
                 wake: typed.or_else(old)?,

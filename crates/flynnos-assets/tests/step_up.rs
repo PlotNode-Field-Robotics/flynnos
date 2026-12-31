@@ -93,7 +93,7 @@ fn a_fresh_passkey_confirms_a_guess_as_the_owner_on_the_web() {
         "k-confirm-1",
     );
     assert_eq!(confirm_state(&t, &id), json!("confirmed"));
-    let blob = t.reader().read(|v, _| v.journal[&rc].blob.clone());
+    let blob = t.reader().read(|v, _| v.journal[&rc].blob.parse());
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
     assert_eq!(blob["passkey"], CRED);
@@ -234,8 +234,7 @@ fn one_step_up_confirms_up_to_25_assets_and_names_each_in_the_digest() {
     };
     assert_eq!(still_waiting(&t), 0);
     assert_eq!(
-        t.reader()
-            .read(|v, _| v.journal[&rc].blob["passkey"].clone()),
+        t.reader().read(|v, _| v.journal[&rc].blob.at("passkey")),
         json!(CRED)
     );
 }

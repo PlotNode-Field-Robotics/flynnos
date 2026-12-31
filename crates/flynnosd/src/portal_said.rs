@@ -61,7 +61,7 @@ where
 }
 
 /// Entry `at` of receipt list `key` of write `rc`.
-fn entry<'a>(v: &'a View, rc: u64, key: &str, at: u64) -> Option<&'a Value> {
+fn entry(v: &View, rc: u64, key: &str, at: u64) -> Option<Value> {
     v.journal
         .get(&rc)?
         .blob
@@ -69,6 +69,7 @@ fn entry<'a>(v: &'a View, rc: u64, key: &str, at: u64) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find(|e| e["at"].as_u64() == Some(at))
+        .cloned()
 }
 
 /// The comments he was given a label for today.
@@ -76,8 +77,7 @@ fn judged_today(v: &View, zone: &HomeZone, today: &str) -> BTreeSet<String> {
     v.journal
         .values()
         .filter(|j| zone.date(j.meta.t) == today)
-        .filter_map(|j| j.blob.get("label_of")?["to"].as_str())
-        .map(str::to_owned)
+        .filter_map(|j| j.blob.get("label_of")?["to"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -95,7 +95,7 @@ const BLOCKED: &str = "This holds characters you cannot see, written out here as
 
 /// What is shown of comment `c`, `at` its place in its write, and its receipt
 /// entry. `None` when it keeps no words of his, or they cannot be read.
-fn seen_of<'a>(v: &'a View, c: &Comment, at: u64) -> Option<(&'a Value, Shown)> {
+fn seen_of(v: &View, c: &Comment, at: u64) -> Option<(Value, Shown)> {
     let said = entry(v, c.meta.rc, "said", at)?;
     // an answer to a round asked earlier: the questions are on that ask
     let ask = match said["to"].as_str() {
@@ -103,9 +103,9 @@ fn seen_of<'a>(v: &'a View, c: &Comment, at: u64) -> Option<(&'a Value, Shown)> 
             .strip_prefix("cm-")
             .and_then(|n| n.parse().ok())
             .and_then(|n| ask_entry(v, n)),
-        None => entry(v, c.meta.rc, "ask", at).cloned(),
+        None => entry(v, c.meta.rc, "ask", at),
     };
-    shown(said, ask.as_ref(), &c.body).map(|s| (said, s))
+    shown(&said, ask.as_ref(), &c.body).map(|s| (said, s))
 }
 
 /// Writes out every hidden character of the text in `value`; true when there
@@ -193,7 +193,7 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
         .filter(|c| {
             v.journal
                 .get(&c.meta.rc)
-                .is_some_and(|j| j.blob.get("said").is_some())
+                .is_some_and(|j| j.blob.has("said"))
         })
         .collect();
     kept.sort_by_key(|c| c.no);
@@ -226,7 +226,8 @@ fn day(v: &View, schema: &dyn Schema, zone: &HomeZone, now: i64) -> Value {
         if !(open || zone.date(c.meta.t) == today || judged.contains(&id)) {
             continue;
         }
-        found.push((open, *c, said, label.to_owned(), seen));
+        let label = label.to_owned();
+        found.push((open, *c, said, label, seen));
     }
     let total = found.len();
     let open = found.iter().filter(|f| f.0).count();

@@ -436,7 +436,8 @@ fn taken_back(v: &View, schema: &dyn Schema, from: u64, to: u64, rows: &mut Rows
         if j.first_seq < from || j.first_seq > to {
             continue;
         }
-        let Some(what) = j.blob.get("reverses").and_then(Value::as_str) else {
+        let reverses = j.blob.str("reverses");
+        let Some(what) = reverses.as_deref() else {
             continue;
         };
         let item = if let Some(no) = what.strip_prefix("cm-").and_then(|n| n.parse::<u64>().ok()) {

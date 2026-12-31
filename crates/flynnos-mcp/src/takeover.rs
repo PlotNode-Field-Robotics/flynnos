@@ -96,7 +96,7 @@ where
         let carded = core.store.read(|v, _| {
             v.journal
                 .get(&rc)
-                .is_some_and(|j| j.blob["card"].is_object())
+                .is_some_and(|j| j.blob.at("card").is_object())
         });
         if carded && let Some(sx) = core.sextant.as_ref() {
             sx.mark_carded(&actor.session);

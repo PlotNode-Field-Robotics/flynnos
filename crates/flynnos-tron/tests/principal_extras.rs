@@ -122,7 +122,7 @@ fn dressed() -> Principal {
 /// The journal blob of the newest receipt.
 fn blob(t: &Tron<MemStore>) -> Value {
     t.reader()
-        .read(|v, _| v.journal.values().next_back().unwrap().blob.clone())
+        .read(|v, _| v.journal.values().next_back().unwrap().blob.parse())
 }
 
 fn has_extras(t: &Tron<MemStore>, what: &str) {
@@ -246,9 +246,9 @@ fn ft1913_extras_reach_the_blob_of_every_device_record() {
                 .values()
                 .map(|j| {
                     (
-                        j.blob["phase"].as_str().unwrap_or("").to_owned(),
-                        j.blob["w"].clone(),
-                        j.blob["paths"].clone(),
+                        j.blob.at("phase").as_str().unwrap_or("").to_owned(),
+                        j.blob.at("w").clone(),
+                        j.blob.at("paths").clone(),
                     )
                 })
                 .collect()

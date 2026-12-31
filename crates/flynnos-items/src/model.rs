@@ -5,11 +5,13 @@
 //! first answer. The [`View`] is rebuilt by folding the events (TRAIL), and
 //! the store applies new events to it one batch at a time.
 
+use crate::journal_blob::JournalBlob;
 use disc_sha256::Sha256Digest;
 use flynnos_links::{LinkBody, LinkIndex, LinkRecord, Ref, Removal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use trail::{Entry, Projection};
 
 pub type FieldMap = Map<String, Value>;
@@ -426,6 +428,26 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+static READ_FAULT: OnceLock<String> = OnceLock::new();
+
+/// The first ledger record this process could not read back, in plain words:
+/// what `/health` shows until a restart.
+pub fn read_fault() -> Option<&'static str> {
+    READ_FAULT.get().map(String::as_str)
+}
+
+/// Logs a failed read-back and keeps it for `/health`. Only the first is kept
+/// and logged: a failing disk would repeat it on every call.
+fn note_read_fault(da: u64, seq: u64, why: &str) {
+    let text = format!(
+        "ledger record {seq} (device action DA-{da}) could not be read back from disk: {why}. \
+         Check the disk that holds the ledger, then restart the server."
+    );
+    if READ_FAULT.set(text.clone()).is_ok() {
+        eprintln!("flynnos: {text}");
+    }
+}
+
 impl DeviceActionState {
     /// As it is folded from the ledger, with its texts.
     pub fn new(no: u64, seq: u64, meta: Meta, rec: &DeviceActionRec) -> DeviceActionState {
@@ -504,13 +526,19 @@ impl DeviceActionState {
             return Ok(r);
         }
         let lost = Unreadable { no: self.no };
-        let bytes = ledger.payload(self.seq, &Sha256Digest).map_err(|_| lost)?;
+        let bytes = ledger.payload(self.seq, &Sha256Digest).map_err(|e| {
+            note_read_fault(self.no, self.seq, &e.to_string());
+            lost
+        })?;
         match serde_json::from_slice::<Payload>(&bytes) {
             Ok(Payload {
                 ev: Event::DeviceAction { no, rec },
                 ..
             }) if no == self.no => Ok(*rec),
-            _ => Err(lost),
+            _ => {
+                note_read_fault(self.no, self.seq, "it is not the record that was written");
+                Err(lost)
+            }
         }
     }
 }
@@ -730,7 +758,8 @@ impl ClaimRec {
 pub struct JournalRec {
     pub no: u64,
     pub meta: Meta,
-    pub blob: Value,
+    /// compact text, parsed when read (see [`JournalBlob`])
+    pub blob: JournalBlob,
     /// item id -> the version the batch left it at
     pub touched: BTreeMap<u64, u32>,
     pub first_seq: u64,
@@ -1793,7 +1822,7 @@ impl Projection for ItemsProjection {
                     JournalRec {
                         no: *no,
                         meta: m,
-                        blob: blob.clone(),
+                        blob: JournalBlob::new(blob),
                         touched: touched.iter().copied().collect(),
                         first_seq: *first_seq,
                         count: *count,

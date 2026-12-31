@@ -350,4 +350,8 @@ fn regression_ft_1913_a_record_that_cannot_be_read_is_refused() {
         another.seq = v.device_actions[&newest].seq;
         assert_eq!(another.full_rec(l).map_err(|e| e.no), Err(no));
     });
+    // the first failure is kept for `/health`, in plain words
+    let why = tron.reader().ledger_health().read_fault().unwrap();
+    assert!(why.contains("could not be read back from disk"), "{why}");
+    assert!(why.contains(&format!("device action DA-{no}")), "{why}");
 }

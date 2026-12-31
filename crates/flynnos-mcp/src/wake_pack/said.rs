@@ -29,7 +29,7 @@ fn relabelled_since(v: &View, lo: u64) -> BTreeSet<u64> {
     v.journal
         .values()
         .filter(|j| j.first_seq >= lo)
-        .filter_map(|j| comment_no(j.blob["label_of"]["to"].as_str()?))
+        .filter_map(|j| comment_no(j.blob.get("label_of")?["to"].as_str()?))
         .collect()
 }
 
@@ -59,11 +59,14 @@ pub(crate) fn open_asks(v: &View) -> Vec<Ask> {
     for said in v
         .journal
         .values()
-        .filter_map(|j| j.blob.get("said")?.as_array())
+        .filter_map(|j| match j.blob.get("said") {
+            Some(Value::Array(a)) => Some(a),
+            _ => None,
+        })
         .flatten()
     {
         if let Some(to) = said["to"].as_str().and_then(comment_no) {
-            later.entry(to).or_default().extend(numbers(said));
+            later.entry(to).or_default().extend(numbers(&said));
         }
     }
     // a comment's place in its batch is counted from the batch's first
@@ -84,13 +87,14 @@ pub(crate) fn open_asks(v: &View) -> Vec<Ask> {
                 .as_array()?
                 .iter()
                 .find(|e| e["at"].as_u64() == Some(at))
+                .cloned()
         };
         let Some(ask) = entry("ask") else { continue };
         if v.items.get(&c.item).is_none_or(|i| i.voided) {
             continue;
         }
         let mut answered = later.get(&c.no).cloned().unwrap_or_default();
-        answered.extend(entry("said").map(numbers).unwrap_or_default());
+        answered.extend(entry("said").as_ref().map(numbers).unwrap_or_default());
         let Some(open) = ask["qs"]
             .as_array()
             .into_iter()

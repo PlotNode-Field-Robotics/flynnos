@@ -342,10 +342,10 @@ impl Interim {
     }
 
     fn absorb(&mut self, j: &JournalRec) {
-        let b = &j.blob;
-        if b.get("interim").and_then(Value::as_u64) != Some(1) {
+        if j.blob.u64("interim") != Some(1) {
             return;
         }
+        let b = &j.blob.parse();
         if let (Some(n), Some(d)) = (
             b.get("plan")
                 .and_then(Value::as_str)
@@ -955,11 +955,8 @@ where
         let moved = self.reader.read(|v, _| {
             v.journal
                 .values()
-                .filter(|j| {
-                    j.meta.agent == agent && j.blob.get("key").and_then(Value::as_str) == Some(key)
-                })
-                .filter_map(|j| j.blob.get("marks").and_then(Value::as_array))
-                .map(Vec::len)
+                .filter(|j| j.meta.agent == agent && j.blob.str("key").as_deref() == Some(key))
+                .filter_map(|j| j.blob.get("marks")?.as_array().map(Vec::len))
                 .sum()
         });
         let now = self.seen(&agent);
@@ -3066,6 +3063,7 @@ where
             let name_in = |j: &flynnos_items::model::JournalRec| {
                 j.blob
                     .get("names")
+                    .as_ref()
                     .and_then(|m| m.get(blob))
                     .and_then(Value::as_str)
                     .map(str::to_owned)

@@ -41,8 +41,9 @@ pub struct Tick {
 
 fn by_of(view: &View, h: &HistEntry) -> By {
     let blob = view.journal.get(&h.meta.rc).map(|j| &j.blob);
-    let get = |k: &str| blob.and_then(|b| b.get(k)).and_then(Value::as_str);
-    match (get("role"), get("channel")) {
+    let get = |k: &str| blob.and_then(|b| b.str(k));
+    let (role, channel) = (get("role"), get("channel"));
+    match (role.as_deref(), channel.as_deref()) {
         (Some("owner"), _) | (Some("human"), Some("web")) => By::Flynn,
         (Some("connector"), _) => By::FlynnOs,
         // a write with no recorded role is trusted no further than an agent's

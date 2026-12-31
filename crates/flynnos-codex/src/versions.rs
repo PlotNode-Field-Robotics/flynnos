@@ -24,7 +24,7 @@ pub fn list(view: &View, it: &ItemState) -> Value {
         let reasons = view
             .journal
             .get(&h.meta.rc)
-            .map(|j| flynnos_items::store::reasons_of(&j.blob, it.id))
+            .map(|j| flynnos_items::store::reasons_of(&j.blob.parse(), it.id))
             .unwrap_or_default();
         if !reasons.is_empty() {
             j["reasons"] = json!(reasons);

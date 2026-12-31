@@ -874,7 +874,7 @@ where
                     "items": items});
                 // RL-77: what the writer said it was, when it said
                 if let Some(x) = j.blob.get("model") {
-                    row["model"] = x.clone();
+                    row["model"] = x;
                 }
                 Some(row)
             }
@@ -3110,11 +3110,13 @@ where
         let mut rows = Vec::new();
         let mut covered = std::collections::BTreeSet::new();
         for j in v.journal.values() {
-            if j.blob.get("op").and_then(Value::as_str) != Some("upload") {
+            if j.blob.str("op").as_deref() != Some("upload") {
                 continue;
             }
             let mut seen = std::collections::BTreeSet::new();
-            for uri in j.blob["blobs"]
+            for uri in j
+                .blob
+                .at("blobs")
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -3129,8 +3131,8 @@ where
                 let new_here = b.meta.rc == j.no;
                 let mut row = self.upload_row(b);
                 row["seq"] = json!(if new_here { b.seq } else { j.first_seq });
-                if let Some(n) = j.blob.get("names").and_then(|m| m.get(uri)) {
-                    row["filename"] = n.clone();
+                if let Some(n) = j.blob.get("names").and_then(|m| m.get(uri).cloned()) {
+                    row["filename"] = n;
                 }
                 if !new_here {
                     row["reupload"] = json!(true);

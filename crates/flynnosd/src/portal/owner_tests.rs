@@ -242,10 +242,10 @@ fn a_fresh_passkey_confirms_a_guessed_asset_as_flynn_on_the_web() {
     let blob = t.cmds.core.tron.reader().read(|v, _| {
         v.journal
             .values()
-            .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("k-own-apply-1"))
+            .rfind(|j| j.blob.str("key").as_deref() == Some("k-own-apply-1"))
             .unwrap()
             .blob
-            .clone()
+            .parse()
     });
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
@@ -571,10 +571,10 @@ fn a_fresh_passkey_accepts_a_waiting_device_as_flynn_on_the_web() {
     let blob = t.cmds.core.tron.reader().read(|v, _| {
         v.journal
             .values()
-            .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("k-dev-apply-1"))
+            .rfind(|j| j.blob.str("key").as_deref() == Some("k-dev-apply-1"))
             .unwrap()
             .blob
-            .clone()
+            .parse()
     });
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");
@@ -946,10 +946,10 @@ fn a_fresh_passkey_answers_a_question_as_flynn_on_the_web_and_a_plain_tap_cannot
     let blob = t.cmds.core.tron.reader().read(|v, _| {
         v.journal
             .values()
-            .rfind(|j| j.blob.get("key").and_then(Value::as_str) == Some("k-own-apply-q1"))
+            .rfind(|j| j.blob.str("key").as_deref() == Some("k-own-apply-q1"))
             .unwrap()
             .blob
-            .clone()
+            .parse()
     });
     assert_eq!(blob["role"], "owner");
     assert_eq!(blob["channel"], "web");

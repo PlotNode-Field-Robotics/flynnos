@@ -170,8 +170,12 @@ impl Status {
             Some(c) => format!(",\"portal_cert\":{}", c.json()),
             None => String::new(),
         };
+        let fault = match ledger.and_then(|l| l.read_fault()) {
+            Some(why) => format!(",\"ledger_read_error\":{}", serde_json::Value::from(why)),
+            None => String::new(),
+        };
         format!(
-            "{{\"status\":\"{status}\"{reason},\"version\":\"{}\",\"uptime_s\":{},\"records\":{records},\"head_seq\":{head},\"card\":\"{card}\"{cert}}}",
+            "{{\"status\":\"{status}\"{reason}{fault},\"version\":\"{}\",\"uptime_s\":{},\"records\":{records},\"head_seq\":{head},\"card\":\"{card}\"{cert}}}",
             env!("CARGO_PKG_VERSION"),
             self.uptime_s(),
             card = match self.card.load(Ordering::SeqCst) {

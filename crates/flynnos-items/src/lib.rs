@@ -15,6 +15,7 @@ pub mod code_link;
 pub mod engine;
 pub mod gem;
 pub mod ids;
+pub mod journal_blob;
 pub mod model;
 pub mod plan;
 pub mod query;

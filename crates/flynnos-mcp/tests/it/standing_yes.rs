@@ -234,7 +234,7 @@ impl Past {
             JournalRec {
                 no: rc,
                 meta: meta(rc, t),
-                blob,
+                blob: blob.into(),
                 touched: BTreeMap::new(),
                 first_seq: 1,
                 count: 1,
@@ -656,7 +656,9 @@ fn every_other_tool_op_and_target_is_asked() {
         item.fields.insert("acceptance".into(), lines);
     });
     // a ticket he made
-    asked(&|v| v.journal.get_mut(&500).unwrap().blob = json!({"role":"human","channel":"web"}));
+    asked(&|v| {
+        v.journal.get_mut(&500).unwrap().blob = json!({"role":"human","channel":"web"}).into()
+    });
 }
 
 #[test]

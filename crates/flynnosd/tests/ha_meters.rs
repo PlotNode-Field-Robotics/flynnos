@@ -229,8 +229,8 @@ fn a_meter_with_no_reading_gets_its_first_one_from_home_assistant() {
     // written by the connector, which the ledger labels outside data
     assert_eq!(rs[0].created.agent, "ha");
     let j = r.journal(rs[0].created.rc);
-    assert_eq!(j.blob["role"], "connector");
-    assert_eq!(j.blob["channel"], "connector");
+    assert_eq!(j.blob.at("role"), "connector");
+    assert_eq!(j.blob.at("channel"), "connector");
     // one change per reading, and the asset itself was not touched
     assert_eq!(j.touched.len(), 1);
     assert_eq!(r.item("AS-1").version, asset_version);

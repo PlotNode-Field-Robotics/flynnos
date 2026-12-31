@@ -129,7 +129,7 @@ impl T {
     fn blob(&self) -> Value {
         self.core
             .store
-            .read(|v, _| v.journal.values().next_back().unwrap().blob.clone())
+            .read(|v, _| v.journal.values().next_back().unwrap().blob.parse())
     }
 
     fn row(&self, s: &str) -> Value {

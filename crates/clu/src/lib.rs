@@ -368,8 +368,8 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
         };
         let undone = j
             .blob
-            .get("restored")
-            .and_then(|r| r.as_array())
+            .at("restored")
+            .as_array()
             .into_iter()
             .flatten()
             .find(|r| {
@@ -382,7 +382,7 @@ pub fn set_by_owner(view: &View, item: ItemId, field: &str) -> bool {
         match undone {
             Some(u) if u.first_seq < before => before = u.first_seq,
             _ => {
-                return written_by_owner(&j.blob);
+                return written_by_owner(&j.blob.parse());
             }
         }
     }
@@ -427,8 +427,8 @@ pub fn link_made_by_owner(view: &View, no: u64) -> bool {
         let (from, to) = (r.from.to_string(), r.to.to_string());
         let undone = j
             .blob
-            .get("restored")
-            .and_then(|x| x.as_array())
+            .at("restored")
+            .as_array()
             .into_iter()
             .flatten()
             .find(|e| {
@@ -458,7 +458,7 @@ pub fn link_made_by_owner(view: &View, no: u64) -> bool {
         match was {
             Some(older) => no = older,
             None => {
-                return written_by_owner(&j.blob);
+                return written_by_owner(&j.blob.parse());
             }
         }
     }

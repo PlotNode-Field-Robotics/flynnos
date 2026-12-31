@@ -77,10 +77,10 @@ impl Settings {
     }
 
     fn absorb(&mut self, schema: &dyn flynnos_items::Schema, j: &JournalRec) {
-        let b = &j.blob;
-        if b.get("settings").and_then(Value::as_u64) != Some(1) {
+        if j.blob.u64("settings") != Some(1) {
             return;
         }
+        let b = &j.blob.parse();
         let Some(user) = b.get("user").and_then(Value::as_str) else {
             return;
         };
@@ -215,7 +215,7 @@ fn seen_row(view: &View, user: &str, id: u64, seen: Option<u32>) -> Option<SeenR
         for h in it.history.iter().filter(|h| h.version > m) {
             let j = view.journal.get(&h.meta.rc);
             let mut reasons: Vec<String> = j
-                .map(|j| flynnos_items::store::reasons_of(&j.blob, id))
+                .map(|j| flynnos_items::store::reasons_of(&j.blob.parse(), id))
                 .unwrap_or_default();
             reasons.sort();
             reasons.dedup();
@@ -225,9 +225,8 @@ fn seen_row(view: &View, user: &str, id: u64, seen: Option<u32>) -> Option<SeenR
                 agent: h.meta.agent.clone(),
                 session: h.meta.session.clone(),
                 role: j
-                    .and_then(|j| j.blob.get("role"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                    .and_then(|j| j.blob.str("role"))
+                    .map(std::borrow::Cow::into_owned),
                 t: h.meta.t,
                 op: h.ev.name(),
                 fields: h.ev.changed(),

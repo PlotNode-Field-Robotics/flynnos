@@ -277,7 +277,7 @@ fn a_reason_travels_with_the_change_and_a_bad_one_is_refused() {
     );
     t.reader().read(|v, _| {
         let j = v.journal.values().last().unwrap();
-        assert_eq!(j.blob["reasons"]["0"], "the owner asked in chat");
+        assert_eq!(j.blob.at("reasons")["0"], "the owner asked in chat");
     });
     let r = t
         .plan(
@@ -315,7 +315,7 @@ where
     let id = flynnos_items::ids::make_id("FT", n).unwrap();
     t.reader().read(|v, _| {
         let rc = v.items[&id].history.last().unwrap().meta.rc;
-        flynnos_items::store::reasons_of(&v.journal[&rc].blob, id)
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob.parse(), id)
     })
 }
 
@@ -626,7 +626,7 @@ fn the_plugin_op_a_change_was_written_as_is_recorded() {
     );
     t.reader().read(|v, _| {
         let j = v.journal.values().last().unwrap();
-        assert_eq!(j.blob["plugin_ops"]["0"], "flag");
+        assert_eq!(j.blob.at("plugin_ops")["0"], "flag");
     });
 }
 
@@ -688,12 +688,12 @@ fn inline_apply_records_a_reason_on_capture_and_create() {
     };
     t.reader().read(|v, _| {
         let j = v.journal.values().last().unwrap();
-        assert_eq!(j.blob["reasons"]["0"], "asked in chat");
+        assert_eq!(j.blob.at("reasons")["0"], "asked in chat");
     });
     // and it is what history shows for the new item
     let shown = t.reader().read(|v, _| {
         let rc = v.items[&made].history.last().unwrap().meta.rc;
-        flynnos_items::store::reasons_of(&v.journal[&rc].blob, made)
+        flynnos_items::store::reasons_of(&v.journal[&rc].blob.parse(), made)
     });
     assert_eq!(shown, vec!["asked in chat"]);
     // a blank reason is still refused, at the op's reason
