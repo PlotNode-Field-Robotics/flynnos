@@ -442,11 +442,17 @@ fn rank(
             }
         }
         let (mut bm, mut matched) = ix.bm25(p, &wanted);
-        let (in_title, title_words) = titles.entry(p.item).or_insert_with(|| {
-            let title = ix.items.get(&p.item).map_or("", |i| i.title.as_str());
-            ix.title_score(title, &wanted)
-        });
-        bm += *in_title;
+        let title = || ix.items.get(&p.item).map_or("", |i| i.title.as_str());
+        // a section's heading is its title too: a typed word there counts as
+        // one in the item's title, once
+        let (in_title, title_words) = match p.heading.as_deref() {
+            Some(h) => ix.title_score(&format!("{}\n{h}", title()), &wanted),
+            None => titles
+                .entry(p.item)
+                .or_insert_with(|| ix.title_score(title(), &wanted))
+                .clone(),
+        };
+        bm += in_title;
         for &i in title_words.iter() {
             if !matched.contains(&i) {
                 matched.push(i);
