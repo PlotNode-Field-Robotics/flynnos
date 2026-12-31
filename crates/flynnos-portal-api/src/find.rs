@@ -197,6 +197,10 @@ pub struct IndexRow {
     /// (FT-2011). Never set for any other kind.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unconfirmed: bool,
+    /// The name the item's first write recorded (`flynn`, an agent's name),
+    /// the one `find` calls `created_by` (FT-2010).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
